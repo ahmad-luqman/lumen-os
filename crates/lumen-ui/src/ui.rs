@@ -163,6 +163,12 @@ enum Kind {
         text: String,
         size: (u32, u32),
     },
+    /// A read-only table its app draws ([`Ui::table`]): `size` its bounds'
+    /// size; the tree paints its field and border, never its contents.
+    Table {
+        text: String,
+        size: (u32, u32),
+    },
     List {
         items: Vec<Item>,
         selected: Option<usize>,
@@ -218,6 +224,7 @@ impl W {
             Kind::Button => Role::Button,
             Kind::Checkbox(_) => Role::Checkbox,
             Kind::TextField(_) | Kind::TextArea { .. } => Role::TextField,
+            Kind::Table { .. } => Role::Table,
             Kind::List { .. } => Role::List,
             Kind::Menu { .. } => Role::Menu,
         }
@@ -432,6 +439,12 @@ impl Ui {
         self.add(parent, name, Kind::TextArea { text: String::from(text), size: (width, height) })
     }
 
+    /// A read-only table (`Role::Table`, M11 X) whose contents the app draws
+    /// in `paint_over` and exposes as tab/newline-separated `text`.
+    pub fn table(&mut self, parent: Option<Stack>, name: &str, text: &str, width: u32, height: u32) -> Widget {
+        self.add(parent, name, Kind::Table { text: String::from(text), size: (width, height) })
+    }
+
     pub fn list(&mut self, parent: Option<Stack>, name: &str, items: &[&str]) -> Widget {
         let items = items.iter().map(|s| Item::new(s)).collect();
         self.add(parent, name, Kind::List { items, selected: None })
@@ -517,14 +530,17 @@ impl Ui {
     /// A label's or a text field's text.
     pub fn text(&self, w: Widget) -> Option<&str> {
         match &self.widgets[self.at(w)?].kind {
-            Kind::Label { text: t, .. } | Kind::TextField(t) | Kind::TextArea { text: t, .. } => Some(t),
+            Kind::Label { text: t, .. }
+            | Kind::TextField(t)
+            | Kind::TextArea { text: t, .. }
+            | Kind::Table { text: t, .. } => Some(t),
             _ => None,
         }
     }
 
-    /// Set a label's or a text field's text (others ignore it). A text
-    /// area's ([`Ui::text_area`]) changes the tree, to publish, but
-    /// repaints nothing: its app draws the text.
+    /// Set a label's, text field's or table's text (others ignore it). A text
+    /// area's ([`Ui::text_area`]) or table's ([`Ui::table`]) changes the tree,
+    /// to publish, but repaints nothing: its app draws the content.
     pub fn set_text(&mut self, w: Widget, text: &str) {
         let Some(i) = self.at(w) else { return };
         match &mut self.widgets[i].kind {
@@ -532,7 +548,7 @@ impl Ui {
                 *t = String::from(text);
                 self.touch(i);
             }
-            Kind::TextArea { text: t, .. } if t != text => {
+            Kind::TextArea { text: t, .. } | Kind::Table { text: t, .. } if t != text => {
                 *t = String::from(text);
                 self.changed = true;
             }
@@ -677,7 +693,7 @@ impl Ui {
     /// and costs the app by the character to draw again).
     fn touch_focus(&mut self, i: usize) {
         let b = self.widgets[i].bounds;
-        if !matches!(self.widgets[i].kind, Kind::TextArea { .. }) || b.is_empty() {
+        if !matches!(self.widgets[i].kind, Kind::TextArea { .. } | Kind::Table { .. }) || b.is_empty() {
             return self.touch(i);
         }
         self.changed = true;
@@ -816,7 +832,7 @@ impl Ui {
             Kind::Button => button_size(text, &w.name),
             Kind::Checkbox(_) => (BOX + BOX_GAP + text.width(&w.name), line.max(BOX) + 2 * BUTTON_PAD_Y),
             Kind::TextField(_) => (FIELD_W, line + 2 * FIELD_PAD),
-            Kind::TextArea { size, .. } => *size,
+            Kind::TextArea { size, .. } | Kind::Table { size, .. } => *size,
             Kind::List { items, .. } => {
                 let widest = items.iter().map(|i| text.width(&i.name)).max().unwrap_or(0);
                 (widest + 2 * FIELD_PAD, items.len() as u32 * (line + 2 * ROW_PAD))
@@ -1068,7 +1084,9 @@ impl Ui {
                     alloc::vec![UiEvent::Expanded(w, *expanded)]
                 }
             },
-            Kind::Stack(_) | Kind::Label { .. } | Kind::TextField(_) | Kind::TextArea { .. } => return Vec::new(),
+            Kind::Stack(_) | Kind::Label { .. } | Kind::TextField(_) | Kind::TextArea { .. } | Kind::Table { .. } => {
+                return Vec::new();
+            }
         };
         self.touch(i);
         events
@@ -1166,6 +1184,7 @@ impl Ui {
                 Kind::TextField(t) | Kind::TextArea { text: t, .. } => {
                     AutomationNode::textfield(w.id, &w.name, t, w.bounds, focused, w.disabled)
                 }
+                Kind::Table { text: t, .. } => AutomationNode::table(w.id, &w.name, t, w.bounds, focused),
                 Kind::List { items, selected } => {
                     let ids = items.iter().map(|it| it.id).collect();
                     AutomationNode::list(w.id, &w.name, ids, *selected, w.bounds, focused, w.disabled)
@@ -1240,8 +1259,8 @@ impl Ui {
                     pen.stroke(b, p.border);
                     pen.text(text, b.x() + FIELD_PAD as i32, b.y() + FIELD_PAD as i32, t, fg, b);
                 }
-                // Its text is its app's to draw.
-                Kind::TextArea { .. } => {
+                // Its content is its app's to draw.
+                Kind::TextArea { .. } | Kind::Table { .. } => {
                     pen.fill(b, p.field);
                     pen.stroke(b, p.border);
                 }

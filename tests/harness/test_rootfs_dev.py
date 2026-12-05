@@ -2898,6 +2898,7 @@ M11_PROGRAMS = {
     "m11_winch": "tools/linux-m11/m11_winch.rs",
     "m11_cred": "tools/linux-m11/m11_cred.c",
     "m11_escape": "tools/linux-m11/m11_escape.c",
+    "m11_xray": "tools/linux-m11/m11_xray.c",
 }
 
 

@@ -23,13 +23,13 @@ fn deadline(duration: u64, absolute: bool, realtime: bool) -> u64 {
     time::now_ns().saturating_add(duration.saturating_sub(now))
 }
 
-fn wait(addr: u64, private: bool, value: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
-    match futex::wait(addr, private, value, bits, deadline) {
+fn wait(addr: u64, op: u32, value: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
+    match futex::wait(addr, op, value, bits, deadline) {
         Err(signal::ERESTARTSYS) if deadline.is_some() => Err(signal::interrupted_with(signal::RestartBlock {
             resume: resume_futex,
             deadline,
-            // args: user word, private flag (0/1), expected value, nonzero bitset.
-            args: [addr, u64::from(private), u64::from(value), u64::from(bits.get())],
+            // args: user word, raw futex op (including private/realtime flags), expected value, nonzero bitset.
+            args: [addr, u64::from(op), u64::from(value), u64::from(bits.get())],
         })),
         result => result,
     }
@@ -38,7 +38,7 @@ fn wait(addr: u64, private: bool, value: u32, bits: NonZeroU32, deadline: Option
 fn resume_futex(block: &signal::RestartBlock) -> u64 {
     finish(wait(
         block.args[0],
-        block.args[1] != 0,
+        block.args[1] as u32,
         block.args[2] as u32,
         NonZeroU32::new(block.args[3] as u32).expect("saved nonzero bitset"),
         block.deadline,
@@ -67,7 +67,7 @@ fn do_futex(addr: u64, op: u32, val: u32, timeout: u64, dest: u64, val3: u32) ->
     match command {
         general::FUTEX_WAIT | general::FUTEX_WAIT_BITSET => {
             let bits = if command == general::FUTEX_WAIT { lumen_futex::FUTEX_BITSET_MATCH_ANY.get() } else { val3 };
-            wait(addr, private, val, NonZeroU32::new(bits).ok_or(errno::EINVAL)?, until)
+            wait(addr, op, val, NonZeroU32::new(bits).ok_or(errno::EINVAL)?, until)
         }
         general::FUTEX_WAKE | general::FUTEX_WAKE_BITSET => {
             let bits = if command == general::FUTEX_WAKE { lumen_futex::FUTEX_BITSET_MATCH_ANY.get() } else { val3 };
@@ -177,8 +177,10 @@ pub(super) fn sys_clock_nanosleep(clockid: i32, flags: u32, req: UserPtr, rem: U
 crate::ktest!(
     fn sleep_and_futex_restart_preserve_deadlines() {
         use crate::linux::process::{KTEST_USER_VA as A, in_test_process};
+        use crate::trace::{LinuxFilter, LinuxFilterGuard};
         use crate::{kassert, kassert_eq};
-        in_test_process(|_| {
+        use lumen_trace::kind::FutexWait;
+        in_test_process(|pid| {
             let me = sched::current().ok_or("scheduler thread")?;
             let until = time::now_ns().saturating_add(60 * NS_PER_SEC);
             signal::raise_for_test(&me, lumen_signal::Signal::USR1);
@@ -203,14 +205,26 @@ crate::ktest!(
             kassert!(sched::restart_block().is_none());
             user::copy_to_user(A, &0u32.to_ne_bytes()).map_err(|_| "word")?;
             let bits = NonZeroU32::new(7).unwrap();
-            kassert_eq!(wait(A, true, 0, bits, Some(until)), Err(RestartCode::RestartBlock as u32));
+            let op = general::FUTEX_WAIT_BITSET | general::FUTEX_PRIVATE_FLAG | general::FUTEX_CLOCK_REALTIME;
+            kassert_eq!(wait(A, op, 0, bits, Some(until)), Err(RestartCode::RestartBlock as u32));
             let block = sched::take_restart_block().ok_or("futex restart block")?;
             kassert_eq!(block.deadline, Some(until));
-            kassert_eq!(block.args, [A, 1, 0, 7]);
+            kassert_eq!(block.args, [A, u64::from(op), 0, 7]);
             let expired = signal::RestartBlock { deadline: Some(0), ..block };
-            kassert_eq!((expired.resume)(&expired), finish(Err(errno::ETIMEDOUT)));
+            {
+                let _guard = LinuxFilterGuard::set(LinuxFilter::Pid(pid));
+                let since = crate::trace::linux_heads();
+                kassert_eq!((expired.resume)(&expired), finish(Err(errno::ETIMEDOUT)));
+                let evs: alloc::vec::Vec<FutexWait> = crate::trace::linux_events_since(&since, pid)
+                    .map_err(|_| "linux_events_since")?
+                    .iter()
+                    .filter_map(FutexWait::decode)
+                    .collect();
+                kassert_eq!(evs.len(), 1);
+                kassert_eq!((evs[0].uaddr, evs[0].result, evs[0].op), (A, -(errno::ETIMEDOUT as i64), op));
+            }
             kassert!(sched::restart_block().is_none());
-            kassert_eq!(wait(A, true, 0, bits, None), Err(signal::ERESTARTSYS));
+            kassert_eq!(wait(A, op, 0, bits, None), Err(signal::ERESTARTSYS));
             kassert!(sched::restart_block().is_none());
             sched::clear_current_sigpending();
             Ok(())

@@ -259,6 +259,7 @@ fn commit_exec(prepared: PreparedExec) {
     crate::sched::restore_signal_fpu(None);
     crate::sched::set_current_fs_base(0);
     crate::sched::set_restart_block(None);
+    thread.clear_pending_trace_syscall();
     crate::sched::set_current_name(prepared.name);
 }
 

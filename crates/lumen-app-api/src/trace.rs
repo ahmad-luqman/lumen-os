@@ -7,6 +7,10 @@
 use crate::Error;
 use crate::limits::TRACE_EVENTS_PER_READ;
 use lumen_trace::Event;
+pub use lumen_trace::counts::{
+    LINUX_COUNTS_HEADER_SIZE, LINUX_PROC_HEADER_SIZE, LINUX_SYSCALL_ENTRY_SIZE, LinuxCountsHeader, LinuxProcCounts,
+    LinuxTraceMode, decode_linux_counts, decode_linux_counts_header, encode_linux_counts, encode_linux_counts_bounded,
+};
 
 /// The header's bytes.
 pub const HEADER_SIZE: usize = 16;
@@ -98,5 +102,16 @@ mod tests {
         assert_eq!(events_that_fit(HEADER_SIZE + EVENT_SIZE), Ok(1));
         assert_eq!(events_that_fit(HEADER_SIZE + 3 * EVENT_SIZE + 55), Ok(3));
         assert_eq!(events_that_fit(usize::MAX), Ok(TRACE_EVENTS_PER_READ));
+    }
+
+    #[test]
+    fn linux_trace_mode_numbers_are_pinned() {
+        assert_eq!(LinuxTraceMode::ALL, [LinuxTraceMode::Off, LinuxTraceMode::All, LinuxTraceMode::Pid]);
+        assert_eq!(LinuxTraceMode::ALL.map(LinuxTraceMode::name), ["Off", "All", "Pid"]);
+        assert_eq!(LinuxTraceMode::from_number(0), Some(LinuxTraceMode::Off));
+        assert_eq!(LinuxTraceMode::from_number(1), Some(LinuxTraceMode::All));
+        assert_eq!(LinuxTraceMode::from_number(2), Some(LinuxTraceMode::Pid));
+        assert_eq!(LinuxTraceMode::from_number(3), None);
+        assert_eq!(LinuxTraceMode::from_number(-1), None);
     }
 }

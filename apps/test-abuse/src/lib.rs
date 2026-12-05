@@ -54,7 +54,9 @@ use alloc::vec;
 use testkit::api::event::Event;
 use testkit::api::layout::{CANVAS_SIZE, Canvas, RECT_SIZE, Rect, TextDraw};
 use testkit::api::limits::{COMMIT_RECTS, EVENT_BYTES, TEXT_BYTES, TITLE_BYTES, TREE_BYTES};
-use testkit::api::trace::{EVENT_SIZE, HEADER_SIZE, decode_event, decode_header};
+use testkit::api::trace::{
+    EVENT_SIZE, HEADER_SIZE, LINUX_COUNTS_HEADER_SIZE, decode_event, decode_header, decode_linux_counts_header,
+};
 use testkit::{Error, Grant, find, host, info, log_handle, named, ptr};
 
 testkit::manifest!(b"caps=time,desktop,trace");
@@ -189,7 +191,7 @@ fn calls(c: &mut Checks) {
     };
     c.check("trace_read below one event", read(trace, 0, 0, 0, o, 71), Err(Error::BufferTooSmall));
     c.holds("trace_read too small wrote nothing", out.iter().all(|&b| b == 0xa5));
-    c.check("trace_read stream 2", read(trace, 2, 0, 0, o, 72), Err(Error::BadArgument));
+    c.check("trace_read stream 3", read(trace, 3, 0, 0, o, 72), Err(Error::BadArgument));
     c.check("trace_read stream -1", read(trace, -1, 0, 0, o, 72), Err(Error::BadArgument));
     c.check("trace_read cpu -1", read(trace, 0, -1, 0, o, 72), Err(Error::BadArgument));
     c.check("trace_read cpu 99", read(trace, 0, 99, 0, o, 72), Err(Error::BadArgument));
@@ -213,6 +215,111 @@ fn calls(c: &mut Checks) {
         c.holds("trace_read's events are numbered on from since + missed", e.seq == missed + i as u64);
     }
     c.holds("trace_read wrote nothing past its events", out[HEADER_SIZE + r * EVENT_SIZE..].iter().all(|&b| b == 0xa5));
+
+    // Linux trace control & counts (M11, X): handle, kind, pointer, size, and mode/pid checks.
+    c.check("trace_linux on a made-up handle", host::trace_linux(999, 0, 0), Err(Error::BadHandle));
+    c.check("trace_linux on the time handle", host::trace_linux(time, 0, 0), Err(Error::WrongKind));
+    for (name, mode, pid) in [
+        ("trace_linux mode -1", -1, 0),
+        ("trace_linux mode 3", 3, 0),
+        ("trace_linux Off with pid", 0, 1),
+        ("trace_linux All with pid", 1, 1),
+        ("trace_linux Pid with pid 0", 2, 0),
+        ("trace_linux Pid with negative pid", 2, -5),
+    ] {
+        c.check(name, host::trace_linux(trace, mode, pid), Err(Error::BadArgument));
+    }
+
+    let mut counts = [0xa5u8; 64];
+    let cp = ptr(counts.as_mut_ptr());
+    // SAFETY: every range below is inside `counts`, or refused (wrapping / bad handle).
+    let read_counts = |h: i32, buf: i32, len: i32| unsafe { host::trace_linux_counts(h, buf, len) };
+    c.check("trace_linux_counts on a made-up handle", read_counts(999, cp, 64), Err(Error::BadHandle));
+    c.check("trace_linux_counts on the time handle", read_counts(time, cp, 64), Err(Error::WrongKind));
+    c.check("trace_linux_counts at a wrapping range", read_counts(trace, WRAPPING, 64), Err(Error::BadPointer));
+    c.check(
+        "trace_linux_counts below header size",
+        read_counts(trace, cp, (LINUX_COUNTS_HEADER_SIZE - 1) as i32),
+        Err(Error::BufferTooSmall),
+    );
+    c.holds("refused trace_linux_counts wrote nothing", counts.iter().all(|&b| b == 0xa5));
+
+    // Exact 24-byte header buffer: either Ok(24) with needed == 24, or
+    // BufferTooSmall with needed > 24; in both cases mode <= 2 and bytes 24..
+    // remain untouched.
+    let n24 = read_counts(trace, cp, LINUX_COUNTS_HEADER_SIZE as i32);
+    let hdr24 = decode_linux_counts_header(&counts);
+    c.holds("trace_linux_counts(24) wrote a decodable header", hdr24.is_some());
+    if let Some(h) = hdr24 {
+        c.holds("trace_linux_counts(24) mode <= 2", h.mode <= 2);
+        c.holds(
+            "trace_linux_counts(24) result matches needed",
+            (n24 == LINUX_COUNTS_HEADER_SIZE as i32 && h.needed as usize == LINUX_COUNTS_HEADER_SIZE)
+                || (n24 == Error::BufferTooSmall.returned() && h.needed as usize > LINUX_COUNTS_HEADER_SIZE),
+        );
+    }
+    c.holds(
+        "trace_linux_counts(24) left bytes 24.. untouched",
+        counts[LINUX_COUNTS_HEADER_SIZE..].iter().all(|&b| b == 0xa5),
+    );
+
+    // 64-byte buffer: on BufferTooSmall, only the 24-byte header is written
+    // and bytes 24.. must remain 0xa5 (no partial payload).
+    counts.fill(0xa5);
+    let n64 = read_counts(trace, cp, counts.len() as i32);
+    let hdr64 = decode_linux_counts_header(&counts);
+    c.holds("trace_linux_counts(64) wrote a decodable header", hdr64.is_some());
+    if let Some(h) = hdr64 {
+        c.holds("trace_linux_counts(64) mode <= 2", h.mode <= 2);
+        if n64 == Error::BufferTooSmall.returned() {
+            c.holds("trace_linux_counts(64) BufferTooSmall needed > 64", h.needed as usize > counts.len());
+            c.holds(
+                "trace_linux_counts(64) BufferTooSmall left bytes 24.. untouched",
+                counts[LINUX_COUNTS_HEADER_SIZE..].iter().all(|&b| b == 0xa5),
+            );
+        } else {
+            c.holds(
+                "trace_linux_counts(64) Ok length matches needed",
+                n64 >= LINUX_COUNTS_HEADER_SIZE as i32 && h.needed as usize == n64 as usize,
+            );
+            c.holds(
+                "trace_linux_counts(64) left trailing bytes untouched",
+                counts[(n64.max(0) as usize)..].iter().all(|&b| b == 0xa5),
+            );
+        }
+    }
+}
+
+/// Run while at least one traced Linux process is live: forces header-only
+/// `BufferTooSmall` replies at 24 and 64 bytes and proves the 24-byte header
+/// is written with `needed > len` while bytes `24..` remain untouched.
+fn counts_small(c: &mut Checks) {
+    let trace = find(Grant::Trace);
+    c.holds("a trace handle", trace > 0);
+    let mut counts = [0xa5u8; 64];
+    let cp = ptr(counts.as_mut_ptr());
+    // SAFETY: `counts` is 64 bytes inside our linear memory.
+    let read_counts = |len: i32| unsafe { host::trace_linux_counts(trace, cp, len) };
+
+    for &len in &[LINUX_COUNTS_HEADER_SIZE, counts.len()] {
+        counts.fill(0xa5);
+        c.check(
+            "trace_linux_counts BufferTooSmall while process live",
+            read_counts(len as i32),
+            Err(Error::BufferTooSmall),
+        );
+        let hdr = decode_linux_counts_header(&counts);
+        c.holds("header decoded on BufferTooSmall", hdr.is_some());
+        if let Some(h) = hdr {
+            c.holds("header mode <= 2", h.mode <= 2);
+            c.holds("header count >= 1", h.count >= 1);
+            c.holds("header needed > buf len", h.needed as usize > len);
+        }
+        c.holds(
+            "bytes 24.. untouched on BufferTooSmall",
+            counts[LINUX_COUNTS_HEADER_SIZE..].iter().all(|&b| b == 0xa5),
+        );
+    }
 }
 
 fn handles(c: &mut Checks) {
@@ -573,10 +680,11 @@ pub extern "C" fn lumen_main() -> i32 {
     let mut c = Checks { run: 0, failed: 0 };
     match mode.as_str() {
         "calls" => calls(&mut c),
+        "counts-small" => counts_small(&mut c),
         "handles" => handles(&mut c),
         "window" => window(&mut c),
         _ => {
-            info("abuse: calls, handles or window?");
+            info("abuse: calls, counts-small, handles or window?");
             return 100;
         }
     }

@@ -110,6 +110,9 @@ pub const COMMIT_RECTS: usize = 16;
 pub const ARGS_BYTES: usize = 1024;
 /// Text in a host call (`log`, `panic`, `text_*`).
 pub const TEXT_BYTES: usize = 1024;
+/// A published `table` node's text value (M11, X): rows joined by `\n`, cells
+/// by `\t`.
+pub const TABLE_TEXT_BYTES: usize = 4096;
 /// A window's title.
 pub const TITLE_BYTES: usize = 64;
 /// A log line's text, after which it is cut.

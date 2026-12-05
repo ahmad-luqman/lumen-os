@@ -14,9 +14,12 @@ counters say against what the rings say: counts only, never a time
 import itertools
 import re
 
-from lumen_harness import gui
+from lumen_harness import gui, klog
 from lumen_harness.gui import parse_records
 from lumen_harness.image import assert_matches_golden
+from lumen_harness.qemu import Devices
+from lumen_harness.rng import boot_with_virtio_rng
+from lumen_harness.rootfs import copy_rootfs
 from lumen_harness.shell import PROMPT, run, wait_for_output
 from test_apps import app, below_root, end_line, start, wait_gone, wait_tree
 from test_serial import com1_interrupts
@@ -467,3 +470,250 @@ def test_xray_counts_no_more_than_its_ring_holds(boot):
 def test_xray_refuses_arguments_it_doesnt_take(boot):
     # `run xray bogus`: its usage as one ERROR, exit 2, no window.
     refused(desktop(boot), "xray bogus", r"ERROR app: xray: usage: xray \[--replay\]", 2)
+
+
+# -- M11 X (#654): X-ray for Linux workloads ----------------------------------
+
+XRAY_PROBE = "/usr/local/bin/m11_xray"
+_UI_CTRL = "\ufffd"
+
+
+def parse_linux_table(rows: list[dict[str, str]]) -> dict[str, dict[str, str]]:
+    """Decode X-ray's `table` automation node (`pid`, `syscalls/s`, `top`,
+    `faults`, `futex`) into a map keyed by pid string, ignoring any trailing
+    `+N more` overflow row."""
+    node = next((r for r in rows if r["role"] == "table" and r["name"] == "Linux"), None)
+    if node is None:
+        return {}
+    cells = node["value"].split(_UI_CTRL)
+    if len(cells) < 5 or cells[:5] != ["pid", "syscalls/s", "top", "faults", "futex"]:
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for i in range(5, len(cells) - (len(cells) % 5), 5):
+        if cells[i].startswith("+") and cells[i].endswith(" more"):
+            continue
+        out[cells[i]] = {
+            "syscalls/s": cells[i + 1],
+            "top": cells[i + 2],
+            "faults": cells[i + 3],
+            "futex": cells[i + 4],
+        }
+    return out
+
+
+def parse_kv(cell: str) -> dict[str, int]:
+    """Parse `name=count,...` (or `-`) from a Linux table cell."""
+    if not cell or cell == "-":
+        return {}
+    out: dict[str, int] = {}
+    for part in cell.split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k] = int(v)
+    return out
+
+
+def parse_futex_count(cell: str) -> int:
+    """Parse the leading wait count from `N (dur)` or `0`."""
+    m = re.match(r"^(\d+)", cell)
+    return int(m[1]) if m else 0
+
+
+def test_xray_traces_linux_syscalls_and_faults(boot, tmp_path):
+    """M11 X (#654) exit scenario: X-ray switches to the Linux tab via
+    `ui invoke`, enables tracing for all processes, runs `m11_xray`, and
+    observes floors for parent (`>= 1000 getppid`, `>= 64 Anon`, `>= 1` futex
+    wait) and child (`>= 32 Cow`) in the `table` automation node before
+    releasing the parked probe via its FIFO."""
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),
+        extra=["-smp", "2"],
+    )
+    m.expect(PROMPT, BOOT_TIMEOUT)
+    gui.start_desktop(m)
+
+    app_id, mark, wid, record = start_xray(m)
+    rows = below_root(gui.ui_tree(m, wid))
+    rows = gui.press_animated(
+        m,
+        rows,
+        "Linux",
+        "Linux page table",
+        lambda r: any(n["role"] == "table" and n["name"] == "Linux" for n in r),
+        wid,
+        60,
+    )
+
+    trace_mark = len(m.output)
+    gui.press_animated(
+        m,
+        below_root(rows),
+        "Trace all",
+        "Linux tracing on",
+        lambda r: label(r, "LinuxTrace") == "all",
+        wid,
+        60,
+    )
+    wait_for_output(m, trace_mark, rf"(?m){klog.TRACE_LINUX_ON_INFO}", 30)
+
+    fifo = "/tmp/m11_xray.fifo"
+    probe_out = run(m, f"linux {XRAY_PROBE} {fifo}", 90)
+    ready = re.search(r"^ready (\d+) (\d+)$", probe_out, re.MULTILINE)
+    assert ready is not None, f"m11_xray did not emit ready:\n{probe_out}"
+    parent_pid, child_pid = ready[1], ready[2]
+
+    def probe_counts_visible(r: list[dict[str, str]]) -> bool:
+        tbl = parse_linux_table(r)
+        if parent_pid not in tbl or child_pid not in tbl:
+            return False
+        p = tbl[parent_pid]
+        c = tbl[child_pid]
+        return (
+            parse_kv(p["top"]).get("getppid", 0) >= 1000
+            and parse_kv(p["faults"]).get("Anon", 0) >= 64
+            and parse_futex_count(p["futex"]) >= 1
+            and parse_kv(c["faults"]).get("Cow", 0) >= 32
+        )
+
+    try:
+        rows = gui.wait_ui(
+            m,
+            f"m11_xray parent ({parent_pid}) and child ({child_pid}) counts",
+            probe_counts_visible,
+            wid,
+            60,
+        )
+        # With traced Linux processes live, force a header-only BufferTooSmall
+        # reply at 24 and 64 bytes and verify bytes 24.. remain untouched.
+        abuse_id, abuse_mark = start(m, "abuse counts-small")
+        abuse_found = wait_for_output(
+            m,
+            abuse_mark,
+            r"INFO  app: abuse: abuse: counts-small: (\d+) checks, (\d+) failed\n",
+            30,
+        )
+        end_line(m, abuse_mark, "abuse", abuse_id, "exited with 0")
+        assert int(abuse_found[1]) >= 8 and abuse_found[2] == "0", m.output[abuse_mark:]
+    finally:
+        run(m, f"linux {XRAY_PROBE} --release {fifo}", 60)
+
+    tbl = parse_linux_table(rows)
+    parent_top = parse_kv(tbl[parent_pid]["top"])
+    parent_faults = parse_kv(tbl[parent_pid]["faults"])
+    parent_futex = parse_futex_count(tbl[parent_pid]["futex"])
+    child_faults = parse_kv(tbl[child_pid]["faults"])
+    assert parent_top.get("getppid", 0) >= 1000, tbl
+    assert parent_faults.get("Anon", 0) >= 64, tbl
+    assert parent_futex >= 1, tbl
+    assert child_faults.get("Cow", 0) >= 32, tbl
+
+    # Prove X-ray actually read Stream::Linux events from the rings: even if
+    # the ring wrapped, lost (= counters - events_read across live rows) must
+    # be strictly below the exact counters summed over the same table rows.
+    lost_label = label(rows, "Lost")
+    lost_m = re.match(r"^(\d+) lost$", lost_label)
+    assert lost_m is not None, lost_label
+    lost = int(lost_m[1])
+    total_counted = sum(
+        sum(parse_kv(row["top"]).values())
+        + sum(parse_kv(row["faults"]).values())
+        + parse_futex_count(row["futex"])
+        for row in tbl.values()
+    )
+    assert lost < total_counted, (
+        f"no Stream::Linux events read: lost={lost}, counted>={total_counted}, tbl={tbl}"
+    )
+
+    off_mark = len(m.output)
+    gui.press_animated(
+        m,
+        below_root(rows),
+        "Trace off",
+        "Linux tracing off",
+        lambda r: label(r, "LinuxTrace") == "off",
+        wid,
+        60,
+    )
+    wait_for_output(m, off_mark, rf"(?m){klog.TRACE_LINUX_OFF_INFO}", 30)
+
+    # Shell toggle updates the kernel filter; X-ray reflects it from the
+    # counts header without any button press.
+    shell_mark = len(m.output)
+    assert run(m, "trace linux on 1") == "trace linux: on (pid 1)\n"
+    wait_for_output(m, shell_mark, rf"(?m){klog.TRACE_LINUX_ON_INFO}", 10)
+    rows = gui.wait_ui(
+        m,
+        "LinuxTrace shows pid 1 from shell",
+        lambda r: label(r, "LinuxTrace") == "pid 1",
+        wid,
+        30,
+    )
+    shell_off_mark = len(m.output)
+    assert run(m, "trace linux off") == "trace linux: off\n"
+    wait_for_output(m, shell_off_mark, rf"(?m){klog.TRACE_LINUX_OFF_INFO}", 10)
+    rows = gui.wait_ui(
+        m,
+        "LinuxTrace shows off from shell",
+        lambda r: label(r, "LinuxTrace") == "off",
+        wid,
+        30,
+    )
+
+    # Re-enable tracing via X-ray, then close X-ray WITH tracing still on:
+    # the kernel must reset the filter to off and emit TRACE_LINUX_OFF_INFO.
+    re_on_mark = len(m.output)
+    gui.press_animated(
+        m,
+        below_root(rows),
+        "Trace all",
+        "Linux tracing re-enabled",
+        lambda r: label(r, "LinuxTrace") == "all",
+        wid,
+        60,
+    )
+    wait_for_output(m, re_on_mark, rf"(?m){klog.TRACE_LINUX_ON_INFO}", 30)
+
+    close_mark = len(m.output)
+    close_xray(m, mark, app_id, record)
+    wait_for_output(m, close_mark, rf"(?m){klog.TRACE_LINUX_OFF_INFO}", 30)
+
+
+def test_xray_linux_golden(boot, artifacts, golden_dir):
+    """Frozen Linux page (`run xray --replay`, switching to the Linux tab)
+    matches `tests/golden/app-xray-linux.png`."""
+    m = desktop(boot)
+    app_id, mark = start(m, "xray --replay")
+    wid, rows = wait_tree(m, "X-ray", "cpu 2 runq")
+    linux_btn = gui.node(below_root(rows), "button", "Linux")
+    assert gui.invoke(m, linux_btn["id"], "press").row is not None
+    rows = gui.wait_ui(
+        m,
+        "X-ray Linux replay table",
+        lambda r: any(n["role"] == "table" and n["name"] == "Linux" for n in r),
+        wid,
+        30,
+    )
+    tbl = parse_linux_table(rows)
+    assert parse_kv(tbl["4"]["top"]).get("getppid") == 1000, tbl
+    assert parse_kv(tbl["4"]["faults"]).get("Anon") == 64, tbl
+    assert parse_futex_count(tbl["4"]["futex"]) == 2, tbl
+    assert parse_kv(tbl["5"]["faults"]).get("Cow") == 32, tbl
+    assert label(rows, "LinuxTrace") == "replay", rows
+    assert label(rows, "Lost") == "1197 lost", rows
+    for button in ("Trace all", "Trace off"):
+        assert "disabled" in gui.node(rows, "button", button)["state"], rows
+    record = app(m, app_id)
+    assert record is not None
+    row = gui.window(m, "X-ray")
+    x0, y0, x1, y1 = gui.client_box(row)
+    shot = gui.settled_screendump(m, "xray-linux.png")
+    assert_matches_golden(
+        shot,
+        golden_dir / "app-xray-linux.png",
+        origin=(x0, y0),
+        size=(x1 - x0, y1 - y0),
+        artifacts=artifacts,
+    )
+    close_xray(m, mark, app_id, record)

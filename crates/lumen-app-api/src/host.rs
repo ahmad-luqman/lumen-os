@@ -54,6 +54,8 @@ pub const FUNCTIONS: &[HostFn] = &[
     f("text_draw", &[I32, I32, I32, I32, I32], &[I32]),
     f("trace_cpus", &[I32], &[I32]),
     f("trace_read", &[I32, I32, I32, I64, I32, I32], &[I32]),
+    f("trace_linux", &[I32, I32, I32], &[I32]),
+    f("trace_linux_counts", &[I32, I32, I32], &[I32]),
 ];
 
 /// The host function named `name`, if there is one.
@@ -100,6 +102,8 @@ mod tests {
             ("text_draw", &[I32, I32, I32, I32, I32], &[I32]),
             ("trace_cpus", &[I32], &[I32]),
             ("trace_read", &[I32, I32, I32, I64, I32, I32], &[I32]),
+            ("trace_linux", &[I32, I32, I32], &[I32]),
+            ("trace_linux_counts", &[I32, I32, I32], &[I32]),
         ];
         let got: Vec<(&str, &[Ty], &[Ty])> = FUNCTIONS.iter().map(|f| (f.name, f.params, f.results)).collect();
         assert_eq!(got, pinned);

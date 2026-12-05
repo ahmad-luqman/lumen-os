@@ -182,6 +182,30 @@ impl ProcTable {
     pub(super) fn active_pids(&self) -> Vec<u32> {
         self.procs.keys().copied().filter(|&pid| pid != INIT_PID).collect()
     }
+    pub(super) fn proc_count(&self) -> usize {
+        self.procs.len()
+    }
+    /// Append live non-init, non-zombie processes into `out` without allocating
+    /// under `PROCS`. Returns `Some(total)` if `out.capacity()` was too small
+    /// (caller should reserve and retry), or `None` on success.
+    pub(super) fn live_processes_into(&self, out: &mut Vec<(u32, Arc<Process>)>) -> Option<usize> {
+        let mut live_count = 0usize;
+        for (&pid, proc) in &self.procs {
+            if pid == INIT_PID || matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
+                continue;
+            }
+            live_count += 1;
+            if out.len() < out.capacity() {
+                out.push((pid, Arc::clone(proc)));
+            }
+        }
+        if live_count > out.capacity() {
+            Some(live_count)
+        } else {
+            debug_assert!(out.capacity() >= live_count);
+            None
+        }
+    }
     pub(super) fn has_extra_threads(&self, pid: u32) -> bool {
         !self.tree.threads(pid).is_empty()
     }

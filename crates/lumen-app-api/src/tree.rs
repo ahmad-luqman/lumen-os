@@ -19,7 +19,7 @@
 //! copy, each app id mapped to a global `lumen_ui::NodeId`).
 
 use crate::layout::Rect;
-use crate::limits::{TEXT_BYTES, TREE_BYTES, TREE_NODES};
+use crate::limits::{TABLE_TEXT_BYTES, TEXT_BYTES, TREE_BYTES, TREE_NODES};
 use crate::wire::{Capped, CappedVec};
 use alloc::vec::Vec;
 use lumen_ui::{AutomationNode, NodeId, Role, StateFlags, Value};
@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 /// longer one, `Capped::cut`; a longer one decoded is refused). The kernel
 /// shows it sanitised, as log text is ([`Tree::rows`]).
 pub type Text = Capped<TEXT_BYTES>;
+
+/// A `table` node's value (M11, X): at most [`TABLE_TEXT_BYTES`].
+pub type TableText = Capped<TABLE_TEXT_BYTES>;
 
 /// What every node and every item has.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +100,11 @@ pub enum Node {
         expanded: bool,
         items: Items,
     },
+    Table {
+        common: Common,
+        focused: bool,
+        text: TableText,
+    },
 }
 
 impl Node {
@@ -108,7 +116,8 @@ impl Node {
             | Node::Checkbox { common, .. }
             | Node::TextField { common, .. }
             | Node::List { common, .. }
-            | Node::Menu { common, .. } => common,
+            | Node::Menu { common, .. }
+            | Node::Table { common, .. } => common,
         }
     }
 
@@ -127,7 +136,8 @@ impl Node {
             | Node::Checkbox { focused, .. }
             | Node::TextField { focused, .. }
             | Node::List { focused, .. }
-            | Node::Menu { focused, .. } => *focused,
+            | Node::Menu { focused, .. }
+            | Node::Table { focused, .. } => *focused,
             Node::Group { .. } | Node::Label { .. } => false,
         }
     }
@@ -142,6 +152,7 @@ impl Node {
             Node::TextField { .. } => Role::TextField,
             Node::List { .. } => Role::List,
             Node::Menu { .. } => Role::Menu,
+            Node::Table { .. } => Role::Table,
         }
     }
 }
@@ -381,6 +392,13 @@ impl Tree {
                     expanded: state.contains(StateFlags::EXPANDED),
                     items: item_rows(Role::MenuItem)?,
                 },
+                Role::Table => {
+                    let t = match n.value() {
+                        Some(Value::Text(t)) => TableText::cut(t),
+                        _ => TableText::cut(""),
+                    };
+                    Node::Table { common, focused, text: t }
+                }
                 Role::Window | Role::ListItem | Role::MenuItem | Role::Terminal => {
                     return Err(TreeError::Shape { row: i });
                 }
@@ -438,6 +456,9 @@ impl Tree {
                 }
                 Node::Menu { focused, expanded, .. } => {
                     AutomationNode::menu(*id, name, bounds, *focused, disabled, *expanded, item_ids.clone())
+                }
+                Node::Table { focused, text, .. } => {
+                    AutomationNode::table(*id, name, &shown_table(text), bounds, *focused)
                 }
             };
             rows.push((place.depth, made.hidden_if(c.hidden)));
@@ -521,6 +542,11 @@ fn shown(t: &Text) -> crate::text::LogText {
     crate::text::cut(t.as_str(), TEXT_BYTES)
 }
 
+/// A `table` node's value as `ui tree` shows it: sanitised within `TABLE_TEXT_BYTES`.
+fn shown_table(t: &TableText) -> crate::text::LogText {
+    crate::text::cut(t.as_str(), TABLE_TEXT_BYTES)
+}
+
 /// A node's or an item's common fields from its automation node.
 fn common_of(n: &AutomationNode) -> Common {
     Common {
@@ -555,7 +581,7 @@ mod tests {
 
     /// How many variants `Node` has: written once, for the pin's range and
     /// the past-the-last byte.
-    const NODE_VARIANTS: u8 = 7;
+    const NODE_VARIANTS: u8 = 8;
 
     /// Each variant's tag, by an exhaustive match: a variant added fails to
     /// build here until its arm is written; then `NODE_VARIANTS` needs
@@ -569,6 +595,7 @@ mod tests {
             Node::TextField { .. } => 4,
             Node::List { .. } => 5,
             Node::Menu { .. } => 6,
+            Node::Table { .. } => 7,
         }
     }
 
@@ -590,6 +617,10 @@ mod tests {
             (
                 Node::Menu { common: c(1), focused: true, expanded: false, items: items(&[]) },
                 [&[6][..], &C1, &[1, 0, 0]].concat(),
+            ),
+            (
+                Node::Table { common: c(1), focused: false, text: TableText::cut("a\tb") },
+                [&[7][..], &C1, &[0, 3, b'a', b'\t', b'b']].concat(),
             ),
         ];
         let mut tags: Vec<u8> = cases.iter().map(|(n, _)| tag(n)).collect();
@@ -1030,5 +1061,33 @@ mod tests {
             wrong[item_row] = (wrong[item_row].0, row);
             assert_eq!(Tree::from_automation(&wrong), Err(TreeError::Shape { row: list_row }), "{what}");
         }
+    }
+
+    #[test]
+    fn table_node_keeps_text_over_the_wire_and_cuts_at_table_text_bytes() {
+        use lumen_ui::{FixedText, Ui};
+        let mut ui = Ui::new();
+        let initial = "pid\tsyscalls/s\ttop\tfaults\tfutex\n4\t100/s\tgetppid=100\tAnon=64\t1 (420us)";
+        ui.table(None, "Linux", initial, 200, 80);
+        ui.layout(lumen_gfx::Rect::new(0, 0, 400, 400), &mut FixedText);
+        let rows = ui.nodes();
+        let tree = Tree::from_automation(&rows).unwrap();
+        let back = Tree::decode(&tree.encode().unwrap()).unwrap();
+        let (_, got) = back.rows(|_, _| NodeId::fresh());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.role(), Role::Table);
+        let want_sanitised = initial.replace(['\t', '\n'], "\u{fffd}");
+        assert_eq!(got[0].1.value(), Some(&lumen_ui::Value::Text(want_sanitised)));
+
+        // Past TABLE_TEXT_BYTES (4096): TableText::cut caps at 4096 bytes.
+        let over = "x".repeat(TABLE_TEXT_BYTES + 128);
+        let cut = TableText::cut(&over);
+        assert_eq!(cut.as_str().len(), TABLE_TEXT_BYTES);
+        let node = Node::Table { common: c(1), focused: false, text: cut };
+        let (_, cut_rows) = Tree::new(vec![node]).unwrap().rows(|_, _| NodeId::fresh());
+        let Some(lumen_ui::Value::Text(shown)) = cut_rows[0].1.value() else {
+            panic!("expected table text value");
+        };
+        assert_eq!(shown.len(), TABLE_TEXT_BYTES);
     }
 }

@@ -17,6 +17,9 @@ use lumen_shell::{Command, Table, words};
 
 pub type Run = fn(&mut Ctx<'_>, &[String]);
 
+pub(super) const TRACE_USAGE: &str =
+    "usage: trace [n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since] | linux <on [pid] | off>]";
+
 pub static COMMANDS: Table<Run> = Table(&[
     Command { name: "help", args: &[], usage: "", about: "this list", run: help },
     Command { name: "echo", args: &[], usage: "<text>", about: "print text", run: echo },
@@ -37,9 +40,9 @@ pub static COMMANDS: Table<Run> = Table(&[
     },
     Command {
         name: "trace",
-        args: &[&["runq", "xray"]],
-        usage: "[n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since]]",
-        about: "this CPU's last n trace events (default 16), run queues by X-ray, a CPU's X-ray events",
+        args: &[&["runq", "xray", "linux"]],
+        usage: TRACE_USAGE.split_at("usage: trace ".len()).1,
+        about: "this CPU's last n trace events (default 16), run queues by X-ray, X-ray or Linux workload tracing",
         run: trace,
     },
     Command { name: "heap", args: &[], usage: "", about: "heap usage and free-list summary", run: heap },
@@ -536,11 +539,12 @@ fn trace(ctx: &mut Ctx<'_>, args: &[String]) {
     match args.first().map(String::as_str) {
         Some("runq") => return xray::runq(ctx, &args[1..]),
         Some("xray") => return xray::events(ctx, &args[1..]),
+        Some("linux") => return xray::linux(ctx, &args[1..]),
         _ => {}
     }
     let n = if args.is_empty() { Some(16) } else { number(args) };
     let Some(n) = n else {
-        return ctx.fail("usage: trace [n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since]]");
+        return ctx.fail(TRACE_USAGE);
     };
     let out = &mut *ctx.out;
     let ring = crate::trace::ring();

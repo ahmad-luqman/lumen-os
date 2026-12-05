@@ -960,6 +960,7 @@ pub(super) fn live(module: &[u8], state: &Arc<AppState>, grants: Grants, args: V
             // store, instance, module and engine: everything the app held.
             drop(store);
             state.set_window(None);
+            crate::trace::release_linux_filter(state.id);
             state.log_outcome();
         }
     }

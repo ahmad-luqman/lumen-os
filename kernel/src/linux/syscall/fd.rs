@@ -2135,7 +2135,7 @@ crate::ktest!(
                                 .map_err(|_| "map file")?;
                             // A write fault makes a real private copy as well as
                             // a writable shared leaf, both past the future EOF.
-                            kassert_eq!(space.handle_page_fault(va + 4096, 1 << 1), FaultResult::Resolved);
+                            kassert!(space.handle_page_fault(va + 4096, 1 << 1).is_resolved());
                             let phys = file_vm_leaf(space, va + 4096).ok_or("mapped leaf")?.phys;
                             mapped.push((Arc::clone(space), va, phys));
                         }

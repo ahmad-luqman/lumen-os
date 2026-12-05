@@ -172,9 +172,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   through `canvas`), their commands (`commands.rs`: each row carries its
   help line; the system ones in `sysinfo.rs`, `ps` among them: the Linux
   processes and their threads, #372, and `mem` showing the frame low-water mark `min_free`, #394), pipelines (`pipe.rs`: `cpus |
-  where busy > 50`), deliberate faults (`crash.rs`) and `trace runq`/`trace xray`
+  where busy > 50`), deliberate faults (`crash.rs`) and `trace runq`/`trace xray`/`trace linux`
   (`xray.rs`: run queues by X-ray and the scheduler, `park` holding the shell's CPU still, `spin` keeping
-  threads spinning on the last CPU until stopped, #208). `fb.rs`:
+  threads spinning on the last CPU until stopped, #208; `trace linux on [pid] | off` toggling the global
+  Linux workload trace filter, #654). `fb.rs`:
   framebuffer pixels, the header (`draw_header`, again when the desktop is left) and the crash screen. `term.rs`: the
   terminals on the framebuffer (four virtual ones, one shown: log lines on the first, the screen shells, scrollback, `view_text`, and
   `Canvas`: the pixels below the header for one command, the terminals paused meanwhile;
@@ -366,9 +367,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mprotect_with_limits`/`brk_with_limits`, and `mremap` growth checks (#598);
   `release_order`, the ktests' unmap-order recorder).
   `trace.rs`: trace rings (one per CPU), event kinds, `ktrace!`, the boot timeline
-  (`Timeline`), and X-ray's rings (#198: one per CPU; typed recorders for run-queue
-  changes, handled device interrupts and `SpinLock`s that waited; `read`: either ring
-  of an online CPU, events since a sequence number with the gap counted; `cpus`). `acpi.rs`: ACPI
+  (`Timeline`), X-ray's rings (#198: one per CPU; typed recorders for run-queue
+  changes, handled device interrupts and `SpinLock`s that waited; `read`: any ring
+  of an online CPU, events since a sequence number with the gap counted; `cpus`),
+  and M11 X's Linux workload rings (#654: `Stream::Linux = 2`, per-CPU 4096-event
+  rings, private off-by-default atomic filter `Off`/`All`/`Pid(tgid)` + generation
+  + `LINUX_CONTROL` `SleepMutex<u64>` with app-end reset via `release_linux_filter`,
+  `syscall_entry`/`syscall_exit`/`finish_pending_trace_syscall_eintr` fed from
+  `user::dispatch_syscall` and `linux::signal::resolve_restart`, `user_fault`
+  from `idt.rs` ring-3 `#PF`, and `record_linux_futex_wait` from `linux::futex::wait`;
+  per-process atomic `TraceCounters` on `Process` with a lazily heap-allocated
+  512-entry syscall array; `FaultResult::Resolved(Resolution)` in `mm/user_vm.rs`;
+  `trace linux on [pid] | off` in `shell/xray.rs`). `acpi.rs`: ACPI
   discovery (CPUs, LAPIC, I/O APICs, HPET, the MCFG's ECAM regions, the S5
   power-off registers) and the firmware-table reader. `pci/mod.rs`: PCI
   functions found over ECAM at boot (`pci::devices`, which `lspci` lists,
@@ -467,7 +477,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ktests over a screenless desktop); `app/host.rs` the `lumen` host
   functions without a window (`entry`: the kill flag, a slice
   end with too little fuel left, `CALL_FUEL`, for every call; `ending` for `exit` and `panic`;
-  `blocking` for `time_sleep` and #206's `window_wait`; `read_trace`); `app/tests.rs` the runtime's
+  `blocking` for `time_sleep` and #206's `window_wait`; `read_trace`; M11 X #654:
+  `trace_linux` and `trace_linux_counts` gated by `Trace`); `app/tests.rs` the runtime's
   ktests, over hand-assembled modules (a `Spec` builder) and the test apps, with seams for a kill at
   a resume, a failed reaper spawn and the heap refusing. And
   #197's checks: `wasmi` (`portable-dispatch`: a constant native stack depth
@@ -1338,14 +1349,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   press-pause-resume-release through the queue).
 - `crates/lumen-ui`: the desktop's toolkit (#156): a retained widget tree
   (`Ui`: stacks (`Stack` handles), labels (`fixed_label`), buttons, checkboxes, text fields, text areas
-  (`text_area`, #203: a `textfield` node its app draws), lists (`set_selected`: the app's own
+  (`text_area`, #203: a `textfield` node its app draws), read-only tables (`table`, #654: `Role::Table` node its app draws), lists (`set_selected`: the app's own
   choice, the focus left where it is),
   menus with items (#157); `Ui::bar` (across, one widget pinned right); `remove`
   (generational `Widget`s: a freed slot taken again); per-widget damage (`take_damage`,
   `paint_in`); layout,
   hit testing, dispatch, painting through a `Text` trait, `FixedText` for
   tests), every widget an automation node (`NodeId` from one counter,
-  `Role` with its actions, value kind and flags (incl. `Role::Terminal` and `Action::{Type, Key, Resize}`, #652), `Value`, `Action`,
+  `Role` with its actions, value kind and flags (incl. `Role::Terminal` and `Action::{Type, Key, Resize}`, #652; `Role::Table`, #654), `Value`, `Action`,
   `StateFlags`, `AutomationNode`), `Ui::invoke` through the click's own
   handler, `App` (`ui_mut`, `apply`, `paint_over` handed an `Over`: surface, text, palette, the rects
   repainted; `take_drawn`: the app's own damage), `serve` (a request run on an app, what to answer)
@@ -1796,9 +1807,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   allocates, `tests/threads.rs` (#382), and `src/tests/pid.rs` (#341, #388)).
 - `crates/lumen-trace`: lock-free trace ring (host-tested, incl. threads;
   `read_since`: a polling reader's events since a sequence number, each
-  number copied or counted missed once), `kind` (every kind's number, `Stream` and
-  `stream_of`: which ring each goes to, and typed layouts: `Switch`/`ThreadState`,
-  `RunQueue`, `Irq`, `LockWait`), `TextRing`, the byte ring of log lines `dmesg` reads (not lock-free), `repeats` (`klog::hold_repeats`' table; `Seen::is_held`, the logger's print-or-hold),
+  number copied or counted missed once), `kind` (every kind's number, `Stream`
+  incl. `Stream::Linux = 2` (#654) and `stream_of`: which ring each goes to, and
+  typed layouts: `Switch`/`ThreadState`, `RunQueue`, `Irq`, `LockWait`,
+  `Syscall`, `PageFault`/`FaultOutcome`/`Resolution`, `FutexWait`), `counts`
+  (#654: `LinuxTraceMode`, `LinuxCountsHeader`, `LinuxProcCounts`, bounded
+  counts encoder/decoder), `syscall` (#654:
+  `MAX_SYSCALL_NR = 512`, Linux x86-64 `syscall_name` table), `TextRing`, the byte ring of log lines `dmesg` reads (not lock-free), `repeats` (`klog::hold_repeats`' table; `Seen::is_held`, the logger's print-or-hold),
   and `ThreadName` (#276: a thread's name, 16 bytes inline like Linux's `comm`: at most 15 bytes cut
   at a character boundary, control characters (C0, DEL, C1) and U+2028/U+2029 as `?`; `from_path`,
   a path's last component, the name a binary run by `linux /path` gets; `From<&str>`, the kernel's
@@ -1882,8 +1897,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `range` (guest ranges), `text` (`LogText`: log text cut and sanitised,
   line separators too), `end` (`Outcome`, `EndReason`, `EndCell`: the
   first recorded wins; `CloseGrace`), `host` (the `lumen` functions'
-  signatures, `ENTRY`, `MEMORY`, all pinned), `trace` (`trace_read`'s
-  layouts), `args`, `layout` (#206: `Canvas`, `Rect`, `TextDraw` and their
+  signatures, `ENTRY`, `MEMORY`, all pinned, incl. `trace_linux` and
+  `trace_linux_counts`, #654), `trace` (`trace_read` and `trace_linux_counts`
+  layouts, `LinuxTraceMode`, `LinuxProcCounts`), `args`, `layout` (#206: `Canvas`, `Rect`, `TextDraw` and their
   checks: `Canvas::pixels` giving a `CheckedCanvas`, the one way to a
   clip's rows, `Rect::clip` giving a `Clipped`, `commit_count`), `event`
   (#206: `Event`, the wire type `window_next_event` hands an app,
@@ -1935,7 +1951,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   LFSR noise), ADSR envelopes, saturating mixing, the melody notation
   (`t=140 w=sine C4/8 r/8`), and `Source`s that fill interleaved 16-bit
   PCM buffers (host-tested).
-- `crates/lumen-xray`: the X-ray app's logic (#208): trace events read from
+- `crates/lumen-xray`: the X-ray app's logic (#208, #654): trace events read from
   each CPU's main and X-ray rings into per-CPU state (`View`, `Cpu`:
   `Presence` unread, online or offline; the run queue from the newest `runq`
   event, the thread from the newest `switch`, counts known from a ring's
@@ -1944,7 +1960,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   backlog (its first read, after `resume`, after coming back online) giving
   only the newest queue and thread) and the lanes'
   columns (`Column`, `Span`: empty, counted, a backlog's gap, offline;
-  `COLUMNS`); `replay`, the fixed trace of the frozen view (host-tested).
+  `COLUMNS`); `linux` (#654: `LinuxView`, `LinuxProc`, `LinuxEvent` aggregating
+  `Stream::Linux` events and exact `trace_linux_counts` into syscalls/s (sorted
+  descending, ties by `pid`), top-5 named syscalls, faults by outcome, futex
+  waits/duration, `lost` upper bound, and whole-row capped tab/newline
+  `table_text` with a `+N more` row); `replay`, the fixed traces for CPU and
+  Linux frozen views (host-tested).
 - `vendor/ext4plus`: ext4plus 0.1.0-rc.2's crate file with Lumen's fixes
   on top, each its own commit, its code marked `Lumen (#n)`
   (`[patch.crates-io]`, out of the workspace; #313: the htree hash's
@@ -1964,8 +1985,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   game on `run_until`, `--seed N --step` for tests); `editor` (#203, on `lumen-edit`); `life` (#202, Conway's Game of Life on
   `run_until`, lumen-demo's rules; the launcher's Life); `viewer` (#204, bundled images
   decoded inside the app by `lumen-png`, `apps/viewer/images/` made by
-  `tools/viewer-images.py`); `xray` (#208, the trace rings
-  live, `--replay` frozen); the SDK's loops (`run_with`'s
+  `tools/viewer-images.py`); `xray` (#208, #654: CPU and Linux tabs over the trace rings
+  and `trace_linux_counts`, `--replay` frozen for both tabs); the SDK's loops (`run_with`'s
   `Taken`, `run_until` for a `Ticking` app, both returning `Ended`;
   `Event::offer`; `with_area`, `palette`) for the animated apps; the
   layout, the SDK, the
@@ -2450,13 +2471,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
-- `tools/linux-m11/` (#652, #653, #656): M11 test probes built with
-  `$(MUSL_EXE)` into `build/linux/` and staged in the rootfs images:
-  `m11_winch` prints `W <n> <rows> <cols>` for foreground SIGWINCH/PTY resize;
-  `m11_cred` checks credentials, capabilities, set-ID and namespace access,
-  with daemonized `ready PID` targets; `m11_escape` checks sandbox mount
-  restrictions, mountinfo, pathname/fd escape attempts, nodev/noexec and
-  read-only writes. `test_sandbox.py` drives the credential and escape probes.
+- `tools/linux-m11/` (#652, #653, #654, #656): M11 test probes staged in
+  `alpine-rootfs.ext4` and `alpine-dev.ext4`: `m11_winch` (Rust, built with
+  `$(MUSL_EXE)`) prints `W <n> <rows> <cols>` for foreground SIGWINCH/PTY
+  resize. The static musl C probes use `zig cc`: `m11_cred` checks credentials,
+  capabilities, set-ID and namespace access, with daemonized `ready PID`
+  targets; `m11_escape` checks sandbox mount restrictions, mountinfo,
+  pathname/fd escape attempts, nodev/noexec and read-only writes;
+  `m11_xray` (`-pthread`) exercises 1000 `getppid`, 64 anon faults, 32 child
+  CoW faults, and a futex wait/wake handshake for X-ray's Linux workload
+  scenario. `test_sandbox.py` drives the credential and escape probes.
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

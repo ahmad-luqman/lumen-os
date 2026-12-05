@@ -576,7 +576,7 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     let error_code = 1 << 1;
     let growth = crate::mm::user_vm::StackGrowth::Deny;
     match space.handle_page_fault_with(addr, error_code, growth) {
-        crate::mm::user_vm::FaultResult::Resolved => Ok(()),
+        crate::mm::user_vm::FaultResult::Resolved(_) => Ok(()),
         crate::mm::user_vm::FaultResult::OutOfMemory => {
             use crate::mm::oom::{self, Recovered};
             match oom::recover(&space, addr, error_code, growth) {
@@ -789,9 +789,18 @@ pub fn handle_non_canonical_return(rip: u64) {
     );
 }
 
-/// Dispatch a Linux x86-64 ring-3 syscall through `crate::linux::syscall`.
+/// Dispatch a Linux x86-64 ring-3 syscall through `crate::linux::syscall`,
+/// and emit the `SYSCALL` trace point (`trace::syscall_entry` /
+/// `trace::syscall_exit`, M11 X) once the syscall produces a user-visible
+/// result. When Linux tracing is off, `syscall_entry` returns `None` after one
+/// relaxed atomic load and a branch.
 pub fn dispatch_syscall(frame: &mut SyscallFrame) -> SyscallReturn {
-    linux_syscall::dispatch(frame)
+    let trace_ctx = crate::trace::syscall_entry(frame.rax, frame.rip, frame.rsp);
+    let mode = linux_syscall::dispatch(frame);
+    if let Some(ctx) = trace_ctx {
+        crate::trace::syscall_exit(ctx, frame.rax, mode);
+    }
+    mode
 }
 
 /// Test-only syscall hooks invoked ONLY when `Process::allow_test_syscalls`
@@ -865,6 +874,10 @@ struct RunResult {
     stdout: Vec<u8>,
     deferred_lstar_db: u64,
     deferred_stub_db: u64,
+    #[cfg(feature = "ktest")]
+    pid: u32,
+    #[cfg(feature = "ktest")]
+    traced_syscalls: u64,
 }
 
 /// RAII guard for an armed `DR0` execution breakpoint used by the deferred
@@ -1090,6 +1103,12 @@ fn spawn_ring3_with_hooks(
         let lstar_after = arch::idt::DEFERRED_LSTAR_DB.load(Ordering::Relaxed);
         let stub_after = arch::idt::DEFERRED_STUB_DB.load(Ordering::Relaxed);
 
+        #[cfg(feature = "ktest")]
+        let (traced_pid, traced_syscalls) = {
+            let p = crate::linux::process::current_process();
+            let pid = p.pid();
+            (pid, p.trace_counters().snapshot(pid).syscalls_total)
+        };
         let (exit, stdout) = {
             let proc = take_current();
             let exit = proc.exit.expect("ring-3 exited without recording UserExit");
@@ -1101,6 +1120,10 @@ fn spawn_ring3_with_hooks(
             stdout,
             deferred_lstar_db: lstar_after.saturating_sub(lstar_before),
             deferred_stub_db: stub_after.saturating_sub(stub_before),
+            #[cfg(feature = "ktest")]
+            pid: traced_pid,
+            #[cfg(feature = "ktest")]
+            traced_syscalls,
         });
         if let Some(hooks) = hooks {
             hooks.finish();
@@ -2734,5 +2757,328 @@ crate::ktest!(
         kassert!(RESTART_PROBE.cleared.load(Ordering::SeqCst));
         kassert!(matches!(exit, Some(UserExit::Exited(0))));
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn linux_trace_restarted_syscall_records_once() {
+        use crate::arch::syscall::SyscallFrame;
+        use crate::linux::process::{PendingTraceSyscall, current_process, current_thread, in_test_process};
+        use crate::linux::signal::{RestartBlock, exit_to_user, interrupted_with, restart_result};
+        use crate::trace::{LinuxFilter, LinuxFilterGuard};
+        use crate::{kassert, kassert_eq};
+        use lumen_signal::restart::{RESTART_SYSCALL, RestartCode, SyscallExit};
+        use lumen_trace::kind::Syscall;
+
+        let drain_syscalls = |heads: &[u64; arch::MAX_CPUS], pid: u32| -> Result<Vec<Syscall>, &'static str> {
+            let events = crate::trace::linux_events_since(heads, pid).map_err(|_| "linux_events_since")?;
+            Ok(events.iter().filter_map(Syscall::decode).collect())
+        };
+
+        let _guard = LinuxFilterGuard::set(LinuxFilter::All);
+        let cpu = arch::cpu_index();
+        let since = crate::trace::linux_heads();
+
+        // 1. Real ring-3 SYS_TEST_RESTART_ONCE: dispatched twice via sysret rewind,
+        //    followed by exit_group(0). Must record ONE syscall event (ret 0x1337)
+        //    and a process counter of 1 (no -ERESTARTNOINTR, no exit_group).
+        RESTART_PROBE.reset();
+        let mut c = CodeBuf::new();
+        c.mov_eax(SYS_TEST_RESTART_ONCE as u32);
+        c.syscall();
+        c.bytes(&[0x35]); // xor eax, 0x1337
+        c.bytes(&0x1337u32.to_le_bytes());
+        c.bytes(&[0x89, 0xc7]); // mov edi, eax
+        c.mov_eax(general::__NR_exit_group);
+        c.syscall();
+        c.ud2();
+        let space = Arc::new(AddressSpace::new().map_err(|_| "out of frames")?);
+        space.map_eager_with_bytes(TEST_CODE_VA, FRAME_SIZE, Prot::READ | Prot::EXEC, &c.0).map_err(|_| "map code")?;
+        space
+            .map_eager_with_bytes(TEST_STACK_VA, FRAME_SIZE, Prot::READ | Prot::WRITE, &[])
+            .map_err(|_| "map stack")?;
+        let (handle, slot) = spawn_ring3_on(
+            cpu,
+            "trace-restart",
+            space,
+            TEST_CODE_VA,
+            TEST_STACK_VA + FRAME_SIZE,
+            None,
+            ConsoleIo::Capture,
+            true,
+            Vec::new(),
+            None,
+        )?;
+        let returned = sched::yield_until(|| slot.lock().is_some());
+        if !returned {
+            handle.thread().clear_sigpending_for_test();
+        }
+        handle.join();
+        let run = slot.lock().take().ok_or("missing RunResult")?;
+        kassert!(returned);
+        kassert_eq!(RESTART_PROBE.calls.load(Ordering::SeqCst), 2);
+        kassert!(matches!(run.exit, UserExit::Exited(0)));
+        kassert_eq!(run.traced_syscalls, 1);
+
+        let syscalls = drain_syscalls(&since, run.pid)?;
+        kassert_eq!(syscalls.len(), 1);
+        kassert_eq!(syscalls[0].nr, SYS_TEST_RESTART_ONCE);
+        kassert_eq!(syscalls[0].ret, 0x1337);
+        kassert!(syscalls[0].ticks > 0);
+
+        // 2. Restart via restart_syscall (219) credits original nr (nanosleep=35),
+        //    and exit_to_user turning a restart code into -EINTR records once with -EINTR.
+        in_test_process(move |pid| {
+            fn resume_ok(_: &RestartBlock) -> u64 {
+                42
+            }
+            let proc = current_process();
+            let thread = current_thread();
+            let since = crate::trace::linux_heads();
+            let generation = crate::trace::linux_generation();
+
+            // Simulate nanosleep (35) deferred with RestartBlock, resumed via 219 at same (rip, rsp).
+            let _ = interrupted_with(RestartBlock { resume: resume_ok, deadline: None, args: [0; 4] });
+            let start = arch::rdtsc();
+            let rip = 0x40_1202;
+            let rsp = 0x7fff_1000;
+            thread.set_pending_trace_syscall(PendingTraceSyscall {
+                nr: u64::from(general::__NR_nanosleep),
+                start,
+                rip,
+                rsp,
+                generation,
+            });
+            let mut frame = SyscallFrame { rax: RESTART_SYSCALL, rip, rsp, ..Default::default() };
+            let _ = dispatch_syscall(&mut frame);
+            kassert_eq!(frame.rax, 42);
+            kassert!(!thread.has_pending_trace_syscall());
+            let snap = proc.trace_counters().snapshot(pid);
+            kassert_eq!(snap.syscalls_total, 1);
+            kassert_eq!(snap.syscalls.as_slice(), &[(general::__NR_nanosleep, 1)]);
+
+            // Simulate futex (202) deferred, converted to -EINTR by exit_to_user (rip < 2).
+            thread.set_pending_trace_syscall(PendingTraceSyscall {
+                nr: u64::from(general::__NR_futex),
+                start: arch::rdtsc(),
+                rip: 0,
+                rsp,
+                generation,
+            });
+            let mut eintr_frame = SyscallFrame { rax: restart_result(RestartCode::Sys), rip: 0, ..Default::default() };
+            let _ = exit_to_user(&mut eintr_frame, SyscallExit::new(u64::from(general::__NR_futex)));
+            kassert_eq!(eintr_frame.rax, (-(crate::linux::errno::EINTR as i64)) as u64);
+            kassert!(!thread.has_pending_trace_syscall());
+            let snap = proc.trace_counters().snapshot(pid);
+            kassert_eq!(snap.syscalls_total, 2);
+            kassert_eq!(snap.syscalls.as_slice(), &[(general::__NR_nanosleep, 1), (general::__NR_futex, 1)]);
+
+            let evs = drain_syscalls(&since, pid)?;
+            kassert_eq!(evs.len(), 2);
+            kassert_eq!((evs[0].nr, evs[0].ret), (u64::from(general::__NR_nanosleep), 42));
+            kassert_eq!(
+                (evs[1].nr, evs[1].ret),
+                (u64::from(general::__NR_futex), -(crate::linux::errno::EINTR as i64))
+            );
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn linux_trace_signal_handler_eintr_and_sa_restart() {
+        use crate::arch::gdt;
+        use crate::arch::syscall::SyscallFrame;
+        use crate::linux::process::{
+            self, KTEST_USER_LEN, KTEST_USER_VA, KernelSigaction, PendingTraceSyscall, current_process, current_thread,
+            in_test_process,
+        };
+        use crate::linux::signal::{exit_to_user, restart_result};
+        use crate::trace::{LinuxFilter, LinuxFilterGuard};
+        use crate::{kassert, kassert_eq};
+        use lumen_signal::Signal;
+        use lumen_signal::pending::{SenderClass, SigInfo};
+        use lumen_signal::restart::{RestartCode, SyscallExit};
+        use lumen_trace::kind::Syscall;
+
+        let drain_syscalls = |heads: &[u64; arch::MAX_CPUS], pid: u32| -> Result<Vec<Syscall>, &'static str> {
+            let events = crate::trace::linux_events_since(heads, pid).map_err(|_| "linux_events_since")?;
+            Ok(events.iter().filter_map(Syscall::decode).collect())
+        };
+
+        in_test_process(move |pid| {
+            let proc = current_process();
+            let thread = current_thread();
+            let _guard = LinuxFilterGuard::set(LinuxFilter::Pid(pid));
+            let saved_blocked = thread.blocked();
+            let orig_rip = 0x40_0202;
+            let orig_rsp = KTEST_USER_VA + KTEST_USER_LEN;
+
+            // Leg 1: USR1 handler WITHOUT SA_RESTART resolves -ERESTARTSYS to -EINTR
+            // inside `resolve_restart` (Handler arm), recording one -EINTR event, count 1,
+            // and clearing the pending entry.
+            let action = KernelSigaction {
+                handler: 0x40_0000,
+                restorer: 0x40_0100,
+                flags: u64::from(general::SA_RESTORER),
+                mask: 0,
+            };
+            let saved_action = process::set_current_action(Signal::USR1, action);
+            process::send_thread(None, thread.tid(), Some(SigInfo::new(Signal::USR1, 0)), SenderClass::Other)
+                .map_err(|_| "send USR1")?;
+            let generation = crate::trace::linux_generation();
+            thread.set_pending_trace_syscall(PendingTraceSyscall {
+                nr: u64::from(general::__NR_futex),
+                start: arch::rdtsc(),
+                rip: orig_rip,
+                rsp: orig_rsp,
+                generation,
+            });
+            let mut frame = SyscallFrame {
+                rip: orig_rip,
+                rsp: orig_rsp,
+                cs: u64::from(gdt::USER_CODE),
+                ss: u64::from(gdt::USER_DATA),
+                rflags: 0x202,
+                rax: restart_result(RestartCode::Sys),
+                ..Default::default()
+            };
+            let heads = crate::trace::linux_heads();
+            kassert!(exit_to_user(&mut frame, SyscallExit::new(u64::from(general::__NR_futex))));
+            kassert_eq!(frame.rip, action.handler);
+            kassert!(!thread.has_pending_trace_syscall());
+            let evs = drain_syscalls(&heads, pid)?;
+            kassert_eq!(evs.len(), 1);
+            kassert_eq!(
+                (evs[0].nr, evs[0].ret),
+                (u64::from(general::__NR_futex), -(crate::linux::errno::EINTR as i64))
+            );
+            kassert_eq!(proc.trace_counters().snapshot(pid).syscalls_total, 1);
+
+            // Leg 1 delivered USR1 without SA_NODEFER, which added USR1 to the
+            // blocked mask; restore the mask (since no rt_sigreturn runs here)
+            // before Leg 2.
+            thread.set_blocked(saved_blocked);
+            sched::clear_current_sigpending();
+
+            // Leg 2: USR1 handler WITH SA_RESTART keeps the pending entry alive.
+            // The handler invokes the SAME syscall from the same shared `syscall` RIP
+            // at a different RSP, and an unrelated syscall runs at the same (RIP, RSP):
+            // neither steals the pending entry; the re-run at (orig_rip, orig_rsp) does
+            // and gets the full duration from `orig_start`.
+            let restart_action = KernelSigaction {
+                handler: 0x40_0000,
+                restorer: 0x40_0100,
+                flags: u64::from(general::SA_RESTORER | general::SA_RESTART),
+                mask: 0,
+            };
+            let _ = process::set_current_action(Signal::USR1, restart_action);
+            let orig_start = arch::rdtsc();
+            let _ = sched::sleep(5_000_000);
+            process::send_thread(None, thread.tid(), Some(SigInfo::new(Signal::USR1, 0)), SenderClass::Other)
+                .map_err(|_| "send USR1 restart")?;
+            thread.set_pending_trace_syscall(PendingTraceSyscall {
+                nr: u64::from(general::__NR_getppid),
+                start: orig_start,
+                rip: orig_rip,
+                rsp: orig_rsp,
+                generation: crate::trace::linux_generation(),
+            });
+            let mut rframe = SyscallFrame {
+                rip: orig_rip,
+                rsp: orig_rsp,
+                cs: u64::from(gdt::USER_CODE),
+                ss: u64::from(gdt::USER_DATA),
+                rflags: 0x202,
+                rax: restart_result(RestartCode::Sys),
+                ..Default::default()
+            };
+            let heads = crate::trace::linux_heads();
+            kassert!(exit_to_user(&mut rframe, SyscallExit::new(u64::from(general::__NR_getppid))));
+            kassert_eq!(rframe.rip, restart_action.handler);
+            kassert!(rframe.rsp != orig_rsp);
+            kassert!(thread.has_pending_trace_syscall());
+            kassert!(drain_syscalls(&heads, pid)?.is_empty());
+
+            // Handler makes the same syscall (`getppid`) at its own stack `rframe.rsp`.
+            let handler_before = arch::rdtsc();
+            let mut h_frame = SyscallFrame {
+                rax: u64::from(general::__NR_getppid),
+                rip: orig_rip,
+                rsp: rframe.rsp,
+                ..Default::default()
+            };
+            let _ = dispatch_syscall(&mut h_frame);
+            let handler_after = arch::rdtsc();
+            kassert!(thread.has_pending_trace_syscall());
+
+            // An unrelated syscall (`getpid`) at the exact same `(orig_rip, orig_rsp)`
+            // must also leave the pending `getppid` entry untouched.
+            let mut other_frame = SyscallFrame {
+                rax: u64::from(general::__NR_getpid),
+                rip: orig_rip,
+                rsp: orig_rsp,
+                ..Default::default()
+            };
+            let _ = dispatch_syscall(&mut other_frame);
+            kassert!(thread.has_pending_trace_syscall());
+
+            // Now the original `getppid` re-runs at `(orig_rip, orig_rsp)` after sigreturn.
+            let mut rerun_frame = SyscallFrame {
+                rax: u64::from(general::__NR_getppid),
+                rip: orig_rip,
+                rsp: orig_rsp,
+                ..Default::default()
+            };
+            let _ = dispatch_syscall(&mut rerun_frame);
+            kassert!(!thread.has_pending_trace_syscall());
+
+            let evs = drain_syscalls(&heads, pid)?;
+            kassert_eq!(evs.len(), 3);
+            kassert_eq!(evs[0].nr, u64::from(general::__NR_getppid));
+            kassert!(evs[0].ticks <= handler_after.saturating_sub(handler_before));
+            kassert_eq!(evs[1].nr, u64::from(general::__NR_getpid));
+            kassert_eq!(evs[2].nr, u64::from(general::__NR_getppid));
+            kassert!(evs[2].ticks >= handler_after.saturating_sub(orig_start));
+
+            // Restore blocked mask and pending state after Leg 2's handler delivery.
+            thread.set_blocked(saved_blocked);
+            sched::clear_current_sigpending();
+
+            // Leg 3: a filter change bumps generation; any stale pending entry is
+            // dropped rather than credited on Off -> On.
+            let stale_start = arch::rdtsc();
+            let _ = sched::sleep(2_000_000);
+            thread.set_pending_trace_syscall(PendingTraceSyscall {
+                nr: u64::from(general::__NR_getppid),
+                start: stale_start,
+                rip: orig_rip,
+                rsp: orig_rsp,
+                generation: crate::trace::linux_generation(),
+            });
+            crate::trace::set_linux_filter(LinuxFilter::Off);
+            crate::trace::set_linux_filter(LinuxFilter::Pid(pid));
+            let heads = crate::trace::linux_heads();
+            let before = arch::rdtsc();
+            let mut fresh_frame = SyscallFrame {
+                rax: u64::from(general::__NR_getppid),
+                rip: orig_rip,
+                rsp: orig_rsp,
+                ..Default::default()
+            };
+            let _ = dispatch_syscall(&mut fresh_frame);
+            let after = arch::rdtsc();
+            kassert!(!thread.has_pending_trace_syscall());
+            let evs = drain_syscalls(&heads, pid)?;
+            kassert_eq!(evs.len(), 1);
+            kassert!(evs[0].ticks <= after.saturating_sub(before));
+
+            if let Some(prev) = saved_action {
+                let _ = process::set_current_action(Signal::USR1, prev);
+            }
+            thread.set_blocked(saved_blocked);
+            sched::clear_current_sigpending();
+            Ok(())
+        })?
     }
 );
