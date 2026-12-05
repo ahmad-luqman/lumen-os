@@ -1462,7 +1462,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and symlink walks with a shared depth budget and final-parent identity,
   root clamping, bind connectivity, mount-aware getcwd and mount crossings
   through the path's namespace. `Path::mountpoint`, the component joiner,
-  and `path_identity` share reconstruction logic. `ResolvedPath` and
+  and `path_identity` share reconstruction logic. `compute_path_name` (#656)
+  walks upward from the file or directory and stops at the reader's exact
+  root Path, including plain-directory chroots and bind roots above submounts.
+  Only reaching the namespace root permits procfs's fallback; getcwd and
+  mount listings keep strict root-relative naming. Host tests and
+  `mount_namespace_chroot_plain_directory_names_exe_cwd_and_root` cover these
+  boundaries, deleted executables and getcwd outside a chroot. `ResolvedPath` and
   `ParentTarget` store one mounted Path or unmounted inode; their accessors
   never duplicate inode ownership. `OpenGuard::try_from_resolved` and
   `try_from_path` retain the reached mount; writable opens retain a

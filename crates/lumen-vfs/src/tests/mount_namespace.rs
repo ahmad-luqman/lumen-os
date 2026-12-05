@@ -1093,3 +1093,46 @@ fn bind_rejects_directory_file_type_mismatches() {
     assert!(matches!(ns.bind(&directory, &file, false, &Lookup), Err(VfsError::NotDir)));
     assert!(matches!(ns.bind(&file, &directory, false, &Lookup), Err(VfsError::NotDir)));
 }
+
+#[test]
+fn path_name_stops_at_plain_directory_root_before_mount_root() {
+    use crate::namespace::resolve::{compute_cwd_path, compute_path_name, compute_path_name_beneath};
+    let (_ns, _, root) = setup();
+    let jail = dir(&root, b"jail");
+    let bin = dir(&jail, b"bin");
+    bin.inode().create(b"app", 0o755).unwrap();
+    let app = walk(&root, &root, b"/jail/bin/app");
+    let outside = dir(&root, b"outside");
+    assert!(!jail.is_mount_root());
+    assert_eq!(compute_path_name(&Lookup, &jail, &app).unwrap(), b"/bin/app");
+    assert_eq!(compute_path_name(&Lookup, &root, &app).unwrap(), b"/jail/bin/app");
+    assert_eq!(compute_path_name(&Lookup, &outside, &app).unwrap(), b"/jail/bin/app");
+    assert_eq!(compute_path_name(&Lookup, &jail, &bin).unwrap(), b"/bin");
+    assert_eq!(compute_path_name(&Lookup, &jail, &jail).unwrap(), b"/");
+    assert_eq!(compute_cwd_path(&Lookup, &jail, &bin).unwrap(), b"/bin");
+    assert_eq!(compute_cwd_path(&Lookup, &outside, &bin), Err(VfsError::NoEnt));
+    assert_eq!(compute_path_name_beneath(&Lookup, &outside, &app), Err(VfsError::NoEnt));
+}
+
+#[test]
+fn path_name_crosses_submounts_to_bind_root_by_mount_and_inode() {
+    use crate::namespace::resolve::{compute_cwd_path, compute_path_name};
+    let (ns, _, root) = setup();
+    let source = dir(&root, b"source");
+    let target = dir(&root, b"jail");
+    let jail = ns.bind(&source, &target, false, &Lookup).unwrap();
+    let point = dir(&jail, b"sub");
+    let sub = ns.mount(&point, MemFs::new(DevId::TMPFS, "sub", false), 0).unwrap();
+    let bin = dir(&sub, b"bin");
+    bin.inode().create(b"app", 0o755).unwrap();
+    let app = walk(&root, &root, b"/jail/sub/bin/app");
+    assert_eq!(compute_path_name(&Lookup, &jail, &app).unwrap(), b"/sub/bin/app");
+    assert_eq!(compute_path_name(&Lookup, &root, &app).unwrap(), b"/jail/sub/bin/app");
+    // The same inode in another mount is not the reader's boundary.
+    assert_eq!(source.inode().ino(), jail.inode().ino());
+    assert_eq!(compute_path_name(&Lookup, &source, &app).unwrap(), b"/jail/sub/bin/app");
+    assert_eq!(compute_cwd_path(&Lookup, &jail, &bin).unwrap(), b"/sub/bin");
+    assert_eq!(compute_cwd_path(&Lookup, &source, &bin), Err(VfsError::NoEnt));
+    ns.umount(&sub, crate::mount::MNT_DETACH).unwrap();
+    assert_eq!(compute_path_name(&Lookup, &jail, &app), Err(VfsError::NoEnt));
+}

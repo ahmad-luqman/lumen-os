@@ -776,3 +776,68 @@ crate::ktest!(
         })?
     }
 );
+
+crate::ktest!(
+    fn mount_namespace_chroot_plain_directory_names_exe_cwd_and_root() {
+        use super::at::reg;
+        use super::fd::ktest_user_path;
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::{OpenFlags, resolve::LookupStart};
+        process::in_test_process(|_| {
+            let process = process::current_process();
+            let original = process.mount_namespace();
+            kassert_eq!(super::cred::sys_unshare(crate::linux::general::CLONE_NEWNS), 0);
+            let (root, cwd) = process::current_fs_paths();
+            let start = LookupStart::Path { root: &root, start: &cwd };
+            for name in [b"/tmp/jail".as_slice(), b"/tmp/jail/bin", b"/tmp/jail/proc"] {
+                lumen_vfs::mkdir_at(vfs::tables(), start, name, 0o755, 0).map_err(|_| "mkdir jail")?;
+            }
+            let file = process::open_kernel_file(b"/tmp/jail/bin/app", OpenFlags::O_CREAT | OpenFlags::O_RDWR, 0o700)
+                .map_err(|_| "exe file")?;
+            process::set_exe_location(file.open_guard().path());
+            let checked = (|| {
+                let proc = ktest_user_path(0, b"/proc")?;
+                let proc_target = ktest_user_path(1, b"/tmp/jail/proc")?;
+                kassert_eq!(sys_mount(proc, proc_target, reg(0), MS_BIND, reg(0)), 0);
+                let jail = ktest_user_path(2, b"/tmp/jail")?;
+                kassert!(!path(jail, true, true).map_err(|_| "jail path")?.is_mount_root());
+                kassert_eq!(sys_chroot(jail), 0);
+                let buffer = process::KTEST_USER_VA + 3072;
+                // chroot preserves the outside cwd, which getcwd must reject.
+                kassert_eq!(super::dir::sys_getcwd(reg(buffer), 64), super::neg_errno(errno::ENOENT));
+                let bin = ktest_user_path(3, b"/bin")?;
+                kassert_eq!(super::dir::sys_chdir(bin), 0);
+                let (reader_root, reader_cwd) = process::current_fs_paths();
+                let start = LookupStart::Path { root: &reader_root, start: &reader_cwd };
+                for (link, expected) in [
+                    (b"/proc/self/exe".as_slice(), b"/bin/app".as_slice()),
+                    (b"/proc/self/cwd", b"/bin"),
+                    (b"/proc/self/root", b"/"),
+                ] {
+                    kassert_eq!(lumen_vfs::readlink_at(vfs::tables(), start, link).map_err(|_| "readlink")?, expected);
+                }
+                kassert_eq!(super::dir::sys_getcwd(reg(buffer), 64), 5);
+                let mut display = [0; 5];
+                crate::user::copy_from_user(&mut display, buffer).map_err(|_| "getcwd buffer")?;
+                kassert_eq!(&display, b"/bin\0");
+                // A deleted file still starts its upward name walk inside jail.
+                lumen_vfs::unlink_at(vfs::tables(), start, b"/bin/app", false).map_err(|_| "unlink exe")?;
+                kassert_eq!(
+                    lumen_vfs::readlink_at(vfs::tables(), start, b"/proc/self/exe").map_err(|_| "deleted exe")?,
+                    b"/bin/app (deleted)"
+                );
+                Ok(())
+            })();
+            process.join_mount_namespace(original).map_err(|_| "restore namespace")?;
+            process::set_exe_location(None);
+            drop(file);
+            let (root, cwd) = process::current_fs_paths();
+            let start = LookupStart::Path { root: &root, start: &cwd };
+            let _ = lumen_vfs::unlink_at(vfs::tables(), start, b"/tmp/jail/bin/app", false);
+            for name in [b"/tmp/jail/proc".as_slice(), b"/tmp/jail/bin", b"/tmp/jail"] {
+                lumen_vfs::unlink_at(vfs::tables(), start, name, true).map_err(|_| "cleanup jail")?;
+            }
+            checked
+        })?
+    }
+);

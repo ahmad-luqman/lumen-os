@@ -655,7 +655,9 @@ where
     let mut out = alloc::vec::Vec::new();
     // MountTree iterates by globally increasing MountId (Linux mnt_list).
     for (path, parent) in namespace.mounts() {
-        let Ok(mountpoint) = crate::namespace::resolve::compute_path_name(lookup, root, &path) else { continue };
+        let Ok(mountpoint) = crate::namespace::resolve::compute_path_name_beneath(lookup, root, &path) else {
+            continue;
+        };
         let fs = path.mount().filesystem();
         let dev = fs.dev_id();
         let flags = path.mount().flags();

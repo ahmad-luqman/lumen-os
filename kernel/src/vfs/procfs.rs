@@ -3090,12 +3090,7 @@ crate::ktest!(
 fn proc_path_name(path: &lumen_vfs::Path) -> Result<Vec<u8>, VfsError> {
     let lookup = crate::vfs::lookup();
     let root = super::namespace::current_root()?;
-    lumen_vfs::namespace::resolve::compute_path_name(&lookup, &root, path).or_else(|error| {
-        if error != VfsError::NoEnt {
-            return Err(error);
-        }
-        lumen_vfs::namespace::resolve::compute_path_name(&lookup, &path.namespace_root()?, path)
-    })
+    lumen_vfs::namespace::resolve::compute_path_name(&lookup, &root, path)
 }
 
 fn format_mount_view((namespace, root): &MountView, info: bool) -> Result<Vec<u8>, VfsError> {
