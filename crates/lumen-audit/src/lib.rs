@@ -1,4 +1,4 @@
-//! Software-only SHA-256 for the audit log (M11 C1, #659).
+//! Software-only SHA-256 for the audit log (M11 C1 dependency #659).
 
 #![no_std]
 

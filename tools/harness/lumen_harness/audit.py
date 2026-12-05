@@ -40,11 +40,12 @@ every Cargo dependency compiled for `x86_64-unknown-none`):
     `core` has no forced frame pointers.
   * Both kernel builds' IR (smoltcp generics instantiated in the kernel) and
     `smoltcp`'s own crate IR define smoltcp functions, and required core
-    dependencies (`smoltcp`, `wasmi`, `rhai`, `ext4plus`) define functions.
+    dependencies (`smoltcp`, `wasmi`, `rhai`, `ext4plus`, `sha2`) define functions.
   * Every crate's module flag "Code Model" == 2 (kernel).
   * Every function definition across both kernels and every Cargo dependency
     carries an attribute group with `noredzone`, `"frame-pointer"="all"`,
-    target features that disable SSE/SSE2, and inline stack probes
+    target features that disable SSE/SSE2 and enable no SIMD/SHA features,
+    and inline stack probes
     (`"probe-stack"="inline-asm"`): a frame bigger than a page touches each
     page in turn, so it can't jump over a stack's guard page (hard rule 4).
   * `macro_rules!`-only, generic-only, or data-only dependency crates with
@@ -80,13 +81,19 @@ FORBIDDEN_RUSTFLAGS_ENV = (
     "CARGO_BUILD_RUSTFLAGS",
     "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
 )
-REQUIRED_CODE_CRATES = ("smoltcp", "wasmi", "rhai", "ext4plus")
+REQUIRED_CODE_CRATES = ("smoltcp", "wasmi", "rhai", "ext4plus", "sha2")
 
 DEFINE_LINE = re.compile(r"^define\b.*$", re.MULTILINE)
 DEFINE_ATTR_GROUP = re.compile(r"\)\s[^\{]*?(#\d+)\b")
 NM_CODE_SYMBOL = re.compile(r"^[0-9a-fA-F]+\s+[TtWwi]\s+(.+)$", re.MULTILINE)
 
 SIMD_REG = re.compile(r"%(?:[xyz]mm\d+|mm[0-7]|k[0-7])\b")
+# Function-level target_feature attributes may add +sse2 alongside the
+# target's -sse2. Require the disables AND reject positive SIMD/SHA features.
+# sse* includes sse4*; avx* and sha* include their newer extensions.
+SIMD_TARGET_FEATURE = re.compile(
+    r"\+(?:sse.*|ssse3|avx.*|sha.*|mmx|aes|pclmul|vaes|vpclmulqdq|f16c|fma)"
+)
 SIMD_MNEMONICS = {
     "fxsave", "fxsave64", "fxrstor", "fxrstor64", "xsave", "xsave64", "xsaveopt",
     "xsavec", "xsaves", "xrstor", "xrstor64", "xrstors", "ldmxcsr", "stmxcsr",
@@ -393,6 +400,15 @@ def check_ir(
         if not {"-sse", "-sse2"} <= feat_set:
             findings.append(
                 Finding("simd", f"{prefix}attribute group {group} does not disable SSE/SSE2")
+            )
+        enabled_simd = sorted(f for f in feat_set if SIMD_TARGET_FEATURE.fullmatch(f))
+        if enabled_simd:
+            findings.append(
+                Finding(
+                    "simd",
+                    f"{prefix}attribute group {group} enables forbidden target features: "
+                    + ", ".join(enabled_simd),
+                )
             )
         if '"probe-stack"="inline-asm"' not in attrs:
             findings.append(

@@ -326,3 +326,12 @@ tests = [
     "cargo:lumen-vfs",
     "ktest:lumen_kernel::linux::syscall::cred::network_namespace_unshare_setns_and_nsfs_identity",
 ]
+
+[[feature]]
+name = "RustCrypto sha2 0.10.9 for lumen-audit (#659, MIT elected): no_std, force-soft, NIST SHA-256 known answers on the host and in the ktest kernel, covered by the flag audit"
+milestone = "M11"
+tests = [
+    "cargo:lumen-audit",
+    "ktest:lumen_kernel::audit::sha256_matches_nist_vectors",
+    "audit:flags",
+]

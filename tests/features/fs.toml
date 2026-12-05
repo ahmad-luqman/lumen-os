@@ -720,12 +720,3 @@ tests = [
     "ktest:lumen_kernel::blk::blk_write_refuses_protected_store_and_base",
     "scenario:test_fs::test_snapshot_survives_crash_and_commit",
 ]
-
-[[feature]]
-name = "RustCrypto sha2 0.10.9 for lumen-audit (#659, MIT elected): no_std, force-soft, NIST SHA-256 known answers on the host and in the ktest kernel, covered by the flag audit"
-milestone = "M11"
-tests = [
-    "cargo:lumen-audit",
-    "ktest:lumen_kernel::app::wire::sha256_matches_nist_vectors",
-    "audit:flags",
-]

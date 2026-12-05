@@ -362,6 +362,46 @@ def test_ir_missing_noredzone_and_sse_disable():
     assert sorted(f.check for f in findings) == ["red-zone", "simd"]
 
 
+@pytest.mark.parametrize(
+    "features",
+    [
+        "+sse",
+        "+sse2",
+        "+sse3",
+        "+ssse3",
+        "+sse4.1",
+        "+sse4.2",
+        "+avx",
+        "+avx2",
+        "+avx512f",
+        "+sha",
+        "+sha512",
+        "+mmx",
+        "+aes",
+        "+pclmul",
+        "+vaes",
+        "+vpclmulqdq",
+        "+f16c",
+        "+fma",
+        "+sse2,+sha",
+    ],
+)
+def test_ir_rejects_enabled_simd_even_with_target_disables(features):
+    # A clean first function must not hide a target_feature-enabled second
+    # function. Keep -sse/-sse2: the old subset-only check accepted this IR.
+    extra = IR_OK.replace("1f()", "1g()").replace("#0", "#1")
+    bad = IR_OK + extra.replace("+soft-float", f"+soft-float,{features}")
+    findings, n_defs = check_ir(bad, crate="sha2-test")
+    assert n_defs == 2
+    assert [f.check for f in findings] == ["simd"]
+    assert "sha2-test: attribute group #1" in findings[0].detail
+    for feature in features.split(","):
+        assert feature in findings[0].detail
+    # Disabling these extensions is valid, as are unrelated scalar features.
+    clean = extra.replace("+soft-float", f"+soft-float,+bmi2,+adx,{features.replace('+', '-')}")
+    assert check_ir(IR_OK + clean) == ([], 2)
+
+
 def test_ir_missing_stack_probes():
     # Without probes a big frame can jump over a stack's guard page.
     for bad in (
@@ -485,6 +525,7 @@ def _make_required_deps(tmp_path: Path, *, skip: str | None = None) -> list[Crat
         ("wasmi", "wasmi@2.0.1", IR_OK),
         ("rhai", "rhai@1.27.0", IR_OK),
         ("ext4plus", "ext4plus@0.1.0-rc.2", IR_OK),
+        ("sha2", "sha2@0.10.9", IR_OK),
     ]
     out: list[CrateIr] = []
     for crate, name, ir_text in specs:
@@ -535,6 +576,46 @@ def test_audit_requires_smoltcp_in_each_elf_kernel_and_dep_ir(monkeypatch, tmp_p
     }
 
 
+@pytest.mark.parametrize("case", ["defined", "missing", "zero-defines", "enabled-simd"])
+def test_audit_requires_sha2_definitions_without_enabled_simd(monkeypatch, tmp_path, case):
+    monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
+    _stub_elf_tools(monkeypatch)
+    crates = _make_kernels(tmp_path) + _make_required_deps(tmp_path, skip="sha2")
+    if case != "missing":
+        ll = tmp_path / "sha2-test.ll"
+        rlib = tmp_path / "libsha2-test.rlib"
+        rlib.write_bytes(b"rlib")
+        ir = IR_OK
+        if case == "zero-defines":
+            ir = '!1 = !{i32 1, !"Code Model", i32 2}\n'
+        elif case == "enabled-simd":
+            ir = ir.replace("+soft-float", "+soft-float,+sse2,+sha")
+        ll.write_text(ir)
+        crates.append(CrateIr("sha2", "sha2@0.10.9", ll, rlib=rlib))
+    monkeypatch.setattr(audit, "emit_kernel_ir", lambda: crates)
+    monkeypatch.setattr(
+        audit.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    result = check_crate_irs(crates, expected_kernels=2, nm="llvm-nm")
+    if case == "defined":
+        assert result.findings == []
+    elif case == "enabled-simd":
+        assert [f.check for f in result.findings] == ["simd"]
+        assert "sha2-test: attribute group #0" in result.findings[0].detail
+    else:
+        assert [f.check for f in result.findings] == ["ir"]
+        assert (
+            "required dependency crate 'sha2' has no audited definitions"
+            in result.findings[0].detail
+        )
+    assert audit.run_audit([Path("normal"), Path("ktest")]) == (0 if case == "defined" else 1)
+    assert json.loads((tmp_path / "test-results/audit.json").read_text()) == {
+        "flags": case == "defined"
+    }
+
+
 @pytest.mark.parametrize(
     "bad_ir",
     [
@@ -556,8 +637,8 @@ def test_dependency_ir_missing_stack_probe_fails_audit(monkeypatch, tmp_path, ba
     crates.append(CrateIr(crate="wasmi", name="wasmi@2.0.1", path=dep_ll, rlib=dep_rlib))
 
     result = check_crate_irs(crates, expected_kernels=2, nm="llvm-nm")
-    assert result.crates_with_code == 6
-    assert result.total_defs == 6
+    assert result.crates_with_code == 7
+    assert result.total_defs == 7
     assert [f.check for f in result.findings] == ["stack-probe"]
     assert "wasmi-bad1" in result.findings[0].detail
 
@@ -593,7 +674,7 @@ def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatc
 
     result = check_crate_irs([*base, data_crate], nm="llvm-nm")
     assert result.findings == []
-    assert result.crates_with_code == 5
+    assert result.crates_with_code == 6
     assert result.zero_define_crates == ("cfg_if@1.0.5",)
 
     # Same 0-define dependency must fail if its rlib defines T/t/W/w/i code symbols.
@@ -662,7 +743,7 @@ def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatc
     assert "hashbrown-16" in result.findings[0].detail
 
     # Dropping any required code crate fails.
-    for req in ("wasmi", "rhai", "ext4plus"):
+    for req in ("wasmi", "rhai", "ext4plus", "sha2"):
         subset = _make_kernels(tmp_path, ktest_ir=None) + _make_required_deps(tmp_path, skip=req)
         result = check_crate_irs(subset, nm="llvm-nm")
         assert [f.check for f in result.findings] == ["ir"]
@@ -674,7 +755,7 @@ def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatc
     [
         (
             "empty",
-            ["ir", "ir", "smoltcp", "ir", "ir", "ir"],
+            ["ir", "ir", "smoltcp", "ir", "ir", "ir", "ir"],
             [
                 "expected 1 kernel crate IR(s), found 0",
                 "no dependency crate IR",
@@ -694,8 +775,8 @@ def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatc
         ),
         (
             "kernel_zero_def_deps",
-            ["ir", "smoltcp", "ir", "ir", "ir"],
-            ["no dependency crate IR", "'smoltcp'", "'wasmi'", "'rhai'", "'ext4plus'"],
+            ["ir", "smoltcp", "ir", "ir", "ir", "ir"],
+            ["no dependency crate IR", "'smoltcp'", "'wasmi'", "'rhai'", "'ext4plus'", "'sha2'"],
         ),
         (
             "smoltcp_zero_defines",

@@ -32,10 +32,23 @@ fn sha256_abc() {
 #[test]
 fn sha256_448_bit_message() {
     // 56 bytes require an extra compression block for the padding/length.
-    check(
-        b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
-        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
-    );
+    let message = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert_eq!(message.len() * 8, 448);
+    check(message, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+}
+
+#[test]
+fn sha256_padding_boundaries() {
+    // Independently checked with Python hashlib.sha256(b'a' * n), not sha2.
+    // 55 is the last one-block padded input; 63/64/65 straddle a full block.
+    for (len, expected) in [
+        (55, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"),
+        (63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"),
+        (64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"),
+        (65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"),
+    ] {
+        check(&vec![b'a'; len], expected);
+    }
 }
 
 #[test]
