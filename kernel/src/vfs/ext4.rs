@@ -42,7 +42,7 @@ use crate::sync::{SleepMutex, SleepMutexGuard};
 use crate::time;
 
 use super::page_cache::{self, CachePage, DetachedQuotaGuard, PAGE_SIZE, PageCache};
-use super::snap_gate::{GateClosed, SnapGate};
+use super::snap_gate::{GateClosed, GateGuard, SnapGate};
 
 /// A volume's block cache as the filesystem reads and writes it: over
 /// `virtio-blk` devices and the ktests' in-memory ones.
@@ -1591,6 +1591,10 @@ struct Ext4Shared {
     /// block-cache sync, 0 after one that worked: its warning is logged
     /// once per failing streak, as a page's writeback is.
     bcache_sync_errno: AtomicU32,
+    /// Set when any inode on this volume transitions `LIVE -> STALE` so
+    /// blocked `flock`/`F_SETLKW` waiters are woken via `process::locks_released()`
+    /// once all inode/filesystem locks and the snap gate are released (#658).
+    stale_lock_wake: AtomicBool,
     state: SleepMutex<Ext4FsInner>,
     /// The ktests' clock: when set, [`Ext4Shared::now`] reads it.
     #[cfg(feature = "ktest")]
@@ -1671,7 +1675,40 @@ impl Drop for WriteOp<'_> {
     }
 }
 
+/// Flushes any deferred advisory-lock wake recorded when an inode on this
+/// volume transitioned `LIVE -> STALE` once all inode/filesystem locks and
+/// the snap gate have been released (M11 N2, #658).
+struct FlushStaleLockWake<'a>(&'a Ext4Shared);
+
+impl Drop for FlushStaleLockWake<'_> {
+    fn drop(&mut self) {
+        self.0.flush_stale_lock_wake();
+    }
+}
+
+/// Per-volume snap gate guard whose drop releases the gate first and then
+/// flushes any deferred stale-inode advisory-lock wake with no locks held (#658).
+struct Ext4GateGuard<'a> {
+    _gate: GateGuard,
+    _wake: FlushStaleLockWake<'a>,
+}
+
 impl Ext4Shared {
+    /// Wake blocked `flock`/`F_SETLKW` waiters if any inode on this volume
+    /// became stale since the last flush. Call only with no Lock 4–8 or
+    /// spinlock held (and outside `live_undo`'s post-commit no-alloc window).
+    fn flush_stale_lock_wake(&self) {
+        if self.stale_lock_wake.swap(false, Ordering::AcqRel) {
+            crate::linux::process::locks_released();
+        }
+    }
+
+    /// Enter the per-volume snap gate, flushing any stale-inode advisory-lock
+    /// wake after the operation's locks and gate guard drop.
+    fn enter_gate(&self) -> Result<Ext4GateGuard<'_>, VfsError> {
+        let gate = self.gate.enter()?;
+        Ok(Ext4GateGuard { _gate: gate, _wake: FlushStaleLockWake(self) })
+    }
     /// Read-only: mounted so, or errored since (`errors=remount-ro`, #349),
     /// from a failed write, full snapshot store (#655), or detected allocation
     /// corruption (#350).
@@ -2015,6 +2052,7 @@ impl Ext4FileSystem {
             dir_hash: hash,
             max_file_size: max_file_size(layout.block_size(), extents),
             bcache_sync_errno: AtomicU32::new(0),
+            stale_lock_wake: AtomicBool::new(false),
             state: SleepMutex::new(Ext4FsInner {
                 dev,
                 ext4,
@@ -2113,10 +2151,13 @@ impl Ext4FileSystem {
             return Err(LiveUndoError::Refused(RefuseReason::ReadOnly));
         }
 
-        // Declared BEFORE `closed` (and `no_alloc_guard`) so on every exit path
-        // — normal or early `Frozen` — `no_alloc_guard` disarms first, `closed`
-        // drops next (reopening the gate), and only then does `scratch` drop
-        // detached mounts (`mount_dropped -> evict_fs`) and namespace Arcs.
+        // Declared BEFORE `scratch`, `closed`, and `no_alloc_guard` so on every
+        // exit path — normal or early `Frozen` — `no_alloc_guard` disarms first,
+        // `closed` drops next (reopening the gate), `scratch` drops detached
+        // mounts (`mount_dropped -> evict_fs`) and namespace Arcs, and finally
+        // `_wake_locks` calls `process::locks_released()` once outside all locks
+        // and outside the step-4..step-8 no-alloc window if any inode became stale.
+        let _wake_locks = FlushStaleLockWake(&self.shared);
         let mut scratch: Option<UndoScratch> = None;
 
         // Step 1: close the gate (drain only; no sync).
@@ -2467,6 +2508,7 @@ impl Ext4FileSystem {
     /// device. Callers either hold a `GateGuard` (`FileSystem::sync`) or hold
     /// `GateClosed` (`close_gate_and_sync`).
     fn sync_inner(&self) -> Result<(), VfsError> {
+        let _wake_locks = FlushStaleLockWake(&self.shared);
         if self.shared.mounted_ro {
             return Ok(());
         }
@@ -2544,7 +2586,7 @@ impl Ext4FileSystem {
 
 impl FileSystem for Ext4FileSystem {
     fn statfs(&self) -> Result<lumen_vfs::fs::StatFs, VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         let state = self.shared.state.lock();
         let sb = state.ext4.superblock();
         let units = |blocks: u64| blocks.saturating_mul(state.layout.block_size()) / 4096;
@@ -2579,7 +2621,7 @@ impl FileSystem for Ext4FileSystem {
     /// stops it there (#349): nothing more is written, into the cache
     /// either (the cache below can evict only clean blocks from then on).
     fn sync(&self) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.sync_inner()
     }
 
@@ -2592,7 +2634,7 @@ impl FileSystem for Ext4FileSystem {
     }
 
     fn with_rename_lock(&self, f: &mut dyn FnMut() -> Result<(), VfsError>) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         let _guard = self.rename_lock.lock();
         f()
     }
@@ -2697,15 +2739,17 @@ impl Ext4Inode {
         debug_assert!(prev.is_ok(), "Ext4Inode::mark_detached from non-live state: {prev:?}");
     }
 
-    fn mark_stale(&self) {
-        let _ = self.lifecycle.compare_exchange(INODE_LIVE, INODE_STALE, Ordering::AcqRel, Ordering::Acquire);
+    fn mark_stale(&self) -> bool {
+        self.lifecycle.compare_exchange(INODE_LIVE, INODE_STALE, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    /// Mark this inode stale and remove its `live_inodes` entry if it still
-    /// points at `self`. Allocation-free (safe after the live `undo` commit
-    /// point).
+    /// Mark this inode stale, remove its `live_inodes` entry if it still
+    /// points at `self`, and record a deferred advisory-lock wake on the
+    /// volume. Allocation-free (safe after the live `undo` commit point).
     fn mark_stale_in_registry(&self, inner: &mut Ext4FsInner) {
-        self.mark_stale();
+        if self.mark_stale() {
+            self.shared.stale_lock_wake.store(true, Ordering::Release);
+        }
         if inner.live_inodes.get(&self.disk_ino).is_some_and(|w| core::ptr::eq(w.as_ptr(), self)) {
             inner.live_inodes.remove(&self.disk_ino);
         }
@@ -2790,7 +2834,7 @@ impl Ext4Inode {
     /// Extend selects max(EOF, start) and clips to end under the same lock.
     /// Returns where the write began and how much was written.
     fn write_locked(&self, position: super::WritePos, buf: &[u8]) -> Result<(u64, usize), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
@@ -3044,6 +3088,7 @@ impl Ext4Inode {
     /// the hard limit).
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first user: file-backed mmap (#255)
     pub(super) fn mmap_page(&self, index: u64) -> Result<(Arc<CachePage>, u64), VfsError> {
+        let _wake_locks = FlushStaleLockWake(&self.shared);
         // Fast check before `maybe_reclaim_ext4_pages` so stale inodes skip reclaim.
         self.ensure_fresh()?;
         if self.inode_type != InodeType::File {
@@ -3139,6 +3184,7 @@ impl Ext4Inode {
     /// errored so (#349) nothing is written back at all: only clean pages
     /// go. The number of pages evicted.
     pub fn reclaim_dirty_pages(&self, max_evict: usize) -> usize {
+        let _wake_locks = FlushStaleLockWake(&self.shared);
         if self.is_detached() || self.is_stale() || self.inode_type != InodeType::File || self.shared.mounted_ro {
             return 0;
         }
@@ -5400,7 +5446,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
@@ -5434,7 +5480,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.shared.writable_op("create")?;
         op.end((|| -> Result<_, VfsError> {
@@ -5480,7 +5526,7 @@ impl VfsInode for Ext4Inode {
         mode: u16,
         _rdev: DevId,
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let (file_type, mode_type) = match inode_type {
             InodeType::File => (FileType::Regular, InodeMode::S_IFREG),
@@ -5558,7 +5604,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.shared.writable_op("mkdir")?;
         op.end((|| -> Result<_, VfsError> {
@@ -5625,7 +5671,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.shared.writable_op("unlink")?;
         op.end((|| -> Result<_, VfsError> {
@@ -5699,7 +5745,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.shared.writable_op("rmdir")?;
         op.end((|| -> Result<_, VfsError> {
@@ -5803,7 +5849,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if target.is_stale() {
             return Err(VfsError::Stale);
@@ -5885,7 +5931,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.shared.writable_op("symlink")?;
         op.end((|| -> Result<_, VfsError> {
@@ -5947,7 +5993,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if self.inode_type != InodeType::Symlink {
             return Err(VfsError::Inval);
@@ -5975,7 +6021,7 @@ impl VfsInode for Ext4Inode {
         new_name: &[u8],
         flags: RenameFlags,
     ) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if new_dir.is_stale() {
             return Err(VfsError::Stale);
@@ -6179,7 +6225,7 @@ impl VfsInode for Ext4Inode {
     /// end together: a disagreement or a malformed record is `EIO`, logged
     /// once per directory.
     fn readdir(&self, cursor: u64, out: &mut Vec<DirEntry>, max_entries: usize) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
@@ -6246,7 +6292,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn truncate(&self, new_size: u64) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
@@ -6329,7 +6375,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn set_mode(&self, mode: u16) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.writable_op("chmod")?;
         let result = self.set_mode_locked(&mut self.meta.lock(), mode);
@@ -6337,7 +6383,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let creds = crate::vfs::cred::current();
         let op = self.writable_op("chown")?;
@@ -6379,7 +6425,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn set_times(&self, atime: SetTime, mtime: SetTime) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.writable_op("utimensat")?;
         op.end((|| -> Result<_, VfsError> {
@@ -6407,7 +6453,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
@@ -6456,7 +6502,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn sync(&self, data_only: bool) -> Result<(), VfsError> {
-        let _gate = self.shared.gate.enter()?;
+        let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         if self.is_detached() {
             return Ok(());
@@ -13535,6 +13581,153 @@ crate::ktest!(
         let mut buf = [0u8; 16];
         let n = f.read_at(0, &mut buf).map_err(|_| "read j after undo")?;
         kassert_eq!(&buf[..n], b"before-j");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_live_undo_wakes_blocked_advisory_lock_waiters() {
+        use self::ktest_util::*;
+        use crate::arch::syscall::SyscallFrame;
+        use crate::linux::process::{self, KernelFile, in_test_process, install_current_fd};
+        use crate::linux::{errno, general, syscall};
+        use crate::vfs::snap_gate::KTEST_SAFETY_CAP_NS;
+        use crate::{kassert, kassert_eq};
+        use core::mem::size_of;
+        use lumen_vfs::OpenFlags;
+
+        fn wait_until(pred: impl Fn() -> bool) -> bool {
+            let deadline = crate::time::now_ns().saturating_add(KTEST_SAFETY_CAP_NS);
+            while !pred() {
+                if crate::time::now_ns() >= deadline {
+                    return false;
+                }
+                crate::sched::yield_now();
+            }
+            true
+        }
+
+        fn do_flock(fd: i32, op: u32) -> u64 {
+            let mut frame = SyscallFrame {
+                rax: u64::from(general::__NR_flock),
+                rdi: fd as u64,
+                rsi: u64::from(op),
+                ..SyscallFrame::default()
+            };
+            let _ = syscall::dispatch(&mut frame);
+            frame.rax
+        }
+
+        fn do_fcntl_wrlck(fd: i32, cmd: u32) -> Result<u64, &'static str> {
+            let mut raw = [0u8; size_of::<general::flock>()];
+            raw[0..2].copy_from_slice(&(general::F_WRLCK as i16).to_le_bytes());
+            raw[2..4].copy_from_slice(&(general::SEEK_SET as i16).to_le_bytes());
+            let at = process::KTEST_USER_VA + 8192;
+            crate::user::copy_to_user(at, &raw).map_err(|_| "copy flock struct")?;
+            let mut frame = SyscallFrame {
+                rax: u64::from(general::__NR_fcntl),
+                rdi: fd as u64,
+                rsi: u64::from(cmd),
+                rdx: at,
+                ..SyscallFrame::default()
+            };
+            let _ = syscall::dispatch(&mut frame);
+            Ok(frame.rax)
+        }
+
+        let estale = (-(errno::ESTALE as i64)) as u64;
+        in_test_process(move |_| -> crate::ktest::TestResult {
+            let s = snap_ext4(0x7d, 64, 64, 491, true)?;
+            s.fs.sync().map_err(|_| "sync pre")?;
+            s.snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
+
+            // Files created after the snapshot will be retired stale by `live_undo`.
+            let flock_inode = s.root.create(b"lock-flock", 0o644).map_err(|_| "create flock file")?;
+            let posix_inode = s.root.create(b"lock-posix", 0o644).map_err(|_| "create posix file")?;
+
+            let rw = OpenFlags::from_bits(OpenFlags::O_RDWR);
+            let f_a = KernelFile::new_unchecked_flags(Arc::clone(&flock_inode), Arc::from(&b"/lock-flock"[..]), rw)
+                .map_err(|_| "open flock a")?;
+            let p_a = KernelFile::new_unchecked_flags(Arc::clone(&posix_inode), Arc::from(&b"/lock-posix"[..]), rw)
+                .map_err(|_| "open posix a")?;
+            let fd_flock_a = install_current_fd(f_a, false).map_err(|_| "install flock a")?;
+            let fd_posix_a = install_current_fd(p_a, false).map_err(|_| "install posix a")?;
+
+            kassert_eq!(do_flock(fd_flock_a, general::LOCK_EX), 0);
+            kassert_eq!(do_fcntl_wrlck(fd_posix_a, general::F_SETLK)?, 0);
+
+            let baseline = process::lock_waiters();
+            let flock_done = Arc::new(AtomicBool::new(false));
+            let flock_res = Arc::new(AtomicU64::new(0));
+            let posix_done = Arc::new(AtomicBool::new(false));
+            let posix_res = Arc::new(AtomicU64::new(0));
+
+            let t_flock = {
+                let inode = Arc::clone(&flock_inode);
+                let done = Arc::clone(&flock_done);
+                let res = Arc::clone(&flock_res);
+                crate::sched::spawn("undo-flock", move || {
+                    let _ = in_test_process(move |_| {
+                        if let Ok(file) = KernelFile::new_unchecked_flags(inode, Arc::from(&b"/lock-flock"[..]), rw)
+                            && let Ok(fd) = install_current_fd(file, false)
+                        {
+                            res.store(do_flock(fd, general::LOCK_EX), Ordering::Release);
+                        }
+                        done.store(true, Ordering::Release);
+                    });
+                })
+                .map_err(|_| "spawn undo-flock")?
+            };
+            let t_posix = {
+                let inode = Arc::clone(&posix_inode);
+                let done = Arc::clone(&posix_done);
+                let res = Arc::clone(&posix_res);
+                crate::sched::spawn("undo-setlkw", move || {
+                    let _ = in_test_process(move |_| {
+                        if let Ok(file) = KernelFile::new_unchecked_flags(inode, Arc::from(&b"/lock-posix"[..]), rw)
+                            && let Ok(fd) = install_current_fd(file, false)
+                            && let Ok(r) = do_fcntl_wrlck(fd, general::F_SETLKW)
+                        {
+                            res.store(r, Ordering::Release);
+                        }
+                        done.store(true, Ordering::Release);
+                    });
+                })
+                .map_err(|_| "spawn undo-setlkw")?
+            };
+
+            // Wait until both threads are actually blocked in `wait_for_lock_release`.
+            let both_waiting = wait_until(|| process::lock_waiters() >= baseline + 2);
+            if !both_waiting {
+                process::locks_released();
+                t_flock.join();
+                t_posix.join();
+                return Err("lock waiters never blocked");
+            }
+            kassert!(!flock_done.load(Ordering::Acquire));
+            kassert!(!posix_done.load(Ordering::Acquire));
+
+            // Keep holder fds open across undo: only undo's `locks_released()`
+            // can wake the blocked waiters.
+            let report = s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest).map_err(|_| "live_undo")?;
+            kassert_eq!(report.stale_inodes, 2);
+
+            let both_woke = wait_until(|| flock_done.load(Ordering::Acquire) && posix_done.load(Ordering::Acquire));
+            if !both_woke {
+                process::locks_released();
+                t_flock.join();
+                t_posix.join();
+                return Err("blocked lock waiters did not wake after live_undo");
+            }
+            t_flock.join();
+            t_posix.join();
+
+            kassert_eq!(flock_res.load(Ordering::Acquire), estale);
+            kassert_eq!(posix_res.load(Ordering::Acquire), estale);
+            kassert!(flock_inode.is_stale());
+            kassert!(posix_inode.is_stale());
+            Ok(())
+        })??;
         Ok(())
     }
 );

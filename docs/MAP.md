@@ -164,9 +164,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   stubs and the vector map, `percpu.rs` (GS base, CPU index, `loaded_space`, #376, `DebugTrap` pending debug traps, #384), `irq.rs` (nested interrupt disable),
   `syscall.rs` (`SyscallFrame`, `SyscallReturn`, `unwind_to_kernel`), `fpu.rs` (M6's `FpuMode`, `UserFpuState`; `install_signal`, `signal_xfeature_layout`, #384; `CR0_AM` set at boot on every CPU so ring-3 `RFLAGS.AC` raises `#AC`, #599),
   local and I/O APIC, 8259 and PIT registers, serial, IST stacks. `user.rs`: ring-3 entry/exit (`run_elf_process`, `spawn_elf_process`/`SpawnedElf` with `SpawnHooks` and retained `PidRef` (#652), `UserExit`/`UserExit::status`, `UserFault`), fault-safe copies (`copy_from_user`, `copy_to_user`, `copy_to_user_partial`, `copy_cstr_from_user`, `.lumen_fixup`), non-faulting futex atomics (`read_u32_nofault`, `cmpxchg_u32`, `fault_in_writable`, `.lumen_fixup_nofault`, #373, #383), `handle_user_exception` and `dispatch_syscall`. `crash.rs`: crash
-  reporter. `ktest.rs`: test runner (`lumen.ktest=` runs only the tests with given name prefixes);
-  #459's `smoltcp_links_and_echoes_over_loopback` checks IPv4/IPv6 TCP
-  handshakes and tagged replies, retained unconditionally for the audit.
+  reporter. `ktest.rs`: test runner (`lumen.ktest=` runs only the tests with
+  given name prefixes); #459's `smoltcp_links_and_echoes_over_loopback`
+  checks IPv4/IPv6 TCP handshakes and tagged replies, retained unconditionally
+  for `make audit`. `audit.rs` (C1 dependency #659):
+  `ktest:lumen_kernel::audit::sha256_matches_nist_vectors` checks abc and
+  448-bit SHA-256 hashes and links sha2 into the ktest ELF for `make audit`;
+  C1 #660 adds the kernel audit log here.
   `script.rs`: rhai scripts (the shell's
   `rhai`; built-in scripts in `script/`). `shell/`: the shells, one on serial
   (plain text unless `lumen.ansi`), one on each virtual terminal (keyboard) and one in each terminal
@@ -1489,6 +1493,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   writeback after a `StoreFull` live undo reset; `stop_writeback`/`thaw` behind the `test-util`
   feature, the ktest kernel's) and `MemBlockDevice` (in memory: injected
   errors, power loss) (host-tested).
+- `crates/lumen-audit` (M11 C1 dependency, #659; ARCHITECTURE section 8):
+  `no_std`, allocation-free `sha256(&[u8]) -> [u8; 32]` over RustCrypto
+  `sha2` 0.10.9 with `force-soft` and no default features (MIT elected).
+  Host tests pin empty, abc, 448-bit, 896-bit, million-a and NIST CAVP byte
+  vectors, plus 55/63/64/65/120-byte padding boundaries;
+  `ktest:lumen_kernel::audit::sha256_matches_nist_vectors` links and
+  exercises abc and 448-bit hashes for the ktest ELF's codegen audit.
+  Record framing and the log belong to C1 #660.
 - `crates/lumen-snap` (M11 N1, #655; N2, #658; ARCHITECTURE section 8): `no_std`
   block-level redirect-on-write snapshot store engine (`crc32c.rs` software
   RFC 3720 CRC-32C and ext4 superblock checksum; `format.rs` 4 KiB header,
@@ -2138,10 +2150,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (kernel build recipes, `audit`, and `test`) and `emit_kernel_ir` plus
   unsupported `[build]`/`[target.'cfg(...)']` rustflags scopes, rejecting
   stale `.ll` files or `.rcgu.ll` multi-CGU siblings, requiring definitions in
-  `smoltcp`, `wasmi`, `rhai`, and `ext4plus`, cross-checking zero-define
-  `macro_rules!`-only/generic/data dependencies with `llvm-nm --defined-only`
-  for zero `T`/`t`/`W`/`w`/`i` code symbols (such crates get only the
-  code-model check and this cross-check), and rejecting unattributed `define`s;
+  `smoltcp`, `wasmi`, `rhai`, `ext4plus`, and `sha2` (#659), rejecting positive
+  SIMD/SHA/AMX target features and conflicting feature enables/disables
+  (#659), banning AMX registers and instructions in both ELFs, cross-checking
+  zero-define `macro_rules!`-only/generic/data dependencies with
+  `llvm-nm --defined-only` for zero `T`/`t`/`W`/`w`/`i` code symbols
+  (such crates get only the code-model check and this cross-check), and
+  rejecting unattributed `define`s;
   prebuilt sysroot rlibs `core`, `alloc`, and `compiler_builtins` are not
   built by Cargo and receive only the binary checks — their stack probes and
   `noredzone` come from target defaults and precompiled `core` has no forced

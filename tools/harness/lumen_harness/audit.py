@@ -16,10 +16,10 @@ Binary checks (the built kernel ELFs):
     like `.got` once was) would be unmapped and unprotected. Writable
     sections must be in the data segment and executable ones in the text
     segment, which is how the page tables map them.
-  * No SSE/AVX/MMX/AVX-512 register anywhere in the disassembly, and no FP
-    state save/restore instruction outside the two user-thread assembly stubs
-    (`fxsave64`/`xsave64` in `lumen_fpu_save` and `fxrstor64`/`xrstor64` in
-    `lumen_fpu_restore`). The kernel never saves vector state on interrupts,
+  * No SSE/AVX/MMX/AVX-512/AMX register or AMX instruction anywhere in the
+    disassembly, and no FP state save/restore instruction outside the two
+    user-thread assembly stubs (`fxsave64`/`xsave64` in `lumen_fpu_save` and
+    `fxrstor64`/`xrstor64` in `lumen_fpu_restore`). The kernel never saves vector state on interrupts,
     so one stray `movaps` would corrupt user state later.
   * No red-zone use: no memory access below %rsp (`-0x..(%rsp)`). Interrupts
     push onto the current stack and would clobber a red zone.
@@ -40,12 +40,13 @@ every Cargo dependency compiled for `x86_64-unknown-none`):
     `core` has no forced frame pointers.
   * Both kernel builds' IR (smoltcp generics instantiated in the kernel) and
     `smoltcp`'s own crate IR define smoltcp functions, and required core
-    dependencies (`smoltcp`, `wasmi`, `rhai`, `ext4plus`) define functions.
+    dependencies (`smoltcp`, `wasmi`, `rhai`, `ext4plus`, `sha2`) define functions.
   * Every crate's module flag "Code Model" == 2 (kernel).
   * Every function definition across both kernels and every Cargo dependency
     carries an attribute group with `noredzone`, `"frame-pointer"="all"`,
-    target features that disable SSE/SSE2, and inline stack probes
-    (`"probe-stack"="inline-asm"`): a frame bigger than a page touches each
+    target features that disable SSE/SSE2, enable no SIMD/SHA/AMX features
+    and never re-enable a disabled feature, and inline stack probes
+    (`"probe-stack"="inline-asm"`). A frame bigger than a page touches each
     page in turn, so it can't jump over a stack's guard page (hard rule 4).
   * `macro_rules!`-only, generic-only, or data-only dependency crates with
     zero IR function definitions receive only the module "Code Model" check
@@ -80,21 +81,32 @@ FORBIDDEN_RUSTFLAGS_ENV = (
     "CARGO_BUILD_RUSTFLAGS",
     "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
 )
-REQUIRED_CODE_CRATES = ("smoltcp", "wasmi", "rhai", "ext4plus")
+REQUIRED_CODE_CRATES = ("smoltcp", "wasmi", "rhai", "ext4plus", "sha2")
 
 DEFINE_LINE = re.compile(r"^define\b.*$", re.MULTILINE)
 DEFINE_ATTR_GROUP = re.compile(r"\)\s[^\{]*?(#\d+)\b")
 NM_CODE_SYMBOL = re.compile(r"^[0-9a-fA-F]+\s+[TtWwi]\s+(.+)$", re.MULTILINE)
 
-SIMD_REG = re.compile(r"%(?:[xyz]mm\d+|mm[0-7]|k[0-7])\b")
+SIMD_REG = re.compile(r"%(?:[xyz]mm\d+|tmm\d+|mm[0-7]|k[0-7])\b")
+# Function-level target_feature attributes may add +sse2 alongside the
+# target's -sse2. Require the disables AND reject positive SIMD/SHA features.
+# sse* includes sse4*; avx* and sha* include their newer extensions.
+# Rejecting the sse-unaligned-mem tuning flag is harmless: it enables no
+# instructions, but the kernel has no SSE to tune and rustc cannot enable
+# this flag through target_feature. Keep this conservative match.
+SIMD_TARGET_FEATURE = re.compile(
+    r"\+(?:sse.*|ssse3|avx.*|sha.*|mmx|aes|pclmul|vaes|vpclmulqdq|f16c|fma|"
+    r"gfni|xop|fma4|kl|widekl|sm3|sm4|amx.*|3dnow.*)"
+)
 SIMD_MNEMONICS = {
     "fxsave", "fxsave64", "fxrstor", "fxrstor64", "xsave", "xsave64", "xsaveopt",
     "xsavec", "xsaves", "xrstor", "xrstor64", "xrstors", "ldmxcsr", "stmxcsr",
     "vldmxcsr", "vstmxcsr", "emms", "femms", "vzeroupper", "vzeroall",
+    "ldtilecfg", "sttilecfg",
 }  # fmt: skip
 # M6 user-thread FPU save/restore stubs (docs/ARCHITECTURE.md §6): only these
 # exact mnemonics are exempt, and only inside these two raw assembly symbols.
-# Vector/MMX/mask registers (SIMD_REG) remain banned everywhere, including
+# Vector/MMX/mask/tile registers (SIMD_REG) remain banned everywhere, including
 # inside these two symbols.
 ALLOWED_FPU_MNEMONICS: dict[str, frozenset[str]] = {
     "lumen_fpu_save": frozenset({"fxsave64", "xsave64"}),
@@ -138,7 +150,13 @@ def scan_disassembly(text: str) -> list[Finding]:
         addr, mnemonic, operands = m.groups()
         where = f"{func} @ {addr}: {mnemonic} {operands}".strip()
         allowed = ALLOWED_FPU_MNEMONICS.get(func, frozenset())
-        if (mnemonic in SIMD_MNEMONICS and mnemonic not in allowed) or SIMD_REG.search(operands):
+        # AMX tile loads/stores, zero/release, and dot products stay forbidden
+        # even when no tile register appears (e.g. ldtilecfg, tilerelease).
+        if (
+            (mnemonic in SIMD_MNEMONICS and mnemonic not in allowed)
+            or mnemonic.startswith(("tile", "tdp"))
+            or SIMD_REG.search(operands)
+        ):
             findings.append(Finding("simd", where))
         if RED_ZONE.search(operands) and not mnemonic.startswith("lea"):
             findings.append(Finding("red-zone", where))
@@ -393,6 +411,22 @@ def check_ir(
         if not {"-sse", "-sse2"} <= feat_set:
             findings.append(
                 Finding("simd", f"{prefix}attribute group {group} does not disable SSE/SSE2")
+            )
+        # Deliberately order-insensitive: +sse2,-sse2 is rejected too, even
+        # though LLVM's last-wins rule would disable it. Safe over-rejection
+        # prevents a function from overriding any of the target's disables.
+        forbidden_features = sorted(
+            f
+            for f in feat_set
+            if f.startswith("+") and (SIMD_TARGET_FEATURE.fullmatch(f) or "-" + f[1:] in feat_set)
+        )
+        if forbidden_features:
+            findings.append(
+                Finding(
+                    "simd",
+                    f"{prefix}attribute group {group} enables forbidden target features: "
+                    + ", ".join(forbidden_features),
+                )
             )
         if '"probe-stack"="inline-asm"' not in attrs:
             findings.append(
