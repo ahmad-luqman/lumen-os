@@ -199,11 +199,21 @@ def test_heap_command_reports_usage(boot):
     # and uid 0's Arc<AtomicU64>: measured over two settled boots, 182 live
     # blocks, matching the count from Process::new. Keep the five-block margin
     # above 182.
+    # M11 S2 (#656), measured over two settled boots with #656 applied
+    # to main 7da2ef86: 183 live blocks
+    # (182 before). The extra block is the initial MntNamespace Arc. Six
+    # Mount Arcs replace six mount-path strings; the six MountPolicy Arcs
+    # and two BTreeMap nodes are unchanged. Root/cwd Paths clone existing
+    # Arcs and add no blocks. Reusing resolved boot mountpoints avoids four
+    # redundant /tmp and /proc dentry-name blocks (map and eviction queue);
+    # the registry's first Weak is inline, avoiding its one-entry buffer.
+    # These remove five blocks from S2's initial 188. Keep the five-block
+    # margin above 183.
     # The rest of the mapped heap is free.
     # (`discovery_keeps_nothing_it_does_not_return` checks that ACPI
     # discovery frees what it doesn't keep.)
     assert heap["base"] == HEAP_BASE, heap
-    assert 0 < heap["live"] <= 187, (
+    assert 0 < heap["live"] <= 188, (
         f"{heap}: nothing kept at boot (did acpi::init fail?), or a leak"
     )
     assert 0 < heap["largest"] <= heap["free"] < heap["mapped"], heap

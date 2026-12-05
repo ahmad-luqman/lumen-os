@@ -61,8 +61,9 @@ pub(crate) fn remove_privs(inode: &dyn VfsInode) -> Result<(), VfsError> {
 }
 
 /// The mount containing a path; all four restrictions use this identity.
-pub(crate) fn path(inode: &dyn VfsInode) -> lumen_vfs::mount::Path<'_> {
-    lumen_vfs::mount::Path { inode, mounts: super::tables() }
+#[cfg(feature = "ktest")]
+pub(crate) fn path(inode: &dyn VfsInode) -> lumen_vfs::mount::InodeMountView<'_> {
+    lumen_vfs::mount::InodeMountView { inode, mounts: super::tables() }
 }
 
 /// Apply ownership under the rename lock before publishing the dentry.
@@ -97,7 +98,19 @@ crate::ktest!(
                 process::open_kernel_file(b"/tmp/cred-create-parent/x", OpenFlags::O_CREAT, 0o644).err(),
                 Some(VfsError::Acces)
             );
-            kassert_eq!(lumen_vfs::resolve_parent(super::tables(), Some(&parent), b"x").err(), Some(VfsError::Acces));
+            let root = process::current_fs_paths().0;
+            let parent_path = lumen_vfs::VfsCacheOps::inode_path(super::tables(), &parent)
+                .map_err(|_| "parent path")?
+                .ok_or("missing mount")?;
+            kassert_eq!(
+                lumen_vfs::resolve_parent(
+                    super::tables(),
+                    lumen_vfs::resolve::LookupStart::Path { root: &root, start: &parent_path },
+                    b"x"
+                )
+                .err(),
+                Some(VfsError::Acces)
+            );
             kassert_eq!(
                 ops::mkdir_at(super::tables(), None, b"/tmp/cred-create-parent/x", 0o755, 0).err(),
                 Some(VfsError::Acces)

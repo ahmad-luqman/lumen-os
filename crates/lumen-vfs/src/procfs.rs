@@ -257,6 +257,7 @@ pub enum ProcKind {
     InitNetNs,
     /// Shared initial mount namespace identity.
     InitMntNs,
+    MntNs(u64),
     /// User namespace setgroups policy.
     PidSetgroups(u32),
     UserNs(u64),
@@ -266,6 +267,8 @@ pub enum ProcKind {
     PidDir(u32),
     /// `/proc/<pid>/exe`.
     PidExe(u32),
+    PidCwd(u32),
+    PidRoot(u32),
     /// `/proc/<pid>/maps`.
     PidMaps(u32),
     /// `/proc/<pid>/status`.
@@ -278,6 +281,7 @@ pub enum ProcKind {
     PidFdDir(u32),
     /// `/proc/<pid>/mounts`.
     PidMounts(u32),
+    PidMountinfo(u32),
     /// `/proc/<pid>/uid_map`.
     PidUidMap(u32),
     /// `/proc/<pid>/gid_map`.
@@ -333,12 +337,16 @@ impl ProcKind {
             Self::SelfLink => INO_SELF,
             Self::InitNetNs => INO_INIT_NET_NS,
             Self::InitMntNs => INO_INIT_NET_NS + 1,
+            Self::MntNs(id) => INO_INIT_NET_NS + id,
             Self::PidSetgroups(p) => pid_ino(p, 13),
             Self::UserNs(id) => 0x1_0000_0000 + id,
             Self::PidNsUser(p) => pid_ino(p, 14),
             Self::PidNsMnt(p) => pid_ino(p, 15),
             Self::PidDir(p) => pid_ino(p, TAG_PID_DIR),
             Self::PidExe(p) => pid_ino(p, TAG_PID_EXE),
+            Self::PidCwd(p) => pid_ino(p, 16),
+            Self::PidRoot(p) => pid_ino(p, 17),
+            Self::PidMountinfo(p) => pid_ino(p, 18),
             Self::PidMaps(p) => pid_ino(p, TAG_PID_MAPS),
             Self::PidStatus(p) => pid_ino(p, TAG_PID_STATUS),
             Self::PidComm(p) => pid_ino(p, TAG_PID_COMM),
@@ -368,6 +376,8 @@ impl ProcKind {
             | Self::PidNsDir(_) => InodeType::Dir,
             Self::SelfLink
             | Self::PidExe(_)
+            | Self::PidCwd(_)
+            | Self::PidRoot(_)
             | Self::PidNsNet(_)
             | Self::PidNsUser(_)
             | Self::PidNsMnt(_)
@@ -381,12 +391,14 @@ impl ProcKind {
             | Self::Version
             | Self::InitNetNs
             | Self::InitMntNs
+            | Self::MntNs(_)
             | Self::UserNs(_)
             | Self::PidStatus(_)
             | Self::PidComm(_)
             | Self::PidLimits(_)
             | Self::PidMaps(_)
             | Self::PidMounts(_)
+            | Self::PidMountinfo(_)
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
             | Self::PidSetgroups(_)
@@ -421,15 +433,19 @@ impl ProcKind {
             Self::SelfLink
             | Self::InitNetNs
             | Self::InitMntNs
+            | Self::MntNs(_)
             | Self::UserNs(_)
             | Self::PidDir(_)
             | Self::PidExe(_)
+            | Self::PidCwd(_)
+            | Self::PidRoot(_)
             | Self::PidStatus(_)
             | Self::PidComm(_)
             | Self::PidLimits(_)
             | Self::PidMaps(_)
             | Self::PidFdDir(_)
             | Self::PidMounts(_)
+            | Self::PidMountinfo(_)
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
             | Self::PidSetgroups(_)
@@ -456,7 +472,7 @@ impl ProcKind {
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
             | Self::PidSetgroups(_) => WritePolicy::SkipRoMount,
-            Self::InitNetNs | Self::InitMntNs | Self::UserNs(_) => WritePolicy::Immutable,
+            Self::InitNetNs | Self::InitMntNs | Self::MntNs(_) | Self::UserNs(_) => WritePolicy::Immutable,
             _ => WritePolicy::Normal,
         }
     }
@@ -505,6 +521,9 @@ impl ProcKind {
         match self {
             Self::PidDir(p)
             | Self::PidExe(p)
+            | Self::PidCwd(p)
+            | Self::PidRoot(p)
+            | Self::PidMountinfo(p)
             | Self::PidStatus(p)
             | Self::PidComm(p)
             | Self::PidLimits(p)
@@ -536,6 +555,7 @@ impl ProcKind {
             | Self::SelfLink
             | Self::InitNetNs
             | Self::InitMntNs
+            | Self::MntNs(_)
             | Self::UserNs(_) => true,
         }
     }
@@ -618,6 +638,106 @@ pub fn parse_local_port_range(bytes: &[u8], offset: u64) -> Result<([Option<u16>
         pos += 1;
     }
     Ok((values, pos))
+}
+
+/// Linux fs/proc_namespace.c: show mount IDs and per-mount restrictions from
+/// the target's pinned namespace, formatting only after releasing its tree.
+pub fn format_namespace_mounts<F: crate::LockFamily + 'static>(
+    lookup: &dyn crate::namespace::resolve::PathLookup,
+    namespace: &crate::MntNamespace<F>,
+    root: &crate::Path,
+    info: bool,
+) -> Result<alloc::vec::Vec<u8>, VfsError>
+where
+    F::Lock<crate::MountTree>: Send + Sync,
+{
+    use crate::mount::MountPolicy as P;
+    let mut out = alloc::vec::Vec::new();
+    // MountTree iterates by globally increasing MountId (Linux mnt_list).
+    for (path, parent) in namespace.mounts() {
+        let Ok(mountpoint) = crate::namespace::resolve::compute_path_name_beneath(lookup, root, &path) else {
+            continue;
+        };
+        let fs = path.mount().filesystem();
+        let dev = fs.dev_id();
+        let flags = path.mount().flags();
+        let mode = if path.mount().readonly() { "ro" } else { "rw" };
+        let mut options = alloc::string::String::from(mode);
+        if !info && fs.errored() {
+            options.push_str(",errors=remount-ro");
+        }
+        for (bit, _, name) in crate::mount::MOUNT_FLAGS {
+            if bit != P::RDONLY && flags & bit != 0 {
+                options.push(',');
+                options.push_str(name);
+            }
+        }
+        let escaped = |bytes: &[u8]| -> Result<alloc::vec::Vec<u8>, VfsError> {
+            let mut text = alloc::vec::Vec::new();
+            text.try_reserve(bytes.len().saturating_mul(4)).map_err(|_| VfsError::NoMem)?;
+            for b in bytes {
+                match b {
+                    b' ' => text.extend_from_slice(b"\\040"),
+                    b'\t' => text.extend_from_slice(b"\\011"),
+                    b'\n' => text.extend_from_slice(b"\\012"),
+                    b'\\' => text.extend_from_slice(b"\\134"),
+                    _ => text.push(*b),
+                }
+            }
+            Ok(text)
+        };
+        let mountpoint = escaped(&mountpoint)?;
+        let mut line;
+        if info {
+            // Subtree roots are named in their underlying filesystem.
+            let subtree = if path.mount().root_ino() == fs.root_inode().ino() {
+                alloc::vec![b'/']
+            } else {
+                let Ok(name) = crate::namespace::resolve::filesystem_name(&fs.root_inode(), path.inode()) else {
+                    continue;
+                };
+                name
+            };
+            let parent_id = parent.as_ref().map_or(path.mount().id().get(), |p| p.mount().id().get());
+            let subtree = escaped(&subtree)?;
+            line =
+                try_format(format_args!("{} {} {}:{} ", path.mount().id().get(), parent_id, dev.major(), dev.minor()))?;
+            let super_mode = if fs.read_only() { "ro" } else { "rw" };
+            let errors = if fs.errored() { ",errors=remount-ro" } else { "" };
+            let suffix = try_format(format_args!(" {} - {} none {}{}\n", options, fs.name(), super_mode, errors))?;
+            line.try_reserve(subtree.len() + 1 + mountpoint.len() + suffix.len()).map_err(|_| VfsError::NoMem)?;
+            line.extend_from_slice(&subtree);
+            line.push(b' ');
+            line.extend_from_slice(&mountpoint);
+            line.extend_from_slice(&suffix);
+        } else {
+            let source = if fs.name() == "ext4" { "/dev/vda" } else { fs.name() };
+            line = try_format(format_args!("{source} "))?;
+            let suffix = try_format(format_args!(" {} {} 0 0\n", fs.name(), options))?;
+            line.try_reserve(mountpoint.len() + suffix.len()).map_err(|_| VfsError::NoMem)?;
+            line.extend_from_slice(&mountpoint);
+            line.extend_from_slice(&suffix);
+        }
+        out.try_reserve(line.len()).map_err(|_| VfsError::NoMem)?;
+        out.extend_from_slice(&line);
+    }
+    Ok(out)
+}
+
+/// Fallible formatting keeps procfs allocation failures as ENOMEM.
+fn try_format(args: core::fmt::Arguments<'_>) -> Result<alloc::vec::Vec<u8>, VfsError> {
+    use core::fmt::Write;
+    struct Text(alloc::string::String);
+    impl Write for Text {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            self.0.try_reserve(text.len()).map_err(|_| core::fmt::Error)?;
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+    let mut text = Text(alloc::string::String::new());
+    text.write_fmt(args).map_err(|_| VfsError::NoMem)?;
+    Ok(text.0.into_bytes())
 }
 
 #[cfg(test)]

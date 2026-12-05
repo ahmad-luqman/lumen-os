@@ -345,6 +345,10 @@ pub const M11_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_capset, "capset"),
     (general::__NR_setgroups, "setgroups"),
     (general::__NR_prctl, "prctl"),
+    (general::__NR_mount, "mount"),
+    (general::__NR_umount2, "umount2"),
+    (general::__NR_pivot_root, "pivot_root"),
+    (general::__NR_chroot, "chroot"),
     (general::__NR_unshare, "unshare"),
     (general::__NR_setns, "setns"),
 ];
@@ -528,7 +532,7 @@ fn run_exec(
     let before = frame::free_frames();
     let (space, prog) = exec.load(argv, &LINUX_ENVP, execfn).map_err(RunError::Load)?;
     let space = Arc::new(space);
-    let exe_path = exec.exe_path();
+    let exe_path = exec.exe_path().map(|name| (name, exec.exe_location()));
     let thread_name = thread_name_for(execfn, module_name);
     let (exit, frames_after) =
         run_elf_process(thread_name, space, prog.entry, prog.rsp, io, exe_path).map_err(RunError::Run)?;
@@ -578,7 +582,7 @@ impl PreparedPty {
             .exec
             .load(&argv, &PTY_ENVP, execfn)
             .map_err(|e| alloc::format!("failed to load '{}': {e}", self.args[0]))?;
-        let exe_path = self.exec.exe_path();
+        let exe_path = self.exec.exe_path().map(|name| (name, self.exec.exe_location()));
         let thread_name = thread_name_for(execfn, self.module_name);
         let comm = String::from(thread_name.as_str());
         let spawned = crate::user::spawn_elf_process(

@@ -27,7 +27,7 @@ pub struct Devpts {
 
 impl Devpts {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { root: PtyInode::new(None, false, 1) })
+        Arc::new(Self { root: PtyInode::new(None, 1) })
     }
 }
 
@@ -91,23 +91,20 @@ impl Drop for TtyEnd {
 }
 
 /// Perform terminal-specific open work after ordinary VFS and flag checks.
-pub(crate) fn open(file: KernelFile, flags: OpenFlags) -> Result<KernelFile, u32> {
+pub(crate) fn open(mut file: KernelFile, flags: OpenFlags) -> Result<KernelFile, u32> {
     if flags.is_path() {
         return Ok(file);
     }
     let kind = super::devfs::terminal_open(file.inode().as_ref());
-    let (inode, tty, master): (Arc<dyn VfsInode>, Arc<Tty>, bool) = match kind {
-        Some(super::devfs::TerminalOpen::Ptmx) => {
-            let (master, tty) = allocate_master()?;
-            (master, tty, true)
-        }
+    let (tty, master) = match kind {
+        Some(super::devfs::TerminalOpen::Ptmx) => (allocate_master()?, true),
         Some(super::devfs::TerminalOpen::Alias) => {
             let tty = process::current_process().controlling_tty().ok_or(errno::ENXIO)?;
             if tty.is_console() {
                 return console_file(file, tty);
             }
-            let inode = slave_inode(&tty)?;
-            (inode, tty, false)
+            slave_present(&tty)?;
+            (tty, false)
         }
         Some(super::devfs::TerminalOpen::Console) => {
             let Some(io) = process::try_current_io() else {
@@ -128,39 +125,34 @@ pub(crate) fn open(file: KernelFile, flags: OpenFlags) -> Result<KernelFile, u32
                 return Ok(file);
             };
             let Some(tty) = node.tty.as_ref() else { return Ok(file) };
-            if node.master {
-                // A reopened ptmx device runs the allocator again, as Linux's
-                // ptmx_open does; only dup/fork share the existing master.
-                let (master, tty) = allocate_master()?;
-                (master, tty, true)
-            } else {
-                (Arc::clone(file.inode()), Arc::clone(tty), false)
-            }
+            (Arc::clone(tty), false)
         }
     };
     if !master {
         tty.open_slave(flags.bits() & crate::linux::general::O_NOCTTY == 0 && file.access_mode().can_read())?;
     }
     let end = TtyEnd::new(tty, master);
-    KernelFile::new_tty_end(inode, Arc::clone(&file.path), flags, end).map_err(|error| error.to_errno())
+    file.attach_tty_end(end);
+    Ok(file)
 }
 
 /// Bind a console description to its terminal without acquiring a controlling tty.
-pub(crate) fn console_file(file: KernelFile, tty: Arc<Tty>) -> Result<KernelFile, u32> {
+pub(crate) fn console_file(mut file: KernelFile, tty: Arc<Tty>) -> Result<KernelFile, u32> {
     tty.open_slave(false)?;
-    let flags = OpenFlags::from_bits(file.get_fl());
-    let end = TtyEnd::new(tty, false);
-    KernelFile::new_tty_end(Arc::clone(file.inode()), Arc::clone(&file.path), flags, end)
-        .map_err(|error| error.to_errno())
+    file.attach_tty_end(TtyEnd::new(tty, false));
+    Ok(file)
 }
 
-fn slave_inode(tty: &Arc<Tty>) -> Result<Arc<dyn VfsInode>, u32> {
-    let inode: Arc<PtyInode> = SLAVES.lock()[tty.number as usize]
+/// Refuse a controlling-terminal alias whose PTY registry entry has gone.
+fn slave_present(tty: &Arc<Tty>) -> Result<(), u32> {
+    if SLAVES.lock()[tty.number as usize]
         .as_ref()
-        .filter(|node| node.tty.as_ref().is_some_and(|held| Arc::ptr_eq(held, tty)))
-        .cloned()
-        .ok_or(errno::ENXIO)?;
-    Ok(inode)
+        .is_some_and(|node| node.tty.as_ref().is_some_and(|held| Arc::ptr_eq(held, tty)))
+    {
+        Ok(())
+    } else {
+        Err(errno::ENXIO)
+    }
 }
 
 /// Open one ordinary `TtyEnd` slave description for `tty` (path `/dev/pts/<n>`)
@@ -168,31 +160,40 @@ fn slave_inode(tty: &Arc<Tty>) -> Result<Arc<dyn VfsInode>, u32> {
 /// unlocked and without acquiring a controlling tty (the leader acquires it
 /// explicitly via `Tty::acquire_leader` and then unlocks the slave).
 pub(crate) fn pty_slave_file(tty: &Arc<Tty>, flags: OpenFlags) -> Result<KernelFile, u32> {
-    let inode = slave_inode(tty)?;
     tty.open_slave_kernel()?;
     let path: Arc<[u8]> = alloc::format!("/dev/pts/{}", tty.number).into_bytes().into();
     let end = TtyEnd::new(Arc::clone(tty), false);
-    KernelFile::new_tty_end(inode, path, flags, end).map_err(|error| error.to_errno())
+    let root = super::namespace::initial().and_then(|ns| ns.root()).map_err(VfsError::to_errno)?;
+    let mut file = process::open_kernel_file_at(&root, &path, flags.bits(), 0).map_err(VfsError::to_errno)?;
+    if !file
+        .inode()
+        .as_any()
+        .and_then(|any| any.downcast_ref::<PtyInode>())
+        .and_then(|node| node.tty.as_ref())
+        .is_some_and(|actual| Arc::ptr_eq(actual, tty))
+    {
+        return Err(errno::EIO);
+    }
+    file.attach_tty_end(end);
+    Ok(file)
 }
 
 /// Allocate a fresh locked PTY pair and register its slave under `/dev/pts/<n>`,
 /// returning only the shared [`Tty`] for kernel-owned masters (e.g. PTY windows).
 pub(crate) fn allocate_pty() -> Result<Arc<Tty>, u32> {
-    let (_master, tty) = allocate_master()?;
-    Ok(tty)
+    allocate_master()
 }
 
-fn allocate_master() -> Result<(Arc<PtyInode>, Arc<Tty>), u32> {
+fn allocate_master() -> Result<Arc<Tty>, u32> {
     let owner = super::cred::current().uids().fs;
     let mut slots = SLAVES.lock();
     let number = slots.iter().position(Option::is_none).ok_or(errno::ENOSPC)?;
     let tty = Tty::new(number as u32)?;
-    let ino = NEXT_INO.fetch_add(2, Ordering::Relaxed);
-    let slave = PtyInode::new_owned(Some(Arc::clone(&tty)), false, ino, owner, 5);
-    let master = PtyInode::new(Some(Arc::clone(&tty)), true, ino + 1);
+    let ino = NEXT_INO.fetch_add(1, Ordering::Relaxed);
+    let slave = PtyInode::new_owned(Some(Arc::clone(&tty)), ino, owner, 5);
     slots[number] = Some(slave.clone());
     drop(slots);
-    Ok((master, tty))
+    Ok(tty)
 }
 
 pub(crate) fn remove(tty: &Tty) {
@@ -210,7 +211,6 @@ pub(crate) fn remove(tty: &Tty) {
 
 struct PtyInode {
     tty: Option<Arc<Tty>>,
-    master: bool,
     ino: u64,
     lock_id: u64,
     opens: AtomicU32,
@@ -220,18 +220,15 @@ struct PtyInode {
 }
 
 impl PtyInode {
-    fn new(tty: Option<Arc<Tty>>, master: bool, ino: u64) -> Arc<Self> {
-        Self::new_owned(tty, master, ino, 0, 0)
+    fn new(tty: Option<Arc<Tty>>, ino: u64) -> Arc<Self> {
+        Self::new_owned(tty, ino, 0, 0)
     }
-    fn new_owned(tty: Option<Arc<Tty>>, master: bool, ino: u64, uid: u32, gid: u32) -> Arc<Self> {
+    fn new_owned(tty: Option<Arc<Tty>>, ino: u64, uid: u32, gid: u32) -> Arc<Self> {
         let dir = tty.is_none();
         let now = crate::time::realtime_timespec();
-        let rdev = tty.as_ref().map_or(DevId::makedev(0, 0), |tty| {
-            if master { DevId::makedev(5, 2) } else { DevId::makedev(136, tty.number) }
-        });
+        let rdev = tty.as_ref().map_or(DevId::makedev(0, 0), |tty| DevId::makedev(136, tty.number));
         Arc::new_cyclic(|myself| Self {
             tty,
-            master,
             ino,
             lock_id: next_lock_id(),
             opens: AtomicU32::new(0),
@@ -241,13 +238,7 @@ impl PtyInode {
                 dev: DevId::DEVPTS,
                 ino,
                 inode_type: if dir { InodeType::Dir } else { InodeType::CharDevice },
-                mode: if dir {
-                    0o755
-                } else if master {
-                    0o666
-                } else {
-                    0o620
-                },
+                mode: if dir { 0o755 } else { 0o620 },
                 nlink: if dir { 2 } else { 1 },
                 uid,
                 gid,
@@ -399,7 +390,7 @@ impl VfsInode for PtyInode {
 
 impl Pollable for PtyInode {
     fn poll(&self, mode: AccessMode, waker: Option<&Arc<dyn PollWaker>>) -> (PollMask, Option<PollGuard>) {
-        self.tty.as_ref().expect("terminal inode").poll(self.master, mode, waker)
+        self.tty.as_ref().expect("terminal inode").poll(false, mode, waker)
     }
 }
 
@@ -469,6 +460,146 @@ crate::ktest!(
             kassert_eq!(root.lookup(b"0").err(), Some(VfsError::NoEnt));
             drop(observer);
             process::close_current_fd(4).map_err(|_| "close slave")?;
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ptmx_mounted_description_routes_read_and_readv_to_master() {
+        use crate::linux::{general, ioctl};
+        use crate::net::sock::ktest_support::{neg, syscall as call};
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let flags = general::O_RDWR | general::O_NOCTTY | general::O_NONBLOCK;
+            let file = process::open_kernel_file(b"/dev/ptmx", flags, 0).map_err(|_| "ptmx path")?;
+            let location = file.open_guard().path().ok_or("ptmx mount")?;
+            let master = open(file, OpenFlags::from_bits(flags)).map_err(|_| "ptmx open")?;
+            kassert_eq!(master.open_guard().path(), Some(location));
+            let tty = master.tty().ok_or("master endpoint")?.tty.clone();
+            let slave_path = alloc::format!("/dev/pts/{}", tty.number);
+            let master = process::install_current_fd(master, false).map_err(|_| "master fd")? as u64;
+            let base = process::KTEST_USER_VA;
+            kassert_eq!(test_open(slave_path.as_bytes(), flags).err(), Some(errno::EIO));
+            kassert_eq!(tty.slave_opens(), 0);
+            kassert_eq!(call(general::__NR_read, [master, base, 1, 0, 0, 0]), neg(errno::EAGAIN));
+            kassert!(!tty.poll(true, AccessMode::ReadWrite, None).0.intersects(PollMask::IN | PollMask::HUP));
+            kassert_eq!(call(general::__NR_lseek, [master, 0, 0, 0, 0, 0]), neg(errno::ESPIPE));
+            kassert_eq!(call(general::__NR_pread64, [master, base, 1, 0, 0, 0]), neg(errno::ESPIPE));
+
+            copy_to_user(base, &0i32.to_ne_bytes()).map_err(|_| "unlock arg")?;
+            kassert_eq!(call(general::__NR_ioctl, [master, u64::from(ioctl::TIOCSPTLCK), base, 0, 0, 0]), 0);
+            let slave = test_open(slave_path.as_bytes(), flags).map_err(|_| "slave open")?;
+            let slave = process::install_current_fd(slave, false).map_err(|_| "slave fd")? as u64;
+            kassert_eq!(tty.slave_opens(), 1);
+            copy_to_user(base, b"abcdefgh").map_err(|_| "payload")?;
+            kassert_eq!(call(general::__NR_write, [slave, base, 8, 0, 0, 0]), 8);
+            let iovs = [base, 4, base + 4, 4].map(u64::to_ne_bytes).concat();
+            copy_to_user(base + 64, &iovs).map_err(|_| "iovecs")?;
+            copy_to_user(base, &[0; 8]).map_err(|_| "clear output")?;
+            // TTY readv consumes the first nonempty span, not every span as a file would.
+            kassert_eq!(call(general::__NR_readv, [master, base + 64, 2, 0, 0, 0]), 4);
+            kassert_eq!(call(general::__NR_read, [master, base + 4, 4, 0, 0, 0]), 4);
+            let mut received = [0; 8];
+            copy_from_user(&mut received, base).map_err(|_| "read output")?;
+            kassert_eq!(&received, b"abcdefgh");
+            kassert_eq!(call(general::__NR_close, [slave, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(tty.slave_opens(), 0);
+            kassert!(tty.poll(true, AccessMode::ReadWrite, None).0.intersects(PollMask::HUP));
+            kassert_eq!(call(general::__NR_read, [master, base, 1, 0, 0, 0]), neg(errno::EIO));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ptmx_master_reads_sendfile_payload_from_slave() {
+        use crate::kassert_eq;
+        use crate::linux::{general, ioctl};
+        use crate::net::sock::ktest_support::syscall as call;
+        use crate::user::{copy_from_user, copy_to_user};
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let flags = general::O_RDWR | general::O_NOCTTY | general::O_NONBLOCK;
+            let master = test_open(b"/dev/ptmx", flags).map_err(|_| "master open")?;
+            let slave_path = alloc::format!("/dev/pts/{}", master.tty().ok_or("master endpoint")?.tty.number);
+            let master = process::install_current_fd(master, false).map_err(|_| "master fd")? as u64;
+            let base = process::KTEST_USER_VA;
+            copy_to_user(base, &0i32.to_ne_bytes()).map_err(|_| "unlock arg")?;
+            kassert_eq!(call(general::__NR_ioctl, [master, u64::from(ioctl::TIOCSPTLCK), base, 0, 0, 0]), 0);
+            let slave = test_open(slave_path.as_bytes(), flags).map_err(|_| "slave open")?;
+            let slave = process::install_current_fd(slave, false).map_err(|_| "slave fd")? as u64;
+            copy_to_user(base, b"ptmx-sendfile\0").map_err(|_| "memfd name")?;
+            let input = call(general::__NR_memfd_create, [base, 0, 0, 0, 0, 0]);
+            crate::kassert!((input as i64) >= 0);
+            copy_to_user(base, b"abcdefghij").map_err(|_| "payload")?;
+            kassert_eq!(call(general::__NR_write, [input, base, 10, 0, 0, 0]), 10);
+            copy_to_user(base + 64, &0u64.to_ne_bytes()).map_err(|_| "source offset")?;
+            kassert_eq!(call(general::__NR_sendfile, [slave, input, base + 64, 10, 0, 0]), 10);
+            copy_to_user(base, &[0; 10]).map_err(|_| "clear output")?;
+            kassert_eq!(call(general::__NR_read, [master, base, 10, 0, 0, 0]), 10);
+            let mut received = [0; 10];
+            copy_from_user(&mut received, base).map_err(|_| "read output")?;
+            kassert_eq!(&received, b"abcdefghij");
+            let mut offset = [0; 8];
+            copy_from_user(&mut offset, base + 64).map_err(|_| "read offset")?;
+            kassert_eq!(u64::from_ne_bytes(offset), 10);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn pty_kernel_slave_uses_initial_root_and_checks_reused_number() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let flags = OpenFlags::from_bits(OpenFlags::O_RDWR | crate::linux::general::O_NOCTTY);
+            let master = test_open(b"/dev/ptmx", flags.bits()).map_err(|_| "master")?;
+            let tty = master.tty().ok_or("master tty")?.tty.clone();
+            let process = process::current_process();
+            let root = process.fs_paths().ok_or("root")?.0;
+            let tmp = lumen_vfs::namespace::resolve::resolve_path(
+                &super::lookup(),
+                &root,
+                &root,
+                b"/tmp",
+                Default::default(),
+            )
+            .map_err(|_| "tmp")?;
+            process.change_root(tmp).map_err(|_| "chroot")?;
+            let slave = pty_slave_file(&tty, flags);
+            process.change_root(root).map_err(|_| "restore root")?;
+            let slave = slave.map_err(|_| "initial-root slave")?;
+            kassert!(Arc::ptr_eq(&slave.tty().ok_or("slave tty")?.tty, &tty));
+            drop(slave);
+            remove(&tty);
+            let replacement = test_open(b"/dev/ptmx", flags.bits()).map_err(|_| "replacement")?;
+            kassert_eq!(replacement.tty().ok_or("replacement tty")?.tty.number, tty.number);
+            kassert_eq!(pty_slave_file(&tty, flags).err(), Some(errno::EIO));
+            kassert_eq!(tty.slave_opens(), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn dev_tty_alias_refuses_removed_slave_registry_entry() {
+        use crate::kassert_eq;
+        process::in_test_process(|_| {
+            let flags = OpenFlags::O_RDWR | crate::linux::general::O_NOCTTY;
+            let master = test_open(b"/dev/ptmx", flags).map_err(|_| "master")?;
+            let tty = master.tty().ok_or("endpoint")?.tty.clone();
+            let base = process::KTEST_USER_VA;
+            crate::user::copy_to_user(base, &0i32.to_ne_bytes()).map_err(|_| "unlock arg")?;
+            tty.ioctl(true, crate::linux::ioctl::TIOCSPTLCK, base, true).map_err(|_| "unlock")?;
+            tty.ioctl(false, crate::linux::ioctl::TIOCSCTTY, 0, true).map_err(|_| "controlling tty")?;
+            let alias = test_open(b"/dev/tty", flags).map_err(|_| "live alias")?;
+            drop(alias);
+            // Model registry removal before the controlling-tty reference is cleared.
+            remove(&tty);
+            kassert_eq!(test_open(b"/dev/tty", flags).err(), Some(errno::ENXIO));
             Ok(())
         })?
     }

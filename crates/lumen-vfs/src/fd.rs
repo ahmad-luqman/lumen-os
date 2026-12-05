@@ -42,6 +42,11 @@ pub trait VfsLock<T> {
 /// level-10e spin lock for `PollHead`'s subscriber list (the kernel's
 /// `SpinLock`; the host tests' `std` mutex).
 pub trait LockFamily {
+    /// Register a live mount outside the namespace tree lock.
+    fn mount_created(_dev: crate::DevId) {}
+    /// Retire a mount outside tree locks; the last mount evicts filesystem caches.
+    fn mount_dropped(_dev: crate::DevId) {}
+
     type Lock<T>: VfsLock<T>;
     type LeafLock<T: Send>: VfsLock<T> + Send + Sync;
 }

@@ -26,8 +26,9 @@ pub(super) fn sys_getcwd(buf: UserPtr, size: u64) -> u64 {
 }
 
 fn getcwd(buf: UserPtr, size: u64) -> Result<u64, u32> {
-    let (cwd, _) = process::current_cwd();
-    let mut path = lumen_vfs::compute_cwd_path(crate::vfs::tables(), &cwd).map_err(lumen_vfs::VfsError::to_errno)?;
+    let (root, cwd) = process::current_fs_paths();
+    let lookup = crate::vfs::lookup();
+    let mut path = lumen_vfs::namespace::resolve::compute_cwd_path(&lookup, &root, &cwd).map_err(VfsError::to_errno)?;
     drop(cwd);
     path.push(0);
     if (path.len() as u64) > size {
@@ -308,7 +309,13 @@ fn set_cwd(guard: OpenGuard, fallback: impl FnOnce() -> Arc<[u8]>) -> Result<u64
         return Err(errno::ENOTDIR);
     }
     crate::vfs::cred::access(guard.inode().as_ref(), lumen_cred::Access::EXECUTE).map_err(VfsError::to_errno)?;
-    let computed = lumen_vfs::compute_cwd_path(crate::vfs::tables(), guard.inode());
+    let computed = if let Some(location) = guard.path() {
+        let lookup = crate::vfs::lookup();
+        lumen_vfs::namespace::resolve::compute_cwd_path(&lookup, &process::current_fs_paths().0, &location)
+    } else {
+        debug_assert!(false, "Linux cwd requires a mount location");
+        return Err(errno::EINVAL);
+    };
     let (path, unexpected) = kept_cwd_path(computed, fallback);
     if let Some(e) = unexpected
         && CWD_PATH_WARNED.fetch_or(1 << e.to_errno().min(63), Ordering::Relaxed) & (1 << e.to_errno().min(63)) == 0
@@ -339,7 +346,7 @@ fn chdir(path: UserPtr) -> Result<u64, u32> {
     let resolved = start.resolve(&path, flags)?;
     // Found by a path lookup: `try_new` refuses an inode an `rmdir` freed
     // since (`ENOENT`).
-    let guard = OpenGuard::try_new(resolved.inode).map_err(VfsError::to_errno)?;
+    let guard = OpenGuard::try_from_resolved(&resolved).map_err(VfsError::to_errno)?;
     // If its path can't be computed: the path as given, joined to the old
     // cwd's if relative.
     let given = path.as_bytes();

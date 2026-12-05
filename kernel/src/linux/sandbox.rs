@@ -1,4 +1,5 @@
-//! Kernel launcher for M11 S1 grants. No credential setup failure enters userspace.
+//! Kernel launcher for M11 credential grants and private mount roots.
+//! Failed mount or credential setup never enters userspace.
 use super::{
     exec::Exec,
     process::{self, ConsoleIo, Stdio},
@@ -21,12 +22,19 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let mut uid = 100000u32.saturating_add(number);
     let mut gid = None;
     let mut grant = 0;
+    let mut root_dir = None;
+    let mut binds = Vec::new();
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
         let Some(value) = args.get(i + 1) else {
             return ctx.fail("sandbox: missing option value");
         };
         match args[i].as_str() {
+            "--root" => root_dir = Some(value.clone()),
+            "--bind" => match Bind::parse(value) {
+                Some(bind) => binds.push(bind),
+                None => return ctx.fail("sandbox: expected --bind SRC:DST[:ro] with an absolute destination"),
+            },
             "--uid" => match value.parse() {
                 Ok(n) => uid = n,
                 Err(_) => return ctx.fail("sandbox: invalid uid"),
@@ -95,16 +103,18 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let failure = error.clone();
     let ready = Arc::new(core::sync::atomic::AtomicBool::new(false));
     let published = ready.clone();
+    let cleanup_default = root_dir.is_none();
     let handle = match crate::sched::spawn_user_on(crate::arch::cpu_index(), thread_name, Arc::new(space), move || {
         let pid = process::register_current(io, false, Vec::new(), None, stdio);
         let p = process::current_process();
-        p.no_new_privs.store(true, Ordering::Release);
-        p.update_creds(|_| Ok((creds.clone(), ()))).expect("kernel launch grant");
-        p.dumpable.store(0, Ordering::Release);
-        published.store(true, Ordering::Release);
+
         // Resolve and load with the sandbox's credentials, including directory
         // search and interpreter permissions, before entering any user code.
         let setup = (|| {
+            setup_mounts(number, root_dir.as_deref(), &binds).map_err(|e| alloc::format!("mount setup: {e}"))?;
+            p.no_new_privs.store(true, Ordering::Release);
+            p.update_creds(|_| Ok((creds.clone(), ()))).expect("kernel launch grant");
+            p.dumpable.store(0, Ordering::Release);
             let exec = match module {
                 Some(module) => Exec::from_image(alloc::borrow::Cow::Borrowed(module.bytes)),
                 None => Exec::from_path(&path),
@@ -120,10 +130,12 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
                 .map_err(|_| String::from("initial stack failed"))?;
             p.update_creds(|_| Ok((result.creds.clone(), ()))).expect("initial exec credentials");
             process::set_exe_path(exec.exe_path());
+            process::set_exe_location(exec.exe_location());
             process::replace_current_mm(Arc::new(space));
             p.dumpable.store(u8::from(result.dumpable), Ordering::Release);
             Ok::<_, String>(program)
         })();
+        published.store(true, Ordering::Release);
         match setup {
             Ok(program) => {
                 log::info!(target: "sandbox", "sandbox {number}: pid {pid} ({thread_name}) uid {uid} caps {grant:#x} nnp");
@@ -146,6 +158,14 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     }
     drop(_launch);
     handle.join_exits();
+    if cleanup_default {
+        let path = alloc::format!("/tmp/.sandbox-{number}");
+        if let Err(error) = lumen_vfs::unlink_at(crate::vfs::tables(), None, path.as_bytes(), true)
+            && error != lumen_vfs::VfsError::NoEnt
+        {
+            log::warn!(target: "sandbox", "sandbox {number}: removing {path}: {error}");
+        }
+    }
     if let Some(error) = error.lock().take() {
         return ctx.fail(format_args!("sandbox: {error}"));
     }
@@ -155,3 +175,174 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     };
     let _ = writeln!(ctx.out, "sandbox: exit={status}");
 }
+
+struct Bind {
+    source: String,
+    target: String,
+    readonly: bool,
+}
+impl Bind {
+    fn parse(value: &str) -> Option<Self> {
+        let mut fields = value.split(':');
+        let source = fields.next()?;
+        let target = fields.next()?;
+        let readonly = match fields.next() {
+            None => false,
+            Some("ro") => true,
+            _ => return None,
+        };
+        if source.is_empty() || !safe_absolute(target) || fields.next().is_some() {
+            return None;
+        }
+        Some(Self { source: String::from(source), target: String::from(target), readonly })
+    }
+}
+fn safe_absolute(path: &str) -> bool {
+    path.starts_with('/') && !path.split('/').any(|part| part == "." || part == "..")
+}
+
+/// Resolve every mountpoint component without following symlinks. Root is the
+/// lookup boundary, so user destinations cannot name a directory outside it.
+fn mountpoint(root: &lumen_vfs::Path, name: &str, create: bool) -> Result<lumen_vfs::Path, lumen_vfs::VfsError> {
+    use super::syscall::mount::resolve_from;
+    use lumen_vfs::{InodeType, ResolveFlags, VfsError};
+    if !safe_absolute(name) {
+        return Err(VfsError::Inval);
+    }
+    let mut current = root.clone();
+    for part in name.split('/').filter(|p| !p.is_empty()) {
+        let flags = ResolveFlags { follow_final: false, ..Default::default() };
+        current = match resolve_from(root, &current, part.as_bytes(), flags) {
+            Ok(path) => path,
+            Err(VfsError::NoEnt) if create => {
+                lumen_vfs::mkdir_at(
+                    crate::vfs::tables(),
+                    lumen_vfs::resolve::LookupStart::Path { root, start: &current },
+                    part.as_bytes(),
+                    0o755,
+                    0,
+                )?;
+                resolve_from(root, &current, part.as_bytes(), flags)?
+            }
+            Err(error) => return Err(error),
+        };
+        if current.inode().inode_type() == InodeType::Symlink {
+            return Err(VfsError::Loop);
+        }
+        if current.inode().inode_type() != InodeType::Dir {
+            return Err(VfsError::NotDir);
+        }
+    }
+    Ok(current)
+}
+
+fn file_mountpoint(root: &lumen_vfs::Path, target: &str) -> Result<lumen_vfs::Path, lumen_vfs::VfsError> {
+    use super::syscall::mount::resolve_from;
+    use lumen_vfs::VfsError;
+    let (parent, name) = target.rsplit_once('/').ok_or(VfsError::Inval)?;
+    let parent = mountpoint(root, if parent.is_empty() { "/" } else { parent }, true)?;
+    let start = lumen_vfs::resolve::LookupStart::Path { root, start: &parent };
+    let flags = lumen_vfs::ResolveFlags { follow_final: false, ..Default::default() };
+    match resolve_from(root, &parent, name.as_bytes(), flags) {
+        Ok(path) => {
+            if path.inode().inode_type() == lumen_vfs::InodeType::Symlink {
+                return Err(VfsError::Loop);
+            }
+            Ok(path)
+        }
+        Err(VfsError::NoEnt) => {
+            let created = lumen_vfs::open_inode_guarded(
+                crate::vfs::tables(),
+                start,
+                name.as_bytes(),
+                lumen_vfs::OpenFlags(lumen_vfs::OpenFlags::O_CREAT | lumen_vfs::OpenFlags::O_EXCL),
+                0o644,
+                0,
+            )?;
+            drop(created);
+            resolve_from(root, &parent, name.as_bytes(), flags)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Linux setup order: copy the namespace while privileged, install a root and
+/// restricted binds, mount private tmp/proc/dev, pivot, and detach the old tree.
+/// Credentials are dropped only after this succeeds; only stdio was inherited.
+fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(), lumen_vfs::VfsError> {
+    use super::syscall::mount::{bind_paths, mount_at, pivot, resolve_from};
+    use lumen_vfs::OpenGuard;
+    use lumen_vfs::mount::{MNT_DETACH, MS_NODEV, MS_NOEXEC, MS_NOSUID, MountPolicy};
+    use lumen_vfs::namespace::resolve::follow_mounts;
+    let process = process::current_process();
+    let (ns, fs) = process.prepare_mount_namespace()?;
+    process.install_mount_namespace(ns.clone(), fs);
+    let (outer, _) = process::current_fs_paths();
+    let default = alloc::format!("/tmp/.sandbox-{number}");
+    let directory = explicit.unwrap_or(&default);
+    let target = mountpoint(&outer, directory, explicit.is_none())?;
+    if explicit.is_some() {
+        bind_paths(&target, &target, false)?;
+    } else {
+        mount_at(b"", &target, b"tmpfs", MS_NOSUID | MS_NODEV, b"size=64M,mode=0755")?;
+    }
+    let root = follow_mounts(&target);
+    if explicit.is_some() {
+        ns.remount_bind(&root, root.mount().flags() | MountPolicy::NOSUID | MountPolicy::NODEV, false)?;
+    }
+    let defaults: Vec<Bind> = if explicit.is_none() {
+        ["/bin", "/lib", "/usr", "/etc"]
+            .into_iter()
+            .map(|name| Bind { source: String::from(name), target: String::from(name), readonly: true })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for bind in defaults.iter().chain(binds) {
+        let source = resolve_from(
+            &outer,
+            &outer,
+            bind.source.as_bytes(),
+            lumen_vfs::ResolveFlags { follow_final: true, ..Default::default() },
+        )?;
+        let destination = if source.inode().inode_type() == lumen_vfs::InodeType::Dir {
+            mountpoint(&root, &bind.target, true)?
+        } else {
+            file_mountpoint(&root, &bind.target)?
+        };
+        bind_paths(&source, &destination, false)?;
+        let mounted = follow_mounts(&destination);
+        ns.remount_bind(
+            &mounted,
+            source.mount().flags()
+                | MountPolicy::NOSUID
+                | MountPolicy::NODEV
+                | if bind.readonly { MountPolicy::RDONLY } else { 0 },
+            false,
+        )?;
+    }
+    for (name, kind, flags, data) in [
+        ("/tmp", b"tmpfs".as_slice(), MS_NOSUID | MS_NODEV, b"size=64M,mode=1777".as_slice()),
+        ("/proc", b"proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, b""),
+        ("/dev", b"devfs", MS_NOSUID, b"nodes=null,zero,full,random,urandom,tty,ptmx,pts"),
+    ] {
+        mount_at(b"", &mountpoint(&root, name, true)?, kind, flags, data)?;
+    }
+    mount_at(b"", &mountpoint(&root, "/dev/pts", false)?, b"devpts", MS_NOSUID, b"")?;
+    pivot(&root, &root)?;
+    ns.umount(&follow_mounts(&root), MNT_DETACH)?;
+    let cwd = process::Cwd::new(OpenGuard::try_from_path(&root)?, b"/")?;
+    process::set_current_cwd(cwd);
+    log::info!(target: "sandbox", "sandbox {number}: root {directory}, {} binds, mount ns {}", defaults.len() + binds.len(), ns.id());
+    Ok(())
+}
+
+crate::ktest!(
+    fn sandbox_bind_rejects_explicit_rw_suffix() {
+        crate::kassert!(Bind::parse("/src:/dst:rw").is_none());
+        crate::kassert!(Bind::parse(":rw").is_none());
+        crate::kassert!(Bind::parse("/src:/dst").is_some());
+        crate::kassert!(Bind::parse("/src:/dst:ro").is_some());
+        Ok(())
+    }
+);

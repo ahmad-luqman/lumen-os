@@ -108,26 +108,37 @@ fn faccessat2(dirfd: Dirfd, path: UserPtr, mode: AccessMask, flags: AtFlags) -> 
     // A `NULL` path is `-EFAULT`, `AT_EMPTY_PATH` or not: Linux reads it as
     // `""` only for `fstatat` and `statx`.
     let path = UserPath::copy_in(path, flags.has_empty_path())?;
-    let inode = if flags.0 & general::AT_EACCESS != 0 {
-        lookup(dirfd, &path, flags)?
+    let resolved = if flags.0 & general::AT_EACCESS != 0 {
+        super::at::lookup_resolved(dirfd, &path, flags)?
     } else {
         super::at::lookup_real_access(dirfd, &path, flags)?
     };
+    let inode = resolved.inode();
     let creds = crate::vfs::cred::current();
     let file = crate::vfs::cred::file(&inode.stat().map_err(VfsError::to_errno)?);
     let access = lumen_cred::Access::from_mask(mode.0 as u8);
-    if mode.0 & 1 != 0 && inode.inode_type() == lumen_vfs::InodeType::File && crate::vfs::cred::path(&*inode).noexec() {
+    if mode.0 & 1 != 0
+        && inode.inode_type() == lumen_vfs::InodeType::File
+        && lumen_vfs::mount::restricted(
+            crate::vfs::tables(),
+            &**inode,
+            resolved.location(),
+            lumen_vfs::mount::MountPolicy::NOEXEC,
+        )
+        .map_err(VfsError::to_errno)?
+    {
         return Err(crate::linux::errno::EACCES);
     }
     if mode.0 & 2 != 0 {
-        lumen_vfs::check_write_policy(crate::vfs::tables(), inode.as_ref(), true).map_err(VfsError::to_errno)?;
+        lumen_vfs::mount::want_write(crate::vfs::tables(), inode.as_ref(), resolved.location(), true)
+            .map_err(VfsError::to_errno)?;
     }
     let allowed = if flags.0 & general::AT_EACCESS != 0 {
         creds.may_access(file, access)
     } else {
         creds.may_access_real(file, access)
     };
-    if !allowed && !crate::vfs::procfs::own_fd(&*inode) {
+    if !allowed && !crate::vfs::procfs::own_fd(&**inode) {
         return Err(crate::linux::errno::EACCES);
     }
     Ok(0)
@@ -148,7 +159,7 @@ mod tests {
     use crate::linux::syscall::neg_errno;
     use crate::user::{copy_from_user, copy_to_user};
     use crate::{kassert, kassert_eq};
-    use lumen_vfs::{DevId, OpenFlags, ResolveFlags, resolve_path, symlink_at, unlink_at};
+    use lumen_vfs::{DevId, OpenFlags, ResolveFlags, resolve_inode_path, symlink_at, unlink_at};
 
     /// The user buffers the tests copy into: past the path slots (the first
     /// page), one `struct stat` or `struct statx` each.
@@ -197,8 +208,8 @@ mod tests {
     /// The metadata of the absolute `path`, resolved kernel-side.
     fn meta(path: &[u8], follow: bool) -> Result<Metadata, &'static str> {
         let how = ResolveFlags { follow_final: follow, empty_path: false, require_dir: false };
-        let found = resolve_path(crate::vfs::tables(), None, path, how).map_err(|_| "resolve kernel-side")?;
-        found.inode.stat().map_err(|_| "stat kernel-side")
+        let found = resolve_inode_path(crate::vfs::tables(), None, path, how).map_err(|_| "resolve kernel-side")?;
+        found.inode().stat().map_err(|_| "stat kernel-side")
     }
 
     /// `stat_from_metadata` of the inode `path` names, resolved kernel-side:

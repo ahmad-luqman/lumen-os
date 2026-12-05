@@ -286,6 +286,8 @@ pub struct FsState {
 
 /// What [`FsState`] holds.
 pub struct FsInner {
+    /// Absolute lookup boundary; independent of cwd, as Linux fs_struct::root.
+    root: OpenGuard,
     /// The working directory (`set_current_cwd` swaps it).
     cwd: Cwd,
     /// The file mode creation mask (`0o777` bits only).
@@ -308,20 +310,45 @@ impl FsState {
         f(&mut self.inner.lock())
     }
 
+    pub(super) fn paths(&self) -> (lumen_vfs::Path, lumen_vfs::Path) {
+        self.with_inner(|inner| (inner.root(), inner.cwd().location()))
+    }
+
+    pub(super) fn install_root(&self, root: &lumen_vfs::Path, cwd: Option<Cwd>) -> Result<(), VfsError> {
+        self.install_locations(OpenGuard::try_from_path(root)?, cwd);
+        Ok(())
+    }
+
+    /// Publish pre-acquired locations together and release old references
+    /// after the fs leaf. A missing cwd preserves chroot's outside cwd.
+    pub(super) fn install_locations(&self, root: OpenGuard, cwd: Option<Cwd>) {
+        let retired = self.with_inner(|inner| (inner.swap_root(root), cwd.map(|cwd| inner.swap_cwd(cwd))));
+        drop(retired);
+    }
+
     pub(super) fn new(cwd: Cwd) -> Self {
-        Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { cwd, umask: DEFAULT_UMASK }) }
+        let root = crate::vfs::namespace::initial().and_then(|namespace| namespace.root()).expect("boot root");
+        let root = OpenGuard::try_from_path(&root).expect("boot root retained");
+        Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { root, cwd, umask: DEFAULT_UMASK }) }
     }
     pub(super) fn fork_copy(&self) -> Result<Self, VfsError> {
-        let (inode, path, umask) = {
+        let (root, cwd, umask) = {
             let inner = self.inner.lock();
-            (Arc::clone(inner.cwd.inode()), Arc::clone(inner.cwd.path()), inner.umask)
+            (inner.root.clone(), inner.cwd.clone(), inner.umask)
         };
-        let cwd = Cwd::new(OpenGuard::try_new(inode)?, &path)?;
-        Ok(Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { cwd, umask }) })
+        Ok(Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { root, cwd, umask }) })
     }
 }
 
 impl FsInner {
+    /// Transfer the old references to the caller for dropping outside the leaf.
+    pub(super) fn swap_root(&mut self, guard: OpenGuard) -> OpenGuard {
+        debug_assert!(guard.path().is_some());
+        core::mem::replace(&mut self.root, guard)
+    }
+    pub(super) fn root(&self) -> lumen_vfs::Path {
+        self.root.path().expect("mounted root")
+    }
     pub(super) fn cwd(&self) -> &Cwd {
         &self.cwd
     }

@@ -23,6 +23,7 @@ pub mod fs;
 pub mod fsnotify;
 pub mod locks;
 pub mod mount;
+pub mod namespace;
 pub mod nlink;
 pub mod ops;
 pub mod page;
@@ -47,14 +48,15 @@ pub use locks::{
     RecordLockOutcome, WaitSearch, Waiter,
 };
 pub use mount::{MountInfo, MountTable, VfsCacheOps, VfsTables};
+pub use namespace::{MntNamespace, Mount, MountId, MountTree, MountUse, MountWriteGuard, NamespaceCopy, Path};
 pub use ops::{
     Opened, link_at, mkdir_at, mknod_at, open_inode, open_inode_guarded, open_inode_guarded_with_truncate_error,
     readlink_at, rename_at2, symlink_at, unlink_at,
 };
 pub use poll::{DeferLink, DeferSlot, PollDefer, PollDeferred, PollGuard, PollHead, PollMask, PollWaker, Pollable};
 pub use resolve::{
-    Final, NamedPath, ParentTarget, ResolveFlags, ResolvedPath, check_write_policy, compute_cwd_path,
-    resolve_named_path, resolve_parent, resolve_parent_real_access, resolve_path,
+    Final, NamedPath, ParentTarget, ResolveFlags, ResolvedPath, compute_cwd_path, resolve_inode_path,
+    resolve_named_path, resolve_parent, resolve_parent_real_access,
 };
 pub use types::{
     AccessMask, AccessMode, AtFlags, DevId, DirEntry, Escaped, Ino, InodeType, Metadata, OpenFlags, RenameFlags,

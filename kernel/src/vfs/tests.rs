@@ -113,22 +113,24 @@ crate::ktest!(
         .map_err(|_| "create d1/sub/file.txt")?;
         rename_at2(&tables, None, b"/d1/sub", None, b"/d2/sub_moved", RenameFlags::default())
             .map_err(|_| "rename cross-dir")?;
-        let parent_via_dotdot = resolve_path(
+        let parent_via_dotdot = resolve_inode_path(
             &tables,
             None,
             b"/d2/sub_moved/..",
             ResolveFlags { follow_final: true, empty_path: false, require_dir: true },
         )
         .map_err(|_| "resolve ..")?
-        .inode;
-        let d2_inode = resolve_path(
+        .inode()
+        .clone();
+        let d2_inode = resolve_inode_path(
             &tables,
             None,
             b"/d2",
             ResolveFlags { follow_final: true, empty_path: false, require_dir: true },
         )
         .map_err(|_| "resolve d2")?
-        .inode;
+        .inode()
+        .clone();
         kassert_eq!(parent_via_dotdot.ino(), d2_inode.ino());
 
         // EXCHANGE between /d2/sub_moved and a file in /d1.
@@ -145,14 +147,14 @@ crate::ktest!(
         drop(ex_f);
         rename_at2(&tables, None, b"/d2/sub_moved", None, b"/d1/ex.txt", RenameFlags(RenameFlags::EXCHANGE))
             .map_err(|_| "rename EXCHANGE")?;
-        let moved_back = resolve_path(
+        let moved_back = resolve_inode_path(
             &tables,
             None,
             b"/d1/ex.txt/file.txt",
             ResolveFlags { follow_final: true, empty_path: false, require_dir: false },
         )
         .map_err(|_| "resolve swapped dir")?;
-        kassert_eq!(moved_back.inode.inode_type(), InodeType::File);
+        kassert_eq!(moved_back.inode().inode_type(), InodeType::File);
 
         // Read-only mount check.
         let ro_fs = mount_ro_image(cache.dev_bytes(), 11)?;
@@ -717,8 +719,8 @@ crate::ktest!(
         // 4. procfs: numeric names must be canonical. (That pids above 2^16
         // get distinct inode numbers is host-tested in `lumen_vfs::procfs`.)
         let rf = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
-        kassert!(matches!(resolve_path(&TABLES, None, b"/proc/+1", rf), Err(VfsError::NoEnt)));
-        kassert!(matches!(resolve_path(&TABLES, None, b"/proc/01", rf), Err(VfsError::NoEnt)));
+        kassert!(matches!(resolve_inode_path(&TABLES, None, b"/proc/+1", rf), Err(VfsError::NoEnt)));
+        kassert!(matches!(resolve_inode_path(&TABLES, None, b"/proc/01", rf), Err(VfsError::NoEnt)));
         Ok(())
     }
 );
@@ -917,7 +919,11 @@ crate::ktest!(
         kassert_eq!(uf.stat().map_err(|_| "stat after unlink err")?.nlink, 1);
         kassert!(fs.lookup_live_by_lock_id(uf.lock_id()).is_some());
         kassert_eq!(
-            resolve_path(tables, None, b"/open_unlink_err.bin", rf).map_err(|_| "still linked")?.inode.ino(),
+            resolve_inode_path(tables, None, b"/open_unlink_err.bin", rf)
+                .map_err(|_| "still linked")?
+                .inode()
+                .clone()
+                .ino(),
             orig_ino
         );
         kassert_eq!(page_cache::DETACHED_QUOTA.used_pages(), quota_before);
@@ -1002,7 +1008,10 @@ fn sweep_rmdir_io_recovery(base_img: &[u8], quota_before: usize) -> Result<(), &
     for &open in &[true, false] {
         for fail_at in 1..=total_writes {
             let m = mount(snap.clone(), 21)?;
-            let d = resolve_path(&m.tables, None, b"/victim_dir", rf).map_err(|_| "resolve victim_dir")?.inode;
+            let d = resolve_inode_path(&m.tables, None, b"/victim_dir", rf)
+                .map_err(|_| "resolve victim_dir")?
+                .inode()
+                .clone();
             let orig_ino = d.ino();
             let guard = if open { Some(OpenGuard::new_unchecked(Arc::clone(&d))) } else { None };
             m.cache.arm_write(fail_at);
@@ -1011,7 +1020,7 @@ fn sweep_rmdir_io_recovery(base_img: &[u8], quota_before: usize) -> Result<(), &
 
             match res {
                 Ok(()) => {
-                    kassert!(matches!(resolve_path(&m.tables, None, b"/victim_dir", rf), Err(VfsError::NoEnt)));
+                    kassert!(matches!(resolve_inode_path(&m.tables, None, b"/victim_dir", rf), Err(VfsError::NoEnt)));
                     if open {
                         kassert!(d.is_detached());
                         kassert_ne_u64(d.ino(), orig_ino)?;
@@ -1034,7 +1043,7 @@ fn sweep_rmdir_io_recovery(base_img: &[u8], quota_before: usize) -> Result<(), &
                     }
                 }
                 Err(VfsError::Io) => {
-                    if resolve_path(&m.tables, None, b"/victim_dir", rf).is_ok() {
+                    if resolve_inode_path(&m.tables, None, b"/victim_dir", rf).is_ok() {
                         kassert!(!d.is_detached());
                         kassert_eq!(d.stat().map_err(|_| "stat still live")?.nlink, 2);
                         kassert!(m.fs.lookup_live_by_lock_id(d.lock_id()).is_some());
@@ -1081,9 +1090,10 @@ fn sweep_rename_dir_overwrite_io_recovery(base_img: &[u8], quota_before: usize) 
 
     for fail_at in 1..=total_writes {
         let m = mount(snap.clone(), 23)?;
-        let dst = resolve_path(&m.tables, None, b"/dst_d", rf).map_err(|_| "resolve dst_d")?.inode;
+        let dst = resolve_inode_path(&m.tables, None, b"/dst_d", rf).map_err(|_| "resolve dst_d")?.inode().clone();
         let dst_orig_ino = dst.ino();
-        let src_ino = resolve_path(&m.tables, None, b"/src_d", rf).map_err(|_| "resolve src_d")?.inode.ino();
+        let src_ino =
+            resolve_inode_path(&m.tables, None, b"/src_d", rf).map_err(|_| "resolve src_d")?.inode().clone().ino();
         let guard = OpenGuard::new_unchecked(Arc::clone(&dst));
         m.cache.arm_write(fail_at);
         let res = rename_at2(&m.tables, None, b"/src_d", None, b"/dst_d", RenameFlags::default());
@@ -1098,8 +1108,8 @@ fn sweep_rename_dir_overwrite_io_recovery(base_img: &[u8], quota_before: usize) 
                 kassert!(m.fs.lookup_live_by_lock_id(dst.lock_id()).is_none());
             }
             Err(VfsError::Io) => {
-                let dst_cur = resolve_path(&m.tables, None, b"/dst_d", rf);
-                if matches!(dst_cur, Ok(ref r) if r.inode.ino() == dst_orig_ino) {
+                let dst_cur = resolve_inode_path(&m.tables, None, b"/dst_d", rf);
+                if matches!(dst_cur, Ok(ref r) if r.inode().ino() == dst_orig_ino) {
                     kassert!(!dst.is_detached());
                     kassert_eq!(dst.stat().map_err(|_| "stat dst live")?.nlink, 2);
                     kassert!(m.fs.lookup_live_by_lock_id(dst.lock_id()).is_some());
@@ -1107,9 +1117,10 @@ fn sweep_rename_dir_overwrite_io_recovery(base_img: &[u8], quota_before: usize) 
                 } else {
                     // The error came after the source landed: `/dst_d` is
                     // the source now, never missing.
-                    let moved = resolve_path(&m.tables, None, b"/dst_d", rf).map_err(|_| "dst_d lost")?.inode;
+                    let moved =
+                        resolve_inode_path(&m.tables, None, b"/dst_d", rf).map_err(|_| "dst_d lost")?.inode().clone();
                     kassert_eq!(moved.ino(), src_ino);
-                    kassert!(matches!(resolve_path(&m.tables, None, b"/src_d", rf), Err(VfsError::NoEnt)));
+                    kassert!(matches!(resolve_inode_path(&m.tables, None, b"/src_d", rf), Err(VfsError::NoEnt)));
                     kassert!(dst.is_detached());
                     kassert_ne_u64(dst.ino(), dst_orig_ino)?;
                     kassert_eq!(dst.stat().map_err(|_| "stat dst detached")?.nlink, 0);
@@ -1151,7 +1162,7 @@ fn sweep_inline_symlink_and_file_unlink_io_recovery(base_img: &[u8], quota_befor
     for &open in &[true, false] {
         for fail_at in 1..=sym_unlink_writes {
             let m = mount(snap_sym.clone(), 25)?;
-            let sym = resolve_path(&m.tables, None, b"/sym_i", rf).map_err(|_| "resolve sym_i")?.inode;
+            let sym = resolve_inode_path(&m.tables, None, b"/sym_i", rf).map_err(|_| "resolve sym_i")?.inode().clone();
             let guard = if open { Some(OpenGuard::new_unchecked(Arc::clone(&sym))) } else { None };
             m.cache.arm_write(fail_at);
             let res = unlink_at(&m.tables, None, b"/sym_i", false);
@@ -1161,7 +1172,7 @@ fn sweep_inline_symlink_and_file_unlink_io_recovery(base_img: &[u8], quota_befor
                 Ok(()) => {
                     // `Ok` only on a volume no write failed under (#349).
                     kassert!(!m.fs.errored());
-                    kassert!(matches!(resolve_path(&m.tables, None, b"/sym_i", rf), Err(VfsError::NoEnt)));
+                    kassert!(matches!(resolve_inode_path(&m.tables, None, b"/sym_i", rf), Err(VfsError::NoEnt)));
                     if open {
                         kassert!(sym.is_detached());
                         kassert_eq!(sym.readlink().map_err(|_| "sym readlink ok")?, b"/real/target");
@@ -1169,7 +1180,7 @@ fn sweep_inline_symlink_and_file_unlink_io_recovery(base_img: &[u8], quota_befor
                     kassert!(m.fs.lookup_live_by_lock_id(sym.lock_id()).is_none());
                 }
                 Err(VfsError::Io) => {
-                    if resolve_path(&m.tables, None, b"/sym_i", rf).is_ok() {
+                    if resolve_inode_path(&m.tables, None, b"/sym_i", rf).is_ok() {
                         kassert!(!sym.is_detached());
                         kassert_eq!(sym.readlink().map_err(|_| "sym readlink live")?, b"/real/target");
                         kassert_eq!(
@@ -1207,9 +1218,10 @@ fn sweep_inline_symlink_and_file_unlink_io_recovery(base_img: &[u8], quota_befor
 
     for fail_at in 1..=sym_ren_writes {
         let m = mount(snap_sym.clone(), 27)?;
-        let sym = resolve_path(&m.tables, None, b"/sym_i", rf).map_err(|_| "resolve sym_i ren")?.inode;
+        let sym = resolve_inode_path(&m.tables, None, b"/sym_i", rf).map_err(|_| "resolve sym_i ren")?.inode().clone();
         let sym_orig_ino = sym.ino();
-        let src_ino = resolve_path(&m.tables, None, b"/sym_s", rf).map_err(|_| "resolve sym_s ren")?.inode.ino();
+        let src_ino =
+            resolve_inode_path(&m.tables, None, b"/sym_s", rf).map_err(|_| "resolve sym_s ren")?.inode().clone().ino();
         let guard = OpenGuard::new_unchecked(Arc::clone(&sym));
         m.cache.arm_write(fail_at);
         let res = rename_at2(&m.tables, None, b"/sym_s", None, b"/sym_i", RenameFlags::default());
@@ -1224,14 +1236,15 @@ fn sweep_inline_symlink_and_file_unlink_io_recovery(base_img: &[u8], quota_befor
                 kassert!(m.fs.lookup_live_by_lock_id(sym.lock_id()).is_none());
             }
             Err(VfsError::Io) => {
-                let cur = resolve_path(&m.tables, None, b"/sym_i", rf);
-                if matches!(cur, Ok(ref r) if r.inode.ino() == sym_orig_ino) {
+                let cur = resolve_inode_path(&m.tables, None, b"/sym_i", rf);
+                if matches!(cur, Ok(ref r) if r.inode().ino() == sym_orig_ino) {
                     kassert!(!sym.is_detached());
                     kassert_eq!(sym.readlink().map_err(|_| "sym ren live readlink")?, b"/real/target");
                     kassert!(read_only_after(&m)?);
                 } else {
                     // The error came after the source landed.
-                    let moved = resolve_path(&m.tables, None, b"/sym_i", rf).map_err(|_| "sym_i lost")?.inode;
+                    let moved =
+                        resolve_inode_path(&m.tables, None, b"/sym_i", rf).map_err(|_| "sym_i lost")?.inode().clone();
                     kassert_eq!(moved.ino(), src_ino);
                     kassert!(sym.is_detached());
                     kassert_eq!(sym.stat().map_err(|_| "sym ren detached")?.nlink, 0);
@@ -1272,7 +1285,7 @@ fn sweep_inline_symlink_and_file_unlink_io_recovery(base_img: &[u8], quota_befor
 
     for fail_at in 1..=reg_writes {
         let m = mount(snap_reg.clone(), 29)?;
-        let uf = resolve_path(&m.tables, None, b"/reg.bin", rf).map_err(|_| "resolve reg.bin")?.inode;
+        let uf = resolve_inode_path(&m.tables, None, b"/reg.bin", rf).map_err(|_| "resolve reg.bin")?.inode().clone();
         let guard = OpenGuard::new_unchecked(Arc::clone(&uf));
         m.cache.arm_write(fail_at);
         let res = unlink_at(&m.tables, None, b"/reg.bin", false);
@@ -1287,7 +1300,7 @@ fn sweep_inline_symlink_and_file_unlink_io_recovery(base_img: &[u8], quota_befor
                 kassert!(m.fs.lookup_live_by_lock_id(uf.lock_id()).is_none());
             }
             Err(VfsError::Io) => {
-                if resolve_path(&m.tables, None, b"/reg.bin", rf).is_ok() {
+                if resolve_inode_path(&m.tables, None, b"/reg.bin", rf).is_ok() {
                     kassert!(!uf.is_detached());
                     kassert_eq!(uf.stat().map_err(|_| "stat reg live")?.nlink, 1);
                     kassert!(m.fs.lookup_live_by_lock_id(uf.lock_id()).is_some());
@@ -1342,7 +1355,7 @@ fn sweep_rename_step2_and_exchange_io_recovery(base_img: &[u8], quota_before: us
 
     for fail_at in 1..=file_ren_writes {
         let m = mount(snap_f.clone(), 31)?;
-        let f = resolve_path(&m.tables, None, b"/sd/f", rf).map_err(|_| "resolve /sd/f")?.inode;
+        let f = resolve_inode_path(&m.tables, None, b"/sd/f", rf).map_err(|_| "resolve /sd/f")?.inode().clone();
         let orig_ino = f.ino();
         let guard = OpenGuard::new_unchecked(Arc::clone(&f));
         m.cache.arm_write(fail_at);
@@ -1351,8 +1364,8 @@ fn sweep_rename_step2_and_exchange_io_recovery(base_img: &[u8], quota_before: us
 
         // Rolled back or left at both names: an error. Moved: either (an
         // error after the move landed is reported).
-        let old_res = resolve_path(&m.tables, None, b"/sd/f", rf);
-        let new_res = resolve_path(&m.tables, None, b"/dd/f", rf);
+        let old_res = resolve_inode_path(&m.tables, None, b"/sd/f", rf);
+        let new_res = resolve_inode_path(&m.tables, None, b"/dd/f", rf);
         match (old_res, new_res) {
             (Ok(_), Err(VfsError::NoEnt)) => {
                 kassert!(res.is_err());
@@ -1363,9 +1376,9 @@ fn sweep_rename_step2_and_exchange_io_recovery(base_img: &[u8], quota_before: us
             }
             (Err(VfsError::NoEnt), Ok(n)) => {
                 kassert!(!f.is_detached());
-                kassert_eq!(n.inode.ino(), orig_ino);
-                kassert_eq!(n.inode.lock_id(), f.lock_id());
-                kassert_eq!(n.inode.stat().map_err(|_| "stat moved f")?.nlink, 1);
+                kassert_eq!(n.inode().ino(), orig_ino);
+                kassert_eq!(n.inode().lock_id(), f.lock_id());
+                kassert_eq!(n.inode().stat().map_err(|_| "stat moved f")?.nlink, 1);
                 if !read_only_after(&m)? {
                     unlink_at(&m.tables, None, b"/dd/f", false).map_err(|_| "unlink moved f")?;
                     kassert!(f.is_detached());
@@ -1374,7 +1387,7 @@ fn sweep_rename_step2_and_exchange_io_recovery(base_img: &[u8], quota_before: us
             (Ok(_), Ok(n)) => {
                 kassert!(res.is_err());
                 kassert!(!f.is_detached());
-                kassert_eq!(n.inode.lock_id(), f.lock_id());
+                kassert_eq!(n.inode().lock_id(), f.lock_id());
                 kassert!(f.stat().map_err(|_| "stat dual f")?.nlink >= 2);
                 kassert!(read_only_after(&m)?);
             }
@@ -1403,9 +1416,9 @@ fn sweep_rename_step2_and_exchange_io_recovery(base_img: &[u8], quota_before: us
 
     for fail_at in 1..=dir_ren_writes {
         let m = mount(snap_d.clone(), 33)?;
-        let sd = resolve_path(&m.tables, None, b"/sd", rf).map_err(|_| "resolve sd")?.inode;
-        let dd = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd")?.inode;
-        let sub = resolve_path(&m.tables, None, b"/sd/sub", rf).map_err(|_| "resolve sub")?.inode;
+        let sd = resolve_inode_path(&m.tables, None, b"/sd", rf).map_err(|_| "resolve sd")?.inode().clone();
+        let dd = resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd")?.inode().clone();
+        let sub = resolve_inode_path(&m.tables, None, b"/sd/sub", rf).map_err(|_| "resolve sub")?.inode().clone();
         m.cache.arm_write(fail_at);
         let res = rename_at2(&m.tables, None, b"/sd/sub", None, b"/dd/sub", RenameFlags::default());
         m.cache.arm_write(0);
@@ -1426,14 +1439,17 @@ fn sweep_rename_step2_and_exchange_io_recovery(base_img: &[u8], quota_before: us
         }
         drop(ro_fs);
 
-        match (resolve_path(&m.tables, None, b"/sd/sub", rf), resolve_path(&m.tables, None, b"/dd/sub", rf)) {
+        match (resolve_inode_path(&m.tables, None, b"/sd/sub", rf), resolve_inode_path(&m.tables, None, b"/dd/sub", rf))
+        {
             (Ok(_), Err(VfsError::NoEnt)) => {
                 kassert!(res.is_err());
                 kassert!(read_only_after(&m)?);
             }
             (Err(VfsError::NoEnt), Ok(_)) => {
-                let parent_via_dotdot =
-                    resolve_path(&m.tables, None, b"/dd/sub/..", rf).map_err(|_| "resolve /dd/sub/..")?.inode;
+                let parent_via_dotdot = resolve_inode_path(&m.tables, None, b"/dd/sub/..", rf)
+                    .map_err(|_| "resolve /dd/sub/..")?
+                    .inode()
+                    .clone();
                 let mut post_mismatches = 0usize;
                 if sd.stat().map_err(|_| "stat sd moved")?.nlink != 2 {
                     post_mismatches += 1;
@@ -1478,10 +1494,10 @@ fn sweep_rename_step2_and_exchange_io_recovery(base_img: &[u8], quota_before: us
 
     for fail_at in 1..=exch_writes {
         let m = mount(snap_ex.clone(), 36)?;
-        let sd = resolve_path(&m.tables, None, b"/sd", rf).map_err(|_| "resolve sd ex")?.inode;
-        let dd = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd ex")?.inode;
-        let da = resolve_path(&m.tables, None, b"/sd/dir_a", rf).map_err(|_| "resolve dir_a")?.inode;
-        let sb = resolve_path(&m.tables, None, b"/dd/sym_b", rf).map_err(|_| "resolve sym_b")?.inode;
+        let sd = resolve_inode_path(&m.tables, None, b"/sd", rf).map_err(|_| "resolve sd ex")?.inode().clone();
+        let dd = resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd ex")?.inode().clone();
+        let da = resolve_inode_path(&m.tables, None, b"/sd/dir_a", rf).map_err(|_| "resolve dir_a")?.inode().clone();
+        let sb = resolve_inode_path(&m.tables, None, b"/dd/sym_b", rf).map_err(|_| "resolve sym_b")?.inode().clone();
         let ga = OpenGuard::new_unchecked(Arc::clone(&da));
         let gb = OpenGuard::new_unchecked(Arc::clone(&sb));
 
@@ -1509,10 +1525,10 @@ fn sweep_rename_step2_and_exchange_io_recovery(base_img: &[u8], quota_before: us
         }
         drop(ro_fs);
 
-        let a_at_sd = resolve_path(&m.tables, None, b"/sd/dir_a", rf).is_ok_and(|r| r.inode.ino() == da.ino());
-        let b_at_dd = resolve_path(&m.tables, None, b"/dd/sym_b", rf).is_ok_and(|r| r.inode.ino() == sb.ino());
-        let a_at_dd = resolve_path(&m.tables, None, b"/dd/sym_b", rf).is_ok_and(|r| r.inode.ino() == da.ino());
-        let b_at_sd = resolve_path(&m.tables, None, b"/sd/dir_a", rf).is_ok_and(|r| r.inode.ino() == sb.ino());
+        let a_at_sd = resolve_inode_path(&m.tables, None, b"/sd/dir_a", rf).is_ok_and(|r| r.inode().ino() == da.ino());
+        let b_at_dd = resolve_inode_path(&m.tables, None, b"/dd/sym_b", rf).is_ok_and(|r| r.inode().ino() == sb.ino());
+        let a_at_dd = resolve_inode_path(&m.tables, None, b"/dd/sym_b", rf).is_ok_and(|r| r.inode().ino() == da.ino());
+        let b_at_sd = resolve_inode_path(&m.tables, None, b"/sd/dir_a", rf).is_ok_and(|r| r.inode().ino() == sb.ino());
         if res.is_ok() {
             kassert!(a_at_dd && b_at_sd);
         } else {
@@ -1564,14 +1580,14 @@ fn sweep_truncate_shrink_io_recovery(base_img: &[u8]) -> Result<(), &'static str
     let snap = m.dev_bytes();
 
     // Measure clean truncate write counts for 8192 -> 100 and 200 -> 100.
-    let tf = resolve_path(&m.tables, None, b"/t8k.bin", rf).map_err(|_| "resolve t8k")?.inode;
+    let tf = resolve_inode_path(&m.tables, None, b"/t8k.bin", rf).map_err(|_| "resolve t8k")?.inode().clone();
     m.cache.arm_write(0);
     tf.truncate(100).map_err(|_| "measure t8k")?;
     let t8k_writes = m.cache.writes.load(Ordering::Acquire);
     kassert!(t8k_writes >= 7);
     drop(tf);
 
-    let sf = resolve_path(&m.tables, None, b"/t200.bin", rf).map_err(|_| "resolve t200")?.inode;
+    let sf = resolve_inode_path(&m.tables, None, b"/t200.bin", rf).map_err(|_| "resolve t200")?.inode().clone();
     m.cache.arm_write(0);
     sf.truncate(100).map_err(|_| "measure t200")?;
     let t200_writes = m.cache.writes.load(Ordering::Acquire);
@@ -1583,7 +1599,7 @@ fn sweep_truncate_shrink_io_recovery(base_img: &[u8]) -> Result<(), &'static str
     let mut saw_err_at_last_8k = false;
     for fail_at in 1..=t8k_writes {
         let m = mount(snap.clone(), 39)?;
-        let tf = resolve_path(&m.tables, None, b"/t8k.bin", rf).map_err(|_| "resolve t8k sweep")?.inode;
+        let tf = resolve_inode_path(&m.tables, None, b"/t8k.bin", rf).map_err(|_| "resolve t8k sweep")?.inode().clone();
         m.cache.arm_write(fail_at);
         let raw = tf.truncate(100);
         m.cache.arm_write(0);
@@ -1621,7 +1637,7 @@ fn sweep_truncate_shrink_io_recovery(base_img: &[u8]) -> Result<(), &'static str
     // Dirty tail in PageCache must also be preserved on ext4_write_at / ext4_truncate EIO.
     for &fail_at in &[1usize, 2usize, t8k_writes] {
         let m = mount(snap.clone(), 43)?;
-        let tf = resolve_path(&m.tables, None, b"/t8k.bin", rf).map_err(|_| "resolve t8k dirty")?.inode;
+        let tf = resolve_inode_path(&m.tables, None, b"/t8k.bin", rf).map_err(|_| "resolve t8k dirty")?.inode().clone();
         let cc = [0xCCu8; 32];
         kassert_eq!(tf.write_at(150, &cc).map_err(|_| "dirty write tail")?, cc.len());
         let mut expected = aa_8k.clone();
@@ -1638,7 +1654,8 @@ fn sweep_truncate_shrink_io_recovery(base_img: &[u8]) -> Result<(), &'static str
     let mut saw_err_at_last_200 = false;
     for fail_at in 1..=t200_writes {
         let m = mount(snap.clone(), 41)?;
-        let sf = resolve_path(&m.tables, None, b"/t200.bin", rf).map_err(|_| "resolve t200 sweep")?.inode;
+        let sf =
+            resolve_inode_path(&m.tables, None, b"/t200.bin", rf).map_err(|_| "resolve t200 sweep")?.inode().clone();
         m.cache.arm_write(fail_at);
         let res = sf.truncate(100);
         m.cache.arm_write(0);
@@ -1701,7 +1718,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
 
     for from_k in 1..=(hl_writes + 1) {
         let m = mount(snap_hl.clone(), 45)?;
-        let hl = resolve_path(&m.tables, None, b"/hl1", rf).map_err(|_| "resolve /hl1")?.inode;
+        let hl = resolve_inode_path(&m.tables, None, b"/hl1", rf).map_err(|_| "resolve /hl1")?.inode().clone();
         let orig_ino = hl.ino();
         let guard = OpenGuard::new_unchecked(Arc::clone(&hl));
 
@@ -1713,7 +1730,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         }
 
         let read_only = read_only_after(&m)?;
-        if resolve_path(&m.tables, None, b"/hl1", rf).is_ok() {
+        if resolve_inode_path(&m.tables, None, b"/hl1", rf).is_ok() {
             kassert!(!hl.is_detached());
             kassert_eq!(hl.stat().map_err(|_| "stat hl live")?.nlink, 2);
             if !read_only {
@@ -1722,7 +1739,8 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         }
         if read_only {
             // `/hl2` still names it; nothing more is written.
-            let hl2 = resolve_path(&m.tables, None, b"/hl2", rf).map_err(|_| "resolve /hl2 read-only")?.inode;
+            let hl2 =
+                resolve_inode_path(&m.tables, None, b"/hl2", rf).map_err(|_| "resolve /hl2 read-only")?.inode().clone();
             kassert_eq!(hl2.ino(), orig_ino);
             kassert_eq!(read_all_inode(&hl2).map_err(|_| "read /hl2 read-only")?, b"HL_DATA");
             drop((hl2, guard, hl, m));
@@ -1731,7 +1749,8 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         }
         kassert!(!hl.is_detached());
         kassert_eq!(hl.stat().map_err(|_| "stat hl remaining")?.nlink, 1);
-        let hl2 = resolve_path(&m.tables, None, b"/hl2", rf).map_err(|_| "resolve /hl2 post unlink")?.inode;
+        let hl2 =
+            resolve_inode_path(&m.tables, None, b"/hl2", rf).map_err(|_| "resolve /hl2 post unlink")?.inode().clone();
         kassert_eq!(hl2.ino(), orig_ino);
         kassert_eq!(hl2.lock_id(), hl.lock_id());
         kassert_eq!(read_all_inode(&hl2).map_err(|_| "read /hl2")?, b"HL_DATA");
@@ -1770,8 +1789,8 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
 
     let check_file_step2_post_fault = |m: Mnt, f: Arc<dyn VfsInode>, orig_ino: u64| -> Result<(), &'static str> {
         let guard = OpenGuard::new_unchecked(Arc::clone(&f));
-        let old_res = resolve_path(&m.tables, None, b"/sd/f", rf);
-        let new_res = resolve_path(&m.tables, None, b"/dd/f", rf);
+        let old_res = resolve_inode_path(&m.tables, None, b"/sd/f", rf);
+        let new_res = resolve_inode_path(&m.tables, None, b"/dd/f", rf);
         let read_only = read_only_after(&m)?;
         match (old_res, new_res) {
             (Ok(_), Err(VfsError::NoEnt)) => {
@@ -1780,7 +1799,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
                 kassert!(nlink == 1 || nlink == 2);
                 if !read_only {
                     unlink_at(&m.tables, None, b"/sd/f", false).map_err(|_| "unlink f rb")?;
-                    kassert!(matches!(resolve_path(&m.tables, None, b"/sd/f", rf), Err(VfsError::NoEnt)));
+                    kassert!(matches!(resolve_inode_path(&m.tables, None, b"/sd/f", rf), Err(VfsError::NoEnt)));
                     if nlink == 1 {
                         kassert!(f.is_detached());
                     }
@@ -1788,7 +1807,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
             }
             (Err(VfsError::NoEnt), Ok(n)) => {
                 kassert!(!f.is_detached());
-                kassert_eq!(n.inode.ino(), orig_ino);
+                kassert_eq!(n.inode().ino(), orig_ino);
                 if !read_only {
                     unlink_at(&m.tables, None, b"/dd/f", false).map_err(|_| "unlink f mv")?;
                     kassert!(f.is_detached());
@@ -1796,17 +1815,20 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
             }
             (Ok(_), Ok(n)) if read_only => {
                 kassert!(!f.is_detached());
-                kassert_eq!(n.inode.lock_id(), f.lock_id());
+                kassert_eq!(n.inode().lock_id(), f.lock_id());
                 kassert!(f.stat().map_err(|_| "stat dual f casc")?.nlink >= 2);
             }
             (Ok(_), Ok(n)) => {
                 kassert!(!f.is_detached());
-                kassert_eq!(n.inode.lock_id(), f.lock_id());
+                kassert_eq!(n.inode().lock_id(), f.lock_id());
                 kassert!(f.stat().map_err(|_| "stat dual f casc")?.nlink >= 2);
                 unlink_at(&m.tables, None, b"/sd/f", false).map_err(|_| "unlink /sd/f dual casc")?;
                 kassert!(!f.is_detached());
                 kassert_eq!(f.stat().map_err(|_| "stat /dd/f surviving")?.nlink, 1);
-                let dd_f = resolve_path(&m.tables, None, b"/dd/f", rf).map_err(|_| "lookup /dd/f surviving")?.inode;
+                let dd_f = resolve_inode_path(&m.tables, None, b"/dd/f", rf)
+                    .map_err(|_| "lookup /dd/f surviving")?
+                    .inode()
+                    .clone();
                 kassert_eq!(dd_f.ino(), orig_ino);
                 kassert_eq!(read_all_inode(&dd_f).map_err(|_| "read /dd/f surviving")?, b"FILE_DATA");
                 let (canary, _) = open_inode(
@@ -1835,7 +1857,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
 
     for from_k in 1..=(file_ren_writes + 1) {
         let m = mount(snap_f.clone(), 47)?;
-        let f = resolve_path(&m.tables, None, b"/sd/f", rf).map_err(|_| "resolve f from")?.inode;
+        let f = resolve_inode_path(&m.tables, None, b"/sd/f", rf).map_err(|_| "resolve f from")?.inode().clone();
         let orig_ino = f.ino();
         m.cache.arm_write_from(from_k);
         let _ = rename_at2(&m.tables, None, b"/sd/f", None, b"/dd/f", RenameFlags::default());
@@ -1846,7 +1868,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
     for c1 in 1..=file_ren_writes {
         for c2 in (c1 + 1)..=(c1 + 5) {
             let m = mount(snap_f.clone(), 48)?;
-            let f = resolve_path(&m.tables, None, b"/sd/f", rf).map_err(|_| "resolve f pair")?.inode;
+            let f = resolve_inode_path(&m.tables, None, b"/sd/f", rf).map_err(|_| "resolve f pair")?.inode().clone();
             let orig_ino = f.ino();
             m.cache.arm_write_pair(c1, c2);
             let _ = rename_at2(&m.tables, None, b"/sd/f", None, b"/dd/f", RenameFlags::default());
@@ -1871,7 +1893,8 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
 
     let check_dir_step2_post_fault = |m: Mnt, sub: Arc<dyn VfsInode>, orig_ino: u64| -> Result<(), &'static str> {
         let read_only = read_only_after(&m)?;
-        match (resolve_path(&m.tables, None, b"/sd/sub", rf), resolve_path(&m.tables, None, b"/dd/sub", rf)) {
+        match (resolve_inode_path(&m.tables, None, b"/sd/sub", rf), resolve_inode_path(&m.tables, None, b"/dd/sub", rf))
+        {
             (Ok(_), Err(VfsError::NoEnt)) => {
                 if !read_only {
                     unlink_at(&m.tables, None, b"/sd/sub", true).map_err(|_| "rmdir sub rb")?;
@@ -1883,16 +1906,17 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
                 }
             }
             (Ok(_), Ok(n)) if read_only => {
-                kassert_eq!(n.inode.lock_id(), sub.lock_id());
+                kassert_eq!(n.inode().lock_id(), sub.lock_id());
                 kassert!(sub.stat().map_err(|_| "stat dual sub casc")?.nlink >= 3);
             }
             (Ok(_), Ok(n)) => {
-                kassert_eq!(n.inode.lock_id(), sub.lock_id());
+                kassert_eq!(n.inode().lock_id(), sub.lock_id());
                 kassert!(sub.stat().map_err(|_| "stat dual sub casc")?.nlink >= 3);
                 unlink_at(&m.tables, None, b"/sd/sub", true).map_err(|_| "rmdir /sd/sub dual")?;
                 kassert!(!sub.is_detached());
                 kassert_eq!(sub.stat().map_err(|_| "stat surviving sub")?.nlink, 2);
-                let dd_sub = resolve_path(&m.tables, None, b"/dd/sub", rf).map_err(|_| "lookup /dd/sub")?.inode;
+                let dd_sub =
+                    resolve_inode_path(&m.tables, None, b"/dd/sub", rf).map_err(|_| "lookup /dd/sub")?.inode().clone();
                 kassert_eq!(dd_sub.ino(), orig_ino);
                 let canary_d = mkdir_at(&m.tables, None, b"/canary_d", 0o755, 0).map_err(|_| "mkdir canary_d")?;
                 kassert_ne_u64(canary_d.ino(), orig_ino)?;
@@ -1908,7 +1932,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
 
     for from_k in 1..=(dir_ren_writes + 1) {
         let m = mount(snap_d.clone(), 50)?;
-        let sub = resolve_path(&m.tables, None, b"/sd/sub", rf).map_err(|_| "resolve sub from")?.inode;
+        let sub = resolve_inode_path(&m.tables, None, b"/sd/sub", rf).map_err(|_| "resolve sub from")?.inode().clone();
         let orig_ino = sub.ino();
         m.cache.arm_write_from(from_k);
         let _ = rename_at2(&m.tables, None, b"/sd/sub", None, b"/dd/sub", RenameFlags::default());
@@ -1919,7 +1943,8 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
     for c1 in 1..=dir_ren_writes {
         for c2 in (c1 + 1)..=(c1 + 5) {
             let m = mount(snap_d.clone(), 51)?;
-            let sub = resolve_path(&m.tables, None, b"/sd/sub", rf).map_err(|_| "resolve sub pair")?.inode;
+            let sub =
+                resolve_inode_path(&m.tables, None, b"/sd/sub", rf).map_err(|_| "resolve sub pair")?.inode().clone();
             let orig_ino = sub.ino();
             m.cache.arm_write_pair(c1, c2);
             let _ = rename_at2(&m.tables, None, b"/sd/sub", None, b"/dd/sub", RenameFlags::default());
@@ -1965,16 +1990,16 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
     // Single-write post_res verification on file<->file RENAME_EXCHANGE
     for fail_at in 1..=exch_file_writes {
         let m = mount(snap_ex_f.clone(), 53)?;
-        let fa = resolve_path(&m.tables, None, b"/sd/fa", rf).map_err(|_| "resolve fa single")?.inode;
-        let fb = resolve_path(&m.tables, None, b"/dd/fb", rf).map_err(|_| "resolve fb single")?.inode;
+        let fa = resolve_inode_path(&m.tables, None, b"/sd/fa", rf).map_err(|_| "resolve fa single")?.inode().clone();
+        let fb = resolve_inode_path(&m.tables, None, b"/dd/fb", rf).map_err(|_| "resolve fb single")?.inode().clone();
         let ga = OpenGuard::new_unchecked(Arc::clone(&fa));
         let gb = OpenGuard::new_unchecked(Arc::clone(&fb));
         m.cache.arm_write(fail_at);
         let res = rename_at2(&m.tables, None, b"/sd/fa", None, b"/dd/fb", RenameFlags(RenameFlags::EXCHANGE));
         m.cache.arm_write(0);
 
-        let fa_at_dd = resolve_path(&m.tables, None, b"/dd/fb", rf).is_ok_and(|r| r.inode.ino() == fa.ino());
-        let fb_at_sd = resolve_path(&m.tables, None, b"/sd/fa", rf).is_ok_and(|r| r.inode.ino() == fb.ino());
+        let fa_at_dd = resolve_inode_path(&m.tables, None, b"/dd/fb", rf).is_ok_and(|r| r.inode().ino() == fa.ino());
+        let fb_at_sd = resolve_inode_path(&m.tables, None, b"/sd/fa", rf).is_ok_and(|r| r.inode().ino() == fb.ino());
         if fa_at_dd && fb_at_sd {
             // Post-commit swap: at most one of old_disk.write / new_disk.write could have failed.
             let fa_nlink = fa.stat().map_err(|_| "stat fa post")?.nlink;
@@ -1997,8 +2022,14 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
             for c2 in (c1 + 1)..=(c1 + 6) {
                 let m = mount(snap_ex_f.clone(), 54)?;
                 let (fa_orig_ino, fb_orig_ino, pinned_pair) = if pinned {
-                    let fa = resolve_path(&m.tables, None, b"/sd/fa", rf).map_err(|_| "resolve fa pair")?.inode;
-                    let fb = resolve_path(&m.tables, None, b"/dd/fb", rf).map_err(|_| "resolve fb pair")?.inode;
+                    let fa = resolve_inode_path(&m.tables, None, b"/sd/fa", rf)
+                        .map_err(|_| "resolve fa pair")?
+                        .inode()
+                        .clone();
+                    let fb = resolve_inode_path(&m.tables, None, b"/dd/fb", rf)
+                        .map_err(|_| "resolve fb pair")?
+                        .inode()
+                        .clone();
                     let a_ino = fa.ino();
                     let b_ino = fb.ino();
                     let ga = OpenGuard::new_unchecked(Arc::clone(&fa));
@@ -2017,15 +2048,25 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
                 let _ = rename_at2(&m.tables, None, b"/sd/fa", None, b"/dd/fb", RenameFlags(RenameFlags::EXCHANGE));
                 m.cache.arm_write(0);
 
-                let fa_at_sd = resolve_path(&m.tables, None, b"/sd/fa", rf).is_ok_and(|r| r.inode.ino() == fa_orig_ino);
-                let fa_at_dd = resolve_path(&m.tables, None, b"/dd/fb", rf).is_ok_and(|r| r.inode.ino() == fa_orig_ino);
-                let fb_at_dd = resolve_path(&m.tables, None, b"/dd/fb", rf).is_ok_and(|r| r.inode.ino() == fb_orig_ino);
-                let fb_at_sd = resolve_path(&m.tables, None, b"/sd/fa", rf).is_ok_and(|r| r.inode.ino() == fb_orig_ino);
+                let fa_at_sd =
+                    resolve_inode_path(&m.tables, None, b"/sd/fa", rf).is_ok_and(|r| r.inode().ino() == fa_orig_ino);
+                let fa_at_dd =
+                    resolve_inode_path(&m.tables, None, b"/dd/fb", rf).is_ok_and(|r| r.inode().ino() == fa_orig_ino);
+                let fb_at_dd =
+                    resolve_inode_path(&m.tables, None, b"/dd/fb", rf).is_ok_and(|r| r.inode().ino() == fb_orig_ino);
+                let fb_at_sd =
+                    resolve_inode_path(&m.tables, None, b"/sd/fa", rf).is_ok_and(|r| r.inode().ino() == fb_orig_ino);
 
                 // Unconditionally assert BOTH original inodes remain reachable at distinct slots.
                 kassert!((fa_at_sd && fb_at_dd) || (fa_at_dd && fb_at_sd));
-                let cur_sd = resolve_path(&m.tables, None, b"/sd/fa", rf).map_err(|_| "resolve post /sd/fa")?.inode;
-                let cur_dd = resolve_path(&m.tables, None, b"/dd/fb", rf).map_err(|_| "resolve post /dd/fb")?.inode;
+                let cur_sd = resolve_inode_path(&m.tables, None, b"/sd/fa", rf)
+                    .map_err(|_| "resolve post /sd/fa")?
+                    .inode()
+                    .clone();
+                let cur_dd = resolve_inode_path(&m.tables, None, b"/dd/fb", rf)
+                    .map_err(|_| "resolve post /dd/fb")?
+                    .inode()
+                    .clone();
                 let (cur_fa, cur_fb) = if fa_at_sd { (cur_sd, cur_dd) } else { (cur_dd, cur_sd) };
                 kassert!(!cur_fa.is_detached());
                 kassert!(!cur_fb.is_detached());
@@ -2096,10 +2137,10 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
 
     for fail_at in 1..=exch_dir_writes {
         let m = mount(snap_ex_d.clone(), 56)?;
-        let sd = resolve_path(&m.tables, None, b"/sd", rf).map_err(|_| "resolve sd ex d")?.inode;
-        let dd = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd ex d")?.inode;
-        let da = resolve_path(&m.tables, None, b"/sd/da", rf).map_err(|_| "resolve da ex d")?.inode;
-        let db = resolve_path(&m.tables, None, b"/dd/db", rf).map_err(|_| "resolve db ex d")?.inode;
+        let sd = resolve_inode_path(&m.tables, None, b"/sd", rf).map_err(|_| "resolve sd ex d")?.inode().clone();
+        let dd = resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd ex d")?.inode().clone();
+        let da = resolve_inode_path(&m.tables, None, b"/sd/da", rf).map_err(|_| "resolve da ex d")?.inode().clone();
+        let db = resolve_inode_path(&m.tables, None, b"/dd/db", rf).map_err(|_| "resolve db ex d")?.inode().clone();
 
         let orig_da_ino = da.ino();
         let orig_db_ino = db.ino();
@@ -2126,11 +2167,13 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         }
         drop(ro_fs);
 
-        let da_at_dd = resolve_path(&m.tables, None, b"/dd/db", rf).is_ok_and(|r| r.inode.ino() == orig_da_ino);
-        let db_at_sd = resolve_path(&m.tables, None, b"/sd/da", rf).is_ok_and(|r| r.inode.ino() == orig_db_ino);
+        let da_at_dd = resolve_inode_path(&m.tables, None, b"/dd/db", rf).is_ok_and(|r| r.inode().ino() == orig_da_ino);
+        let db_at_sd = resolve_inode_path(&m.tables, None, b"/sd/da", rf).is_ok_and(|r| r.inode().ino() == orig_db_ino);
         if da_at_dd && db_at_sd {
-            let da_dotdot = resolve_path(&m.tables, None, b"/dd/db/..", rf).map_err(|_| "resolve da ..")?.inode;
-            let db_dotdot = resolve_path(&m.tables, None, b"/sd/da/..", rf).map_err(|_| "resolve db ..")?.inode;
+            let da_dotdot =
+                resolve_inode_path(&m.tables, None, b"/dd/db/..", rf).map_err(|_| "resolve da ..")?.inode().clone();
+            let db_dotdot =
+                resolve_inode_path(&m.tables, None, b"/sd/da/..", rf).map_err(|_| "resolve db ..")?.inode().clone();
             let mut dotdot_mismatches = 0usize;
             kassert_eq!(da.stat().map_err(|_| "stat da post")?.nlink, 2);
             kassert_eq!(db.stat().map_err(|_| "stat db post")?.nlink, 2);
@@ -2175,7 +2218,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         kassert_eq!(page_cache::DETACHED_QUOTA.used_pages(), quota_before);
     }
 
-    // (6) Cold-cache (open_count == 0, NO OpenGuard / no prior resolve_path) Pair(2, 3) & From(2)
+    // (6) Cold-cache (open_count == 0, NO OpenGuard / no prior resolve_inode_path) Pair(2, 3) & From(2)
     //     regression tests across hardlinked files, hardlinked inline symlinks, hardlink
     //     rename overwrites, dual-linked directories, and uncached step-2 file rename.
 
@@ -2213,9 +2256,9 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         // Read-only now (#349): no retry; `/h2` still names the inode.
         kassert!(read_only_after(&m)?);
         kassert_eq!(unlink_at(&m.tables, None, b"/h1", false), Err(VfsError::RoFs));
-        let h2 = resolve_path(&m.tables, None, b"/h2", rf).map_err(|_| "resolve cold /h2")?.inode;
+        let h2 = resolve_inode_path(&m.tables, None, b"/h2", rf).map_err(|_| "resolve cold /h2")?.inode().clone();
         kassert_eq!(h2.ino(), cold_hl_orig_ino);
-        let names = 1 + u32::from(resolve_path(&m.tables, None, b"/h1", rf).is_ok());
+        let names = 1 + u32::from(resolve_inode_path(&m.tables, None, b"/h1", rf).is_ok());
         kassert!(h2.stat().map_err(|_| "stat cold /h2")?.nlink >= names);
         kassert_eq!(read_all_inode(&h2).map_err(|_| "read cold /h2")?, b"COLD_HL_DATA");
         drop((h2, m));
@@ -2246,9 +2289,9 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         // Read-only now (#349): no retry; `/sym2` still names the inode.
         kassert!(read_only_after(&m)?);
         kassert_eq!(unlink_at(&m.tables, None, b"/sym1", false), Err(VfsError::RoFs));
-        let sym2 = resolve_path(&m.tables, None, b"/sym2", rf).map_err(|_| "resolve cold /sym2")?.inode;
+        let sym2 = resolve_inode_path(&m.tables, None, b"/sym2", rf).map_err(|_| "resolve cold /sym2")?.inode().clone();
         kassert_eq!(sym2.ino(), cold_sym_orig_ino);
-        let names = 1 + u32::from(resolve_path(&m.tables, None, b"/sym1", rf).is_ok());
+        let names = 1 + u32::from(resolve_inode_path(&m.tables, None, b"/sym1", rf).is_ok());
         kassert!(sym2.stat().map_err(|_| "stat cold /sym2")?.nlink >= names);
         kassert_eq!(sym2.readlink().map_err(|_| "readlink cold /sym2")?, b"/cold/sym/target");
         kassert_eq!(readlink_at(&m.tables, None, b"/sym2").map_err(|_| "readlink_at cold /sym2")?, b"/cold/sym/target");
@@ -2303,14 +2346,14 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         // Read-only now (#349): no retry; `/h2` still names the target.
         kassert!(read_only_after(&m)?);
         kassert_eq!(rename_at2(&m.tables, None, b"/src", None, b"/h1", RenameFlags::default()), Err(VfsError::RoFs));
-        let h2 = resolve_path(&m.tables, None, b"/h2", rf).map_err(|_| "resolve cold ow /h2")?.inode;
+        let h2 = resolve_inode_path(&m.tables, None, b"/h2", rf).map_err(|_| "resolve cold ow /h2")?.inode().clone();
         kassert_eq!(h2.ino(), cold_ow_orig_ino);
-        let at_h1 = resolve_path(&m.tables, None, b"/h1", rf).is_ok_and(|r| r.inode.ino() == cold_ow_orig_ino);
+        let at_h1 = resolve_inode_path(&m.tables, None, b"/h1", rf).is_ok_and(|r| r.inode().ino() == cold_ow_orig_ino);
         let names = 1 + u32::from(at_h1);
         kassert!(h2.stat().map_err(|_| "stat cold ow /h2")?.nlink >= names);
         kassert_eq!(read_all_inode(&h2).map_err(|_| "read cold ow /h2")?, b"OLD_HL_OW");
-        let at_src = resolve_path(&m.tables, None, b"/src", rf).map(|r| r.inode.ino());
-        let at_h1 = resolve_path(&m.tables, None, b"/h1", rf).map(|r| r.inode.ino());
+        let at_src = resolve_inode_path(&m.tables, None, b"/src", rf).map(|r| r.inode().ino());
+        let at_h1 = resolve_inode_path(&m.tables, None, b"/h1", rf).map(|r| r.inode().ino());
         kassert!(at_src == Ok(ow_src_ino) || at_h1 == Ok(ow_src_ino));
         drop((h2, m));
         kassert_eq!(page_cache::DETACHED_QUOTA.used_pages(), quota_before);
@@ -2324,11 +2367,12 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
             m.cache.arm_write_pair(c1, c2);
             let _ = rename_at2(&m.tables, None, b"/sd/sub", None, b"/dd/sub", RenameFlags::default());
             m.cache.arm_write(0);
-            if let (Ok(sd_r), Ok(dd_r)) =
-                (resolve_path(&m.tables, None, b"/sd/sub", rf), resolve_path(&m.tables, None, b"/dd/sub", rf))
-            {
-                let ino = sd_r.inode.ino();
-                if dd_r.inode.ino() == ino {
+            if let (Ok(sd_r), Ok(dd_r)) = (
+                resolve_inode_path(&m.tables, None, b"/sd/sub", rf),
+                resolve_inode_path(&m.tables, None, b"/dd/sub", rf),
+            ) {
+                let ino = sd_r.inode().ino();
+                if dd_r.inode().ino() == ino {
                     drop((sd_r, dd_r));
                     let ro_fs = remount_ro(&m, 65)?;
                     let ro_sub = ro_fs
@@ -2366,9 +2410,10 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         // Read-only now (#349): no retry; `/dd/sub` still names the directory.
         kassert!(read_only_after(&m)?);
         kassert_eq!(unlink_at(&m.tables, None, b"/sd/sub", true), Err(VfsError::RoFs));
-        let dd_sub = resolve_path(&m.tables, None, b"/dd/sub", rf).map_err(|_| "resolve cold /dd/sub")?.inode;
+        let dd_sub =
+            resolve_inode_path(&m.tables, None, b"/dd/sub", rf).map_err(|_| "resolve cold /dd/sub")?.inode().clone();
         kassert_eq!(dd_sub.ino(), dual_dir_orig_ino);
-        let names = 1 + u32::from(resolve_path(&m.tables, None, b"/sd/sub", rf).is_ok());
+        let names = 1 + u32::from(resolve_inode_path(&m.tables, None, b"/sd/sub", rf).is_ok());
         // Its names and its own `.`.
         let links = names + 1;
         kassert!(dd_sub.stat().map_err(|_| "stat cold /dd/sub")?.nlink >= links);
@@ -2376,7 +2421,7 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         kassert_eq!(page_cache::DETACHED_QUOTA.used_pages(), quota_before);
     }
 
-    // (6e) Cold-cache step-2 file rename From(4) / Pair(3, 4) without prior resolve_path
+    // (6e) Cold-cache step-2 file rename From(4) / Pair(3, 4) without prior resolve_inode_path
     let snap_f_orig_ino = {
         let ro_fs = mount_ro_image(snap_f.clone(), 67)?;
         ro_fs.root_inode().lookup(b"sd").and_then(|d| d.lookup(b"f")).map_err(|_| "ro /sd/f")?.ino()
@@ -2391,13 +2436,15 @@ fn sweep_cascading_eio_and_post_res_recovery(base_img: &[u8], quota_before: usiz
         }
         let _ = rename_at2(&m.tables, None, b"/sd/f", None, b"/dd/f", RenameFlags::default());
         m.cache.arm_write(0);
-        if resolve_path(&m.tables, None, b"/sd/f", rf).is_ok() && resolve_path(&m.tables, None, b"/dd/f", rf).is_ok() {
+        if resolve_inode_path(&m.tables, None, b"/sd/f", rf).is_ok()
+            && resolve_inode_path(&m.tables, None, b"/dd/f", rf).is_ok()
+        {
             dual += 1;
             // Read-only now (#349): both names hold the file; none comes off.
             kassert!(read_only_after(&m)?);
             kassert_eq!(unlink_at(&m.tables, None, b"/sd/f", false), Err(VfsError::RoFs));
             for name in [&b"/sd/f"[..], b"/dd/f"] {
-                let at = resolve_path(&m.tables, None, name, rf).map_err(|_| "cold s2 resolve")?.inode;
+                let at = resolve_inode_path(&m.tables, None, name, rf).map_err(|_| "cold s2 resolve")?.inode().clone();
                 kassert_eq!(at.ino(), snap_f_orig_ino);
                 kassert_eq!(read_all_inode(&at).map_err(|_| "cold s2 read")?, b"FILE_DATA");
             }
@@ -2477,7 +2524,9 @@ fn sweep_upward_drift_and_dir_floor_recovery(base_img: &[u8], quota_before: usiz
                 for &(c1, c2) in faults {
                     let m = mount(snap.clone(), 72)?;
                     let pinned_inode = if pinned {
-                        Some(resolve_path(&m.tables, None, src_path, rf).map_err(|_| "pin src A")?.inode)
+                        Some(
+                            resolve_inode_path(&m.tables, None, src_path, rf).map_err(|_| "pin src A")?.inode().clone(),
+                        )
                     } else {
                         None
                     };
@@ -2492,8 +2541,8 @@ fn sweep_upward_drift_and_dir_floor_recovery(base_img: &[u8], quota_before: usiz
                     m.cache.arm_write(0);
                     kassert!(matches!(res, Err(VfsError::Io)));
 
-                    let src_ok = resolve_path(&m.tables, None, src_path, rf).ok().map(|r| r.inode);
-                    let dst_ok = resolve_path(&m.tables, None, dst_path, rf).ok().map(|r| r.inode);
+                    let src_ok = resolve_inode_path(&m.tables, None, src_path, rf).ok().map(|r| r.inode().clone());
+                    let dst_ok = resolve_inode_path(&m.tables, None, dst_path, rf).ok().map(|r| r.inode().clone());
                     let target = src_ok.as_ref().or(dst_ok.as_ref()).ok_or("missing item A")?;
                     kassert_eq!(target.ino(), orig_ino);
                     let names = u32::from(src_ok.is_some()) + u32::from(dst_ok.is_some());
@@ -2569,8 +2618,8 @@ fn sweep_upward_drift_and_dir_floor_recovery(base_img: &[u8], quota_before: usiz
             for &use_from in &[false, true] {
                 let m = mount(snap.clone(), 76)?;
                 let pin_pair = if pinned {
-                    let na = resolve_path(&m.tables, None, path_a, rf).map_err(|_| "pin ea")?.inode;
-                    let nb = resolve_path(&m.tables, None, path_b, rf).map_err(|_| "pin eb")?.inode;
+                    let na = resolve_inode_path(&m.tables, None, path_a, rf).map_err(|_| "pin ea")?.inode().clone();
+                    let nb = resolve_inode_path(&m.tables, None, path_b, rf).map_err(|_| "pin eb")?.inode().clone();
                     let ga = OpenGuard::new_unchecked(Arc::clone(&na));
                     let gb = OpenGuard::new_unchecked(Arc::clone(&nb));
                     Some((na, nb, ga, gb))
@@ -2587,8 +2636,10 @@ fn sweep_upward_drift_and_dir_floor_recovery(base_img: &[u8], quota_before: usiz
                 m.cache.arm_write(0);
                 kassert!(matches!(res, Err(VfsError::Io)));
 
-                let cur_a = resolve_path(&m.tables, None, path_a, rf).map_err(|_| "resolve post ea")?.inode;
-                let cur_b = resolve_path(&m.tables, None, path_b, rf).map_err(|_| "resolve post eb")?.inode;
+                let cur_a =
+                    resolve_inode_path(&m.tables, None, path_a, rf).map_err(|_| "resolve post ea")?.inode().clone();
+                let cur_b =
+                    resolve_inode_path(&m.tables, None, path_b, rf).map_err(|_| "resolve post eb")?.inode().clone();
                 // Both names hold one of the two inodes; read-only now (#349).
                 let names = [cur_a.ino(), cur_b.ino()];
                 kassert!(names == [orig_a_ino, orig_b_ino] || names == [orig_b_ino, orig_a_ino]);
@@ -2628,7 +2679,8 @@ fn sweep_upward_drift_and_dir_floor_recovery(base_img: &[u8], quota_before: usiz
 
         // Read-only now (#349): the floor keeps `stat` right; nothing moves in.
         kassert!(read_only_after(&m)?);
-        let floor_d = resolve_path(&m.tables, None, b"/floor_d", rf).map_err(|_| "resolve floor_d")?.inode;
+        let floor_d =
+            resolve_inode_path(&m.tables, None, b"/floor_d", rf).map_err(|_| "resolve floor_d")?.inode().clone();
         kassert_eq!(floor_d.ino(), fd_orig_ino);
         kassert_eq!(floor_d.stat().map_err(|_| "stat floor_d")?.nlink, 2);
         kassert_eq!(
@@ -2707,7 +2759,8 @@ fn sweep_upward_drift_and_dir_floor_recovery(base_img: &[u8], quota_before: usiz
                 // ceil_p (disk = 4, nlink_ceiling = 3): `stat` reads the
                 // ceiling; read-only now (#349), so nothing renames in it.
                 kassert!(read_only_after(&m)?);
-                let ceil_p = resolve_path(&m.tables, None, b"/ceil_p", rf).map_err(|_| "resolve ceil_p")?.inode;
+                let ceil_p =
+                    resolve_inode_path(&m.tables, None, b"/ceil_p", rf).map_err(|_| "resolve ceil_p")?.inode().clone();
                 kassert_eq!(ceil_p.ino(), cp_orig_ino);
                 kassert_eq!(ceil_p.stat().map_err(|_| "stat ceil_p")?.nlink, 3);
                 kassert_eq!(
@@ -2814,8 +2867,10 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
                 for c2 in (c1 + 1)..=(c1 + 6) {
                     let m = mount(snap.clone(), 89)?;
                     let pin_pair = if pinned {
-                        let na = resolve_path(&m.tables, None, path_a, rf).map_err(|_| "pin ea r9")?.inode;
-                        let nb = resolve_path(&m.tables, None, path_b, rf).map_err(|_| "pin eb r9")?.inode;
+                        let na =
+                            resolve_inode_path(&m.tables, None, path_a, rf).map_err(|_| "pin ea r9")?.inode().clone();
+                        let nb =
+                            resolve_inode_path(&m.tables, None, path_b, rf).map_err(|_| "pin eb r9")?.inode().clone();
                         let ga = OpenGuard::new_unchecked(Arc::clone(&na));
                         let gb = OpenGuard::new_unchecked(Arc::clone(&nb));
                         Some((na, nb, ga, gb))
@@ -2827,14 +2882,24 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
                     let _ = rename_at2(&m.tables, None, path_a, None, path_b, RenameFlags(RenameFlags::EXCHANGE));
                     m.cache.arm_write(0);
 
-                    let a_at_a = resolve_path(&m.tables, None, path_a, rf).is_ok_and(|r| r.inode.ino() == orig_a_ino);
-                    let a_at_b = resolve_path(&m.tables, None, path_b, rf).is_ok_and(|r| r.inode.ino() == orig_a_ino);
-                    let b_at_b = resolve_path(&m.tables, None, path_b, rf).is_ok_and(|r| r.inode.ino() == orig_b_ino);
-                    let b_at_a = resolve_path(&m.tables, None, path_a, rf).is_ok_and(|r| r.inode.ino() == orig_b_ino);
+                    let a_at_a =
+                        resolve_inode_path(&m.tables, None, path_a, rf).is_ok_and(|r| r.inode().ino() == orig_a_ino);
+                    let a_at_b =
+                        resolve_inode_path(&m.tables, None, path_b, rf).is_ok_and(|r| r.inode().ino() == orig_a_ino);
+                    let b_at_b =
+                        resolve_inode_path(&m.tables, None, path_b, rf).is_ok_and(|r| r.inode().ino() == orig_b_ino);
+                    let b_at_a =
+                        resolve_inode_path(&m.tables, None, path_a, rf).is_ok_and(|r| r.inode().ino() == orig_b_ino);
                     kassert!((a_at_a && b_at_b) || (a_at_b && b_at_a));
 
-                    let cur_a = resolve_path(&m.tables, None, path_a, rf).map_err(|_| "resolve post ea r9")?.inode;
-                    let cur_b = resolve_path(&m.tables, None, path_b, rf).map_err(|_| "resolve post eb r9")?.inode;
+                    let cur_a = resolve_inode_path(&m.tables, None, path_a, rf)
+                        .map_err(|_| "resolve post ea r9")?
+                        .inode()
+                        .clone();
+                    let cur_b = resolve_inode_path(&m.tables, None, path_b, rf)
+                        .map_err(|_| "resolve post eb r9")?
+                        .inode()
+                        .clone();
                     kassert!(!cur_a.is_detached());
                     kassert!(!cur_b.is_detached());
                     let ga = OpenGuard::new_unchecked(Arc::clone(&cur_a));
@@ -2906,7 +2971,7 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
         for fail_at in 1..=rmdir_sub_writes {
             let m = mount(snap_rmdir.clone(), 91)?;
             let pinned = if pinned_dd {
-                let d = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "pin dd r9")?.inode;
+                let d = resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "pin dd r9")?.inode().clone();
                 let g = OpenGuard::new_unchecked(Arc::clone(&d));
                 Some((d, g))
             } else {
@@ -2917,14 +2982,15 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
             m.cache.arm_write(0);
             kassert!(res.is_ok() || matches!(res, Err(VfsError::Io)));
 
-            let sub_left = resolve_path(&m.tables, None, b"/dd/sub", rf).is_ok();
+            let sub_left = resolve_inode_path(&m.tables, None, b"/dd/sub", rf).is_ok();
             if !sub_left && res.is_err() {
                 saw_notfound_post_err = true;
             }
             // Read-only after a failed write (#349): `/dd`'s count in memory
             // is what its entries call for, and nothing more is written.
             if read_only_after(&m)? {
-                let dd = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd r9 ro")?.inode;
+                let dd =
+                    resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd r9 ro")?.inode().clone();
                 kassert_eq!(dd.stat().map_err(|_| "stat dd r9 ro")?.nlink, if sub_left { 3 } else { 2 });
                 drop((dd, pinned, m));
                 kassert_eq!(page_cache::DETACHED_QUOTA.used_pages(), quota_before);
@@ -2933,7 +2999,7 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
             if sub_left {
                 unlink_at(&m.tables, None, b"/dd/sub", true).map_err(|_| "cleanup dd/sub r9")?;
             }
-            let dd = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd r9")?.inode;
+            let dd = resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd r9")?.inode().clone();
             let g_dd = OpenGuard::new_unchecked(Arc::clone(&dd));
             kassert_eq!(dd.stat().map_err(|_| "stat dd before rmdir")?.nlink, 2);
             unlink_at(&m.tables, None, b"/dd", true).map_err(|_| "rmdir dd r9")?;
@@ -2970,7 +3036,7 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
         for fail_at in 1..=ov_writes {
             let m = mount(snap_ov.clone(), 93)?;
             let pinned = if pinned_dd {
-                let d = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "pin dd ov r9")?.inode;
+                let d = resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "pin dd ov r9")?.inode().clone();
                 let g = OpenGuard::new_unchecked(Arc::clone(&d));
                 Some((d, g))
             } else {
@@ -2981,15 +3047,16 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
             m.cache.arm_write(0);
             kassert!(res.is_ok() || matches!(res, Err(VfsError::Io)));
 
-            let dst_ok = resolve_path(&m.tables, None, b"/dd/dst", rf).is_ok();
-            let src_ok = resolve_path(&m.tables, None, b"/sd/src", rf).is_ok();
+            let dst_ok = resolve_inode_path(&m.tables, None, b"/dd/dst", rf).is_ok();
+            let src_ok = resolve_inode_path(&m.tables, None, b"/sd/src", rf).is_ok();
             // A failed rename leaves its target in place; one that went
             // through leaves the source there: `/dd/dst` is never lost.
             kassert!(dst_ok);
             // Read-only after a failed write (#349): `/dd` holds one
             // directory either way, and nothing more is written.
             if read_only_after(&m)? {
-                let dd = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd ov r9 ro")?.inode;
+                let dd =
+                    resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd ov r9 ro")?.inode().clone();
                 kassert_eq!(dd.stat().map_err(|_| "stat dd ov r9 ro")?.nlink, 3);
                 drop((dd, pinned, m));
                 kassert_eq!(page_cache::DETACHED_QUOTA.used_pages(), quota_before);
@@ -3001,7 +3068,7 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
             if src_ok {
                 unlink_at(&m.tables, None, b"/sd/src", true).map_err(|_| "cleanup sd/src r9")?;
             }
-            let dd = resolve_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd ov r9")?.inode;
+            let dd = resolve_inode_path(&m.tables, None, b"/dd", rf).map_err(|_| "resolve dd ov r9")?.inode().clone();
             let g_dd = OpenGuard::new_unchecked(Arc::clone(&dd));
             kassert_eq!(dd.stat().map_err(|_| "stat dd ov before rmdir")?.nlink, 2);
             unlink_at(&m.tables, None, b"/dd", true).map_err(|_| "rmdir dd ov r9")?;
@@ -3049,7 +3116,7 @@ fn sweep_r9_exchange_pair_and_notfound_recovery(base_img: &[u8], quota_before: u
         }
 
         // Read-only now (#349): no retry.
-        let sym = resolve_path(&m.tables, None, b"/sym_z", rf).map_err(|_| "resolve sym_z")?.inode;
+        let sym = resolve_inode_path(&m.tables, None, b"/sym_z", rf).map_err(|_| "resolve sym_z")?.inode().clone();
         kassert_eq!(sym.ino(), sym_orig_ino);
         kassert!(read_only_after(&m)?);
         kassert_eq!(unlink_at(&m.tables, None, b"/sym_z", false), Err(VfsError::RoFs));

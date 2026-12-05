@@ -69,6 +69,7 @@ struct MemInode {
     registry: InodeRegistry,
     next_ino: Arc<AtomicU64>,
     magic_target: Mutex<Option<Arc<dyn VfsInode>>>,
+    magic_path: Mutex<Option<crate::Path>>,
     locks: Mutex<AdvisoryLocks>,
     inner: Mutex<MemInodeData>,
 }
@@ -97,6 +98,7 @@ impl MemInode {
             registry,
             next_ino,
             magic_target: Mutex::new(None),
+            magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
                 mode,
@@ -129,6 +131,7 @@ impl MemInode {
             registry,
             next_ino,
             magic_target: Mutex::new(None),
+            magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
                 mode,
@@ -172,6 +175,7 @@ impl MemInode {
             registry,
             next_ino,
             magic_target: Mutex::new(None),
+            magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
                 mode,
@@ -210,6 +214,7 @@ impl MemInode {
             registry,
             next_ino,
             magic_target: Mutex::new(None),
+            magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
                 mode: 0o777,
@@ -377,6 +382,15 @@ impl VfsInode for MemInode {
 
     fn resolve_magic_link(&self) -> Option<Result<Arc<dyn VfsInode>, VfsError>> {
         self.magic_target.lock().unwrap().clone().map(Ok)
+    }
+
+    fn resolve_magic_path(&self) -> Option<Result<crate::Path, VfsError>> {
+        self.magic_path
+            .lock()
+            .unwrap()
+            .clone()
+            .map(Ok)
+            .or_else(|| self.resolve_magic_link().map(|target| target.and(Err(VfsError::Inval))))
     }
 
     fn stat(&self) -> Result<Metadata, VfsError> {
@@ -898,27 +912,30 @@ fn path_empty_slashes_and_limits() {
         open_inode(&env, None, b"/dir/file", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
 
     // 1. Empty path
-    assert_eq!(resolve_path(&env, Some(&dir), b"", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert_eq!(resolve_inode_path(&env, Some(&dir), b"", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
     let empty_ok =
-        resolve_path(&env, Some(&file), b"", ResolveFlags { empty_path: true, ..Default::default() }).unwrap();
-    assert_eq!(empty_ok.inode.ino(), file.ino());
+        resolve_inode_path(&env, Some(&file), b"", ResolveFlags { empty_path: true, ..Default::default() }).unwrap();
+    assert_eq!(empty_ok.inode().ino(), file.ino());
     // Not a symlink: ENOENT for an empty path (Linux's `do_readlinkat`),
     // EINVAL for any other.
     assert_eq!(readlink_at(&env, Some(&file), b"").unwrap_err(), VfsError::NoEnt);
     assert_eq!(readlink_at(&env, None, b"/dir/file").unwrap_err(), VfsError::Inval);
 
     // 2. Slash collapsing
-    let r1 = resolve_path(&env, None, b"///", ResolveFlags::default()).unwrap();
-    assert_eq!(r1.inode.ino(), root_fs.root_inode().ino());
-    let r2 = resolve_path(&env, None, b"///dir///file", ResolveFlags::default()).unwrap();
-    assert_eq!(r2.inode.ino(), file.ino());
+    let r1 = resolve_inode_path(&env, None, b"///", ResolveFlags::default()).unwrap();
+    assert_eq!(r1.inode().ino(), root_fs.root_inode().ino());
+    let r2 = resolve_inode_path(&env, None, b"///dir///file", ResolveFlags::default()).unwrap();
+    assert_eq!(r2.inode().ino(), file.ino());
 
     // 5. PATH_MAX / NAME_MAX
     let too_long_path = vec![b'a'; PATH_MAX];
-    assert_eq!(resolve_path(&env, None, &too_long_path, ResolveFlags::default()).unwrap_err(), VfsError::NameTooLong);
+    assert_eq!(
+        resolve_inode_path(&env, None, &too_long_path, ResolveFlags::default()).unwrap_err(),
+        VfsError::NameTooLong
+    );
     let mut long_comp = vec![b'/'];
     long_comp.extend_from_slice(&vec![b'x'; NAME_MAX + 1]);
-    assert_eq!(resolve_path(&env, None, &long_comp, ResolveFlags::default()).unwrap_err(), VfsError::NameTooLong);
+    assert_eq!(resolve_inode_path(&env, None, &long_comp, ResolveFlags::default()).unwrap_err(), VfsError::NameTooLong);
     let mut max_comp = vec![b'/'];
     max_comp.extend_from_slice(&vec![b'y'; NAME_MAX]);
     let _ = open_inode(&env, None, &max_comp, OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
@@ -936,16 +953,19 @@ fn path_physical_dotdot_and_non_dir_traversal() {
 
     // /a/link/.. resolves `..` in `/x/y`, landing in `/x` (not `/a`)!
     let resolved =
-        resolve_path(&env, None, b"/a/link/../marker", ResolveFlags { follow_final: true, ..Default::default() })
+        resolve_inode_path(&env, None, b"/a/link/../marker", ResolveFlags { follow_final: true, ..Default::default() })
             .unwrap();
-    assert_eq!(resolved.inode.ino(), x_file.ino());
+    assert_eq!(resolved.inode().ino(), x_file.ino());
 
     // `/nonexistent/..` must fail with ENOENT (never lexical collapse).
-    assert_eq!(resolve_path(&env, None, b"/nonexistent/..", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert_eq!(
+        resolve_inode_path(&env, None, b"/nonexistent/..", ResolveFlags::default()).unwrap_err(),
+        VfsError::NoEnt
+    );
 
     // Relative path from regular file dirfd returns ENOTDIR.
-    assert_eq!(resolve_path(&env, Some(&x_file), b"foo", ResolveFlags::default()).unwrap_err(), VfsError::NotDir);
-    assert_eq!(resolve_path(&env, Some(&x_file), b".", ResolveFlags::default()).unwrap_err(), VfsError::NotDir);
+    assert_eq!(resolve_inode_path(&env, Some(&x_file), b"foo", ResolveFlags::default()).unwrap_err(), VfsError::NotDir);
+    assert_eq!(resolve_inode_path(&env, Some(&x_file), b".", ResolveFlags::default()).unwrap_err(), VfsError::NotDir);
 }
 
 #[test]
@@ -957,9 +977,9 @@ fn symlink_depth_relative_and_trailing_slash_rules() {
 
     // 7. Relative symlink resolves relative to symlink's parent (`/d`), not cwd (`/`).
     symlink_at(&env, b"target", None, b"/d/rel_link").unwrap();
-    let r =
-        resolve_path(&env, None, b"/d/rel_link", ResolveFlags { follow_final: true, ..Default::default() }).unwrap();
-    assert_eq!(r.inode.ino(), file.ino());
+    let r = resolve_inode_path(&env, None, b"/d/rel_link", ResolveFlags { follow_final: true, ..Default::default() })
+        .unwrap();
+    assert_eq!(r.inode().ino(), file.ino());
 
     // 6. Symlink depth limit: 40 succeeds, 41 fails with ELOOP.
     mkdir_at(&env, None, b"/chain", 0o755, 0).unwrap();
@@ -969,9 +989,13 @@ fn symlink_depth_relative_and_trailing_slash_rules() {
         let name = format!("/chain/s{i}");
         symlink_at(&env, target.as_bytes(), None, name.as_bytes()).unwrap();
     }
-    assert!(resolve_path(&env, None, b"/chain/s40", ResolveFlags { follow_final: true, ..Default::default() }).is_ok());
+    assert!(
+        resolve_inode_path(&env, None, b"/chain/s40", ResolveFlags { follow_final: true, ..Default::default() })
+            .is_ok()
+    );
     assert_eq!(
-        resolve_path(&env, None, b"/chain/s41", ResolveFlags { follow_final: true, ..Default::default() }).unwrap_err(),
+        resolve_inode_path(&env, None, b"/chain/s41", ResolveFlags { follow_final: true, ..Default::default() })
+            .unwrap_err(),
         VfsError::Loop
     );
 
@@ -979,14 +1003,15 @@ fn symlink_depth_relative_and_trailing_slash_rules() {
     symlink_at(&env, b"loop_a", None, b"/loop_b").unwrap();
     symlink_at(&env, b"loop_b", None, b"/loop_a").unwrap();
     assert_eq!(
-        resolve_path(&env, None, b"/loop_a", ResolveFlags { follow_final: true, ..Default::default() }).unwrap_err(),
+        resolve_inode_path(&env, None, b"/loop_a", ResolveFlags { follow_final: true, ..Default::default() })
+            .unwrap_err(),
         VfsError::Loop
     );
 
     // 8. Symlink target ending in `/` pointing to regular file -> ENOTDIR
     symlink_at(&env, b"target/", None, b"/d/file_slash").unwrap();
     assert_eq!(
-        resolve_path(&env, None, b"/d/file_slash", ResolveFlags { follow_final: true, ..Default::default() })
+        resolve_inode_path(&env, None, b"/d/file_slash", ResolveFlags { follow_final: true, ..Default::default() })
             .unwrap_err(),
         VfsError::NotDir
     );
@@ -1095,28 +1120,28 @@ fn mount_table_dotdot_crossing_stacked_mounts_and_exdev() {
     env.mount(mnt.clone(), "/mnt", tmpfs.clone()).unwrap();
 
     // 4. `..` at global `/` clamps to `/`
-    let root_dotdot = resolve_path(&env, None, b"/../..", ResolveFlags::default()).unwrap();
-    assert_eq!(root_dotdot.inode.ino(), root_fs.root_inode().ino());
+    let root_dotdot = resolve_inode_path(&env, None, b"/../..", ResolveFlags::default()).unwrap();
+    assert_eq!(root_dotdot.inode().ino(), root_fs.root_inode().ino());
 
     // `..` at `/mnt` crosses back to `/`
     let sub = mkdir_at(&env, None, b"/mnt/sub", 0o755, 0).unwrap();
-    let back = resolve_path(&env, None, b"/mnt/sub/../..", ResolveFlags::default()).unwrap();
-    assert_eq!(back.inode.ino(), root_fs.root_inode().ino());
-    assert_eq!(back.inode.dev_id(), DevId::ROOT);
+    let back = resolve_inode_path(&env, None, b"/mnt/sub/../..", ResolveFlags::default()).unwrap();
+    assert_eq!(back.inode().ino(), root_fs.root_inode().ino());
+    assert_eq!(back.inode().dev_id(), DevId::ROOT);
 
     // `compute_cwd_path` inside mountpoint `/mnt/sub`
     assert_eq!(compute_cwd_path(&env, &sub).unwrap(), b"/mnt/sub");
 
     // Stacked mount over `/mnt`
-    let mnt_top = resolve_path(&env, None, b"/mnt", ResolveFlags::default()).unwrap().inode;
+    let mnt_top = resolve_inode_path(&env, None, b"/mnt", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(mnt_top.dev_id(), DevId::TMPFS);
     let overlay_fs = MemFs::new(DevId::makedev(0, 99), "tmpfs2", false);
     env.mount(mnt_top.clone(), "/mnt", overlay_fs.clone()).unwrap();
 
     // `/mnt/..` across stacked mounts unwinds all the way to `/`
-    let stacked_back = resolve_path(&env, None, b"/mnt/..", ResolveFlags::default()).unwrap();
-    assert_eq!(stacked_back.inode.dev_id(), DevId::ROOT);
-    assert_eq!(stacked_back.inode.ino(), root_fs.root_inode().ino());
+    let stacked_back = resolve_inode_path(&env, None, b"/mnt/..", ResolveFlags::default()).unwrap();
+    assert_eq!(stacked_back.inode().dev_id(), DevId::ROOT);
+    assert_eq!(stacked_back.inode().ino(), root_fs.root_inode().ino());
 
     // Unmounting underlying mount fails EBUSY while child mount is stacked; unmounting top succeeds.
     assert_eq!(env.umount(mnt.dev_id(), mnt.ino()).unwrap_err(), VfsError::Busy);
@@ -1171,7 +1196,8 @@ fn non_utf8_names_are_bytes_through_every_operation() {
     drop(of);
     // A cold lookup and a cached one find the same inode.
     assert_eq!(dir.lookup(b"\xfe\xfdfile").unwrap().ino(), file.ino());
-    let found = resolve_path(&env, None, b"/d\xff/\xfe\xfdfile", ResolveFlags::default()).unwrap().inode;
+    let found =
+        resolve_inode_path(&env, None, b"/d\xff/\xfe\xfdfile", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&found, &file));
     assert!(env.dentry_get(dir.dev_id(), dir.ino(), b"\xfe\xfdfile").is_some());
     // Names that differ only in their non-UTF-8 bytes are two names (a
@@ -1183,7 +1209,7 @@ fn non_utf8_names_are_bytes_through_every_operation() {
     // create) is cached, tells a lossy key apart (both would be
     // `\u{fffd}\u{fffd}file`, and it would hand back `\xfe\xfcfile`'s inode).
     for (name, want) in [(&b"/d\xff/\xfe\xfcfile"[..], &other), (b"/d\xff/\xfe\xfdfile", &file)] {
-        let got = resolve_path(&env, None, name, ResolveFlags::default()).unwrap().inode;
+        let got = resolve_inode_path(&env, None, name, ResolveFlags::default()).unwrap().inode().clone();
         assert!(Arc::ptr_eq(&got, want), "{:?} resolves to its own inode", Escaped(name));
     }
     let mut names = listed_names(&dir);
@@ -1196,14 +1222,21 @@ fn non_utf8_names_are_bytes_through_every_operation() {
     // Rename, then a hard link and a symlink whose target isn't UTF-8.
     rename_at2(&env, None, b"/d\xff/\xfe\xfdfile", None, b"/d\xff/\xc3(", RenameFlags(0)).unwrap();
     assert_eq!(dir.lookup(b"\xfe\xfdfile").unwrap_err(), VfsError::NoEnt);
-    assert_eq!(resolve_path(&env, None, b"/d\xff/\xfe\xfdfile", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
-    assert!(Arc::ptr_eq(&resolve_path(&env, None, b"/d\xff/\xc3(", ResolveFlags::default()).unwrap().inode, &file));
+    assert_eq!(
+        resolve_inode_path(&env, None, b"/d\xff/\xfe\xfdfile", ResolveFlags::default()).unwrap_err(),
+        VfsError::NoEnt
+    );
+    assert!(Arc::ptr_eq(
+        &resolve_inode_path(&env, None, b"/d\xff/\xc3(", ResolveFlags::default()).unwrap().inode().clone(),
+        &file
+    ));
     link_at(&env, None, b"/d\xff/\xc3(", None, b"/d\xff/\xe2\x82", false, false).unwrap();
     assert_eq!(file.stat().unwrap().nlink, 2);
     symlink_at(&env, b"\xc3(", None, b"/d\xff/ln\xff").unwrap();
     assert_eq!(readlink_at(&env, None, b"/d\xff/ln\xff").unwrap(), b"\xc3(");
-    let through = resolve_path(&env, None, b"/d\xff/ln\xff", ResolveFlags { follow_final: true, ..Default::default() });
-    assert!(Arc::ptr_eq(&through.unwrap().inode, &file));
+    let through =
+        resolve_inode_path(&env, None, b"/d\xff/ln\xff", ResolveFlags { follow_final: true, ..Default::default() });
+    assert!(Arc::ptr_eq(&through.unwrap().inode().clone(), &file));
     // Removed by name, and the directory then removes as empty.
     for name in [b"/d\xff/\xc3(" as &[u8], b"/d\xff/\xe2\x82", b"/d\xff/ln\xff"] {
         unlink_at(&env, None, name, false).unwrap();
@@ -1211,7 +1244,7 @@ fn non_utf8_names_are_bytes_through_every_operation() {
     unlink_at(&env, None, b"/d\xff/s\x80", true).unwrap();
     assert!(listed_names(&dir).is_empty());
     unlink_at(&env, None, b"/d\xff", true).unwrap();
-    assert_eq!(resolve_path(&env, None, b"/d\xff", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert_eq!(resolve_inode_path(&env, None, b"/d\xff", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
 }
 
 #[test]
@@ -1260,15 +1293,15 @@ fn dentry_cache_rules_and_invalidation() {
     let (env, _) = setup_vfs();
     mkdir_at(&env, None, b"/dir", 0o755, 0).unwrap();
     open_inode(&env, None, b"/dir/f", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
-    assert!(resolve_path(&env, None, b"/dir/f", ResolveFlags::default()).is_ok());
+    assert!(resolve_inode_path(&env, None, b"/dir/f", ResolveFlags::default()).is_ok());
     assert!(env.dentry_get(DevId::ROOT, 1, b"dir").is_some());
 
     unlink_at(&env, None, b"/dir/f", false).unwrap();
-    assert_eq!(resolve_path(&env, None, b"/dir/f", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert_eq!(resolve_inode_path(&env, None, b"/dir/f", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
 
     rename_at2(&env, None, b"/dir", None, b"/dir2", RenameFlags(0)).unwrap();
-    assert_eq!(resolve_path(&env, None, b"/dir", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
-    assert!(resolve_path(&env, None, b"/dir2", ResolveFlags::default()).is_ok());
+    assert_eq!(resolve_inode_path(&env, None, b"/dir", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert!(resolve_inode_path(&env, None, b"/dir2", ResolveFlags::default()).is_ok());
 }
 
 #[test]
@@ -1296,7 +1329,7 @@ fn unlink_rmdir_and_renameat2_error_matrix() {
     assert_eq!(unlink_at(&env, None, b"/to_d/", false).unwrap_err(), VfsError::NotDir);
     assert_eq!(unlink_at(&env, None, b"/missing/", false).unwrap_err(), VfsError::NoEnt);
     unlink_at(&env, None, b"/to_d", false).unwrap();
-    assert!(resolve_path(&env, None, b"/d", ResolveFlags::default()).is_ok());
+    assert!(resolve_inode_path(&env, None, b"/d", ResolveFlags::default()).is_ok());
     // A missing name that isn't UTF-8 is ENOENT as any other missing name
     // (`non_utf8_names_are_bytes_through_every_operation` has the rest).
     assert_eq!(unlink_at(&env, None, b"/\xff", false).unwrap_err(), VfsError::NoEnt);
@@ -1333,8 +1366,14 @@ fn unlink_rmdir_and_renameat2_error_matrix() {
     );
     // RENAME_EXCHANGE swaps file `/f` and dir `/d`
     rename_at2(&env, None, b"/f", None, b"/d", RenameFlags(RenameFlags::EXCHANGE)).unwrap();
-    assert_eq!(resolve_path(&env, None, b"/f", ResolveFlags::default()).unwrap().inode.inode_type(), InodeType::Dir);
-    assert_eq!(resolve_path(&env, None, b"/d", ResolveFlags::default()).unwrap().inode.inode_type(), InodeType::File);
+    assert_eq!(
+        resolve_inode_path(&env, None, b"/f", ResolveFlags::default()).unwrap().inode().clone().inode_type(),
+        InodeType::Dir
+    );
+    assert_eq!(
+        resolve_inode_path(&env, None, b"/d", ResolveFlags::default()).unwrap().inode().clone().inode_type(),
+        InodeType::File
+    );
     // Swap back so `/f` is File and `/d` is Dir
     rename_at2(&env, None, b"/f", None, b"/d", RenameFlags(RenameFlags::EXCHANGE)).unwrap();
 
@@ -1348,7 +1387,10 @@ fn unlink_rmdir_and_renameat2_error_matrix() {
     // ... but a directory may be renamed to a slashed new name.
     mkdir_at(&env, None, b"/d2src", 0o755, 0).unwrap();
     rename_at2(&env, None, b"/d2src", None, b"/d2/", RenameFlags(0)).unwrap();
-    assert_eq!(resolve_path(&env, None, b"/d2", ResolveFlags::default()).unwrap().inode.inode_type(), InodeType::Dir);
+    assert_eq!(
+        resolve_inode_path(&env, None, b"/d2", ResolveFlags::default()).unwrap().inode().clone().inode_type(),
+        InodeType::Dir
+    );
     unlink_at(&env, None, b"/d2", true).unwrap();
     // RENAME_NOREPLACE's EEXIST comes before the trailing slashes' ENOTDIR,
     // the same inode both sides included.
@@ -1412,7 +1454,7 @@ fn open_unlinked_file_dir_and_compute_cwd_after_rename() {
 
     // 20. Unlink while open: dentry & InodeCache removed, synthetic ino, lock_id immutable, I/O continues
     unlink_at(&env, None, b"/open_file", false).unwrap();
-    assert_eq!(resolve_path(&env, None, b"/open_file", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert_eq!(resolve_inode_path(&env, None, b"/open_file", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
     assert!(env.inode_get(DevId::ROOT, orig_ino).is_none());
     assert!(file_inode.is_detached());
     assert_ne!(file_inode.ino(), orig_ino);
@@ -1979,7 +2021,7 @@ fn hard_links_access_checks_and_symlink_creation_edges() {
     unlink_at(&env, None, b"/orig", false).unwrap();
     assert_eq!(orig.stat().unwrap().nlink, 1);
     assert!(env.inode_get(DevId::ROOT, orig.ino()).is_some());
-    let via_alias = resolve_path(&env, None, b"/sub/alias", ResolveFlags::default()).unwrap().inode;
+    let via_alias = resolve_inode_path(&env, None, b"/sub/alias", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(via_alias.ino(), orig.ino());
 
     // Directory hard link rejected with EPERM, but only after the new name's
@@ -2132,7 +2174,7 @@ fn lock9_is_never_held_during_inode_calls() {
     )
     .unwrap();
     symlink_at(probe.as_ref(), b"b", Some(&checking_root), b"a/s").unwrap();
-    let _ = resolve_path(
+    let _ = resolve_inode_path(
         probe.as_ref(),
         Some(&checking_root),
         b"a/s",
@@ -2298,8 +2340,8 @@ fn dotdot_unifies_through_inode_cache_and_crosses_stacked_mounts() {
     let raw_parent = sub.lookup(b"..").unwrap();
     assert!(!Arc::ptr_eq(&raw_parent, &dir));
 
-    // `resolve_path("/dir/sub/..")` must unify through InodeCache to the exact `dir` Arc.
-    let via_dotdot = resolve_path(&env, None, b"/dir/sub/..", ResolveFlags::default()).unwrap().inode;
+    // `resolve_inode_path("/dir/sub/..")` must unify through InodeCache to the exact `dir` Arc.
+    let via_dotdot = resolve_inode_path(&env, None, b"/dir/sub/..", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&via_dotdot, &dir));
 
     let guard = OpenGuard::new_unchecked(via_dotdot);
@@ -2323,7 +2365,8 @@ fn overmounted_global_root_dotdot_clamps_and_stacked_step_up() {
     env.mount(mnt, "/mnt", tmpfs.clone()).unwrap();
 
     // Stepping `..` from obscured `/mnt/sub` lands on the mounted `tmpfs` root!
-    let stepped = resolve_path(&env, Some(&obscured_sub), b"..", ResolveFlags::default()).unwrap().inode;
+    let stepped =
+        resolve_inode_path(&env, Some(&obscured_sub), b"..", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(stepped.dev_id(), DevId::TMPFS);
     assert_eq!(stepped.ino(), tmpfs.root_inode().ino());
 
@@ -2334,11 +2377,14 @@ fn overmounted_global_root_dotdot_clamps_and_stacked_step_up() {
     let overlay_sub = mkdir_at(&env, None, b"/sub", 0o755, 0).unwrap();
 
     // `/..` must stay clamped on `overlay_root`, never escaping to `root_fs`.
-    let dotdot = resolve_path(&env, None, b"/..", ResolveFlags::default()).unwrap().inode;
+    let dotdot = resolve_inode_path(&env, None, b"/..", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(dotdot.dev_id(), overlay_root.dev_id());
     assert_eq!(dotdot.ino(), overlay_root.root_inode().ino());
-    assert_eq!(resolve_path(&env, None, b"/../hidden_secret", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
-    assert!(resolve_path(&env, None, b"/../visible", ResolveFlags::default()).is_ok());
+    assert_eq!(
+        resolve_inode_path(&env, None, b"/../hidden_secret", ResolveFlags::default()).unwrap_err(),
+        VfsError::NoEnt
+    );
+    assert!(resolve_inode_path(&env, None, b"/../visible", ResolveFlags::default()).is_ok());
 
     // `compute_cwd_path` on overmounted `/` and `/sub`.
     assert_eq!(compute_cwd_path(&env, &overlay_root.root_inode()).unwrap(), b"/");
@@ -2407,7 +2453,8 @@ fn open_creat_dangling_symlinks_and_existing_dir_edges() {
     let (created, _) =
         open_inode(&env, None, b"/dangling", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
     created.write_at(0, b"via-sym").unwrap();
-    let resolved_target = resolve_path(&env, None, b"/new_via_sym", ResolveFlags::default()).unwrap().inode;
+    let resolved_target =
+        resolve_inode_path(&env, None, b"/new_via_sym", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(resolved_target.ino(), created.ino());
 
     // 2. Relative dangling symlink resolves relative to symlink's parent `/sub`, not `/`.
@@ -2416,10 +2463,10 @@ fn open_creat_dangling_symlinks_and_existing_dir_edges() {
         open_inode(&env, None, b"/sub/rel_dangling", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
             .unwrap();
     assert_eq!(
-        resolve_path(&env, None, b"/sub/rel_created", ResolveFlags::default()).unwrap().inode.ino(),
+        resolve_inode_path(&env, None, b"/sub/rel_created", ResolveFlags::default()).unwrap().inode().clone().ino(),
         rel_created.ino()
     );
-    assert_eq!(resolve_path(&env, None, b"/rel_created", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert_eq!(resolve_inode_path(&env, None, b"/rel_created", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
 
     // 3. Chained dangling symlinks across directories.
     symlink_at(&env, b"sub/s2", None, b"/s1").unwrap();
@@ -2427,7 +2474,7 @@ fn open_creat_dangling_symlinks_and_existing_dir_edges() {
     let (chain_final, _) =
         open_inode(&env, None, b"/s1", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
     assert_eq!(
-        resolve_path(&env, None, b"/chain_final", ResolveFlags::default()).unwrap().inode.ino(),
+        resolve_inode_path(&env, None, b"/chain_final", ResolveFlags::default()).unwrap().inode().clone().ino(),
         chain_final.ino()
     );
 
@@ -2460,7 +2507,7 @@ fn open_creat_dangling_symlinks_and_existing_dir_edges() {
     let (l40_file, _) =
         open_inode(&env, None, b"/c/l40", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
     assert_eq!(
-        resolve_path(&env, None, b"/c/final_target", ResolveFlags::default()).unwrap().inode.ino(),
+        resolve_inode_path(&env, None, b"/c/final_target", ResolveFlags::default()).unwrap().inode().clone().ino(),
         l40_file.ino()
     );
 
@@ -2878,7 +2925,9 @@ fn rofs_exempts_every_special_file_in_access_and_open() {
     env.mount(mp, "/ro", ro).unwrap();
 
     let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
-    let inode = |name: &str| resolve_path(&env, None, format!("/ro/{name}").as_bytes(), nofollow).unwrap().inode;
+    let inode = |name: &str| {
+        resolve_inode_path(&env, None, format!("/ro/{name}").as_bytes(), nofollow).unwrap().inode().clone()
+    };
     let open = |name: &str, bits: u32| {
         open_inode(&env, None, format!("/ro/{name}").as_bytes(), OpenFlags(bits), 0, 0).map(|(i, _)| i.inode_type())
     };
@@ -2915,7 +2964,7 @@ fn open_creat_chained_trailing_slash_magic_depth_and_sym_dir_edges() {
             .unwrap_err(),
         VfsError::IsDir
     );
-    assert_eq!(resolve_path(&env, None, b"/missing", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert_eq!(resolve_inode_path(&env, None, b"/missing", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
 
     symlink_at(&env, b"s2_file/", None, b"/s1_file").unwrap();
     symlink_at(&env, b"/sub/existing_file", None, b"/s2_file").unwrap();
@@ -3166,7 +3215,7 @@ fn lookup_component_does_not_resurrect_dentry_across_concurrent_rename_unlink_or
         open_inode(env.as_ref(), None, b"/ren_dir/target", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
             .unwrap();
     target_file.write_at(0, b"orig").unwrap();
-    // Evict `"target"` from DentryCache so `resolve_path` hits the cache-miss `lookup_component` path.
+    // Evict `"target"` from DentryCache so `resolve_inode_path` hits the cache-miss `lookup_component` path.
     env.dentry_invalidate(ren_dir.dev_id(), ren_dir.ino(), b"target");
 
     let env_for_ren = Arc::clone(&env);
@@ -3177,15 +3226,15 @@ fn lookup_component_does_not_resurrect_dentry_across_concurrent_rename_unlink_or
                 .unwrap();
         }),
     );
-    let pre_ren = resolve_path(env.as_ref(), Some(&hook_ren_dir), b"target", ResolveFlags::default()).unwrap();
-    assert_eq!(pre_ren.inode.ino(), target_file.ino());
+    let pre_ren = resolve_inode_path(env.as_ref(), Some(&hook_ren_dir), b"target", ResolveFlags::default()).unwrap();
+    assert_eq!(pre_ren.inode().ino(), target_file.ino());
     assert_eq!(env.dentry_get(ren_dir.dev_id(), ren_dir.ino(), b"target"), None);
     assert_eq!(
-        resolve_path(env.as_ref(), None, b"/ren_dir/target", ResolveFlags::default()).unwrap_err(),
+        resolve_inode_path(env.as_ref(), None, b"/ren_dir/target", ResolveFlags::default()).unwrap_err(),
         VfsError::NoEnt
     );
-    let moved = resolve_path(env.as_ref(), None, b"/ren_dir/moved", ResolveFlags::default()).unwrap();
-    assert_eq!(moved.inode.ino(), target_file.ino());
+    let moved = resolve_inode_path(env.as_ref(), None, b"/ren_dir/moved", ResolveFlags::default()).unwrap();
+    assert_eq!(moved.inode().ino(), target_file.ino());
 
     // Subcase 2: Concurrent `unlink_at` immediately before `lookup_component` cache publication.
     let un_dir = mkdir_at(env.as_ref(), None, b"/un_dir", 0o755, 0).unwrap();
@@ -3204,12 +3253,12 @@ fn lookup_component_does_not_resurrect_dentry_across_concurrent_rename_unlink_or
             unlink_at(env_for_un.as_ref(), None, b"/un_dir/ufile", false).unwrap();
         }),
     );
-    let pre_un = resolve_path(env.as_ref(), Some(&hook_un_dir), b"ufile", ResolveFlags::default()).unwrap();
-    assert_eq!(pre_un.inode.ino(), ufile_ino);
+    let pre_un = resolve_inode_path(env.as_ref(), Some(&hook_un_dir), b"ufile", ResolveFlags::default()).unwrap();
+    assert_eq!(pre_un.inode().ino(), ufile_ino);
     assert_eq!(env.dentry_get(un_dir.dev_id(), un_dir.ino(), b"ufile"), None);
     assert!(env.inode_get(ufile_dev, ufile_ino).is_none());
     assert_eq!(
-        resolve_path(env.as_ref(), None, b"/un_dir/ufile", ResolveFlags::default()).unwrap_err(),
+        resolve_inode_path(env.as_ref(), None, b"/un_dir/ufile", ResolveFlags::default()).unwrap_err(),
         VfsError::NoEnt
     );
 
@@ -3232,15 +3281,15 @@ fn lookup_component_does_not_resurrect_dentry_across_concurrent_rename_unlink_or
             env_for_mnt.mount(mp_raw, "/mp", child_fs_dyn).unwrap();
         }),
     );
-    let pre_mnt = resolve_path(env.as_ref(), Some(&hook_mp_dir), b"under_mp", ResolveFlags::default()).unwrap();
-    assert_eq!(pre_mnt.inode.dev_id(), DevId::ROOT);
+    let pre_mnt = resolve_inode_path(env.as_ref(), Some(&hook_mp_dir), b"under_mp", ResolveFlags::default()).unwrap();
+    assert_eq!(pre_mnt.inode().dev_id(), DevId::ROOT);
     assert_eq!(env.dentry_get(mp_dir.dev_id(), mp_dir.ino(), b"under_mp"), None);
     assert_eq!(
-        resolve_path(env.as_ref(), None, b"/mp/under_mp", ResolveFlags::default()).unwrap_err(),
+        resolve_inode_path(env.as_ref(), None, b"/mp/under_mp", ResolveFlags::default()).unwrap_err(),
         VfsError::NoEnt
     );
-    let mounted_res = resolve_path(env.as_ref(), None, b"/mp/inside_mount", ResolveFlags::default()).unwrap();
-    assert_eq!(mounted_res.inode.dev_id(), DevId::TMPFS);
+    let mounted_res = resolve_inode_path(env.as_ref(), None, b"/mp/inside_mount", ResolveFlags::default()).unwrap();
+    assert_eq!(mounted_res.inode().dev_id(), DevId::TMPFS);
 }
 
 #[test]
@@ -3580,7 +3629,7 @@ fn assert_test_lock9_free() {
 /// by `'static` for a `TypeId`.
 fn lock9_level<T>() -> u8 {
     let name = core::any::type_name::<T>();
-    if name.ends_with("::MountTable") {
+    if name.ends_with("::MountTable") || name.ends_with("::MountTree") {
         0
     } else if name.ends_with("::DentryCache") {
         1
@@ -4693,7 +4742,8 @@ fn inode_cache_survives_unrelated_dentry_invalidations_on_fresh_arc_backend() {
         0,
     )
     .unwrap();
-    let resolved_c = resolve_path(env_nolock.as_ref(), None, b"/f_create", ResolveFlags::default()).unwrap().inode;
+    let resolved_c =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/f_create", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&created, &resolved_c));
 
     // 2. Unrelated unlink right after `mkdir`.
@@ -4705,7 +4755,8 @@ fn inode_cache_survives_unrelated_dentry_invalidations_on_fresh_arc_backend() {
         }),
     );
     let mk = mkdir_at(env_nolock.as_ref(), None, b"/d_mkdir", 0o755, 0).unwrap();
-    let resolved_m = resolve_path(env_nolock.as_ref(), None, b"/d_mkdir", ResolveFlags::default()).unwrap().inode;
+    let resolved_m =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/d_mkdir", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&mk, &resolved_m));
 
     // 3. Unrelated unlink right after `symlink`.
@@ -4717,10 +4768,11 @@ fn inode_cache_survives_unrelated_dentry_invalidations_on_fresh_arc_backend() {
         }),
     );
     let sym = symlink_at(env_nolock.as_ref(), b"/f_create", None, b"/s_sym").unwrap();
-    let resolved_s = resolve_path(env_nolock.as_ref(), None, b"/s_sym", ResolveFlags::default()).unwrap().inode;
+    let resolved_s =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/s_sym", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&sym, &resolved_s));
 
-    // Parts 4–5 run `resolve_path` `post_lookup` hooks (not holding Lock 3) with `use_rename_lock = true`.
+    // Parts 4–5 run `resolve_inode_path` `post_lookup` hooks (not holding Lock 3) with `use_rename_lock = true`.
     let fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let env = mounted_tables(Arc::clone(&fs) as Arc<dyn FileSystem>);
     let (created_l, _) =
@@ -4741,7 +4793,7 @@ fn inode_cache_survives_unrelated_dentry_invalidations_on_fresh_arc_backend() {
             unlink_at(env_l.as_ref(), None, b"/unrel_4", false).unwrap();
         }),
     );
-    let looked = resolve_path(env.as_ref(), None, b"/f_create", ResolveFlags::default()).unwrap().inode;
+    let looked = resolve_inode_path(env.as_ref(), None, b"/f_create", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&created_l, &looked));
 
     // 5. Codex P1 preserved: same-key `unlink` or `rename` right after `lookup` still skips DentryCache resurrection.
@@ -4753,10 +4805,13 @@ fn inode_cache_survives_unrelated_dentry_invalidations_on_fresh_arc_backend() {
             unlink_at(env_same.as_ref(), None, b"/unrel_5", false).unwrap();
         }),
     );
-    let pre_un = resolve_path(env.as_ref(), None, b"/unrel_5", ResolveFlags::default()).unwrap().inode;
+    let pre_un = resolve_inode_path(env.as_ref(), None, b"/unrel_5", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(pre_un.stat().unwrap().nlink, 0);
     assert!(env.dentry_get(DevId::ROOT, 1, b"unrel_5").is_none());
-    assert_eq!(resolve_path(env.as_ref(), None, b"/unrel_5", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
+    assert_eq!(
+        resolve_inode_path(env.as_ref(), None, b"/unrel_5", ResolveFlags::default()).unwrap_err(),
+        VfsError::NoEnt
+    );
 
     open_inode(env.as_ref(), None, b"/ren_src", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
     env.dentry_invalidate(DevId::ROOT, 1, b"ren_src");
@@ -4767,10 +4822,13 @@ fn inode_cache_survives_unrelated_dentry_invalidations_on_fresh_arc_backend() {
             rename_at2(env_ren.as_ref(), None, b"/ren_src", None, b"/ren_dst", RenameFlags(0)).unwrap();
         }),
     );
-    let pre_ren = resolve_path(env.as_ref(), None, b"/ren_src", ResolveFlags::default()).unwrap().inode;
+    let pre_ren = resolve_inode_path(env.as_ref(), None, b"/ren_src", ResolveFlags::default()).unwrap().inode().clone();
     assert!(env.dentry_get(DevId::ROOT, 1, b"ren_src").is_none());
-    assert_eq!(resolve_path(env.as_ref(), None, b"/ren_src", ResolveFlags::default()).unwrap_err(), VfsError::NoEnt);
-    let dst = resolve_path(env.as_ref(), None, b"/ren_dst", ResolveFlags::default()).unwrap().inode;
+    assert_eq!(
+        resolve_inode_path(env.as_ref(), None, b"/ren_src", ResolveFlags::default()).unwrap_err(),
+        VfsError::NoEnt
+    );
+    let dst = resolve_inode_path(env.as_ref(), None, b"/ren_dst", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&pre_ren, &dst));
 }
 
@@ -4805,8 +4863,8 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
             bar.write_at(0, b"BAR").unwrap();
         }),
     );
-    let got_foo = resolve_path(env.as_ref(), None, b"/a/foo", ResolveFlags::default()).unwrap().inode;
-    let bar_live = resolve_path(env.as_ref(), None, b"/a/bar", ResolveFlags::default()).unwrap().inode;
+    let got_foo = resolve_inode_path(env.as_ref(), None, b"/a/foo", ResolveFlags::default()).unwrap().inode().clone();
+    let bar_live = resolve_inode_path(env.as_ref(), None, b"/a/bar", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(bar_live.ino(), foo_ino);
     assert!(!Arc::ptr_eq(&got_foo, &bar_live));
     let mut buf = [0u8; 8];
@@ -4848,7 +4906,8 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
     let (got_ex, _) =
         open_inode(env_nolock.as_ref(), None, b"/a/ex", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
             .unwrap();
-    let bar_ex = resolve_path(env_nolock.as_ref(), None, b"/a/bar_ex", ResolveFlags::default()).unwrap().inode;
+    let bar_ex =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/a/bar_ex", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(bar_ex.ino(), ex_ino);
     assert!(!Arc::ptr_eq(&got_ex, &bar_ex));
     assert_ne!(got_ex.ino(), ex_ino);
@@ -4878,7 +4937,8 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
     let (got_c1, _) =
         open_inode(env_nolock.as_ref(), None, b"/a/c1", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
             .unwrap();
-    let bar_c1 = resolve_path(env_nolock.as_ref(), None, b"/a/bar_c1", ResolveFlags::default()).unwrap().inode;
+    let bar_c1 =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/a/bar_c1", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(got_c1.ino(), bar_c1.ino());
     assert!(!Arc::ptr_eq(&got_c1, &bar_c1));
     assert_eq!(got_c1.stat().unwrap().nlink, 0);
@@ -4903,7 +4963,8 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
         }),
     );
     let got_d1 = mkdir_at(env_nolock.as_ref(), None, b"/a/d1", 0o755, 0).unwrap();
-    let bar_d1 = resolve_path(env_nolock.as_ref(), None, b"/a/bar_d1", ResolveFlags::default()).unwrap().inode;
+    let bar_d1 =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/a/bar_d1", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(got_d1.ino(), bar_d1.ino());
     assert_eq!(got_d1.inode_type(), InodeType::Dir);
     assert_eq!(bar_d1.inode_type(), InodeType::File);
@@ -4928,7 +4989,8 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
         }),
     );
     let got_s1 = symlink_at(env_nolock.as_ref(), b"/a/bar", None, b"/a/s1").unwrap();
-    let bar_s1 = resolve_path(env_nolock.as_ref(), None, b"/a/bar_s1", ResolveFlags::default()).unwrap().inode;
+    let bar_s1 =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/a/bar_s1", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(got_s1.ino(), bar_s1.ino());
     assert_eq!(got_s1.inode_type(), InodeType::Symlink);
     assert_eq!(bar_s1.inode_type(), InodeType::File);
@@ -4951,7 +5013,8 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
         open_inode(env_nolock.as_ref(), None, b"/a/new_f", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
             .unwrap();
     assert_eq!(new_f.ino(), old_f_ino);
-    let res_new_f = resolve_path(env_nolock.as_ref(), None, b"/a/new_f", ResolveFlags::default()).unwrap().inode;
+    let res_new_f =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/a/new_f", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&new_f, &res_new_f));
 
     let (old_d, _) =
@@ -4968,7 +5031,8 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
     );
     let new_d = mkdir_at(env_nolock.as_ref(), None, b"/a/new_d", 0o755, 0).unwrap();
     assert_eq!(new_d.ino(), old_d_ino);
-    let res_new_d = resolve_path(env_nolock.as_ref(), None, b"/a/new_d", ResolveFlags::default()).unwrap().inode;
+    let res_new_d =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/a/new_d", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&new_d, &res_new_d));
 
     let (old_s, _) =
@@ -4985,7 +5049,8 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
     );
     let new_s = symlink_at(env_nolock.as_ref(), b"new_f", None, b"/a/new_s").unwrap();
     assert_eq!(new_s.ino(), old_s_ino);
-    let res_new_s = resolve_path(env_nolock.as_ref(), None, b"/a/new_s", ResolveFlags::default()).unwrap().inode;
+    let res_new_s =
+        resolve_inode_path(env_nolock.as_ref(), None, b"/a/new_s", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&new_s, &res_new_s));
 
     // `Case Y` on `lookup_component`: `old_l` unlinked and `new_l` created reusing `old_l`'s ino right before `dir.lookup(b"new_l")`.
@@ -5010,9 +5075,11 @@ fn ino_reuse_during_lookup_create_mkdir_symlink_never_aliases_wrong_file() {
             .unwrap();
         }),
     );
-    let res_new_l_1 = resolve_path(env.as_ref(), None, b"/a/new_l", ResolveFlags::default()).unwrap().inode;
+    let res_new_l_1 =
+        resolve_inode_path(env.as_ref(), None, b"/a/new_l", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(res_new_l_1.ino(), old_l_ino);
-    let res_new_l_2 = resolve_path(env.as_ref(), None, b"/a/new_l", ResolveFlags::default()).unwrap().inode;
+    let res_new_l_2 =
+        resolve_inode_path(env.as_ref(), None, b"/a/new_l", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&res_new_l_1, &res_new_l_2));
 }
 
@@ -5078,7 +5145,10 @@ fn concurrent_hardlink_unlink_and_rename_overwrite_evicts_inode_cache() {
                 assert!(!fresh.is_detached());
                 assert_eq!(fresh.stat().unwrap().nlink, 1);
                 fresh.write_at(0, b"fresh_hl").unwrap();
-                let resolved = resolve_path(env.as_ref(), None, b"/hl/fresh", ResolveFlags::default()).unwrap().inode;
+                let resolved = resolve_inode_path(env.as_ref(), None, b"/hl/fresh", ResolveFlags::default())
+                    .unwrap()
+                    .inode()
+                    .clone();
                 assert!(Arc::ptr_eq(&fresh, &resolved));
                 unlink_at(env.as_ref(), None, b"/hl/fresh", false).unwrap();
             }
@@ -5244,8 +5314,8 @@ fn mount_asks_the_mountpoints_type_before_taking_lock9() {
 }
 
 /// #320: `mount` and `mount_root` seed the mounted root into `InodeCache`.
-/// When that root is cached already (an inode of a filesystem cached before
-/// it was mounted: `inode_get_or_insert` doesn't ask), the cached one wins,
+/// Inject an already-cached root directly: public insertion now requires a
+/// live mount (#656). Even in this collision the cached one wins,
 /// and the root `mount` got from `root_inode()` (a fresh handle, its only
 /// reference) drops after the locks are released.
 #[test]
@@ -5255,14 +5325,16 @@ fn mount_seeds_losing_to_a_cached_root_drop_after_releasing_lock9() {
     let mp = root_fs.root_inode().mkdir(b"mnt", 0o755).unwrap();
     let fs = FreshArcReusingFs::new(DevId::TMPFS, "fresh-tmpfs", false, true);
     let inner = Arc::clone(&fs.inner);
-    let seeded = env.inode_get_or_insert(fs.root_inode());
+    let root = fs.root_inode();
+    let seeded = env.with_inodes(|inodes, released| inodes.get_or_insert(root, released));
     inner.handle_drops.expect(1, "mount's losing root", || env.mount(mp, "/mnt", fs as Arc<dyn FileSystem>).unwrap());
     assert!(Arc::ptr_eq(&env.inode_get(DevId::TMPFS, seeded.ino()).unwrap(), &seeded), "mount: the cached root lost");
 
     let env = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
     let fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let inner = Arc::clone(&fs.inner);
-    let seeded = env.inode_get_or_insert(fs.root_inode());
+    let root = fs.root_inode();
+    let seeded = env.with_inodes(|inodes, released| inodes.get_or_insert(root, released));
     inner.handle_drops.expect(1, "mount_root's losing root", || env.mount_root(fs as Arc<dyn FileSystem>).unwrap());
     assert!(
         Arc::ptr_eq(&env.inode_get(DevId::ROOT, seeded.ino()).unwrap(), &seeded),
@@ -5542,7 +5614,7 @@ fn umount_forgets_the_unmounted_filesystems_names() {
     // The same inode number `d` had on the first one, or the check below
     // would pass with the name left behind.
     assert_eq!(mkdir_at(&env, None, b"/mnt/other", 0o755, 0).unwrap().ino(), d_ino);
-    assert_eq!(resolve_path(&env, None, b"/mnt/d", nofollow).err(), Some(VfsError::NoEnt));
+    assert_eq!(resolve_inode_path(&env, None, b"/mnt/d", nofollow).err(), Some(VfsError::NoEnt));
 }
 
 /// The table probes' generation and identity rules, each call alone: a
@@ -5664,7 +5736,7 @@ fn cross_mounts_down_vs_umount_does_not_leak_unmounted_root_inode() {
         env_u.umount(mp_dev, mp_ino).unwrap();
     }));
 
-    let resolved = resolve_path(env.as_ref(), None, b"/mp", ResolveFlags::default()).unwrap().inode;
+    let resolved = resolve_inode_path(env.as_ref(), None, b"/mp", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(resolved.dev_id(), DevId::ROOT);
     assert_eq!(resolved.ino(), mp_ino);
     assert!(
@@ -5681,7 +5753,7 @@ fn run_unhooked_4_thread_concurrent_vfs_stress(use_rename_lock: bool, dentry_cap
     for d in [b"/d0" as &[u8], b"/d1", b"/d0/sub", b"/mnt"] {
         mkdir_at(env.as_ref(), None, d, 0o755, 0).unwrap();
     }
-    let mnt_mp = resolve_path(env.as_ref(), None, b"/mnt", ResolveFlags::default()).unwrap().inode;
+    let mnt_mp = resolve_inode_path(env.as_ref(), None, b"/mnt", ResolveFlags::default()).unwrap().inode().clone();
 
     let paths: [&[u8]; 16] = [
         b"/d0/a",
@@ -5793,7 +5865,7 @@ fn run_unhooked_4_thread_concurrent_vfs_stress(use_rename_lock: bool, dentry_cap
                                 }
                             } else {
                                 let p = paths[(next_u64() as usize) % paths.len()];
-                                let _ = resolve_path(
+                                let _ = resolve_inode_path(
                                     env_t.as_ref(),
                                     None,
                                     p,
@@ -5842,8 +5914,8 @@ fn run_unhooked_4_thread_concurrent_vfs_stress(use_rename_lock: bool, dentry_cap
     let mut live_edges: BTreeMap<(DevId, Ino, Vec<u8>), DentryTarget> = BTreeMap::new();
     let mut queue: Vec<Vec<u8>> = vec![b"/".to_vec()];
     while let Some(dir_path) = queue.pop() {
-        let r1 = resolve_path(env.as_ref(), None, &dir_path, ResolveFlags::default()).unwrap().inode;
-        let r2 = resolve_path(env.as_ref(), None, &dir_path, ResolveFlags::default()).unwrap().inode;
+        let r1 = resolve_inode_path(env.as_ref(), None, &dir_path, ResolveFlags::default()).unwrap().inode().clone();
+        let r2 = resolve_inode_path(env.as_ref(), None, &dir_path, ResolveFlags::default()).unwrap().inode().clone();
         assert!(Arc::ptr_eq(&r1, &r2), "split Arc for live dir {}", Escaped(&dir_path));
         assert!(Arc::ptr_eq(&env.inode_get(r1.dev_id(), r1.ino()).unwrap(), &r1));
 
@@ -5863,8 +5935,14 @@ fn run_unhooked_4_thread_concurrent_vfs_stress(use_rename_lock: bool, dentry_cap
                 }
                 let sep: &[u8] = if dir_path == b"/" { b"" } else { b"/" };
                 let child_path = [dir_path.as_slice(), sep, &e.name].concat();
-                let c1 = resolve_path(env.as_ref(), None, &child_path, ResolveFlags::default()).unwrap().inode;
-                let c2 = resolve_path(env.as_ref(), None, &child_path, ResolveFlags::default()).unwrap().inode;
+                let c1 = resolve_inode_path(env.as_ref(), None, &child_path, ResolveFlags::default())
+                    .unwrap()
+                    .inode()
+                    .clone();
+                let c2 = resolve_inode_path(env.as_ref(), None, &child_path, ResolveFlags::default())
+                    .unwrap()
+                    .inode()
+                    .clone();
                 assert!(Arc::ptr_eq(&c1, &c2), "split Arc for live path {}", Escaped(&child_path));
                 assert!(Arc::ptr_eq(&env.inode_get(c1.dev_id(), c1.ino()).unwrap(), &c1));
 
@@ -5909,10 +5987,14 @@ fn run_unhooked_4_thread_concurrent_vfs_stress(use_rename_lock: bool, dentry_cap
                     if e.name == b"." || e.name == b".." {
                         continue;
                     }
-                    let c1 =
-                        resolve_path(env.as_ref(), Some(&dir_inode), &e.name, ResolveFlags::default()).unwrap().inode;
-                    let c2 =
-                        resolve_path(env.as_ref(), Some(&dir_inode), &e.name, ResolveFlags::default()).unwrap().inode;
+                    let c1 = resolve_inode_path(env.as_ref(), Some(&dir_inode), &e.name, ResolveFlags::default())
+                        .unwrap()
+                        .inode()
+                        .clone();
+                    let c2 = resolve_inode_path(env.as_ref(), Some(&dir_inode), &e.name, ResolveFlags::default())
+                        .unwrap()
+                        .inode()
+                        .clone();
                     assert!(Arc::ptr_eq(&c1, &c2), "split Arc for shadowed path {}", Escaped(&e.name));
                     assert!(Arc::ptr_eq(&env.inode_get(c1.dev_id(), c1.ino()).unwrap(), &c1));
 
@@ -6073,7 +6155,7 @@ fn cross_fs_and_single_fs_overflow_never_skips_removal_or_leaves_zombie() {
     assert_eq!(fresh.stat().unwrap().nlink, 1);
     let mut buf = [0u8; 32];
     assert_eq!(fresh.read_at(0, &mut buf).unwrap(), 0);
-    let fresh_res = resolve_path(env.as_ref(), None, b"/fresh", ResolveFlags::default()).unwrap().inode;
+    let fresh_res = resolve_inode_path(env.as_ref(), None, b"/fresh", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&fresh, &fresh_res));
 
     // Part 2a: Single-FS overflow on `DevId::ROOT` (`with_removal_history(4)`), pre-cached victim.
@@ -6129,7 +6211,7 @@ fn cross_fs_and_single_fs_overflow_never_skips_removal_or_leaves_zombie() {
         b"s_post".to_vec(),
         alloc::boxed::Box::new(move || {
             // Re-insert `s_post` into `InodeCache` AFTER `since_gen` and bump `dev_overflow_gen[ROOT]` via unrelated unlink.
-            let _ = resolve_path(env3_h.as_ref(), None, b"/s_post", ResolveFlags::default()).unwrap();
+            let _ = resolve_inode_path(env3_h.as_ref(), None, b"/s_post", ResolveFlags::default()).unwrap();
             fs3_h.root_inode().unlink(b"s_unrel").unwrap();
             let _ = env3_h.inode_remove(DevId::ROOT, s_unrel_ino);
         }),
@@ -6236,7 +6318,7 @@ fn publish_created_inode_retry_respects_pending_removals_and_o_excl_race() {
             assert_eq!(reused.stat().unwrap().nlink, 1);
             assert!(Arc::ptr_eq(
                 &reused,
-                &resolve_path(env.as_ref(), None, b"/f_reused", ResolveFlags::default()).unwrap().inode
+                &resolve_inode_path(env.as_ref(), None, b"/f_reused", ResolveFlags::default()).unwrap().inode().clone()
             ));
         }
 
@@ -6447,7 +6529,8 @@ fn publish_created_inode_retry_respects_pending_removals_and_o_excl_race() {
     assert_eq!(mine.stat().unwrap().nlink, 0);
     let mut buf = [0u8; 32];
     assert_eq!(mine.read_at(0, &mut buf).unwrap(), 0);
-    let resolved = resolve_path(env.as_ref(), None, b"/a/excl_f", ResolveFlags::default()).unwrap().inode;
+    let resolved =
+        resolve_inode_path(env.as_ref(), None, b"/a/excl_f", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&resolved, &other));
     assert_no_zombies_in_cache(env.as_ref());
 }
@@ -6496,7 +6579,8 @@ fn noop_rename_lock_hardlink_unlink_and_rename_races_evict_zombies() {
     let mut buf = [0u8; 32];
     let n = new_f.read_at(0, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"FRESH_DATALINK_DATA");
-    let resolved_new = resolve_path(env.as_ref(), None, b"/hl/new", ResolveFlags::default()).unwrap().inode;
+    let resolved_new =
+        resolve_inode_path(env.as_ref(), None, b"/hl/new", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&new_f, &resolved_new));
     assert_no_zombies_in_cache(env.as_ref());
 
@@ -6547,7 +6631,8 @@ fn noop_rename_lock_hardlink_unlink_and_rename_races_evict_zombies() {
     assert_eq!(new_f2.stat().unwrap().nlink, 1);
     let n2 = new_f2.read_at(0, &mut buf).unwrap();
     assert_eq!(&buf[..n2], b"FRESH_REN_DATALINK");
-    let resolved_new2 = resolve_path(env.as_ref(), None, b"/hl2/new2", ResolveFlags::default()).unwrap().inode;
+    let resolved_new2 =
+        resolve_inode_path(env.as_ref(), None, b"/hl2/new2", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&new_f2, &resolved_new2));
     assert_no_zombies_in_cache(env.as_ref());
 
@@ -6560,9 +6645,9 @@ fn noop_rename_lock_hardlink_unlink_and_rename_races_evict_zombies() {
     drop(orig3);
     link_at(env.as_ref(), None, b"/hl3/a", None, b"/hl3/b", false, false).unwrap();
 
-    // Evict `(ROOT, orig3_ino)` and invalidate dentry `"a"` so `resolve_path("/hl3/a")` goes to `dir.lookup(b"a")`.
+    // Evict `(ROOT, orig3_ino)` and invalidate dentry `"a"` so `resolve_inode_path("/hl3/a")` goes to `dir.lookup(b"a")`.
     let _ = env.inode_remove(DevId::ROOT, orig3_ino);
-    let hl3_dir = resolve_path(env.as_ref(), None, b"/hl3", ResolveFlags::default()).unwrap().inode;
+    let hl3_dir = resolve_inode_path(env.as_ref(), None, b"/hl3", ResolveFlags::default()).unwrap().inode().clone();
     env.dentry_invalidate(DevId::ROOT, hl3_dir.ino(), b"a");
 
     let env_1d2 = Arc::clone(&env);
@@ -6573,7 +6658,7 @@ fn noop_rename_lock_hardlink_unlink_and_rename_races_evict_zombies() {
             unlink_at(env_1d2.as_ref(), None, b"/hl3/b", false).unwrap();
         }),
     );
-    let pre_un = resolve_path(env.as_ref(), None, b"/hl3/a", ResolveFlags::default()).unwrap().inode;
+    let pre_un = resolve_inode_path(env.as_ref(), None, b"/hl3/a", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(pre_un.ino(), orig3_ino);
     assert_eq!(pre_un.stat().unwrap().nlink, 0);
     assert!(env.inode_get(DevId::ROOT, orig3_ino).is_none());
@@ -6628,14 +6713,14 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
             unlink_at(env_r.as_ref(), None, p.as_bytes(), false).unwrap();
         }
     }));
-    let r1 = resolve_path(env.as_ref(), None, b"/", ResolveFlags::default()).unwrap().inode;
-    let r2 = resolve_path(env.as_ref(), None, b"/", ResolveFlags::default()).unwrap().inode;
+    let r1 = resolve_inode_path(env.as_ref(), None, b"/", ResolveFlags::default()).unwrap().inode().clone();
+    let r2 = resolve_inode_path(env.as_ref(), None, b"/", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&r1, &r2));
     assert!(Arc::ptr_eq(&env.inode_get(DevId::ROOT, 1).unwrap(), &r1));
 
     // 2. `lookup_dotdot` retry under `hist = 2` overflow.
     mkdir_at(env.as_ref(), None, b"/sub", 0o755, 0).unwrap();
-    let sub = resolve_path(env.as_ref(), None, b"/sub", ResolveFlags::default()).unwrap().inode;
+    let sub = resolve_inode_path(env.as_ref(), None, b"/sub", ResolveFlags::default()).unwrap().inode().clone();
     for i in 0..3usize {
         let p = format!("/dd_unrel_{i}");
         open_inode(env.as_ref(), None, p.as_bytes(), OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
@@ -6651,7 +6736,7 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
             }
         }),
     );
-    let dd = resolve_path(env.as_ref(), Some(&sub), b"..", ResolveFlags::default()).unwrap().inode;
+    let dd = resolve_inode_path(env.as_ref(), Some(&sub), b"..", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&dd, &r1));
 
     // 3. `lookup_and_unify_inode` retry under `hist = 2` overflow (`rename_at2` unifies with live cached `Arc`).
@@ -6677,7 +6762,10 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
     raw_root_fs.inner.hooks.lock().unwrap().pre_lookup.insert(
         b"ren_src".to_vec(),
         alloc::boxed::Box::new(move || {
-            let live = resolve_path(env_lu.as_ref(), None, b"/sub/ren_src", ResolveFlags::default()).unwrap().inode;
+            let live = resolve_inode_path(env_lu.as_ref(), None, b"/sub/ren_src", ResolveFlags::default())
+                .unwrap()
+                .inode()
+                .clone();
             *live_holder_c.lock().unwrap() = Some(live);
             for (i, ino) in lu_inos.into_iter().enumerate() {
                 let name = format!("lu_unrel_{i}");
@@ -6688,7 +6776,8 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
     );
     rename_at2(env.as_ref(), None, b"/sub/ren_src", None, b"/sub/ren_dst", RenameFlags(0)).unwrap();
     let live_arc = live_holder.lock().unwrap().take().unwrap();
-    let dst_arc = resolve_path(env.as_ref(), None, b"/sub/ren_dst", ResolveFlags::default()).unwrap().inode;
+    let dst_arc =
+        resolve_inode_path(env.as_ref(), None, b"/sub/ren_dst", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&dst_arc, &live_arc));
 
     // 4. `resolve_and_unify_magic_target` under overflow + target unlink+reuse *during* `resolve_magic_link()` + `PROBE 3B`.
@@ -6974,14 +7063,15 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
     let (via_open, _) =
         open_inode(env.as_ref(), None, b"/proc/m_over", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDONLY), 0o644, 0)
             .unwrap();
-    let via_resolve = resolve_path(
+    let via_resolve = resolve_inode_path(
         env.as_ref(),
         None,
         b"/proc/m_over",
         ResolveFlags { follow_final: true, ..ResolveFlags::default() },
     )
     .unwrap()
-    .inode;
+    .inode()
+    .clone();
     assert!(Arc::ptr_eq(&via_open, &via_resolve));
     assert!(Arc::ptr_eq(&env.inode_get(DevId::ROOT, m_target_ino).unwrap(), &via_open));
 
@@ -7025,14 +7115,15 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
         }))),
     });
     proc_root.children.lock().unwrap().insert(b"m_reuse".to_vec(), m_link_reuse);
-    let got_reuse = resolve_path(
+    let got_reuse = resolve_inode_path(
         env.as_ref(),
         None,
         b"/proc/m_reuse",
         ResolveFlags { follow_final: true, ..ResolveFlags::default() },
     )
     .unwrap()
-    .inode;
+    .inode()
+    .clone();
     let new_mt = new_mt_holder.lock().unwrap().take().unwrap();
     assert_eq!(got_reuse.ino(), old_mt_ino);
     assert_eq!(new_mt.ino(), old_mt_ino);
@@ -7061,14 +7152,15 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
         }))),
     });
     proc_root.children.lock().unwrap().insert(b"m_det".to_vec(), m_link_det);
-    let got_det = resolve_path(
+    let got_det = resolve_inode_path(
         env.as_ref(),
         None,
         b"/proc/m_det",
         ResolveFlags { follow_final: true, ..ResolveFlags::default() },
     )
     .unwrap()
-    .inode;
+    .inode()
+    .clone();
     assert_eq!(det_calls.load(Ordering::Acquire), 1);
     assert!(got_det.is_detached());
     assert!(Arc::ptr_eq(&got_det, &det_mt));
@@ -7155,7 +7247,8 @@ fn rename_at2_vs_creat_mkdir_symlink_serialized_by_rename_lock_zero_zombies() {
             });
 
             assert_no_zombies_in_cache(env.as_ref());
-            let resolved = resolve_path(env.as_ref(), None, b"/dst", ResolveFlags::default()).unwrap().inode;
+            let resolved =
+                resolve_inode_path(env.as_ref(), None, b"/dst", ResolveFlags::default()).unwrap().inode().clone();
             assert_eq!(resolved.ino(), src_ino);
         }
     }
@@ -7232,14 +7325,20 @@ fn rename_at2_vs_creat_mkdir_symlink_serialized_by_rename_lock_zero_zombies() {
 
                     if rflags.has_noreplace() {
                         assert_eq!(ren_res.unwrap_err(), VfsError::Exist);
-                        let dst = resolve_path(env.as_ref(), None, b"/dst", ResolveFlags::default()).unwrap().inode;
+                        let dst = resolve_inode_path(env.as_ref(), None, b"/dst", ResolveFlags::default())
+                            .unwrap()
+                            .inode()
+                            .clone();
                         assert_eq!(dst.ino(), created_ino);
                     } else if matches!(kind, OpKind::Mkdir) {
                         // Non-dir `/src` cannot overwrite directory `/dst`.
                         assert_eq!(ren_res.unwrap_err(), VfsError::IsDir);
                     } else {
                         ren_res.unwrap();
-                        let dst = resolve_path(env.as_ref(), None, b"/dst", ResolveFlags::default()).unwrap().inode;
+                        let dst = resolve_inode_path(env.as_ref(), None, b"/dst", ResolveFlags::default())
+                            .unwrap()
+                            .inode()
+                            .clone();
                         assert_eq!(dst.ino(), src_ino);
                     }
                 });
@@ -7261,7 +7360,7 @@ fn rename_at2_vs_creat_mkdir_symlink_serialized_by_rename_lock_zero_zombies() {
         open_inode(env.as_ref(), None, b"/link_to_tmp", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
             .unwrap();
     assert_eq!(f.dev_id(), DevId::TMPFS);
-    let f_res = resolve_path(env.as_ref(), None, b"/mnt/file", ResolveFlags::default()).unwrap().inode;
+    let f_res = resolve_inode_path(env.as_ref(), None, b"/mnt/file", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&f, &f_res));
     assert_no_zombies_in_cache(env.as_ref());
 }
@@ -7508,7 +7607,8 @@ fn publish_created_inode_retry_cache_gens_window_and_evict_zombie_atomicity() {
         assert_eq!(mine.stat().unwrap().nlink, 0);
         let mut buf = [0u8; 32];
         assert_eq!(mine.read_at(0, &mut buf).unwrap(), 0);
-        let resolved = resolve_path(inner.as_ref(), None, b"/a/excl_w", ResolveFlags::default()).unwrap().inode;
+        let resolved =
+            resolve_inode_path(inner.as_ref(), None, b"/a/excl_w", ResolveFlags::default()).unwrap().inode().clone();
         assert!(Arc::ptr_eq(&resolved, &other));
         let n = resolved.read_at(0, &mut buf).unwrap();
         assert_eq!(&buf[..n], b"OTHER_SECRET");
@@ -7529,7 +7629,7 @@ fn publish_created_inode_retry_cache_gens_window_and_evict_zombie_atomicity() {
         drop(orig);
         link_at(inner.as_ref(), None, b"/hl/a", None, b"/hl/b", false, false).unwrap();
 
-        // Evict `(ROOT, orig_ino)` and dentries `"a"`/`"b"` so both `resolve_path("/hl/a")` and `unlink_at("/hl/b")` hit disk lookup.
+        // Evict `(ROOT, orig_ino)` and dentries `"a"`/`"b"` so both `resolve_inode_path("/hl/a")` and `unlink_at("/hl/b")` hit disk lookup.
         let _ = inner.inode_remove(DevId::ROOT, orig_ino);
         inner.dentry_invalidate(DevId::ROOT, hl_dir.ino(), b"a");
         inner.dentry_invalidate(DevId::ROOT, hl_dir.ino(), b"b");
@@ -7578,8 +7678,9 @@ fn publish_created_inode_retry_cache_gens_window_and_evict_zombie_atomicity() {
 
         std::thread::scope(|s| {
             let env_b = Arc::clone(&env);
-            let t_b =
-                s.spawn(move || resolve_path(env_b.as_ref(), None, b"/hl/a", ResolveFlags::default()).unwrap().inode);
+            let t_b = s.spawn(move || {
+                resolve_inode_path(env_b.as_ref(), None, b"/hl/a", ResolveFlags::default()).unwrap().inode().clone()
+            });
             unlink_at(env.as_ref(), None, b"/hl/b", false).unwrap();
             let pre_un = t_b.join().unwrap();
             assert_eq!(pre_un.ino(), orig_ino);
@@ -7603,7 +7704,8 @@ fn publish_created_inode_retry_cache_gens_window_and_evict_zombie_atomicity() {
         .unwrap();
         assert_eq!(reused.ino(), orig_ino);
         assert_eq!(reused.stat().unwrap().nlink, 1);
-        let res_reused = resolve_path(inner.as_ref(), None, b"/hl/reused", ResolveFlags::default()).unwrap().inode;
+        let res_reused =
+            resolve_inode_path(inner.as_ref(), None, b"/hl/reused", ResolveFlags::default()).unwrap().inode().clone();
         assert!(Arc::ptr_eq(&reused, &res_reused));
     }
 }
@@ -7621,7 +7723,8 @@ fn shadowed_mountpoint_never_pollutes_dentry_cache() {
     let (under_c, _) =
         open_inode(env.as_ref(), Some(&mnt_mp), b"under", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
             .unwrap();
-    let under_r = resolve_path(env.as_ref(), Some(&mnt_mp), b"under", ResolveFlags::default()).unwrap().inode;
+    let under_r =
+        resolve_inode_path(env.as_ref(), Some(&mnt_mp), b"under", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&under_c, &under_r));
     assert!(Arc::ptr_eq(&env.inode_get(under_c.dev_id(), under_c.ino()).unwrap(), &under_c));
     assert!(env.dentry_get(mnt_mp.dev_id(), mnt_mp.ino(), b"under").is_none());
@@ -8036,7 +8139,7 @@ fn setup_dynfs() -> (TestTables, Arc<uncached::DynFs>, Arc<dyn VfsInode>) {
     let mp = mkdir_at(&env, None, b"/proc", 0o555, 0).unwrap();
     let dynfs = uncached::DynFs::new(DYNFS_DEV);
     env.mount(mp, "/proc", dynfs.clone()).unwrap();
-    let proc_root = resolve_path(&env, None, b"/proc", ResolveFlags::default()).unwrap().inode;
+    let proc_root = resolve_inode_path(&env, None, b"/proc", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(proc_root.dev_id(), DYNFS_DEV);
     (env, dynfs, proc_root)
 }
@@ -8096,7 +8199,7 @@ fn non_cacheable_child_that_disappears_is_enoent_on_the_next_resolve() {
         (b"/proc/7/fd/0", follow),
     ];
     for (path, flags) in paths {
-        resolve_path(&env, None, path, flags).unwrap();
+        resolve_inode_path(&env, None, path, flags).unwrap();
     }
     // A second resolve while it lives asks the filesystem again, exactly
     // once per non-cacheable step: a step the tables refused as stale
@@ -8104,11 +8207,14 @@ fn non_cacheable_child_that_disappears_is_enoent_on_the_next_resolve() {
     let asks: [(u64, u64); 5] = [(1, 0), (2, 0), (3, 0), (3, 0), (3, 1)];
     for ((path, flags), want) in paths.into_iter().zip(asks) {
         let (lookups, magic) = dynfs.asked();
-        resolve_path(&env, None, path, flags).unwrap();
+        resolve_inode_path(&env, None, path, flags).unwrap();
         let (lookups_after, magic_after) = dynfs.asked();
         assert_eq!((lookups_after - lookups, magic_after - magic), want, "{}", String::from_utf8_lossy(path));
     }
-    assert_eq!(resolve_path(&env, None, b"/proc/7", nofollow).unwrap().inode.ino(), (1u64 << 48) | (7 << 16));
+    assert_eq!(
+        resolve_inode_path(&env, None, b"/proc/7", nofollow).unwrap().inode().clone().ino(),
+        (1u64 << 48) | (7 << 16)
+    );
     // The other insert paths hand a non-cacheable inode back uncached too.
     let pid_dir = proc_root.lookup(b"7").unwrap();
     let (dentry_gen, inode_gen) = env.cache_gens();
@@ -8124,13 +8230,13 @@ fn non_cacheable_child_that_disappears_is_enoent_on_the_next_resolve() {
     assert_eq!(dynfs_cached_per_pid(&env), (0, 0));
 
     // A cacheable sibling is still cached.
-    let version = resolve_path(&env, None, b"/proc/version", nofollow).unwrap().inode;
+    let version = resolve_inode_path(&env, None, b"/proc/version", nofollow).unwrap().inode().clone();
     assert_eq!(env.dentry_get(DYNFS_DEV, proc_root.ino(), b"version").map(|t| t.ino), Some(version.ino()));
     assert!(Arc::ptr_eq(&env.inode_get(DYNFS_DEV, version.ino()).unwrap(), &version));
     // A non-cacheable magic link still lands on its cacheable target's
     // cached inode, asking for the link once.
     let (lookups, magic) = dynfs.asked();
-    let via_link = resolve_path(&env, None, b"/proc/7/ver", follow).unwrap().inode;
+    let via_link = resolve_inode_path(&env, None, b"/proc/7/ver", follow).unwrap().inode().clone();
     let (lookups_after, magic_after) = dynfs.asked();
     assert!(Arc::ptr_eq(&via_link, &version));
     assert_eq!((lookups_after - lookups, magic_after - magic), (2, 1));
@@ -8138,7 +8244,7 @@ fn non_cacheable_child_that_disappears_is_enoent_on_the_next_resolve() {
     dynfs.shared.live.lock().unwrap().remove(&7);
     for (path, flags) in paths {
         assert_eq!(
-            resolve_path(&env, None, path, flags).unwrap_err(),
+            resolve_inode_path(&env, None, path, flags).unwrap_err(),
             VfsError::NoEnt,
             "{} after its pid went",
             String::from_utf8_lossy(path)
@@ -8155,7 +8261,7 @@ fn non_cacheable_lookups_leave_the_caches_flat() {
     let (env, dynfs, _proc_root) = setup_dynfs();
     let nofollow = ResolveFlags { follow_final: false, ..ResolveFlags::default() };
     let follow = ResolveFlags { follow_final: true, ..ResolveFlags::default() };
-    resolve_path(&env, None, b"/proc/version", nofollow).unwrap();
+    resolve_inode_path(&env, None, b"/proc/version", nofollow).unwrap();
     let inodes_before = env.snapshot_inodes().len();
     let dentries_before = env.dentry_count();
     // `/`, `/proc` and `/proc/version` are cached, so "flat" can't be 0 == 0.
@@ -8170,7 +8276,7 @@ fn non_cacheable_lookups_leave_the_caches_flat() {
             (format!("/proc/{pid}/fd/0"), nofollow),
             (format!("/proc/{pid}/fd/0"), follow),
         ] {
-            resolve_path(&env, None, path.as_bytes(), flags).unwrap();
+            resolve_inode_path(&env, None, path.as_bytes(), flags).unwrap();
         }
         // `open(O_CREAT)` on an existing name publishes it too.
         let path = format!("/proc/{pid}/info");
@@ -8192,16 +8298,16 @@ fn non_cacheable_fd_link_is_enoent_once_its_fd_closes_while_its_process_lives() 
     let nofollow = ResolveFlags { follow_final: false, ..ResolveFlags::default() };
     let follow = ResolveFlags { follow_final: true, ..ResolveFlags::default() };
     dynfs.shared.live.lock().unwrap().insert(8);
-    resolve_path(&env, None, b"/proc/8/fd/0", nofollow).unwrap();
-    resolve_path(&env, None, b"/proc/8/fd/0", follow).unwrap();
+    resolve_inode_path(&env, None, b"/proc/8/fd/0", nofollow).unwrap();
+    resolve_inode_path(&env, None, b"/proc/8/fd/0", follow).unwrap();
 
     dynfs.shared.closed_fds.lock().unwrap().insert(8);
     for flags in [nofollow, follow] {
-        assert_eq!(resolve_path(&env, None, b"/proc/8/fd/0", flags).unwrap_err(), VfsError::NoEnt);
+        assert_eq!(resolve_inode_path(&env, None, b"/proc/8/fd/0", flags).unwrap_err(), VfsError::NoEnt);
     }
     // Only the fd went: its process and the rest of its directory are there.
     for path in [&b"/proc/8"[..], b"/proc/8/fd", b"/proc/8/info"] {
-        resolve_path(&env, None, path, nofollow).unwrap();
+        resolve_inode_path(&env, None, path, nofollow).unwrap();
     }
     assert_eq!(dynfs_cached_per_pid(&env), (0, 0));
 }
@@ -8214,7 +8320,7 @@ fn non_cacheable_fd_link_is_enoent_once_its_fd_closes_while_its_process_lives() 
 fn a_cacheable_child_of_a_non_cacheable_directory_is_refused() {
     let (env, dynfs, _proc_root) = setup_dynfs();
     dynfs.shared.live.lock().unwrap().insert(9);
-    let _ = resolve_path(&env, None, b"/proc/9/cached", ResolveFlags::default());
+    let _ = resolve_inode_path(&env, None, b"/proc/9/cached", ResolveFlags::default());
 }
 
 // #262: open racing unlink. `GateFs` frees an unlinked inode's data the way
@@ -8975,7 +9081,7 @@ fn not_a_name_answered_without_the_filesystem() {
 
 /// `..` from `dir`.
 fn dotdot(env: &dyn VfsCacheOps, dir: &Arc<dyn VfsInode>) -> Result<Arc<dyn VfsInode>, VfsError> {
-    resolve_path(env, Some(dir), b"..", ResolveFlags::default()).map(|r| r.inode)
+    resolve_inode_path(env, Some(dir), b"..", ResolveFlags::default()).map(|r| r.inode().clone())
 }
 
 /// #318: `..` from a removed directory is the directory it was removed
@@ -8991,13 +9097,13 @@ fn dotdot_from_a_removed_directory_is_its_parent() {
     let fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let env = mounted_tables(fs as Arc<dyn FileSystem>);
     let env = env.as_ref();
-    let root = resolve_path(env, None, b"/", ResolveFlags::default()).unwrap().inode;
+    let root = resolve_inode_path(env, None, b"/", ResolveFlags::default()).unwrap().inode().clone();
     let p = mkdir_at(env, None, b"/p", 0o755, 0).unwrap();
     open_inode(env, None, b"/p/s", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
     let mp = mkdir_at(env, None, b"/m", 0o755, 0).unwrap();
     let mounted = FreshArcReusingFs::new(DevId::makedev(0, 74), "fresh-tmpfs", false, true);
     env.mount(mp, "/m", mounted as Arc<dyn FileSystem>).unwrap();
-    let m = resolve_path(env, None, b"/m", ResolveFlags::default()).unwrap().inode;
+    let m = resolve_inode_path(env, None, b"/m", ResolveFlags::default()).unwrap().inode().clone();
     open_inode(env, None, b"/m/s", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
 
     let creat = OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDONLY);
@@ -9019,12 +9125,12 @@ fn dotdot_from_a_removed_directory_is_its_parent() {
         assert_eq!(open_inode(env, Some(&gone), b"..", creat, 0o644, 0).unwrap_err(), VfsError::IsDir, "{at}");
         let (opened, _) = open_inode(env, Some(&gone), b"..", dir_flags, 0, 0).unwrap();
         assert!(Arc::ptr_eq(&opened, parent), "{at}: O_DIRECTORY opened another directory");
-        let cwd = resolve_path(env, Some(&gone), b"..", chdir).unwrap().inode;
+        let cwd = resolve_inode_path(env, Some(&gone), b"..", chdir).unwrap().inode().clone();
         assert!(Arc::ptr_eq(&cwd, parent), "{at}: chdir found another directory");
         drop(OpenGuard::try_new(cwd).unwrap());
-        let up = resolve_path(env, Some(&gone), b"../..", chdir).unwrap().inode;
+        let up = resolve_inode_path(env, Some(&gone), b"../..", chdir).unwrap().inode().clone();
         assert!(Arc::ptr_eq(&up, &root), "{at}: `../..` isn't /");
-        let s = resolve_path(env, Some(&gone), b"../s", ResolveFlags::default()).unwrap().inode;
+        let s = resolve_inode_path(env, Some(&gone), b"../s", ResolveFlags::default()).unwrap().inode().clone();
         assert_eq!(s.inode_type(), InodeType::File, "{at}");
         drop(guard);
     }
@@ -9097,7 +9203,8 @@ fn dotdot_to_a_freed_parent_is_enoent() {
     open_inode(env, None, b"/n/f", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
     assert!(env.inode_removed_dir_parent(&y).is_some_and(|p| Arc::ptr_eq(&p, &x)));
 
-    let from_y = |path: &[u8]| resolve_path(env, Some(&y), path, ResolveFlags::default()).map(|r| r.inode);
+    let from_y =
+        |path: &[u8]| resolve_inode_path(env, Some(&y), path, ResolveFlags::default()).map(|r| r.inode().clone());
     assert_eq!(from_y(b"..").unwrap_err(), VfsError::NoEnt);
     let creat = OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDONLY);
     assert_eq!(open_inode(env, Some(&y), b"..", creat, 0o644, 0).unwrap_err(), VfsError::NoEnt);
@@ -9129,9 +9236,9 @@ fn removed_directories_parents_kept_while_needed() {
     }
     let up = dotdot(env, &w).unwrap();
     assert!(Arc::ptr_eq(&up, &y), "`..` isn't the removed parent");
-    let up2 = resolve_path(env, Some(&w), b"../..", ResolveFlags::default()).unwrap().inode;
+    let up2 = resolve_inode_path(env, Some(&w), b"../..", ResolveFlags::default()).unwrap().inode().clone();
     assert!(Arc::ptr_eq(&up2, &x), "`../..` isn't the removed grandparent");
-    let root = resolve_path(env, Some(&w), b"../../..", ResolveFlags::default()).unwrap().inode;
+    let root = resolve_inode_path(env, Some(&w), b"../../..", ResolveFlags::default()).unwrap().inode().clone();
     assert_eq!(root.ino(), fs.root_inode().ino());
     assert_eq!(tables.removed_dirs_len(), 3);
 
@@ -9664,6 +9771,8 @@ fn mknod_at_creates_fifo_and_regular_and_checks_errors() {
 
 mod hazards;
 
+mod mount_namespace;
+
 #[test]
 fn named_resolution_follows_links_dotdot_and_magic_identities() {
     let (env, fs) = setup_vfs();
@@ -9676,13 +9785,13 @@ fn named_resolution_follows_links_dotdot_and_magic_identities() {
     for (start, path) in [(None, b"/alias/../prog".as_slice()), (None, b"/alias/link"), (Some(&dir), b"./sub/../prog")]
     {
         let NamedPath { resolved: found, identity } = resolve::resolve_named_path(&env, start, path, flags).unwrap();
-        assert!(Arc::ptr_eq(&found.inode, &file));
+        assert!(Arc::ptr_eq(found.inode(), &file));
         assert_eq!(identity.unwrap(), b"/real/prog");
     }
     fs.add_magic_link(&fs.root, b"fd", b"/alias/link", Arc::clone(&file));
     fs.add_magic_link(&fs.root, b"fd_alias", b"/fd", Arc::clone(&file));
     let NamedPath { resolved: found, identity } = resolve::resolve_named_path(&env, None, b"/fd_alias", flags).unwrap();
-    assert!(Arc::ptr_eq(&found.inode, &file));
+    assert!(Arc::ptr_eq(found.inode(), &file));
     assert_eq!(identity.unwrap(), b"/real/prog");
     fs.add_magic_link(&fs.root, b"cycle", b"/cycle", Arc::clone(&file));
     assert_eq!(
@@ -9702,7 +9811,7 @@ fn named_resolution_follows_links_dotdot_and_magic_identities() {
     assert!(file.is_detached());
     let NamedPath { resolved: found, identity } =
         resolve::resolve_named_path(&env, None, b"/deleted_fd", flags).unwrap();
-    assert!(Arc::ptr_eq(&found.inode, &file));
+    assert!(Arc::ptr_eq(found.inode(), &file));
     assert_eq!(identity.unwrap(), b"/real/prog (deleted)");
 }
 
@@ -9724,19 +9833,19 @@ fn named_resolution_preserves_inode_when_identity_fails() {
         (b"renamed", b"/missing", VfsError::NoEnt),
     ] {
         fs.add_magic_link(&fs.root, name, target, Arc::clone(&file));
-        let ordinary = resolve_path(&env, None, name, flags).unwrap();
+        let ordinary = resolve_inode_path(&env, None, name, flags).unwrap();
         let named = resolve_named_path(&env, None, name, flags).unwrap();
-        assert!(Arc::ptr_eq(&named.resolved.inode, &ordinary.inode));
-        assert!(Arc::ptr_eq(&named.resolved.inode, &file));
+        assert!(Arc::ptr_eq(named.resolved.inode(), ordinary.inode()));
+        assert!(Arc::ptr_eq(named.resolved.inode(), &file));
         assert_eq!(named.identity, Err(error));
     }
     let _held = OpenGuard::try_new(Arc::clone(&file)).unwrap();
     fs.add_magic_link(&fs.root, b"detached_crossdev", b"/mnt/prog (deleted)", Arc::clone(&file));
     unlink_at(&env, None, b"/prog", false).unwrap();
     assert!(file.is_detached());
-    let ordinary = resolve_path(&env, None, b"/detached_crossdev", flags).unwrap();
+    let ordinary = resolve_inode_path(&env, None, b"/detached_crossdev", flags).unwrap();
     let named = resolve_named_path(&env, None, b"/detached_crossdev", flags).unwrap();
-    assert!(Arc::ptr_eq(&named.resolved.inode, &ordinary.inode));
+    assert!(Arc::ptr_eq(named.resolved.inode(), ordinary.inode()));
     assert_eq!(named.identity, Err(VfsError::NoEnt));
 }
 
@@ -10160,7 +10269,7 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
         Some(VfsError::Acces)
     );
     assert_eq!(
-        resolve_path(
+        resolve_inode_path(
             &env,
             None,
             b"/ro/dead_ns",
@@ -10170,7 +10279,7 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
         Some(VfsError::Acces)
     );
     assert_eq!(
-        resolve_path(
+        resolve_inode_path(
             &env,
             None,
             b"/ro/dead_ns/x",
@@ -10181,9 +10290,9 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
     );
     assert_eq!(err_readlinks.load(Ordering::Relaxed), 0);
     // Also check metadata-mode `check_write_policy(..., false)` for `SkipRoMount` vs `Normal`/`Immutable`.
-    assert_eq!(check_write_policy(&env, &*id_map, false), Ok(()));
-    assert_eq!(check_write_policy(&env, &*ro_imm, false), Err(VfsError::RoFs));
-    assert_eq!(check_write_policy(&env, &*ns_target, false), Err(VfsError::Perm));
+    assert_eq!(crate::mount::want_write(&env, &*id_map, None, false).map(drop), Ok(()));
+    assert_eq!(crate::mount::want_write(&env, &*ro_imm, None, false).map(drop), Err(VfsError::RoFs));
+    assert_eq!(crate::mount::want_write(&env, &*ns_target, None, false).map(drop), Err(VfsError::Perm));
     let _ = root_fs;
 }
 

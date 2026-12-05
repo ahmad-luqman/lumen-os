@@ -162,7 +162,7 @@ fn open_file_position_serializes_offset_updates() {
     reads.sort_unstable();
     assert_eq!(reads, b"abcd");
     assert_eq!(*file.offset.lock(), 4);
-    let root = resolve_path(&env, None, b"/", ResolveFlags::default()).unwrap().inode;
+    let root = resolve_inode_path(&env, None, b"/", ResolveFlags::default()).unwrap().inode().clone();
     let dir = OpenFile::<StdLock<u64>>::new_unchecked_flags(root, Arc::from(&b"/"[..]), OpenFlags(OpenFlags::O_RDONLY))
         .unwrap();
     assert!(dir.lock_pos().is_some());

@@ -1,6 +1,6 @@
 //! Scheduling, accounting, filesystem capacity and system information.
 
-use super::at::{Dirfd, Fd, UserPath, UserPtr, lookup};
+use super::at::{Dirfd, Fd, UserPath, UserPtr};
 use super::{finish, neg_errno};
 use crate::linux::{errno, general, prctl, process};
 use crate::time::TICK_HZ;
@@ -255,7 +255,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u
     })())
 }
 
-fn statfs(dev: lumen_vfs::DevId, buf: UserPtr) -> Result<u64, u32> {
+fn statfs(dev: lumen_vfs::DevId, location: Option<&lumen_vfs::Path>, buf: UserPtr) -> Result<u64, u32> {
     if dev == lumen_vfs::DevId::NSFS {
         // Linux v6.12 `fs/nsfs.c` (`nsfs_ops.statfs = simple_statfs`): `nsfs`
         // is an unmounted kernel-internal pseudo-filesystem (`SB_NOUSER`, not
@@ -272,22 +272,34 @@ fn statfs(dev: lumen_vfs::DevId, buf: UserPtr) -> Result<u64, u32> {
         write_words(buf, stats.words(dev, false))?;
         return Ok(0);
     }
-    let fs = crate::vfs::tables().fs_by_dev(dev).ok_or(errno::ENODEV)?;
+    let fs = location
+        .map(|p| p.mount().filesystem().clone())
+        .or_else(|| crate::vfs::tables().fs_by_dev(dev))
+        .ok_or(errno::ENODEV)?;
     let stats = fs.statfs().map_err(VfsError::to_errno)?;
-    write_words(buf, stats.words(dev, fs.read_only()))?;
+    let mut words = stats.words(dev, location.map_or_else(|| fs.read_only(), |p| p.mount().readonly()));
+    if let Some(path) = location {
+        let flags = path.mount().flags();
+        for (policy, linux, _) in lumen_vfs::mount::MOUNT_FLAGS {
+            if flags & policy != 0 {
+                words[10] |= linux;
+            }
+        }
+    }
+    write_words(buf, words)?;
     Ok(0)
 }
 
 pub(super) fn sys_statfs(path: UserPtr, buf: UserPtr) -> u64 {
     finish((|| {
         let path = UserPath::copy_in(path, false)?;
-        let inode = lookup(Dirfd::Cwd, &path, AtFlags(0))?;
-        statfs(inode.dev_id(), buf)
+        let resolved = super::at::lookup_resolved(Dirfd::Cwd, &path, AtFlags(0))?;
+        statfs(resolved.inode().dev_id(), resolved.location(), buf)
     })())
 }
 
 pub(super) fn sys_fstatfs(fd: Fd, buf: UserPtr) -> u64 {
-    finish(fd.file().and_then(|file| statfs(file.inode().dev_id(), buf)))
+    finish(fd.file().and_then(|file| statfs(file.inode().dev_id(), file.open_guard().path().as_ref(), buf)))
 }
 
 pub(super) fn sys_clock_getres(clockid: i32, res: UserPtr) -> u64 {

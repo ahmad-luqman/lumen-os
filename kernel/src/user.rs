@@ -1006,7 +1006,19 @@ fn spawn_ring3_on(
     if matches!(io, ConsoleIo::Pty(_)) {
         return Err("ConsoleIo::Pty requires spawn_elf_process");
     }
-    spawn_ring3_with_hooks(cpu, name, space, entry, rsp, dr0_target, io, allow_test_syscalls, stdin, exe_path, None)
+    spawn_ring3_with_hooks(
+        cpu,
+        name,
+        space,
+        entry,
+        rsp,
+        dr0_target,
+        io,
+        allow_test_syscalls,
+        stdin,
+        exe_path.map(|name| (name, None)),
+        None,
+    )
 }
 
 /// Spawn a ring-3 user thread with optional asynchronous lifecycle `hooks`
@@ -1025,7 +1037,7 @@ fn spawn_ring3_with_hooks(
     io: ConsoleIo,
     allow_test_syscalls: bool,
     stdin: Vec<u8>,
-    exe_path: Option<Arc<[u8]>>,
+    exe_path: Option<(Arc<[u8]>, Option<lumen_vfs::Path>)>,
     hooks: Option<SpawnHooks>,
 ) -> Result<(sched::JoinHandle, ResultSlot), &'static str> {
     if matches!(io, ConsoleIo::Pty(_)) && hooks.is_none() {
@@ -1047,7 +1059,9 @@ fn spawn_ring3_with_hooks(
             ConsoleIo::Pty(tty) => Some(Arc::clone(tty)),
             _ => None,
         };
-        let pid = register_current(io, allow_test_syscalls, stdin, exe_path, stdio);
+        let (name, location) = exe_path.map_or((None, None), |(name, location)| (Some(name), location));
+        let pid = register_current(io, allow_test_syscalls, stdin, name, stdio);
+        crate::linux::process::set_exe_location(location);
         if let Some(console) = &console {
             console.activate();
         }
@@ -1135,7 +1149,7 @@ pub fn spawn_elf_process(
     entry: u64,
     rsp: u64,
     io: ConsoleIo,
-    exe_path: Option<Arc<[u8]>>,
+    exe_path: Option<(Arc<[u8]>, Option<lumen_vfs::Path>)>,
     wake_on_exit: Option<crate::desktop::Waker>,
 ) -> Result<SpawnedElf, &'static str> {
     let cpu = arch::cpu_index();
@@ -1177,10 +1191,11 @@ pub fn run_elf_process(
     entry: u64,
     rsp: u64,
     io: ConsoleIo,
-    exe_path: Option<Arc<[u8]>>,
+    exe_path: Option<(Arc<[u8]>, Option<lumen_vfs::Path>)>,
 ) -> Result<(UserExit, usize), &'static str> {
     let cpu = arch::cpu_index();
-    let (handle, slot) = spawn_ring3_on(cpu, name, space, entry, rsp, None, io, false, Vec::new(), exe_path)?;
+    let (handle, slot) =
+        spawn_ring3_with_hooks(cpu, name, space, entry, rsp, None, io, false, Vec::new(), exe_path, None)?;
     Ok(join_and_count_frames(handle, move || {
         let res = slot.lock().take().expect("linux process finished without RunResult");
         res.exit

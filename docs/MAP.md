@@ -282,7 +282,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mm/user_vm.rs`: per-process address spaces (`AddressSpace`: VMAs,
   ELF loading, streaming `from_images_with_stack` from `ImageSource` with
   `rlimit`-sized stack (#381), anonymous and file-backed `mmap` (`mmap_file`, `Sharing`,
-  #255), `munmap`/`mprotect`/`brk`, the page-fault paths (zero-fill, the
+  #255), per-open-mount `NOEXEC`/`VM_MAYEXEC` and mapping writer references
+  (#656: `mmap_zero_with_limits` preserves the execute ceiling for `/dev/zero`;
+  `OpenGuard::take_mount_refs` separates per-description mount/writer
+  references from the single inode guard; `Mapped::kept` retains each through
+  unmap, replacement, remap and fork; retired references drop after Lock 1),
+  `munmap`/`mprotect`/`brk`, the page-fault paths (zero-fill, the
   page cache's pages, copy-on-write, dirty promotion, `FaultResult::BusError`),
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
@@ -507,7 +512,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (the
   first ext4 virtio-blk volume at `/`, else a tmpfs root; `/tmp`, `/dev`,
   `/dev/pts` (#388), `/dev/shm` (a 1777 tmpfs on `DevId::DEV_SHM`, #433),
-  `/proc` over it), `sync_all` (each filesystem flushing its own inodes),
+  `/proc` over it), `sync_all` (each distinct filesystem across registered mount namespaces
+  flushing its own inodes once),
   and the `mount`, `sync` and `vfstest` commands (`mount`'s `used`/`limit`:
   a tmpfs mount's quota, through `mounts_with_fs` and `tmpfs::quota_use`,
   #324; an errored ext4 volume's mode `ro,errors`, #349; `vfstest`: file
@@ -517,6 +523,42 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   32 MiB quota limit, `O_EXCL` create, write charge, open-unlinked detach,
   and return on unlink and the last close without filling `/tmp`, reporting
   both primary and cleanup unlink errors, #507, #510);
+  `vfs/namespace.rs` (#656) owns the initial `MntNamespace`, weak
+  `MNT_NAMESPACES` registry (first weak entry inline, additional entries lazy)
+  and `BootMounts` compatibility adapter. `filesystems` upgrades weak
+  namespace entries outside the registry leaf and deduplicates their filesystem
+  snapshots for sync; `current_root` supplies the caller or initial root.
+  `vfs::lookup` supplies the common effective-credential cache adapter.
+  Boot mount setup reuses resolved
+  mountpoint inodes without adding redundant cached names. The boot
+  VFS tables hold no legacy `MountTable`; mount objects are their sole
+  topology and policy source. Mount listings reconstruct directory names
+  through the tree, including devfs's parent links for `pts` and `shm`.
+  Process `fs_context` publishes fs and mount namespace together and releases
+  both at exit (#656 round 1); fork snapshots the same joint leaf.
+  `FsState::root` and `Cwd` each keep one mounted `OpenGuard`; their
+  `Path`s come from that guard. `FsState::install_root` swaps prepared
+  root/cwd references and drops displaced guards outside its leaf. Kernel process launches
+  open stdio and cwd with explicit boot Paths even after binds duplicate a
+  filesystem (`test_boot_namespace_bind_keeps_process_launch_paths`). `linux/syscall/at.rs`
+  starts Linux pathname operations at the caller root and the cwd/dirfd mount;
+  `linux/syscall/mount.rs` owns mount, umount2, pivot_root and chroot.
+  `linux/syscall/cred.rs` handles NEWNS unshare/setns and `process/clone.rs`
+  handles NEWNS cloning. `vfs/procfs.rs` exposes per-target mountinfo/mounts,
+  checked cwd/root magic Paths and namespace-bound nsfs descriptors. Mount
+  listings use the target root and mount ID order, omitting unreachable rows.
+  PTY descriptions retain their original mount across endpoint attachment;
+  the last mount of a device evicts its global inode/dentry cache entries.
+  `linux/sandbox.rs` builds private roots and restricted binds before dropping
+  credentials; `tools/linux-m11/m11_escape.c` and `test_sandbox.py` exercise
+  the resulting filesystem boundary and the busybox namespace commands.
+  `mount_namespace_fork_inherits_private_tree_and_paths` checks both private
+  and shared `FsState` inheritance from a copied namespace.
+  #656's mount helpers centralize `want_write`, `restricted`, `effective_start`
+  and filesystem naming; `FsState::paths` snapshots root/cwd together.
+  Regression ktests cover rename waits, pivot(".", ".") detachment, reader-root
+  procfs names, ambiguous device policies and devpts identity after number reuse.
+  `sync_all` omits filesystems reachable only through lazily detached mounts.
   `vfs/tests.rs` the ktests of `mod.rs`'s code (`lumen_kernel::vfs::tests::`,
   incl. `vfs_tmp_quota_check_passes_with_scarce_frames` chaining held frames
   intrusively until at most half `/tmp`'s 32 MiB quota in free physical frames
@@ -621,6 +663,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tmpfs_memfd_and_regular_file_seals`),
   `vfs/devfs.rs` (`null`, `zero`, `random`, `urandom`, `tty`, `console`,
   `ptmx` with `TerminalOpen::{Ptmx, Alias, Console}` and `terminal_open`, #388, #389;
+  `ptmx` is classified as a tty so mount-preserving descriptions route reads,
+  readv and positional-I/O checks through their terminal endpoint (#656),
   `DevKind::MountDir`, the fixed `pts` and `shm` directories other
   filesystems mount over, #433; `random_poll_mask` and RNG seeding wait queue
   subscription, #547; random-device poll/select and epoll ktests),
@@ -628,7 +672,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   dev 0:5, `PTY_MAX` = 256, `TtyEnd` open-description lifetime, `open`
   allocating PTY pairs on `/dev/ptmx`, resolving `/dev/tty`, rejecting
   `/dev/console` with `ENXIO` for `ConsoleIo::Pty`, `console_file`,
-  `pty_slave_file` kernel opener for locked slaves, and `allocate_pty`),
+  `pty_slave_file` kernel opener for locked slaves, and `allocate_pty`;
+  #656 syscall regression tests cover mounted master read/readv before and
+  after slave open/close, and reading a sendfile payload written to its slave),
   `vfs/anon.rs` (M9 B0, #471; M10 C1, #601: unmounted anonymous inodes on `ANON_DEV` `0:9`
   with shared `ANON_INO`, `InodeType::Anon` giving `st_mode == 0600` with no
   `S_IFMT` bits, and `AnonKind`/`AnonInode`/`new_inode` naming
@@ -690,7 +736,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `lstat`/lookup/readdir succeeding while `readlink`/follow return `-ENOENT`,
   and held link after reap returning `-EACCES`, #537, #549; `mounts`: an errored
   ext4 volume
-  `ro,errors=remount-ro`, `try_format_mounts_of`, #349; `/proc/<pid>/maps` from
+  `ro,errors=remount-ro`, `lumen_vfs::procfs::format_namespace_mounts`, #349; `/proc/<pid>/maps` from
   `AddressSpace::try_format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/statm`
   from `process::process_statm` (`AddressSpace::statm` + `Statm::Display`,
   zeroed for zombies, #598); `/proc/<pid>/exe`
@@ -1379,7 +1425,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `USER_STACK_TOP`/`USER_STACK_SIZE`/`USER_STACK_BOTTOM`, `StackLimit` and
   `StackSize::from_rlimit`/`arg_limit`, #381, #391), `Prot`, `Vma`s
   anonymous (`Backing::Anonymous` private, `Backing::SharedAnon` with object identity and offset) or
-  file-backed (`Backing`, `Backing::is_shared`, `FileMapping`), the `VmaMap` (sorted
+  file-backed (`Backing`, `Backing::is_shared`, `FileMapping`; #656's `open_id`
+  prevents distinct descriptions and their mounts merging across splits/remaps), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
   `map_stack` (`Vma::stack: StackRole { None, Reservation, Moved }`, #613), `unmap`, `protect`/`protect_with_limits`, coalescing,
   `VmLimits`, `StackBounds::uncommitted`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
@@ -1404,6 +1451,48 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   feature, the ktest kernel's) and `MemBlockDevice` (in memory: injected
   errors, power loss) (host-tested).
 - `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9): the
+  M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
+  `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
+  bind/recursive-bind, namespace copy, remount, detach and pivot topology.
+  `MountUse` counts real users independently of topology snapshots;
+  `Path::want_write` is the common filesystem/mount write gate. `RenameGuard`
+  and `retry_mount_change` cover cross-filesystem ancestry races with bounded
+  retries; one `MOUNT_FLAGS` table translates mount, statfs and procfs flags.
+  `namespace/resolve.rs` owns `PathLookup`/`CachedLookup`, physical path
+  and symlink walks with a shared depth budget and final-parent identity,
+  root clamping, bind connectivity, mount-aware getcwd and mount crossings
+  through the path's namespace. `Path::mountpoint`, the component joiner,
+  and `path_identity` share reconstruction logic. `compute_path_name` (#656)
+  walks upward from the file or directory and stops at the reader's exact
+  root Path, including plain-directory chroots and bind roots above submounts.
+  Only reaching the namespace root permits procfs's fallback; getcwd and
+  mount listings keep strict root-relative naming. Host tests and
+  `mount_namespace_chroot_plain_directory_names_exe_cwd_and_root` cover these
+  boundaries, deleted executables and getcwd outside a chroot. `ResolvedPath` and
+  `ParentTarget` store one mounted Path or unmounted inode; their accessors
+  never duplicate inode ownership. `OpenGuard::try_from_resolved` and
+  `try_from_path` retain the reached mount; writable opens retain a
+  `MountWriteGuard`, also used by mappings. `Mount::copy_into` copies mount
+  policy over the shared filesystem. `VfsTables` selects one enum backend:
+  the kernel `MountBackend` or `LegacyMounts` around a fixture `MountTable`.
+  `MountCaches` returns retired cache references for dropping after guards.
+  `InodeMountView` is legacy device-based policy; `resolve_inode_path` is
+  the inode-result/fixture adapter, distinct from mount-aware `resolve_path`.
+  `procfs::format_namespace_mounts` is the shared, host-tested formatter for
+  scoped mount IDs, flags, subtree names and octal pathname escapes.
+  `tests/mount_namespace.rs` checks these with existing in-memory filesystems
+  and instrumented Lock 9, including destructor and stale-snapshot checks.
+  `LookupStart::Path` routes Linux operations through that resolver while
+  retaining the inode-only fixture API. Open descriptions and exec keep
+  mount identity; link/rename compare mount IDs even on the same filesystem.
+  `named_magic_path_recovers_renamed_file_without_following_reused_name`
+  checks exec naming from a retained Path when the descriptor text goes stale,
+  including reuse of the old pathname and preservation of the symlink budget.
+  Removed-entry records preserve a held file's final parent/name before unlink
+  or overwrite (#656 round 1 item 19); procfs reconstructs the deleted name
+  through the executable's mount, following later parent-directory renames.
+  Bind roots pin their inodes across source unlink, and procfs names file
+  mountpoints as well as directories.
   `FileSystem`/`VfsInode` traits (`StatFs`, #391; names as bytes, #268; `Escaped`, a name's
   bytes as text, never lossily; `FileSystem::errored`, read-only after an
   error, a `MountInfo`'s `errored`, #349), the path and symlink resolver
@@ -2343,7 +2432,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   raw ABI/error ordering, clock/accounting brackets, fork/exec membarrier
   registration, and inclusive close_range/CLOEXEC/CLONE_FILES checks, booted
   on two CPUs by `test_linux_proc::test_post_m10_small_syscalls`;
-  `m8_proc` (`fork-wait`, plus submodules `exec.rs` (#381), `signals.rs`
+  `m8_proc` (`fork-wait`, plus submodules `exec.rs` (#381; #656 checks
+  renamed-fd identities and unlinked-fd ` (deleted)` identities with reopened
+  ELF bytes, including a CLOEXEC source descriptor), `signals.rs`
   (#384, #599: `ucontext-recovery` covering `SIGSEGV` ucontext recovery,
   `#AC`, x87 `#MF`, SSE `#XM`, `ITIMER_VIRTUAL`/`ITIMER_PROF`),
   `signal_waits.rs` (#385), `futex.rs` (#383, #390), `threads.rs`
@@ -2395,13 +2486,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
-- `tools/linux-m11/` (#652, #654): M11 test probes staged in `alpine-rootfs.ext4`
-  and `alpine-dev.ext4`: `m11_winch` (Rust, built with `$(MUSL_EXE)`; foreground
-  `SIGWINCH` + `TIOCGWINSZ` probe printing `W <n> <rows> <cols>` for PTY resize
-  scenarios), and the two static musl C probes built with `zig cc`: `m11_cred`
-  (S1 credential and capability probe) and `m11_xray` (`-pthread`; exercises
-  1000 `getppid`, 64 anon faults, 32 child CoW faults, and a futex wait/wake
-  handshake for X-ray's Linux workload scenario).
+- `tools/linux-m11/` (#652, #653, #654, #656): M11 test probes staged in
+  `alpine-rootfs.ext4` and `alpine-dev.ext4`: `m11_winch` (Rust, built with
+  `$(MUSL_EXE)`) prints `W <n> <rows> <cols>` for foreground SIGWINCH/PTY
+  resize. The static musl C probes use `zig cc`: `m11_cred` checks credentials,
+  capabilities, set-ID and namespace access, with daemonized `ready PID`
+  targets; `m11_escape` checks sandbox mount restrictions, mountinfo,
+  option strings, pathname/fd escape attempts, inherited-fd and foreign
+  mount-listing denials, and read-only writes. Nodev enforcement is a ktest;
+  the noexec-root scenario runs `m11_cred`;
+  `m11_xray` (`-pthread`) exercises 1000 `getppid`, 64 anon faults, 32 child
+  CoW faults, and a futex wait/wake handshake for X-ray's Linux workload
+  scenario. `test_sandbox.py` drives the credential and escape probes.
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

@@ -18,9 +18,8 @@
 //! `resolve`, `mkdir`, `unlink`, `readlink`, `symlink`, and `Start::link`
 //! and `Start::rename` across two starts): a handler never hands lumen-vfs
 //! a raw `start_dir`. Its traps:
-//! - lumen-vfs's `resolve_path(start_dir: None, ..)` starts at the global
-//!   root, not the working directory: `Dirfd::Cwd` resolves to the
-//!   process's cwd inode, a concrete `Arc`, never `None`;
+//! - each walk carries the process root and the cwd or descriptor Path;
+//!   directory descriptors retain their original mount across namespace changes;
 //! - Linux ignores the dirfd when the path is absolute, even a bad one:
 //!   `start_dir` takes the `&UserPath` and looks at the dirfd only for a
 //!   relative or empty path (`-EBADF` then for a bad one);
@@ -33,7 +32,7 @@ use alloc::vec::Vec;
 use lumen_vfs::{
     AccessMask, AtFlags, DevId, InodeType, Metadata, OpenFlags, Opened, RenameFlags, ResolveFlags, ResolvedPath,
     Timespec, VfsError, VfsInode, link_at, mkdir_at, mknod_at, open_inode_guarded_with_truncate_error, readlink_at,
-    rename_at2, resolve_path, symlink_at, unlink_at,
+    rename_at2, resolve_inode_path, symlink_at, unlink_at,
 };
 
 use crate::vfs::tables;
@@ -254,25 +253,27 @@ impl UserPath {
 
 /// Where a path argument starts, as [`start_dir`] resolved its `dirfd`.
 pub(super) struct Start {
-    /// The directory a relative path starts from (with an empty path, which
-    /// `AT_EMPTY_PATH` or `readlinkat` allows, the file itself); `None` only
-    /// for an absolute path, which lumen-vfs starts at the global root
-    /// whatever it is handed.
-    dir: Option<Arc<dyn VfsInode>>,
-    /// The path `dir` was opened or set by (the cwd's, or the dirfd's open
+    root: lumen_vfs::Path,
+    /// Directory-fd/cwd location, or the caller's root for an absolute name.
+    location: lumen_vfs::Path,
+    /// The path `location` was opened or set by (the cwd's, or the dirfd's open
     /// file's), for the path a relative open shows in `/proc/<pid>/fd`.
     base: Option<Arc<[u8]>>,
 }
 
 impl Start {
-    pub(super) fn from_file(file: &process::KernelFile) -> Self {
-        Self { dir: Some(Arc::clone(file.inode())), base: Some(Arc::clone(&file.path)) }
+    pub(super) fn from_file(file: &process::KernelFile) -> Result<Self, u32> {
+        Ok(Self {
+            base: Some(Arc::clone(&file.path)),
+            root: process::current_fs_paths().0,
+            location: file_location(file)?,
+        })
     }
 
-    /// lumen-vfs's `start_dir` for this start: private, so it reaches
-    /// lumen-vfs only through the operations below.
-    fn dir(&self) -> Option<&Arc<dyn VfsInode>> {
-        self.dir.as_ref()
+    /// The caller's explicit root and starting Path; kernel walks never use
+    /// the legacy inode-only host-fixture resolver.
+    fn dir(&self) -> lumen_vfs::resolve::LookupStart<'_> {
+        lumen_vfs::resolve::LookupStart::Path { root: &self.root, start: &self.location }
     }
 
     /// Open from this start with the process's umask. A failed `O_TRUNC`
@@ -292,9 +293,9 @@ impl Start {
         .map_err(VfsError::to_errno)
     }
 
-    /// `resolve_path` from this start (the `stat` family, `access`).
+    /// `resolve_inode_path` from this start (the `stat` family, `access`).
     pub(super) fn resolve(&self, path: &UserPath, flags: ResolveFlags) -> Result<ResolvedPath, u32> {
-        resolve_path(tables(), self.dir(), path.as_bytes(), flags).map_err(VfsError::to_errno)
+        resolve_inode_path(tables(), self.dir(), path.as_bytes(), flags).map_err(VfsError::to_errno)
     }
 
     /// `mkdir_at` from this start (`mkdirat`): `mode`'s directory bits, less
@@ -377,6 +378,19 @@ impl Start {
     }
 }
 
+fn file_location(file: &process::KernelFile) -> Result<lumen_vfs::Path, u32> {
+    if let Some(path) = file.open_guard().path() {
+        return Ok(path);
+    }
+    debug_assert!(file.inode().inode_type() != InodeType::Dir, "directory fd lost its mount");
+    if file.inode().inode_type() == InodeType::Dir
+        || lumen_vfs::VfsCacheOps::mount_location_required(tables(), file.inode().dev_id())
+    {
+        return Err(errno::EINVAL);
+    }
+    crate::vfs::namespace::anonymous_path(file.inode().clone()).map_err(VfsError::to_errno)
+}
+
 /// The directory `path` starts from for `dirfd`: the one rule every `*at`
 /// syscall shares (and the legacy ones, as `Dirfd::Cwd`).
 ///
@@ -392,20 +406,21 @@ impl Start {
 /// Takes the process's descriptor and working-directory locks briefly; the
 /// clones it takes drop after them.
 pub(super) fn start_dir(dirfd: Dirfd, path: &UserPath) -> Result<Start, u32> {
+    let (root, cwd, cwd_name) = process::current_lookup_start();
     if path.as_bytes().starts_with(b"/") {
-        return Ok(Start { dir: None, base: None });
+        return Ok(Start { base: None, location: root.clone(), root });
     }
-    let (inode, base) = match dirfd {
-        Dirfd::Cwd => process::current_cwd(),
+    let (inode, base, location) = match dirfd {
+        Dirfd::Cwd => (cwd.inode().clone(), cwd_name, cwd),
         Dirfd::Fd(fd) => {
             let file = fd.file()?;
-            (Arc::clone(file.inode()), Arc::clone(&file.path))
+            (Arc::clone(file.inode()), Arc::clone(&file.path), file_location(&file)?)
         }
     };
     if !path.is_empty() && inode.inode_type() != InodeType::Dir {
         return Err(errno::ENOTDIR);
     }
-    Ok(Start { dir: Some(inode), base: Some(base) })
+    Ok(Start { base: Some(base), root, location })
 }
 
 /// The inode `path` names from `dirfd`, as a `*at` syscall's `flags` (the
@@ -416,20 +431,19 @@ pub(super) fn start_dir(dirfd: Dirfd, path: &UserPath) -> Result<Start, u32> {
 /// bad one is `-EBADF` first). Not for `linkat`, whose `AT_SYMLINK_FOLLOW`
 /// runs the other way.
 pub(super) fn lookup(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> Result<Arc<dyn VfsInode>, u32> {
-    Ok(lookup_resolved(dirfd, path, flags)?.inode)
+    Ok(lookup_resolved(dirfd, path, flags)?.inode().clone())
 }
 
 /// access(2) uses real credentials for search as well as the final inode.
-pub(super) fn lookup_real_access(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> Result<Arc<dyn VfsInode>, u32> {
+pub(super) fn lookup_real_access(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> Result<ResolvedPath, u32> {
     let start = start_dir(dirfd, path)?;
     let how = ResolveFlags {
         follow_final: !flags.has_symlink_nofollow(),
         empty_path: flags.has_empty_path(),
         ..ResolveFlags::default()
     };
-    Ok(lumen_vfs::resolve::resolve_path_real_access(tables(), start.dir(), path.as_bytes(), how)
-        .map_err(VfsError::to_errno)?
-        .inode)
+    lumen_vfs::resolve::resolve_path_real_access(tables(), start.dir(), path.as_bytes(), how)
+        .map_err(VfsError::to_errno)
 }
 
 /// Like [`lookup`], returning the full [`ResolvedPath`] (including parent
@@ -863,7 +877,7 @@ crate::ktest!(
             let start =
                 |d: Dirfd, p: &[u8], allow_empty: bool| start_dir(d, &UserPath::from_bytes(p.to_vec(), allow_empty)?);
             let must = |r: Result<Start, u32>| r.map_err(|_| "start_dir refused");
-            let is = |s: &Start, inode: &Arc<dyn VfsInode>| s.dir().is_some_and(|d| Arc::ptr_eq(d, inode));
+            let is = |s: &Start, inode: &Arc<dyn VfsInode>| Arc::ptr_eq(s.location.inode(), inode);
 
             // `AT_FDCWD` with a relative path: the cwd's inode itself, never
             // `None` (lumen-vfs's global root). With the cwd moved to DIR,
@@ -878,9 +892,9 @@ crate::ktest!(
             let follow = ResolveFlags { follow_final: true, empty_path: false, require_dir: false };
             let f = UserPath::from_bytes(b"f".to_vec(), false).map_err(|_| "path")?;
             let found = s.resolve(&f, follow).map_err(|_| "resolve f from the cwd")?;
-            kassert!(Arc::ptr_eq(&found.inode, &file_inode));
+            kassert!(Arc::ptr_eq(found.inode(), &file_inode));
             kassert_eq!(s.display_path(b"f").as_deref(), Some(&b"/tmp/at-ktest/f"[..]));
-            let from_root = resolve_path(tables, None, b"f", follow).err();
+            let from_root = resolve_inode_path(tables, None, b"f", follow).err();
             kassert_eq!(from_root, Some(lumen_vfs::VfsError::NoEnt));
             // An empty path with `AT_EMPTY_PATH`: the cwd.
             kassert!(is(&must(start(Dirfd::Cwd, b"", true))?, &dir));
@@ -897,7 +911,7 @@ crate::ktest!(
             // non-directory one is no error, and it starts at the root.
             for d in [fd(999), fd(-5), fd(file_fd), fd(dir_fd), Dirfd::Cwd] {
                 let s = must(start(d, b"/tmp", false))?;
-                kassert!(s.dir().is_none());
+                kassert_eq!(s.location, s.root);
                 kassert!(s.display_path(b"/tmp").is_none());
             }
 
@@ -1006,11 +1020,11 @@ crate::ktest!(
             drop(opened);
             kassert_eq!(cwd.display_path(f.as_bytes()).as_deref(), Some(&b"/tmp/at-ktest-\xff/d\xfe/f\x80"[..]));
             let found = cwd.resolve(&f, follow).map_err(|_| "resolve a non-UTF-8 path")?;
-            kassert_eq!(found.inode.inode_type(), InodeType::File);
+            kassert_eq!(found.inode().inode_type(), InodeType::File);
             let g = path(b"d\xfe/g\xc3")?;
             kassert_eq!(Start::rename(&cwd, &f, &cwd, &g, RenameFlags(0)), Ok(()));
             kassert_eq!(cwd.resolve(&f, follow).err(), Some(errno::ENOENT));
-            kassert!(cwd.resolve(&g, follow).is_ok_and(|r| Arc::ptr_eq(&r.inode, &found.inode)));
+            kassert!(cwd.resolve(&g, follow).is_ok_and(|r| Arc::ptr_eq(r.inode(), found.inode())));
             kassert_eq!(cwd.unlink(&g, false), Ok(()));
             kassert_eq!(cwd.unlink(&d, true), Ok(()));
             Ok(())

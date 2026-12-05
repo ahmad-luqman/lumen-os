@@ -97,6 +97,10 @@ impl ExecGuard {
         self.guard.inode()
     }
 
+    pub fn location(&self) -> Option<lumen_vfs::Path> {
+        self.guard.path()
+    }
+
     /// Emit `IN_ACCESS` for this executable file (must hold no Lock 1–9b).
     pub fn notify_access(&self) {
         crate::vfs::inotify::notify_open_inode(
@@ -127,6 +131,13 @@ pub enum ImageSource<'a> {
 }
 
 impl ImageSource<'_> {
+    pub fn location(&self) -> Option<lumen_vfs::Path> {
+        match self {
+            Self::File(file) => file.location(),
+            Self::Bytes(_) => None,
+        }
+    }
+
     /// Emit `IN_ACCESS` for a file-backed image source (no-op for in-memory bytes).
     pub fn notify_access(&self) {
         if let Self::File(file) = self {
@@ -800,6 +811,7 @@ fn invalidate_file_mappings_with(inode: &dyn VfsInode, new_size: u64, after_snap
 /// `mmap_file` copies into the new VMA's `FileMapping::may_write` and
 /// keeps nowhere else.
 pub struct MappedFile {
+    guard: OpenGuard,
     kept: KeptFile,
     /// The description is open `O_RDWR` and its mount was writable when
     /// mapped: a `MAP_SHARED` mapping of it may be made writable, and its
@@ -808,7 +820,7 @@ pub struct MappedFile {
     /// open, `errors=remount-ro`, #349, so the caller says;
     /// `OpenFile::new_unchecked_flags`, which skips the open's check, is
     /// used only by ktests and kernel-internal constructors such as
-    /// `KernelFile::new_memfd`, `new_anon`, `new_pipe_end`, `new_tty_end`,
+    /// `KernelFile::new_memfd`, `new_anon`, `new_pipe_end`, `attach_tty_end`,
     /// and `new_sock`.)
     may_write: bool,
 }
@@ -823,29 +835,49 @@ impl MappedFile {
     pub fn of<L: VfsLock<u64>>(file: &OpenFile<L>, mount_writable: bool) -> Self {
         debug_assert!(!file.is_path(), "a mapping of an O_PATH description");
         let kept = KeptFile {
-            guard: file.open_guard().clone(),
+            open_id: file.id.0,
+            inode: file.inode().clone(),
+            mount: KeptMount::Read(None),
             path: Arc::clone(&file.path),
             watch_parent: file.watch_parent_raw().cloned(),
             writable: file.is_writable(),
             close_refs: file.clone_close_ref(),
             close_released: false,
         };
-        Self { kept, may_write: mount_writable && file.access_mode() == AccessMode::ReadWrite }
+        let guard = file.open_guard().clone();
+        let mount_writable = mount_writable && guard.path().is_none_or(|p| !p.mount().readonly());
+        Self { guard, kept, may_write: mount_writable && file.access_mode() == AccessMode::ReadWrite }
     }
 }
 
-/// A file an address space maps, as `mapped_files` keeps one per file
-/// (the first mapping's [`MappedFile`], without its right: each VMA's is
-/// its own `FileMapping::may_write`): the open reference that keeps the
-/// file (and the mapping) valid after its descriptor is closed and its
-/// name unlinked, and the path it was opened by, which `/proc/<pid>/maps`
-/// shows. Where Linux prints the file's `d_path` (canonical, following
+enum KeptMount {
+    Read(Option<lumen_vfs::MountUse>),
+    Write(lumen_vfs::MountWriteGuard),
+}
+
+impl Clone for KeptMount {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Read(mount) => Self::Read(mount.clone()),
+            Self::Write(writer) => Self::Write(writer.clone()),
+        }
+    }
+}
+
+/// One mapped open description. Each inode's `Mapped` retains one per
+/// `FileMapping::open_id`, preserving distinct mounts and writer references
+/// even when two binds expose the same inode. Each VMA keeps its own
+/// `FileMapping::may_write`. `Mapped` owns the shared inode guard that
+/// keeps all these descriptions valid after close and unlink. Each description
+/// retains its open path, which `/proc/<pid>/maps` shows. Where Linux prints the file's `d_path` (canonical, following
 /// renames), this is the descriptor's path as `/proc/<pid>/fd` shows it
 /// (a relative open's joined to its directory's, not normalised; a later
 /// rename isn't seen; an unlink is, as ` (deleted)`), and the first
-/// mapping's for every later mapping of the same file while any maps it.
+/// live mapping's for other mappings of the same inode.
 struct KeptFile {
-    guard: OpenGuard,
+    open_id: u64,
+    inode: Arc<dyn VfsInode>,
+    mount: KeptMount,
     path: Arc<[u8]>,
     watch_parent: Option<lumen_vfs::WatchParent>,
     writable: bool,
@@ -859,7 +891,9 @@ impl Clone for KeptFile {
         let prev = self.close_refs.fetch_add(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "KeptFile::clone with zero close_refs");
         Self {
-            guard: self.guard.clone(),
+            open_id: self.open_id,
+            inode: self.inode.clone(),
+            mount: self.mount.clone(),
             path: Arc::clone(&self.path),
             watch_parent: self.watch_parent.clone(),
             writable: self.writable,
@@ -870,9 +904,14 @@ impl Clone for KeptFile {
 }
 
 impl KeptFile {
+    /// Stable while any clone of this open description remains alive.
+    fn open_id(&self) -> u64 {
+        self.open_id
+    }
+
     /// The mapped file's inode.
     fn inode(&self) -> &Arc<dyn VfsInode> {
-        self.guard.inode()
+        &self.inode
     }
 
     /// Release this mapping's share of the open description's `close_refs`.
@@ -900,57 +939,60 @@ impl Drop for KeptFile {
 }
 
 /// An address space's live registration on a mapped file's [`Mappers`] list,
-/// paired with its [`KeptFile`] open reference. Intentionally not `Clone`:
+/// paired with one inode guard and its mapped [`KeptFile`] descriptions.
+/// Intentionally not `Clone`:
 /// copying into a forked child must go through [`Self::fork_for`], which
 /// registers the child; dropping removes one matching entry from the inode's
 /// mappers list (taking only the level 10c leaf spinlock, never a sleeping
 /// lock).
 struct Mapped {
-    mount_writer: Option<lumen_vfs::mount::MountWriter>,
+    /// One inode open count per address space; mounts belong to each kept open.
+    guard: OpenGuard,
     writable_vmas: u64,
     tracks_writable: bool,
     /// Scratch count computed before retiring the previous writable-VMA charge.
     next_writable_vmas: u64,
-    kept: KeptFile,
+    kept: Vec<KeptFile>,
     space: Weak<AddressSpace>,
 }
 
 impl Mapped {
-    fn register(kept: KeptFile, space: &Arc<AddressSpace>) -> Self {
+    fn register(kept: KeptFile, guard: OpenGuard, space: &Arc<AddressSpace>) -> Self {
         page_cache::page_cache_mappers(&**kept.inode()).expect("every mapped file has a mappers list").register(space);
         Self {
-            kept,
+            guard,
+            kept: alloc::vec![kept],
             space: Arc::downgrade(space),
             writable_vmas: 0,
             tracks_writable: false,
             next_writable_vmas: 0,
-            mount_writer: None,
         }
     }
 
-    fn fork_for(&self, child: &Arc<AddressSpace>) -> Self {
-        let mut mapped = Self::register(self.kept.clone(), child);
+    fn fork_for(&self, child: &Arc<AddressSpace>, vmas: &VmaMap) -> Self {
+        let mut kept = self.kept.iter().filter(|k| vmas_reference_open(vmas, k.open_id())).cloned();
+        let mut mapped = Self::register(kept.next().expect("a child VMA retains an open"), self.guard.clone(), child);
+        mapped.kept.extend(kept);
         mapped.tracks_writable = self.tracks_writable;
-        mapped.mount_writer = self.mount_writer.clone();
         mapped
     }
 
     fn inode(&self) -> &Arc<dyn VfsInode> {
-        self.kept.inode()
+        self.guard.inode()
     }
 
     fn path(&self) -> &[u8] {
-        &self.kept.path
+        &self.kept[0].path
     }
 
     fn guard(&self) -> &OpenGuard {
-        &self.kept.guard
+        &self.guard
     }
 }
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        let mappers = page_cache::page_cache_mappers(&**self.kept.inode()).expect("mappers");
+        let mappers = page_cache::page_cache_mappers(&**self.inode()).expect("mappers");
         mappers.sub_writable_vmas(self.writable_vmas);
         mappers.unregister_one(&self.space);
     }
@@ -963,12 +1005,26 @@ impl Drop for Mapped {
 fn finish_gone_files(gone: impl IntoIterator<Item = Mapped>) {
     for mut mapped in gone {
         let inode = Arc::clone(mapped.inode());
-        if mapped.kept.take_close_ref() {
-            let mask =
-                if mapped.kept.writable { lumen_inotify::IN_CLOSE_WRITE } else { lumen_inotify::IN_CLOSE_NOWRITE };
-            crate::vfs::inotify::notify_open_inode(&inode, mapped.kept.watch_parent.as_ref(), mask, true);
+        for kept in &mut mapped.kept {
+            notify_mapped_close(kept);
         }
         drop(mapped);
+        crate::vfs::inotify::recheck_after_drop(&inode);
+    }
+}
+
+fn notify_mapped_close(kept: &mut KeptFile) {
+    if kept.take_close_ref() {
+        let mask = if kept.writable { lumen_inotify::IN_CLOSE_WRITE } else { lumen_inotify::IN_CLOSE_NOWRITE };
+        crate::vfs::inotify::notify_open_inode(&kept.inode, kept.watch_parent.as_ref(), mask, true);
+    }
+}
+
+fn finish_gone_opens(gone: impl IntoIterator<Item = KeptFile>) {
+    for mut kept in gone {
+        let inode = Arc::clone(kept.inode());
+        notify_mapped_close(&mut kept);
+        drop(kept);
         crate::vfs::inotify::recheck_after_drop(&inode);
     }
 }
@@ -976,19 +1032,18 @@ fn finish_gone_files(gone: impl IntoIterator<Item = Mapped>) {
 /// Guard holding unmapped [`Mapped`] entries declared before Lock 1 (`inner`)
 /// so its [`Drop`] unregisters mappers, drops `OpenGuard`s, and checks inotify
 /// deletion only after Lock 1 and TLB shootdowns have finished.
-struct GoneFiles(Vec<Mapped>);
+struct GoneFiles(Vec<Mapped>, Vec<KeptFile>);
 
 impl GoneFiles {
     const fn new() -> Self {
-        Self(Vec::new())
+        Self(Vec::new(), Vec::new())
     }
 }
 
 impl Drop for GoneFiles {
     fn drop(&mut self) {
-        if !self.0.is_empty() {
-            finish_gone_files(core::mem::take(&mut self.0));
-        }
+        finish_gone_files(core::mem::take(&mut self.0));
+        finish_gone_opens(core::mem::take(&mut self.1));
     }
 }
 
@@ -1454,7 +1509,7 @@ impl AddressSpace {
             .mapped_files
             .iter()
             .filter(|(id, _)| copied.vmas.iter().any(|v| matches!(v.backing, Backing::File(f) if f.file_id == **id)))
-            .map(|(&id, m)| (id, m.fork_for(&child)))
+            .map(|(&id, m)| (id, m.fork_for(&child, &copied.vmas)))
             .collect();
         copied.exe_files = parent.exe_files.clone();
         sync_writable_vmas(&mut copied);
@@ -1884,6 +1939,26 @@ impl AddressSpace {
         limits: VmLimits,
         lock: MapLock,
     ) -> Result<u64, UserVmError> {
+        self.mmap_zero_with_limits(place, len, prot, sharing, limits, lock, false)
+    }
+
+    /// Anonymous zero pages with a file mount's execute ceiling. Linux v6.12
+    /// do_mmap applies path_noexec before mmap_zero replaces the file backing;
+    /// the cleared VM_MAYEXEC remains effective for later mprotect calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_zero_with_limits(
+        self: &Arc<Self>,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        sharing: Sharing,
+        limits: VmLimits,
+        lock: MapLock,
+        noexec: bool,
+    ) -> Result<u64, UserVmError> {
+        if noexec && prot.exec() {
+            return Err(UserVmError::Permission);
+        }
         // Declared before `inner`, so dropped after it is released.
         let mut gone_files = GoneFiles::new();
         let mut inner = self.inner.lock();
@@ -1907,6 +1982,9 @@ impl AddressSpace {
         let backing = object.as_ref().map_or(Backing::Anonymous, |o| Backing::SharedAnon { object_id: o.0, offset: 0 });
         let stack = inner.stack_bounds();
         let mapped = inner.map_locked(lock, |vmas| vmas.map_with_limits(place, len, prot, backing, limits, stack))?;
+        if noexec {
+            inner.vmas.set_flag(mapped.start, len, VmaFlags::NOEXEC, true)?;
+        }
         if let Some((id, object)) = object {
             object.register(self);
             inner.shmem.insert(id, object);
@@ -1978,11 +2056,11 @@ impl AddressSpace {
     /// `self: &Arc<Self>` so it can register this space on the inode's
     /// [`Mappers`] list (via [`Mapped`]) when inserting the file's
     /// `mapped_files` entry under Lock 1, before any fault can map a page of
-    /// it. The address space keeps `file`'s open reference and registration
-    /// while any VMA maps the file, so closing the descriptor keeps the
-    /// mapping valid; when the file is mapped already, the first mapping's
-    /// reference (and so its path, for `/proc/<pid>/maps`) is the one kept
-    /// ([`KeptFile`]), and `file`'s is dropped once `inner` is released.
+    /// it. The address space keeps one inode open reference and registration
+    /// while any VMA maps the file. Each mapped description separately retains
+    /// its mount and writer references until its last VMA disappears; retired
+    /// references drop after `inner` and the TLB shootdown. `/proc/<pid>/maps`
+    /// uses the first live description's recorded name for that inode.
     /// `MAP_FIXED` releases what it replaces as `munmap` does.
     #[allow(clippy::too_many_arguments)]
     pub fn mmap_file_with_limits(
@@ -2014,7 +2092,7 @@ impl AddressSpace {
     ) -> Result<u64, UserVmError> {
         use crate::vfs::tmpfs::{self, MmapSeal};
 
-        let MappedFile { kept, may_write } = file;
+        let MappedFile { mut guard, mut kept, may_write } = file;
         let (shared, mut may_write) = match sharing {
             Sharing::Private => (false, true),
             Sharing::Shared => (true, may_write),
@@ -2023,23 +2101,33 @@ impl AddressSpace {
         if !page_cache::mappable(&*inode) {
             return Err(UserVmError::NoDev);
         }
-        let noexec = crate::vfs::cred::path(&*inode).noexec();
+        // Linux v6.12 mm/mmap.c:do_mmap checks path_noexec and clears
+        // VM_MAYEXEC. NOEXEC below preserves that denial across mprotect.
+        let noexec = lumen_vfs::mount::restricted(
+            crate::vfs::tables(),
+            &*inode,
+            guard.path().as_ref(),
+            lumen_vfs::mount::MountPolicy::NOEXEC,
+        )
+        .map_err(|_| UserVmError::InvalidArg)?;
         if noexec && prot.exec() {
             return Err(UserVmError::Permission);
         }
-        use lumen_vfs::mount::VfsCacheOps;
-        let mut mount_writer = if shared && may_write {
-            crate::vfs::tables()
-                .mount_policy(inode.dev_id())
-                .map(|p| p.writer())
-                .transpose()
-                .map_err(|_| UserVmError::Vm(VmError::Access))?
-        } else {
-            None
+        if shared && may_write {
+            // Linux keeps the writable file description for the mapping's life.
+            // OpenGuard uses its actual Path, including a detached/foreign bind.
+            guard.hold_mount_writer(crate::vfs::tables()).map_err(|_| UserVmError::Vm(VmError::Access))?;
+        }
+        let (location, writer) = guard.take_mount_refs();
+        kept.mount = match writer {
+            Some(writer) => KeptMount::Write(writer),
+            None => KeptMount::Read(location),
         };
+        let open_id = kept.open_id();
         let file_id = file_id_of(&*inode);
         // Declared before `inner`, so dropped after it is released.
         let mut spare = Some(kept);
+        let mut spare_guard = Some(guard);
         let mut gone_files = GoneFiles::new();
         let mut inner = self.inner.lock();
         if inner.torn_down {
@@ -2069,7 +2157,7 @@ impl AddressSpace {
                 MmapSeal::Refuse => return Err(UserVmError::Permission),
             }
         }
-        let mapping = FileMapping { file_id, offset, shared, may_write };
+        let mapping = FileMapping { open_id, file_id, offset, shared, may_write };
         let stack = inner.stack_bounds();
         let mapped = inner
             .map_locked(lock, |vmas| vmas.map_with_limits(place, len, prot, Backing::File(mapping), limits, stack))?;
@@ -2077,14 +2165,18 @@ impl AddressSpace {
             inner.vmas.set_flag(mapped.start, len, VmaFlags::NOEXEC, true)?;
         }
         if let alloc::collections::btree_map::Entry::Vacant(slot) = inner.mapped_files.entry(file_id) {
-            slot.insert(Mapped::register(spare.take().expect("taken once"), self));
+            slot.insert(Mapped::register(
+                spare.take().expect("taken once"),
+                spare_guard.take().expect("taken once"),
+                self,
+            ));
+        }
+        let entry = inner.mapped_files.get_mut(&file_id).expect("registered file");
+        if !entry.kept.iter().any(|k| k.open_id() == open_id) {
+            entry.kept.push(spare.take().expect("new open reference"));
         }
         if shared && may_write {
-            let mapped = inner.mapped_files.get_mut(&file_id).expect("registered file");
-            mapped.tracks_writable = true;
-            if mapped.mount_writer.is_none() {
-                mapped.mount_writer = mount_writer.take();
-            }
+            entry.tracks_writable = true;
         }
         self.unmap_vmas_locked(&mut inner, &mapped.unmapped, &mut gone_files);
         sync_writable_vmas(&mut inner);
@@ -3425,10 +3517,11 @@ fn sync_writable_vmas(inner: &mut AddressSpaceInner) {
         }
         mapped.writable_vmas = count;
         mapped.tracks_writable = count != 0;
-        if count == 0 {
-            mapped.mount_writer = None;
-        }
     }
+}
+
+fn vmas_reference_open(vmas: &VmaMap, open_id: u64) -> bool {
+    vmas.iter().any(|v| matches!(v.backing, Backing::File(f) if f.open_id == open_id))
 }
 
 fn vmas_reference_object(vmas: &VmaMap, id: u64) -> bool {
@@ -3457,6 +3550,10 @@ fn release_unmapped_files(inner: &mut AddressSpaceInner, gone: &mut GoneFiles) {
             gone.0.push(mapped);
         }
     }
+    for mapped in inner.mapped_files.values_mut() {
+        gone.1.extend(mapped.kept.extract_if(.., |kept| !vmas_reference_open(&inner.vmas, kept.open_id())));
+        debug_assert!(!mapped.kept.is_empty());
+    }
 }
 
 impl Drop for AddressSpace {
@@ -3464,8 +3561,16 @@ impl Drop for AddressSpace {
         assert_ne!(arch::paging::active_root(), self.root, "AddressSpace dropped while CR3 still holds {}", self.root);
         let active = self.active.load(Ordering::Acquire);
         assert_eq!(active, 0, "AddressSpace dropped while active on CPUs {active:#x}");
-        // No sleeping lock needed: `&mut self` guarantees exclusive access, so
-        // `Drop` is safe even inside `sched::finish_switch` with interrupts off.
+        // A torn-down space owns only its page-table root and is safe in
+        // finish_switch. Untorn-down file mappings/exec images can release the
+        // last mount and sleep: their destruction requires thread context.
+        if !crate::sched::can_block_now() {
+            let inner = self.inner.get_mut();
+            debug_assert!(
+                inner.torn_down || (inner.mapped_files.is_empty() && inner.exe_files.is_empty()),
+                "file references require teardown before dropping outside thread context"
+            );
+        }
         debug_assert!(!self.oom.is_victim(), "a victim must finish teardown before Drop");
         if self.inner.get_mut().torn_down {
             // SAFETY: lower half was already cleared by `teardown()`; only the
@@ -3490,7 +3595,8 @@ impl Drop for AddressSpace {
             self.table_pages.store(0, Ordering::Relaxed);
             // No CPU holds this `CR3`: that was the flush. Dropping each
             // `Mapped` unregisters from its inode's leaf `Mappers` spinlock
-            // and drops its open reference (taking no sleeping lock).
+            // and drops its open reference. A final mount release can take
+            // filesystem locks; this path requires sleeping thread context.
             drop(writable);
             let inner = self.inner.get_mut();
             inner.pinned_pages.clear();
@@ -3863,7 +3969,14 @@ fn file_vm_open_path(f: &Arc<dyn VfsInode>, path: &[u8], flags: u32) -> Result<M
     let flags = lumen_vfs::OpenFlags::from_bits(flags);
     let file = crate::linux::process::KernelFile::new_unchecked_flags(Arc::clone(f), Arc::from(path), flags)
         .map_err(|_| "open the file")?;
-    Ok(MappedFile::of(&file, true))
+    let mut mapped = MappedFile::of(&file, true);
+    // Inode-only fixtures use the boot namespace's unique view. Production
+    // mmap always receives the description's explicitly resolved Path.
+    let location = lumen_vfs::VfsCacheOps::inode_path(crate::vfs::tables(), f).map_err(|_| "fixture mount")?;
+    if let Some(location) = location {
+        mapped.guard = OpenGuard::try_from_path(&location).map_err(|_| "fixture path guard")?;
+    }
+    Ok(mapped)
 }
 
 #[cfg(feature = "ktest")]
@@ -5486,7 +5599,8 @@ crate::ktest!(
 
             // Stands in for an earlier `munmap`'s removed `Mapped` entry that
             // has not yet run `Drop` when a concurrent `mmap_file` registers.
-            let late = Mapped::register(file_vm_open(&f)?.kept, &space);
+            let MappedFile { kept, guard, .. } = file_vm_open(&f)?;
+            let late = Mapped::register(kept, guard, &space);
             let va = space
                 .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "mmap_file")?;
@@ -8085,15 +8199,31 @@ crate::ktest!(
         }
         let _restore = Restore(policy.clone(), policy.flags());
         policy.set_flags(MountPolicy::NOEXEC | MountPolicy::NOSUID | MountPolicy::NODEV).map_err(|_| "flags")?;
-        kassert_eq!(vfs::cred::path(&*fixture.inode).nosuid(), true);
-        kassert_eq!(vfs::cred::path(&*fixture.inode).nodev(), true);
+        let file = crate::linux::process::open_kernel_file(b"/tmp/cred-mount", 0, 0)
+            .map_err(|_| "open mount policy fixture")?;
+        let location = file.open_guard().path();
+        kassert_eq!(
+            lumen_vfs::mount::restricted(vfs::tables(), &*fixture.inode, location.as_ref(), MountPolicy::NOSUID)
+                .unwrap(),
+            true
+        );
+        kassert_eq!(
+            lumen_vfs::mount::restricted(vfs::tables(), &*fixture.inode, location.as_ref(), MountPolicy::NODEV)
+                .unwrap(),
+            true
+        );
         let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let opened = |flags| {
+            let file = crate::linux::process::open_kernel_file(b"/tmp/cred-mount", flags, 0)
+                .map_err(|_| "open mounted fixture")?;
+            Ok::<_, &'static str>(MappedFile::of(&file, true))
+        };
         kassert_eq!(
             space.mmap_file(
                 MapPlace::Hint(None),
                 PAGE_SIZE,
                 Prot::READ | Prot::EXEC,
-                file_vm_open(&fixture.inode)?,
+                opened(lumen_vfs::OpenFlags::O_RDWR)?,
                 0,
                 Sharing::Private,
                 MapLock::UNLIMITED
@@ -8105,7 +8235,7 @@ crate::ktest!(
                 MapPlace::Hint(None),
                 PAGE_SIZE,
                 Prot::READ,
-                file_vm_open_ro(&fixture.inode)?,
+                opened(lumen_vfs::OpenFlags::O_RDONLY)?,
                 0,
                 Sharing::Private,
                 MapLock::UNLIMITED,
@@ -8120,7 +8250,7 @@ crate::ktest!(
                 MapPlace::Hint(None),
                 PAGE_SIZE,
                 RW,
-                file_vm_open(&fixture.inode)?,
+                opened(lumen_vfs::OpenFlags::O_RDWR)?,
                 0,
                 Sharing::Shared,
                 MapLock::UNLIMITED,

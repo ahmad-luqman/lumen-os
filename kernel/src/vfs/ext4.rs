@@ -5031,6 +5031,7 @@ impl VfsInode for Ext4Inode {
         new_name: &[u8],
         flags: RenameFlags,
     ) -> Result<(), VfsError> {
+        let _rename = lumen_vfs::namespace::RenameGuard::begin();
         let flags = flags.validate()?;
         let op = self.shared.writable_op("rename")?;
         op.end((|| -> Result<_, VfsError> {
@@ -10127,7 +10128,8 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_shell::pipe::Value;
         use lumen_vfs::{
-            OpenFlags, ResolveFlags, link_at, mkdir_at, open_inode, rename_at2, resolve_path, symlink_at, unlink_at,
+            OpenFlags, ResolveFlags, link_at, mkdir_at, open_inode, rename_at2, resolve_inode_path, symlink_at,
+            unlink_at,
         };
         fn why(what: &'static str) -> impl FnOnce(VfsError) -> &'static str {
             move |e| {
@@ -10236,7 +10238,7 @@ crate::ktest!(
             // Reads: the failed operation left its name; `keep` reads its
             // unwritten page; `big`, read from the disk, cycles the cache.
             let left: &[u8] = if op == "rmdir" { b"/dir" } else { b"/victim" };
-            kassert!(resolve_path(t, None, left, rf).is_ok());
+            kassert!(resolve_inode_path(t, None, left, rf).is_ok());
             kassert_eq!(victim.stat().map_err(why("stat victim"))?.nlink, 1);
             kassert_eq!(read_all(&keep)?, b"KEPT");
             kassert!(read_all(&b)? == big);
@@ -10257,9 +10259,14 @@ crate::ktest!(
             let rows = m.tables.list_mounts();
             kassert!(rows.len() == 1 && rows[0].read_only && rows[0].errored);
             kassert_eq!(mode_cell(&m), Value::Text(String::from("ro,errors")));
+            let namespace =
+                lumen_vfs::MntNamespace::<super::KernelLocks>::new(m.fs.clone(), 0).map_err(|_| "mount namespace")?;
+            let root = namespace.root().map_err(|_| "namespace root")?;
+            let lookup = lumen_vfs::namespace::resolve::CachedLookup { caches: &m.tables, real_access: false };
             kassert_eq!(
-                crate::vfs::procfs::try_format_mounts_of(rows).map_err(|_| "format mounts")?,
-                "/dev/vda / ext4 ro,errors=remount-ro 0 0\n"
+                lumen_vfs::procfs::format_namespace_mounts(&lookup, &namespace, &root, false)
+                    .map_err(|_| "format mounts")?,
+                b"/dev/vda / ext4 ro,errors=remount-ro 0 0\n"
             );
         }
         Ok(())

@@ -5610,7 +5610,7 @@ corresponding `*at(AT_FDCWD, ...)` handler):
 | 94 | `lchown(path, uid, gid)` | shim to `fchownat(AT_FDCWD, path, uid, gid, AT_SYMLINK_NOFOLLOW)` |
 | — | *`chmod`, `chown` and `utimensat` families on `devfs`* | devfs's mounts are writable, as every Linux devtmpfs mount (#301), so these reach its setters (#293). Its nodes' setters keep the new mode, owner and times in memory until reboot, and `stat` shows them, on any devfs instance. `/dev` itself stays `-EROFS`, its setters refusing (a divergence: Linux's devtmpfs takes these on `/dev` too), while `access("/dev", W_OK)` passes for root, as on Linux. A special file on a read-only mount is `-EROFS`, as Linux's `mnt_want_write` |
 | 95 | `umask(mask)` | atomically sets per-process `umask = mask & 0o777` (default `0o022`) and returns previous mask |
-| 162 | `sync()` | snapshots mounted filesystems and cached inodes (never holding `MountTable`/`InodeCache` across I/O), flushes every dirty `PageCache` page and `BlockCache` block followed by `BlockDevice::flush()`; always returns `0` |
+| 162 | `sync()` | snapshots distinct filesystems across all registered mount namespaces (no registry/tree/cache guard across I/O), flushes their dirty `PageCache` pages and `BlockCache` blocks followed by `BlockDevice::flush()`; always returns `0` |
 | 217 | `getdents64(fd, dirp, count)` | validates open directory (`-ENOTDIR`, `-EBADF` on `O_PATH`), emits 8-byte-aligned `struct linux_dirent64` records (`d_ino`, `d_off`, `d_reclen`, `d_type`, NUL-terminated `d_name`) advancing `OpenFile::dir_cursor` (the filesystem's `readdir` cursor, stable as entries come and go, with ext4's exceptions in section 9; `d_off` the cursor past each record); returns bytes written (`0` at EOF, `-EINVAL` if `count` cannot fit the next entry) |
 | 257 | `openat(dirfd, path, flags, mode)` | resolves path relative to `dirfd`/`AT_FDCWD`, honouring `O_RDONLY`/`O_WRONLY`/`O_RDWR` (a write open of a special file is never `-EROFS`, #291), `O_CREAT` (`mode & !umask`; `-EISDIR` on trailing `/`; `-EEXIST` with `O_EXCL` even on dangling symlink), `O_TRUNC` (ignored on special files, `-EISDIR` on dirs, `-EROFS` on regular files on rofs, runs `ftruncate(0)` path on regular files), `O_APPEND`, `O_DIRECTORY` (`-ENOTDIR`), `O_NOFOLLOW` (`-ELOOP` on final symlink without trailing `/` unless `O_PATH` is also set; trailing `/` forces directory traversal even with `O_NOFOLLOW`, matching Linux), `O_PATH`, `O_CLOEXEC`, `O_NONBLOCK`; returns `-EOPNOTSUPP` on `O_TMPFILE`; allocates lowest free FD `< MAX_FDS` (`-EMFILE` if full) |
 | 258 | `mkdirat(dirfd, path, mode)` | creates directory with `(mode & 0o1777) & !umask` (setuid/setgid dropped, sticky kept, as Linux's `vfs_mkdir`), stripping trailing slashes; `-EEXIST` if present, `-ENOENT`/`-ENOTDIR` for missing/non-dir parent |
@@ -6906,8 +6906,11 @@ priority 0. A `pid` of 0 means the caller.
   `/proc/<pid>/uid_map`, and `/proc/<pid>/gid_map` still check liveness at
   lookup time but stay readable after reap (matching Linux's pinned mount
   and user namespaces at open).
-  - **Departures:** opening `/proc/<zombie>/mounts` succeeds in Lumen
-    (Linux returns `-EINVAL`); per-pid directory `lookup`/`readdir` still
+  - **Departures:** opening `/proc/<zombie>/mounts` succeeds in Lumen,
+    but reads answer `-ENOENT` because exit released its namespace (Linux
+    refuses the open with `-EINVAL`). Only a descriptor opened while the
+    process was live keeps its mount-view snapshot readable after exit;
+    per-pid directory `lookup`/`readdir` still
     resolve by numeric pid (`openat` through a held stale `/proc/<pid>` fd
     can observe a reused pid), while directory `stat` and `setattr` liveness
     follow the `Weak<Process>` binding; `fd/<n>` links keep numeric-pid
@@ -8091,10 +8094,9 @@ them. Where Lumen differs, the text says "Lumen departs".
    (`include/linux/time_namespace.h`).
 3. `CLONE_NEWCGROUP` succeeds and changes nothing, as v6.12 without cgroups
    does (`include/linux/cgroup.h:793`).
-4. `CLONE_NEWNS`, `CLONE_NEWNET` and `CLONE_NEWUSER` are built
-   (`CLONE_NEWUSER` needs no privilege). Until S2 and S3 merge,
-   `CLONE_NEWNS` and `CLONE_NEWNET` keep answering `-EINVAL` after the
-   privilege check.
+4. `CLONE_NEWNS` and `CLONE_NEWUSER` are built (`CLONE_NEWUSER` needs
+   no privilege). Until S3 merges, `CLONE_NEWNET` still answers `-EINVAL`
+   after the privilege check.
 5. With `CLONE_NEWUSER` in the same call, the other flags' privilege check
    uses the *new* credentials (`kernel/nsproxy.c:223`). In a child user
    namespace that check never passes (below), so `unshare -rm` answers
@@ -8794,20 +8796,23 @@ goes away.
 
 ##### S2: mount namespaces, bind mounts, `pivot_root` and `chroot`
 
-**The mount model changes first.** Today's `MountTable` is one global map
-keyed by mountpoint `(dev, ino)`, and a filesystem can be mounted only once
-(`mount.rs:121`). Bind mounts and namespaces need Linux's model: a mount is
-an object, and a path is a (mount, inode) pair.
+**Mount model (#656).** The kernel uses Linux's mount-object model: a
+mount is one filesystem view, and a `Path` is a (mount, inode) pair.
+`MntNamespace::tree` is the sole topology. The legacy device-keyed
+`MountTable` remains only for inode-only host and kernel test fixtures;
+`VfsTables` selects it or the namespace adapter through one enum backend.
 
 ```rust
 // crates/lumen-vfs (host-tested)
 pub struct Mount {
     id: MountId,                        // unique, never reused
     fs: Arc<dyn FileSystem>,
-    root: Ino,                          // the subtree root: the fs root, or a bind's directory
-    flags: AtomicU32,                   // RDONLY, NOSUID, NODEV, NOEXEC, NOATIME; changed by remount
-    ns: Weak<MntNamespace>,             // the namespace whose tree holds it; dangling once detached
-    writers: AtomicU32,                 // descriptions open for write through it (S1's write reference)
+    root: OpenGuard,                    // holds the filesystem/subtree root open
+    fs_root: Ino,                       // original filesystem root, for path_connected
+    policy: Arc<MountPolicy>,           // atomic mount flags and writer count
+    ns: Weak<dyn MountOwner>,           // type-erased owning namespace; no ownership cycle
+    on_drop: fn(DevId),                 // retire the last mount's filesystem cache entries
+    users: AtomicUsize,                 // real holders; excludes topology/path snapshots
 }
 pub struct MntNamespace {
     id: u64,
@@ -8819,10 +8824,17 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
 ```
 
 - **Ownership:**
-  - `Process::mnt_ns: SpinLock<Arc<MntNamespace>>` is a 10c leaf.
-  - `FsState` gains `root: Path` beside `cwd`, and `cwd` becomes a `Path`.
-  - An open file keeps the `Path` it was opened through: its `OpenGuard`
-    gains the mount.
+  - `Process::fs_context` is one 10c leaf containing both
+    `Option<Arc<FsState>>` and `Option<Arc<MntNamespace>>`. Fork snapshots
+    both in one hold; namespace installation publishes both in one hold.
+    Exit takes both out and drops them after releasing the guard, so a
+    zombie does not retain the namespace.
+  - `FsState::root` and `Cwd` each hold one `OpenGuard`, which supplies
+    their mount-aware `Path`; no duplicate inode/location pair is stored.
+  - Open descriptions and mapped descriptions keep their original mount.
+    `OpenGuard` and `KeptFile` retain an optional `MountWriteGuard`; its
+    lifetime excludes read-only remounts. Mount snapshots do not count as
+    users. Plain unmount checks real holders and children in one tree hold.
   - A mount's parent and its place in the tree live in `MountTree`, never in
     the shared `Arc<Mount>`, so attach, detach and `pivot_root` change only
     the tree.
@@ -8838,17 +8850,24 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
 - **`Path`'s invariant** is "the inode was at or under `mnt.root` when the
   path was resolved". A later rename can break it, which `path_connected`
   catches at the next `..`.
-- **`MNT_NAMESPACES`,** a 10c registry of `Weak<MntNamespace>`, lets N2
-  find mounts on stale inodes in every namespace.
+- **`MNT_NAMESPACES`,** a 10c registry of `Weak<MntNamespace>`, supplies
+  `sync()` with every live namespace. It upgrades references outside the
+  registry leaf, snapshots their mounts, and syncs each distinct filesystem
+  once. Filesystems reachable only through lazily detached mounts are omitted
+  by `sync()` (Lumen departs); a retained descriptor is not a registry entry.
+  The registry also lets N2 find stale mounts across namespaces.
 - **Resolution** (`resolve.rs`) carries a `Path`:
   - **Absolute paths and absolute symlink targets** restart at the caller's
-    `root`, not at the global root (`:516`, `:613`).
+    `root` exactly, without following an overmount on it (`nd_jump_root`),
+    not at the global root (`:516`, `:613`).
   - **`..`** follows `follow_dotdot` (`fs/namei.c`: `step_into` `:1886`; its
     `path_equal(&nd->path, &nd->root)` checks at `:1930` and `:1970`;
     `path_connected` at `:659`):
     1. At the caller's root, it stays put.
-    2. At a mount's root, it moves to the parent mount's mountpoint and
-       repeats. A mount's root is its `root` inode, which for a bind is the
+    2. At a mount's root, it tries the parent mount's mountpoint and
+       repeats. If the climb reaches the caller's root or a parentless
+       mount, the original path stays unchanged (`choose_mountpoint`).
+       A mount's root is its `root` inode, which for a bind is the
        bound directory, not the filesystem root.
     3. Otherwise it takes the parent directory. If the mount isn't at its
        filesystem's root, and that parent isn't at or under the mount's
@@ -8874,8 +8893,8 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
   `fs/namespace.c:5747`):
   - `fd` is `/proc/<pid>/ns/mnt`, an nsfs inode bound to the namespace;
   - opening it passes `ptrace_may_access`;
+  - a shared `FsState` (users > 1) answers `-EINVAL` before capability checks;
   - the caller needs `CAP_SYS_ADMIN` and `CAP_SYS_CHROOT`;
-  - a shared `FsState` (users > 1) answers `-EINVAL`;
   - root and cwd become the namespace's root.
 - **`mount(src, target, fstype, flags, data)`** (`path_mount`, `:3759`) needs
   `CAP_SYS_ADMIN`. It does exactly the following:
@@ -8891,7 +8910,7 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
     kept when none is passed (`:3786–3815`). So `remount,bind,rw` clears
     `nosuid` and `nodev`. The target must be a mount root, else `-EINVAL`
     (`:2984`). Making a mount read-only answers `-EBUSY` while
-    `Mount::writers` is non-zero (`mnt_make_readonly`, `:682`). This is how
+    the writer count in `Mount::policy` is non-zero (`mnt_make_readonly`, `:682`). This is how
     a read-only bind is made: bind, then remount.
   - **`MS_PRIVATE`** (with or without `MS_REC`) on a mount root succeeds and
     changes nothing (`do_change_type`, `:2696`); on any other path it
@@ -8906,7 +8925,8 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
       process; S1's `ptrace_may_access` guards each magic link.
     - **`devtmpfs`/`devfs`:** a new devfs instance with only the nodes the
       data string names (`nodes=null,zero,…`, a Lumen option).
-    - **`devpts`:** the one devpts again.
+    - **`devpts`:** another mount of the boot devpts filesystem, sharing its
+      inode identities and PTYs; no second filesystem uses `DevId::DEVPTS`.
       - **Lumen departs:** `newinstance` is accepted and ignored, so the
         mount is not a new instance. Linux makes every devpts mount one
         (`fs/devpts/inode.c:486`); Lumen's PTYs are shared.
@@ -8914,7 +8934,11 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
     - `ext4` from a block device, `MS_MOVE` and other filesystem types answer
       `-EINVAL`, `-ENODEV` for an unknown type;
     - a plain remount (not `MS_BIND`) answers `-EINVAL`, except `MS_RDONLY`
-      on `/`, which keeps today's `errors=remount-ro` path.
+      on `/`, which changes only that mount's policy, not its filesystem;
+    - `MS_NOSYMFOLLOW` answers `-EINVAL`. `MS_SILENT`, `MS_LAZYTIME` and
+      `MS_I_VERSION`, `MS_POSIXACL`, `MS_KERNMOUNT` and internal bits 26–30
+      are stripped before dispatch, as in Linux. Other unrecognized bits
+      (bit 9 and bits 31–63) answer `-EINVAL`.
 - **`check_mnt`, for every mount-changing call.** A bind's source, the
   target of `mount`, a remount and `umount2`, and `pivot_root`'s `new` and
   `put_old` must be on mounts in the caller's own namespace, else `-EINVAL`
@@ -8926,15 +8950,17 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
   - it needs `CAP_SYS_ADMIN`;
   - unknown flags, and `MNT_EXPIRE`, answer `-EINVAL`;
   - the target must be a mount root in the caller's namespace;
-  - **busy:** like `propagate_mount_busy(mnt, 2)` (`:1921`), a mount is busy
-    while anything beyond the tree holds its `Arc`: open files, cwds, roots,
-    submounts. It answers `-EBUSY` unless `MNT_DETACH` is given. The count is
-    read under the tree lock.
+  - **busy:** a mount's explicit user count covers open descriptions,
+    mappings, cwd/root guards, executable identities and writers. Topology
+    snapshots and temporary `Path` clones do not count. Children and the
+    user count are checked in one hold of the tree lock; either makes
+    `umount2` answer `-EBUSY` unless `MNT_DETACH` is given.
   - **`MNT_DETACH`** unlinks it from the tree at once. Holders keep the
     detached `Mount` alive, as Linux's lazy umount does.
   - **`MNT_FORCE`** is accepted and acts as a plain umount. Lumen's
     filesystems have no `umount_begin`, which is all it adds in Linux.
-  - **`UMOUNT_NOFOLLOW`** is honoured.
+  - **`UMOUNT_NOFOLLOW`** is honoured. After lookup, the final mount crossing
+    is followed (`LOOKUP_MOUNTPOINT`), including after `pivot_root(".", ".")`.
 - **`pivot_root(new, put_old)`** (`:4338`) checks in Linux's order
   (`:4346–4402`):
   1. `CAP_SYS_ADMIN`, else `-EPERM`;
@@ -8963,6 +8989,28 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
     for a process that keeps a cwd outside. That is why sandboxes use
     `pivot_root` and drop `CAP_SYS_CHROOT`.
 
+**Other S2 departures.** Lumen departs: `getcwd` outside the caller's root
+answers `ENOENT`, rather than Linux's `(unreachable)/…`. The mount namespace
+is per process: `unshare(CLONE_NEWNS)` moves all its threads. Mountinfo's
+source field is `none`; rows use the target's root, skip mounts that cannot
+be named there, and follow increasing mount ID order. `MNT_EXPIRE`,
+`MS_NOSYMFOLLOW`, unrecognized mount flags (listed above), and binding an
+nsfs file answer `EINVAL`. A plain read-only remount of `/` changes only
+that mount, whereas Linux also makes the superblock read-only. Lumen leaves `..` at the caller's root exactly there; Linux's `step_into`
+can follow a mount stacked on that root. Conversely, Lumen follows mounts
+through magic links, whereas Linux's `nd_jump_link` keeps the returned Path. With no PID namespace, reading another
+mount namespace's `/proc/<pid>/{mounts,mountinfo}` requires
+`ptrace_may_access(Read, FSCREDS)`; same-namespace listings remain open.
+Linux relies on PID namespaces rather than this extra access check.
+
+`/proc/<pid>/{exe,cwd,root}` readlink names the held Path from the reader's
+root. If it lies outside that root, naming continues from the root of the
+Path's own namespace, as Linux's `d_path`/`prepend_path` does. Thus a
+sandboxed reader permitted by ptrace may see a host namespace path string;
+access to the magic link still checks ptrace. Exe follows live renames and
+remains openable after unlink; the last directory entry is reconstructed
+through the held mount with ` (deleted)`, including rename followed by unlink.
+
 **Escapes, and what stops each.** A mount namespace confines a process only
 together with its credentials and its descriptors:
 
@@ -8971,13 +9019,14 @@ together with its credentials and its descriptors:
 | `..` from the root | kernel (Linux) | `follow_dotdot` stays at `root` |
 | `..` from a bind mount's root | kernel (Linux) | moves to the mountpoint in the caller's tree; the filesystem directory above the bound directory is never reached |
 | `..` from a directory renamed out of a bind's subtree | kernel (Linux) | `path_connected` → `ENOENT` |
-| `link` or `rename` from a read-only bind into a writable bind of the same filesystem, then write | kernel (Linux) | `EXDEV` whenever the two mounts differ (`fs/namei.c:4800`, `:5088`); today's check compares only the device (`lumen-vfs` `ops.rs:1162`) and changes to compare mounts |
+| `link` or `rename` from a read-only bind into a writable bind of the same filesystem, then write | kernel (Linux) | `EXDEV` whenever the two mounts differ (`fs/namei.c:4800`, `:5088`); two binds of the same filesystem are distinct mounts |
 | an absolute symlink, or `..` inside a symlink target | kernel (Linux) | targets resolve from the caller's root |
 | `chroot` with cwd outside (the classic escape) | credentials | the sandbox has no `CAP_SYS_CHROOT`; `chroot` → `EPERM` |
 | `setns` into another mount namespace, or `mount`/`umount2`/`pivot_root` | credentials | no `CAP_SYS_ADMIN` (a child user namespace never has it, S1) |
 | a directory fd opened outside, then `openat(fd, "..")` or `fchdir(fd)` | launcher | Linux doesn't confine an fd: `..` clamps only at `root` (`step_into`), so an outside directory fd escapes on Linux too. Lumen keeps Linux's rule. The `sandbox` command hands the program only its stdio (and C2's control channel), so no such fd exists. |
 | an fd passed in over `SCM_RIGHTS` | credentials, kernel | abstract sockets are per network namespace (S3); a pathname socket must be visible in the sandbox's tree (its default root has no `/run`, `/var`, `/srv` or `/home`) and writable by its uid (S1) |
 | `/proc/<pid>/root`, `cwd`, `fd/N` or `ns/*` of an outside process | credentials | S1's `ptrace_may_access`: a different uid (each sandbox has its own, never one an outside process holds) and no `CAP_SYS_PTRACE` → `EACCES` |
+| `/proc/<pid>/mounts` or `mountinfo` of an outside process | credentials | Lumen departs: a different mount namespace requires S1's `ptrace_may_access(Read)` (`FSCREDS`); same-namespace listings remain open. Linux relies on PID namespaces to hide outside processes. |
 | a path into another namespace (`/proc/<pid>/root`, an inherited fd) used as a mount target | kernel (Linux) | `check_mnt` → `EINVAL` |
 | a set-user-ID file inside a bind | credentials, mount flags | `no_new_privs`, and the sandbox's binds are `nosuid` |
 | `open_by_handle_at` | kernel | not dispatched (`-ENOSYS`, as today; on Linux it needs `CAP_DAC_READ_SEARCH` anyway) |
@@ -8991,17 +9040,22 @@ together with its credentials and its descriptors:
     sight.
 - **What the kernel does before exec,** as Linux steps:
   1. creates a new mount namespace;
-  2. binds `DIR` onto itself, remounted `nosuid,nodev` (or mounts the
-     default tmpfs);
-  3. adds the binds under it, each remounted `nosuid,nodev`, plus `ro` where
-     asked;
+  2. binds `DIR` onto itself, retaining the source restrictions and adding
+     `nosuid,nodev` (or mounts the default tmpfs);
+  3. adds the binds under it, retaining each source's restrictions and adding
+     `nosuid,nodev`, plus `ro` where asked;
      - every mountpoint is resolved with no symlink followed, so a symlink
        planted in a persistent root can't move a mount elsewhere;
+     - the checked source and target `Path`s are passed directly to
+       `bind_paths`, without resolving their strings again;
   4. mounts a new `tmpfs` at `/tmp` (`nosuid,nodev,size=64M`), a new `proc`
      at `/proc`, and a new devfs at `/dev` with `null`, `zero`, `full`,
      `random`, `urandom`, `tty`, `ptmx` and `pts`;
-  5. runs `pivot_root` onto `DIR`, then `umount2(put_old, MNT_DETACH)`, then
-     `chdir("/")`.
+  5. runs `pivot_root(DIR, DIR)`, detaches the old mount stacked on the
+     new root with `MNT_DETACH`, then `chdir("/")`. No `/.old-root`
+     directory is created, so a read-only root also works.
+     After reaping the command, the waiting launcher removes its default
+     `/tmp/.sandbox-N` mountpoint; an explicitly supplied root is retained.
 - **Log line:** `INFO  sandbox: sandbox N: root DIR, M binds, mount ns K`.
 - **Staging:** S2 stages `/srv/box`, `/srv/data` and its probes in the
   minirootfs (`tools/mkrootfs.sh`).
@@ -9011,8 +9065,18 @@ together with its credentials and its descriptors:
   - One namespace's tree at a time: `unshare` builds the copy into a tree
     nobody else can see yet, holding only the source tree.
   - The tree is still never held across locks 1–8 or I/O.
-- **`Process::mnt_ns`** is a 10c leaf. `FsState::inner` keeps its level, and
-  now hands out two `Path`s.
+- **`Process::fs_context`** is the joint fs/namespace 10c leaf.
+  `FsState::inner` keeps its level and hands out two `Path`s.
+- **Rename generation:** every tmpfs/ext4 rename brackets its mutation with
+  the global `RenameGuard`. Bind/pivot ancestry snapshots reject an active
+  rename, and recheck the generation under the tree lock before committing.
+  This covers ancestors in other filesystems without nesting rename locks.
+  The kernel retries a tree or rename conflict up to 16 times, then answers
+  `EBUSY` (a Lumen departure); `EAGAIN` never reaches userspace.
+- **Cache lifetime:** a filesystem's last `Mount` drop invalidates its
+  dentries and evicts its inode cache entries. Active-device counts under
+  the inode cache lock reject insertions racing that retirement; evicted
+  references are dropped after releasing all cache locks.
 - **Dropping.** Section 9's take-out-then-drop rule extends to
   `Arc<MntNamespace>`, `Arc<Mount>` (inside a `Path`), `Arc<Creds>` and
   `Arc<NetNs>`. Dropping the last one can tear down a tmpfs or procfs
@@ -9020,6 +9084,10 @@ together with its credentials and its descriptors:
   spinlock **or the tree lock**: `umount2` and `pivot_root` collect the
   removed mounts and drop them after releasing the tree.
 - **`MNT_NAMESPACES`** is a 10c leaf.
+- Every last `Arc<Mount>` release takes the dentry then inode cache locks
+  (section 9, level 9), even if another mount still keeps the filesystem live.
+  A last mount reference must not drop under a SpinLock, a cache/tree lock,
+  or with blocking disabled. This also applies to `Path` and `MountUse`.
 - **The `pivot_root` sweep:**
   1. takes `PROCS` (10a) and collects the `FsState`s;
   2. releases `PROCS`;
@@ -10024,7 +10092,8 @@ M11 adds:
 - **level 7a**, `SnapDevice::state` (N1);
 - **10c leaves:**
   - `Process::creds` (S1, replacing `Process::groups`);
-  - `Process::mnt_ns` and `MNT_NAMESPACES` (S2);
+  - `Process::fs_context` (joint fs/namespace), `vfs::namespace::INITIAL`
+    and `MNT_NAMESPACES` (S2);
   - `Process::net_ns`, `NET_NAMESPACES` and `NetNs::uplink` (S3);
   - C1's audit queue;
   - the devpts `SLAVES` table, already there but unlisted (T).
@@ -10539,7 +10608,7 @@ this order, each `-EINVAL`:
 | `CLONE_CHILD_SETTID` | the child's tid written to `child_tid` in the child's memory by the child itself, with no lock held, before it first returns to user mode (a fault ignored, as Linux's `schedule_tail`) |
 | `CLONE_CHILD_CLEARTID` | `clear_child_tid = child_tid` |
 | `CLONE_SYSVSEM`, `CLONE_DETACHED`, `CLONE_IO`, `CLONE_PTRACE`, `CLONE_UNTRACED` | accepted, no effect (no System V semaphores, no ptrace; `CLONE_DETACHED` is ignored by Linux's `clone` too) |
-| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWUSER` creates S1's unmapped child user namespace; combining NEWUSER with FS/THREAD, or NEWNS with FS, gives `-EINVAL` before privilege checks; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
+| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWNS` copies the mount tree and remaps the child root/cwd (#656); `CLONE_NEWUSER` creates S1's unmapped child user namespace; combining NEWUSER with FS/THREAD, or NEWNS with FS, gives `-EINVAL` before privilege checks; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
 | `CLONE_CLEAR_SIGHAND`, `CLONE_INTO_CGROUP` | `clone3`-only flags above bit 31; they cannot reach legacy `clone` after its 32-bit mask (`clone3` stays `-ENOSYS`) |
 
 The census (#337) saw exactly two flag sets: `0x4111` (`posix_spawn`'s
@@ -10812,10 +10881,13 @@ untouched):
      returns them unchanged; maps text and comm escape non-UTF-8 paths.
      `NamedPath` separates the resolved inode from `identity: Result<Vec<u8>,
      VfsError>`. Only an identity ENOMEM aborts exec; any other naming failure
-     is debug-logged and runs the reached file unnamed, with unnamed maps
-     lines and `/proc/<pid>/exe` returning ENOENT. This includes fd execution
-     after rename, where the descriptor still reaches the file but its
-     recorded path is stale.
+     is debug-logged and runs the reached file with unnamed maps lines and
+     an ENOENT executable readlink; opening the retained executable Path
+     still reaches its inode. M11 S2 (#656) recovers a renamed fd's current
+     name from its mount-aware Path, so `/proc/<pid>/exe` reads the new name
+     and opens the executable, as on Linux. An unlinked fd exec retains its
+     absolute ` (deleted)` name and opens the held inode even after CLOEXEC
+     closes the source descriptor.
 7. Return to the new image's entry through `iretq` with M6's initial
    register state (section 8, "ELF64 loader").
 
@@ -10824,8 +10896,9 @@ RNG pool is unseeded, a single warning accompanies the infallible TSC/time
 fallback (not cryptographic entropy). Unlike Linux, executable sources have
 no deny_write_access/ETXTBSY exclusion: holding an OpenGuard keeps an unlinked
 inode alive but does not prevent writes or truncation while streaming.
-Another Linux difference: executable identity is a stored path, not a pinned
-inode/dentry; a rename or unlink after exec can leave it stale.
+M11 S2 keeps the executable's mount-aware `Path`. `/proc/<pid>/exe`
+opens that held inode and computes its live name, including a rename
+followed by unlink (` (deleted)`). Maps retain the name recorded at exec.
 
 Tested by `scenario:test_linux_proc::test_fork_cow_and_exec_shebang`
 (section 15).
@@ -13668,13 +13741,12 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     is, still in bytes of its own). Its users: log lines, `vfstest ls` and
     `vfstest readlink` output, and an exec error's `PT_INTERP` path.
     `/proc/<pid>/maps` prints the raw bytes, a newline as `\012` (Linux's
-    `seq_path`). Two exceptions stay text: mount paths
-    (`VfsTables::mount`, `/proc/mounts`; only the kernel mounts, at `/`,
-    `/tmp`, `/dev`, `/dev/pts`, `/dev/shm` and `/proc`), and the paths a binary is loaded by
-    (`Exec::from_path`, `ImageFile::path`, so an ELF image's maps lines,
-    and `/proc/<pid>/exe`, read from `exe_path`): `linux /path` takes the
-    shell's argument, and a `PT_INTERP` path that isn't UTF-8 is refused
-    (`ExecError::InterpPathNotUtf8`); there is no `execve` yet.
+    `seq_path`). Mount namespace listings reconstruct byte paths and escape
+    spaces, tabs, newlines and backslashes as octal sequences. Executable
+    and interpreter identities retain byte paths; `/proc/<pid>/exe` names
+    the held `exe_location` live, independently of exec-time maps text.
+    Shell arguments remain text, while Linux pathname syscalls accept raw
+    path bytes.
     **Caveat (#308, #313):** a volume says how its hashed (htree)
     directories hash their names' bytes in `s_flags`:
     `EXT2_FLAGS_UNSIGNED_HASH` (which `mke2fs` sets where `char` is
@@ -13824,9 +13896,11 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     - Differences from Linux: a parent freed by its own removal, nothing
       holding it open, is `-ENOENT` from `..` (Linux still finds it): its
       number may be another inode's by now, which the dentry cache and the
-      mount table, both keyed by numbers, would take it for. After
-      `umount`, `..` from a removed directory on it is `-ENOENT`: `umount`
-      doesn't refuse a filesystem in use, where Linux says `-EBUSY`. A
+      legacy fixture mount table, both keyed by numbers, would take it for.
+      Linux-visible `umount2` refuses real holders/submounts with `-EBUSY`;
+      `MNT_DETACH` removes topology while open paths keep the mount alive.
+      The internal boot-table teardown permits open references but refuses
+      child mounts. A
       different `Arc` of the same directory (only from a filesystem making
       a fresh one per lookup, uncached) finds no record.
   - `DentryCache`: keyed by `(parent_dev, parent_ino, name)` (the name a `Box<[u8]>`), storing
@@ -13836,9 +13910,9 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     so a non-`cacheable()` child is never inserted: every lookup of it asks
     the filesystem again (`/proc/<pid>` is `ENOENT` as soon as the process
     ends).
-  - `MountTable`: maps mount-point `(DevId, Ino)` to mounted `Arc<dyn FileSystem>`
-    and tracks each mount's parent mountpoint so `..` at a mount root crosses
-    cleanly back to the parent filesystem (and `..` at `/` stays at `/`).
+  - `MountTable` is the legacy inode-only fixture backend. The kernel's
+    `BootMounts` adapter uses the initial `MntNamespace` and its mount
+    objects; namespace syscalls operate directly on the caller's tree.
     Each mounted filesystem receives a distinct `DevId` encoded with one
     canonical `makedev(major, minor)` used identically by `stat.st_dev`,
     `statx.stx_dev_{major,minor}`, and `/proc/self/maps` (`0:1` for root `ext4`
@@ -13848,60 +13922,34 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     `sockfs`, `0:9` for unmounted `anon_inodefs`, and `0:10` for unmounted
     `nsfs` (#549); from M10, `0:11` for unmounted `memfd` (`DevId::MEMFD`,
     #597); each a named `DevId` constant or subsystem constant),
-    so `st_dev` is unique and cross-mount `rename`/`link` returns `-EXDEV`.
-  - **`VfsTables<F: LockFamily>` (#264):** the three tables above, each
-    behind its own lock (Lock 9, sub-order `MountTable -> DentryCache ->
-    InodeCache`), and the one implementation of `VfsCacheOps` (the short
-    probes `resolve` and `ops` make, each releasing its locks before it
-    returns; the `cacheable()` checks above), with `mount_root`, `mount`,
-    `umount` (the evicted inodes dropped after the locks are released) and
-    the snapshots: of the filesystems for `sync`, of the inodes for the
-    ktests' cache checks (and the host tests'), and `list_mounts` for
-    `/proc/mounts` (each filesystem asked for its device, name and
-    read-only flag after the lock is released), or `mounts_with_fs` (#324)
-    for `mount`: the same rows, each with its filesystem, which `mount`
-    asks a `tmpfs` one's quota of, all from one snapshot. No inode or
-    filesystem `Arc` it lets go of drops under the locks (#320):
-    `MountTable::umount` hands back the removed mount's record;
-    `VfsTables::umount` drops its mountpoint after the guards and returns
-    its filesystem; `MountTable::mount_with_ino` and `mount_root_with_ino`
-    take the `Arc`s by reference and clone them only into the mount, so a
-    refused `mount`'s or `mount_root`'s `Arc`s drop with their caller,
-    after the guards; and every `InodeCache` method that
-    evicts a stale entry or unifies a handed inode with a cached one hands
-    what it let go of back, in its return value or in a `Released` (a
-    crate-private holder) declared before the guards, so it drops after
-    them. `mount` asks its mountpoint's `inode_type()` before taking the
-    locks. The calls into a filesystem it still makes under them,
-    `VfsInode::dev_id`, `ino`, `cacheable` and `is_detached` and
-    `FileSystem::dev_id` (probing a cached entry or a mount needs them),
-    must by their docs answer without locking or blocking (each an atomic
-    or fixed state in ext4, tmpfs, devfs and procfs). The host tests
-    count, on a filesystem handing out a fresh `Arc` per lookup, each drop
-    of its inodes and of the filesystem made while a table is held
-    (`*_after_releasing_lock9`). It lives in lumen-vfs, generic
-    over a lock family (`trait LockFamily { type Lock<T>: VfsLock<T>; }`),
-    so the kernel and the host tests run
-    the same code: the kernel's `KernelVfsTables` is
-    `VfsTables<KernelLocks>` (`KernelVfsLock`, a `SleepMutex`), and the
-    host tests' is `VfsTables<TestLocks>`: `TestLock`, a `std` mutex whose
-    guards record which tables their thread holds, which test filesystems
-    assert is none in their calls (`assert_test_lock9_free`), and which
-    aborts the test binary, its message and a backtrace (the method and
-    the test) on stderr, when a thread takes the tables out of their
-    sub-order or takes one it already holds (a panic would leave a test
-    whose other threads wait on a `Barrier` hanging; the abort loses the
-    rest of that run's results).
-    `VfsLock::new` isn't `const` (a trait method, on stable Rust), so the
-    kernel's `static TABLES` is built by the `const fn
-    VfsTables::from_locks(mounts, dentries, inodes)` from locks made by
-    `KernelVfsLock::new_const` (`SleepMutex::new`, a `const fn`; for
-    `TABLES` only) around empty tables. It and `VfsTables::new`, which
-    builds the locks at run time, take the same argument-free constructors
-    (`MountTable::new`, `DentryCache::with_default_capacity`,
-    `InodeCache::new`), so neither names a capacity. Test-only
-    `VfsCacheOps` wrappers (a spy, a hook) delegate to one.
-- **Path & symlink resolution (`resolve_path`, host-tested):**
+    so filesystem instances have unique `st_dev`. Bind mounts share that
+    device identity, while `rename`/`link` compare mount identities for `-EXDEV`.
+  - **`VfsTables<F: LockFamily>` (#264, #656):** shared inode/dentry
+    caches and one enum backend: the namespace `MountBackend` or the
+    `LegacyMounts` adapter around a locked `MountTable`. Probes use the
+    common interface. The legacy fixture sub-order remains `MountTable`
+    → `DentryCache` → `InodeCache`; namespace probes snapshot `MountTree`
+    before cache locks and never take the tree beneath a cache guard.
+    `MountCaches` returns retired inode references to its adapter for
+    dropping after topology guards. Inode cache operations likewise return
+    retired references through `Released`, declared before their guards.
+    Neither backend calls filesystem I/O or takes Locks 1–8 under Lock 9.
+    The only filesystem probes allowed under cache/table guards (`dev_id`,
+    `ino`, `cacheable`, `is_detached`) answer from fixed or atomic state.
+    Final namespace/mount drops evict per-filesystem cache entries outside
+    tree locks; active-device counts reject cache insertion after retirement.
+    Host tests use instrumented `TestLocks` and reject filesystem calls or
+    final drops under the tables. The kernel uses `KernelLocks` backed by
+    `SleepMutex` and creates its static tables with
+    `from_namespace_backend(&BOOT_MOUNTS, ...)`, without a `MountTable`.
+    `new`/`from_locks` and their hook variants construct the legacy fixture
+    backend with empty mount, inode and dentry tables. `mounts_with_fs`
+    supplies shell mount/df rows; procfs uses the host-tested
+    `format_namespace_mounts` over the target's namespace/root. `sync()`
+    snapshots all registered namespaces, deduplicates filesystems, and
+    flushes each filesystem's own inodes and block cache once.
+- **Path & symlink resolution (`namespace::resolve::resolve_path`, with
+  `resolve_inode_path` as the inode-result/legacy-fixture adapter, host-tested):**
   - Handles absolute paths, `dirfd`/`AT_FDCWD` relative paths, physical
     component-by-component `.` and `..` traversal (never lexical `..` collapse
     before symlink expansion, so `/a/link/..` resolves relative to `link`'s
@@ -14181,12 +14229,19 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     nodes; directory `stat`/setattr liveness follows the `Weak<Process>`
     binding, while directory `lookup`/`readdir` and `fd/<n>` links keep
     numeric-pid lookup semantics.
+  - `/proc/<pid>/{mountinfo,mounts,cwd,root,ns/mnt}`: section 8 S2 specifies
+    target-namespace listings, ptrace access and held-Path magic links.
   - `/proc/<pid>/exe` → symlink to the reached executable's absolute identity,
     with symlinks and dot components resolved. PT_INTERP uses the same rule.
-    It expands its stored path in the caller's resolver, sharing the 40-link
-    limit rather than recursively starting a fresh resolver; cycles give ELOOP.
-    The stored path is not an inode pin and can go stale on rename/unlink.
-    Readlink retains raw identity bytes; an unnamed exec gives ENOENT.
+    Traversal returns the held `Process::exe_location` Path after ptrace
+    checks, preserving its inode and mount even after rename/unlink.
+    Readlink reconstructs its live name from that Path relative to the reader's
+    root, or the Path's own namespace root if outside it, as Linux d_path does,
+    using the last
+    removed directory entry for an unlinked file and appending ` (deleted)`.
+    A rename followed by unlink therefore names the renamed file, not the
+    saved exec-time spelling. Names retain raw bytes; an unnameable path
+    returns ENOENT without preventing traversal to the held inode.
   - `/proc/<pid>/fd` → directory of **magic symlinks** `0`, `1`, `2`, ...:
     `readlink` returns each open FD's path (appending ` (deleted)` if
     unlinked), while traversing `/proc/<pid>/fd/<n>` (e.g. `open`/`stat`)
@@ -14258,7 +14313,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
 ### Boot mount sequence and shell commands (M7)
 
 - **Boot (`kernel/src/main.rs`, right after `drivers::probe_all()` and `rng::init()`):**
-  `vfs::init()` initializes the mount table. Scanning bound `virtio-blk`
+  `vfs::init()` initializes the initial mount namespace and its boot mounts. Scanning bound `virtio-blk`
   devices in PCI address order, it mounts the first device carrying a valid
   `ext4` superblock at `/` (read-write, or read-only if `VIRTIO_BLK_F_RO` is
   set); if none is present (including all M0–M6 scenarios without a disk
@@ -14411,14 +14466,14 @@ charges with atomics and drops retired snapshots after both guards.
     closer waits with no lock held
  8. BlockDevice request lock (SleepMutex)
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
-    MountTable -> DentryCache -> InodeCache (from M11's S2 the head is the
-    caller's MntNamespace::tree, one namespace's at a time)
+    MntNamespace::tree -> DentryCache -> InodeCache (M11 S2, #656;
+    the current Path's namespace, one namespace's tree at a time)
     (the kernel's mounted-ext4 registry, `vfs::EXT4_FILESYSTEMS`, is held
     the same way: cloned out and released before any lock 1-8;
     `vfs::procfs::INIT_NET_NS` is a leaf `SleepMutex` holding the single
     kernel-wide initial net-namespace `Arc`, initialized at boot and cloned
     out in `resolve_magic_link` with no Lock 9 or `SpinLock` held;
-    procfs's `init_mnt_ns::SLOT` and `NAMESPACES` are sleeping leaves beside
+    procfs's `mnt_ns_inode` `INODES` registry and `NAMESPACES` are sleeping leaves beside
     INIT_NET_NS; snapshot credentials before acquiring either;
     each `Procfs` instance's inode cache (Wave A, "Between M10 and M11" in
     section 8) is a leaf beside it: nothing is taken under it, and it may
@@ -14465,11 +14520,13 @@ charges with atomics and drops retired snapshots after both guards.
        `CPU_ITIMERS_ARMED != 0`)
     c. CachePage::counted_ext4 is an IRQ-off leaf held over atomics only
        (no allocation or waking). The following are each a leaf but for the heap, none taken with another of them:
-       Process::mm, Process::files and Process::fs (the Option<Arc> slots),
+       Process::mm, Process::files and Process::fs_context (the joint
+       Option<Arc<FsState>> / Option<Arc<MntNamespace>> slots),
        Process::exe_path, Process::console and Process::exit (B1's M7
        state), M11's Process::creds (replacing Process::groups) and
        initial_creds::INITIAL (neither allocates or takes another lock),
-       Process::mnt_ns, MNT_NAMESPACES, Process::net_ns, NET_NAMESPACES,
+       Process::exe_location, MNT_NAMESPACES, vfs::namespace::INITIAL,
+       Process::net_ns, NET_NAMESPACES,
        NetNs::uplink and C1's audit queue, the devpts SLAVES table (taken under Tty::lock),
        Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf
        under Process::signal, allocates on arm, #599), an inode's mappers list
@@ -14508,6 +14565,12 @@ charges with atomics and drops retired snapshots after both guards.
        frame::REFS is a leaf lock, taken only to copy out its boot-reserved
        table and released before any other lock or count update
 ```
+
+M11 S2 (#656) publishes `FsState` and `MntNamespace` together under
+`Process::fs_context` (10c), including the fork snapshot. The global rename
+generation is atomic-only: bind/pivot snapshot it before walking ancestry
+and validate it under level 9, without taking another filesystem's rename
+lock there. Every tmpfs/ext4 rename brackets its mutation with `RenameGuard`.
 
 M8 adds (designed in #336): Lock 0, Lock 1a, Lock 9a and, in level 10,
 `PROCS` (built in B1, replacing M7's leaf `ACTIVE_PROCS`),
@@ -14634,9 +14697,12 @@ and `ktest:lumen_kernel::linux::syscall::lock::setlkw_records_each_waiting_threa
   and the `Weak<Process>` entries leaving `TIMERS` (upgraded, and the
   `Arc` dropped, only after `TIMERS` is released). From M11, the same for
   an `Arc<Creds>` (`Process::creds`), an `Arc<MntNamespace>`
-  (`Process::mnt_ns`), an `Arc<Mount>` inside a `Path` (`FsState::inner`,
+  (`Process::fs_context`), an `Arc<Mount>` inside a `Path` (`FsState::inner`,
   `MountTree`) and an `Arc<NetNs>` (`Process::net_ns`, a socket): the last
   one's drop can tear down a tmpfs, procfs or network stack, which sleeps.
+  A last mount reference must not drop under a SpinLock, a cache/tree lock,
+  or with blocking disabled: `mount_dropped` takes the dentry and inode
+  cache locks before retiring the filesystem's cached references.
 - Dropping an `IoFile`, an `InFlightFile`, or the last `FileRef`, or calling
   `release_fd` or `dec_fd_ref`, may release a pipe end and take Lock 0, and
   from M9 runs the epoll release hook (level 00a/00b), a socket's release,
@@ -14670,14 +14736,17 @@ and `ktest:lumen_kernel::linux::syscall::lock::setlkw_records_each_waiting_threa
   This exception remains after C10: IRQ 4 still notifies legacy subscribers
   on received input. C10's tty input thread feeds the discipline and notifies
   its separate subscribers outside interrupt context.
-- **Snapshot-and-release for level-9 tables:** `sync()` snapshots
-  `Vec<Arc<dyn FileSystem>>` from `MountTable` and `Vec<Arc<VfsInode>>` from
-  `InodeCache`, releases the table lock, and only then locks `VfsInode` →
-  `PageCache` → `Ext4` → `BlockCache` → `BlockDevice`. `resolve_path` probes
-  `MountTable`/`DentryCache` briefly and drops them before locking `VfsInode`.
-  From M11's S2, `MountTable` is gone: `sync()` snapshots `EXT4_FILESYSTEMS`
-  (and the other filesystems' list), and `resolve_path` probes the
-  namespace's `MountTree`.
+- **Snapshot-and-release for level-9 tables:** `sync()` clones weak entries
+  from `MNT_NAMESPACES`, releases its 10c leaf, then upgrades namespaces and
+  snapshots each `MountTree`. It deduplicates by filesystem device identity,
+  releases every tree guard, and only then calls filesystem `sync`: inode →
+  page cache → ext4 → block cache → block device. Filesystems bound multiple
+  times are synced once; private roots are included. Filesystems reachable
+  only through lazily detached mounts are omitted (Lumen departs). Path resolution probes
+  the current mount's namespace tree and the shared inode/dentry caches,
+  releasing each before filesystem calls. The global rename generation
+  validates bind/pivot ancestry across filesystems without nesting their
+  rename locks.
 
 ### Snapshots, namespaces & agent undo (M11)
 
@@ -17077,7 +17146,12 @@ kernel. The kernel is the trusted computing base.
   isolated VFS mount namespace and network policy with *no* grants except its
   control socket to the agent runtime. Each grant is narrow (a mounted subtree,
   one host allowlist entry, one app's named automation actions), time-boxed to
-  the session, and revocable.
+  the session, and revocable. S2 (#656) supplies private mount trees, bind
+  restrictions, root-clamped pathname resolution and ptrace-checked procfs
+  paths. File mappings enforce their open mount's `noexec` policy and retain
+  its write references through partial unmap, remap and fork, blocking read-only
+  remounts while writable descriptions remain mapped. The `sandbox` launcher builds a private root and removes its old
+  tree before dropping credentials; network policy remains S3.
 - **Human in the loop for new authority:** capability prompts are rendered by
   the system (not by the agent or the app), state the scope in plain words, and
   cannot be clicked by agents (agents have no input-injection path at all).
@@ -17683,8 +17757,10 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   readlink and subsequent open succeed. Each absolute, relative and nested
   script tail selects exactly one argv shape. Self-reexec via `/proc/self/exe`
   and fd aliases leaves a real binary identity that can be opened. A renamed
-  fd still execs, clearing the old identity to ENOENT; AT_RANDOM differs
-  between two exec'd children.
+  fd exec reports `/tmp/c2-after` and opens the executable; an unlinked fd
+  exec reports `/tmp/c2-unlinked (deleted)` and opens the held ELF after its
+  source descriptor closes on exec (M11 S2, #656). AT_RANDOM differs between
+  two exec'd children.
   `comm` is checked
   by the exec frame ktest. C2 checks CLOEXEC, ignored signals, handled
   disposition reset, a cleared alternate stack, FPU reset, E2BIG and the

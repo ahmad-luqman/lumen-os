@@ -1058,11 +1058,30 @@ pub(super) fn ktest_install(
     path: &[u8],
     flags: u32,
 ) -> Result<Fd, &'static str> {
-    let file = KernelFile::new_unchecked_flags(
-        alloc::sync::Arc::clone(inode),
-        alloc::sync::Arc::from(path),
-        ktest_flags(flags),
-    )
+    let file = if inode.inode_type() == InodeType::Dir {
+        // A syscall dirfd must carry a Path even for a standalone test volume.
+        // Give an unmounted fixture its own detached view; real mounts use
+        // the unique boot Path instead of guessing a bind's policy.
+        let location = lumen_vfs::VfsCacheOps::inode_path(crate::vfs::tables(), inode)
+            .and_then(|path| path.map_or_else(|| crate::vfs::namespace::anonymous_path(inode.clone()), Ok))
+            .map_err(|e| ktest_failed_at("fixture directory path", path, e))?;
+        let opened = lumen_vfs::open_inode_guarded(
+            crate::vfs::tables(),
+            lumen_vfs::resolve::LookupStart::Path { root: &location, start: &location },
+            b".",
+            ktest_flags(flags),
+            0,
+            0,
+        )
+        .map_err(|e| ktest_failed_at("open fixture directory", path, e))?;
+        KernelFile::from_opened(opened)
+    } else {
+        KernelFile::new_unchecked_flags(
+            alloc::sync::Arc::clone(inode),
+            alloc::sync::Arc::from(path),
+            ktest_flags(flags),
+        )
+    }
     .map_err(|e| ktest_failed_at("open the inode", path, e))?;
     ktest_install_file(file)
 }
@@ -2212,7 +2231,7 @@ fn inotify_add_watch(fd: Fd, pathname: UserPtr, mask: u32) -> Result<u64, u32> {
     let path = UserPath::copy_in(pathname, false)?;
     let start = at::start_dir(Dirfd::Cwd, &path)?;
     let wd = inst.add_watch(mask, |flags| {
-        let inode = start.resolve(&path, flags)?.inode;
+        let inode = start.resolve(&path, flags)?.inode().clone();
         crate::vfs::cred::access(&*inode, lumen_cred::Access::READ).map_err(vfs)?;
         Ok(inode)
     })?;

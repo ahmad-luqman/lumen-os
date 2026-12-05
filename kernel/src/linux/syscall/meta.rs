@@ -51,21 +51,24 @@ fn open_file(fd: Fd) -> Result<IoFile, u32> {
 
 /// `-EROFS` if `inode` is on a read-only mount (Linux's `mnt_want_write`), or
 /// `-EPERM` if it is immutable (`WritePolicy::Immutable`), checked before the
-/// setter via the shared [`lumen_vfs::check_write_policy`] with
+/// setter via the shared [`lumen_vfs::mount::want_write`] with
 /// `allow_special_on_ro = false`: a special file on a read-only mount is still
 /// `-EROFS` here, as on Linux, while `WritePolicy::SkipRoMount` virtual
 /// control files (`/proc/<pid>/{uid_map,gid_map}`) reach their own setters.
 /// devfs's mounts are writable (#301), its setters deciding. A device not in
 /// the mount table (a ktest's scratch volume) counts as writable: ext4's
 /// setters still refuse on a read-only volume.
-fn writable_mount(inode: &dyn VfsInode) -> Result<(), u32> {
-    lumen_vfs::check_write_policy(tables(), inode, false).map_err(vfs)
+fn writable_mount(
+    inode: &dyn VfsInode,
+    location: Option<&lumen_vfs::Path>,
+) -> Result<Option<lumen_vfs::namespace::MountWriteGuard>, u32> {
+    lumen_vfs::mount::want_write(tables(), inode, location, false).map_err(vfs)
 }
 
 /// Set `inode`'s permission and special bits (`mode & 0o7777`): a symlink's
 /// mode can't change (`-EOPNOTSUPP`, as Linux 6.6's `notify_change` says).
-fn chmod(inode: &Arc<dyn VfsInode>, mode: Mode) -> Result<(), u32> {
-    writable_mount(&**inode)?;
+fn chmod(inode: &Arc<dyn VfsInode>, location: Option<&lumen_vfs::Path>, mode: Mode) -> Result<(), u32> {
+    let _writer = writable_mount(&**inode, location)?;
     if inode.inode_type() == InodeType::Symlink {
         return Err(errno::EOPNOTSUPP);
     }
@@ -77,7 +80,7 @@ fn chmod(inode: &Arc<dyn VfsInode>, mode: Mode) -> Result<(), u32> {
 
 fn fchmodat(dirfd: Dirfd, path: UserPtr, mode: Mode, flags: AtFlags) -> Result<u64, u32> {
     let resolved = lookup_resolved(dirfd, path, flags)?;
-    chmod(&resolved.inode, mode)?;
+    chmod(resolved.inode(), resolved.location(), mode)?;
     crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_ATTRIB);
     Ok(0)
 }
@@ -90,7 +93,7 @@ pub(super) fn sys_chmod(path: UserPtr, mode: Mode) -> u64 {
 /// `fchmod(fd, mode)` (91).
 pub(super) fn sys_fchmod(fd: Fd, mode: Mode) -> u64 {
     finish(open_file(fd).and_then(|file| {
-        chmod(file.inode(), mode)?;
+        chmod(file.inode(), file.open_guard().path().as_ref(), mode)?;
         crate::vfs::inotify::notify_fd_change(&file, lumen_inotify::IN_ATTRIB);
         Ok(0)
     }))
@@ -120,8 +123,8 @@ fn id(raw: u32) -> Option<u32> {
 /// and the same disk write: a failed chown changes nothing.
 /// Returns `true` when at least one of `uid`/`gid` was supplied (`chown(f, -1, -1)`
 /// emits no inotify event on Linux).
-fn chown(inode: &Arc<dyn VfsInode>, uid: u32, gid: u32) -> Result<bool, u32> {
-    writable_mount(&**inode)?;
+fn chown(inode: &Arc<dyn VfsInode>, location: Option<&lumen_vfs::Path>, uid: u32, gid: u32) -> Result<bool, u32> {
+    let _writer = writable_mount(&**inode, location)?;
     crate::vfs::cred::current()
         .may_chown(crate::vfs::cred::file(&inode.stat().map_err(vfs)?), uid, gid)
         .map_err(super::cred::error)?;
@@ -133,7 +136,7 @@ fn chown(inode: &Arc<dyn VfsInode>, uid: u32, gid: u32) -> Result<bool, u32> {
 
 fn fchownat(dirfd: Dirfd, path: UserPtr, uid: u32, gid: u32, flags: AtFlags) -> Result<u64, u32> {
     let resolved = lookup_resolved(dirfd, path, flags)?;
-    if chown(&resolved.inode, uid, gid)? {
+    if chown(resolved.inode(), resolved.location(), uid, gid)? {
         crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_ATTRIB);
     }
     Ok(0)
@@ -147,7 +150,7 @@ pub(super) fn sys_chown(path: UserPtr, uid: u32, gid: u32) -> u64 {
 /// `fchown(fd, uid, gid)` (93).
 pub(super) fn sys_fchown(fd: Fd, uid: u32, gid: u32) -> u64 {
     finish(open_file(fd).and_then(|file| {
-        if chown(file.inode(), uid, gid)? {
+        if chown(file.inode(), file.open_guard().path().as_ref(), uid, gid)? {
             crate::vfs::inotify::notify_fd_change(&file, lumen_inotify::IN_ATTRIB);
         }
         Ok(0)
@@ -206,16 +209,21 @@ fn utimensat(dirfd: Dirfd, path: UserPtr, times: UserPtr, flags: AtFlags) -> Res
         _ => Ok(lookup_resolved(dirfd, path, flags)?),
     };
     let inode = match &target {
-        Ok(resolved) => &resolved.inode,
+        Ok(resolved) => resolved.inode(),
         Err(file) => file.inode(),
     };
+    let held = match &target {
+        Ok(resolved) => resolved.location().cloned(),
+        Err(file) => file.open_guard().path(),
+    };
+    let location = held.as_ref();
     let (atime, mtime) = match raw {
         None => (SetTime::Now, SetTime::Now),
         Some([(asec, ansec), (msec, mnsec)]) => {
             (SetTime::from_raw(asec, ansec).map_err(vfs)?, SetTime::from_raw(msec, mnsec).map_err(vfs)?)
         }
     };
-    writable_mount(&**inode)?;
+    let _writer = writable_mount(&**inode, location)?;
     let creds = crate::vfs::cred::current();
     let meta = inode.stat().map_err(vfs)?;
     if !creds.owner_or_capable(crate::vfs::cred::file(&meta)) {
@@ -259,8 +267,8 @@ fn length(raw: u64) -> Result<u64, u32> {
 /// page wholly past the old end, and every shrink (`truncate`, `ftruncate`,
 /// `openat(O_TRUNC)`) unmapped every mapped space's pages past the end it
 /// made; any leaf past the new end is cleared all the same.
-fn resize(inode: &Arc<dyn VfsInode>, len: u64) -> Result<(), u32> {
-    writable_mount(&**inode)?;
+fn resize(inode: &Arc<dyn VfsInode>, location: Option<&lumen_vfs::Path>, len: u64) -> Result<(), u32> {
+    let _writer = writable_mount(&**inode, location)?;
     super::check_fsize_newsize(&**inode, len)?;
     if let Err(e) = inode.truncate(len) {
         unmap_past_size_now(&**inode, len);
@@ -299,14 +307,14 @@ fn unmap_past_observed_size(inode: &dyn VfsInode, len: u64, observed: Result<u64
 fn truncate(path: UserPtr, len: u64) -> Result<u64, u32> {
     let len = length(len)?;
     let resolved = lookup_resolved(Dirfd::Cwd, path, AtFlags(0))?;
-    match resolved.inode.inode_type() {
+    match resolved.inode().inode_type() {
         InodeType::File => {}
         InodeType::Dir => return Err(errno::EISDIR),
         _ => return Err(errno::EINVAL),
     }
-    writable_mount(&*resolved.inode)?;
-    crate::vfs::cred::access(resolved.inode.as_ref(), lumen_cred::Access::WRITE).map_err(vfs)?;
-    resize(&resolved.inode, len)?;
+    let _writer = writable_mount(&**resolved.inode(), resolved.location())?;
+    crate::vfs::cred::access(resolved.inode().as_ref(), lumen_cred::Access::WRITE).map_err(vfs)?;
+    resize(resolved.inode(), resolved.location(), len)?;
     crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_MODIFY);
     Ok(0)
 }
@@ -319,7 +327,7 @@ fn ftruncate(fd: Fd, len: u64) -> Result<u64, u32> {
     if !file.is_writable() || file.inode().inode_type() != InodeType::File {
         return Err(errno::EINVAL);
     }
-    resize(file.inode(), len)?;
+    resize(file.inode(), file.open_guard().path().as_ref(), len)?;
     crate::vfs::inotify::notify_fd_change(&file, lumen_inotify::IN_MODIFY);
     Ok(0)
 }
@@ -368,7 +376,8 @@ mod tests {
     fn meta_of(path: &str) -> Result<Metadata, &'static str> {
         let start = crate::vfs::tables();
         let flags = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
-        let inode = lumen_vfs::resolve_path(start, None, path.as_bytes(), flags).map_err(|_| "resolve")?.inode;
+        let inode =
+            lumen_vfs::resolve_inode_path(start, None, path.as_bytes(), flags).map_err(|_| "resolve")?.inode().clone();
         inode.stat().map_err(|_| "stat")
     }
 

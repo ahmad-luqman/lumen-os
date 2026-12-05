@@ -167,6 +167,7 @@ def test_fork_cow_and_exec_shebang(boot, tmp_path):
         "fork-cow",
         "exec-self-identity",
         "exec-renamed-fd",
+        "exec-unlinked-fd",
         "exec-random-fresh",
         "exec-shebang-state",
         "exec-refusals",

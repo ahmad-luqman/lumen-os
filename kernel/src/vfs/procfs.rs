@@ -43,8 +43,10 @@
 //! kernel-wide shared immutable `DevId::NSFS` inode (`0444`, `-EINVAL` on
 //! read/`pread64`, `-ESPIPE` on `lseek`, `-EPERM` on write/truncate open,
 //! `net:[4026531840]` in `/proc/<pid>/fd/*`, `NSFS_MAGIC` on `statfs`/`fstatfs`).
-//! Exe links expand their stored path in the caller's bounded symlink walk;
-//! they never start a nested resolver with a fresh depth counter.
+//! Exe, cwd and root links traverse their held Path after ptrace checks; names
+//! are relative to the reader's root, falling back to the Path's namespace root.
+//! Only synthetic exe identities without a held Path expand stored text in
+//! the caller's bounded symlink walk, without resetting its depth counter.
 
 use alloc::format;
 use alloc::string::String;
@@ -52,6 +54,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use lumen_vfs::procfs::format_namespace_mounts;
 
 use lumen_vfs::pseudo::fill_readdir;
 use lumen_vfs::{
@@ -101,11 +104,14 @@ type PidDirEntry = (&'static [u8], fn(u32) -> ProcKind);
 const PID_DIR_ENTRIES: &[PidDirEntry] = &[
     (b"comm", ProcKind::PidComm),
     (b"exe", ProcKind::PidExe),
+    (b"cwd", ProcKind::PidCwd),
+    (b"root", ProcKind::PidRoot),
     (b"fd", ProcKind::PidFdDir),
     (b"gid_map", ProcKind::PidGidMap),
     (b"limits", ProcKind::PidLimits),
     (b"maps", ProcKind::PidMaps),
     (b"mounts", ProcKind::PidMounts),
+    (b"mountinfo", ProcKind::PidMountinfo),
     (b"ns", ProcKind::PidNsDir),
     (b"statm", ProcKind::PidStatm),
     (b"uid_map", ProcKind::PidUidMap),
@@ -154,15 +160,19 @@ const fn fixed_index(kind: ProcKind) -> Option<usize> {
         ProcKind::SelfLink => Some(15),
         ProcKind::InitNetNs
         | ProcKind::InitMntNs
+        | ProcKind::MntNs(_)
         | ProcKind::UserNs(_)
         | ProcKind::PidDir(_)
         | ProcKind::PidExe(_)
+        | ProcKind::PidCwd(_)
+        | ProcKind::PidRoot(_)
         | ProcKind::PidMaps(_)
         | ProcKind::PidStatus(_)
         | ProcKind::PidComm(_)
         | ProcKind::PidLimits(_)
         | ProcKind::PidFdDir(_)
         | ProcKind::PidMounts(_)
+        | ProcKind::PidMountinfo(_)
         | ProcKind::PidUidMap(_)
         | ProcKind::PidGidMap(_)
         | ProcKind::PidSetgroups(_)
@@ -199,13 +209,37 @@ fn init_net_ns() -> Arc<ProcfsInode> {
     created
 }
 
-fn init_mnt_ns() -> Arc<ProcfsInode> {
-    static SLOT: SleepMutex<Option<Arc<ProcfsInode>>> = SleepMutex::new(None);
-    let mut slot = SLOT.lock();
-    slot.get_or_insert_with(|| {
-        ProcfsInode::new(DevId::NSFS, ProcKind::InitMntNs, time::realtime_timespec(), Weak::new(), Weak::new())
-    })
-    .clone()
+fn mnt_ns_inode(namespace: Arc<super::namespace::MntNamespace>) -> Arc<ProcfsInode> {
+    type Entry = (Weak<super::namespace::MntNamespace>, Weak<ProcfsInode>);
+    static INODES: SleepMutex<Vec<Entry>> = SleepMutex::new(Vec::new());
+    let mut inodes = INODES.lock();
+    if let Some(inode) = inodes
+        .iter()
+        .find(|(owner, _)| core::ptr::eq(owner.as_ptr(), Arc::as_ptr(&namespace)))
+        .and_then(|(_, inode)| inode.upgrade())
+    {
+        return inode;
+    }
+    let owner = Arc::downgrade(&namespace);
+    let inode = Arc::new(ProcfsInode {
+        lock_id: next_lock_id(),
+        dev: DevId::NSFS,
+        kind: ProcKind::MntNs(namespace.id()),
+        namespace: Some(namespace),
+        ctime: time::realtime_timespec(),
+        fs: Weak::new(),
+        process: Weak::new(),
+        open_count: AtomicU32::new(0),
+        locks: SleepMutex::new(AdvisoryLocks::new()),
+    });
+    inodes.retain(|(_, inode)| inode.strong_count() != 0);
+    inodes.push((owner, Arc::downgrade(&inode)));
+    inode
+}
+
+pub(crate) fn mount_namespace(inode: &dyn VfsInode) -> Option<Arc<super::namespace::MntNamespace>> {
+    let proc = inode.as_any()?.downcast_ref::<ProcfsInode>()?;
+    matches!(proc.kind, ProcKind::MntNs(_)).then(|| proc.namespace.clone()).flatten()
 }
 
 /// Per-mount shared state: fixed strong singletons and a weak inode cache
@@ -342,6 +376,7 @@ pub struct ProcfsInode {
     lock_id: u64,
     dev: DevId,
     kind: ProcKind,
+    namespace: Option<Arc<super::namespace::MntNamespace>>,
     ctime: Timespec,
     fs: Weak<ProcfsShared>,
     process: Weak<process::Process>,
@@ -366,6 +401,7 @@ pub(crate) fn read_sequence_for(inode: &dyn VfsInode) -> Option<ReadSequence> {
         generate,
         kind: proc.kind,
         process: Weak::clone(&proc.process),
+        namespace: proc.mount_view(),
     })
 }
 
@@ -399,6 +435,7 @@ pub(crate) struct ReadSequence {
     generate: ContentGenerator,
     kind: ProcKind,
     process: Weak<process::Process>,
+    namespace: Option<MountView>,
 }
 pub(crate) struct SequenceRead<'a> {
     state: SleepMutexGuard<'a, Option<Snapshot>>,
@@ -452,7 +489,11 @@ impl SequenceRead<'_> {
         let snapshot = match &mut *self.state {
             Some(snapshot) => snapshot,
             slot @ None => {
-                let content = (self.sequence.generate)(self.sequence.kind, &self.sequence.process)?;
+                let content = (self.sequence.generate)(
+                    self.sequence.kind,
+                    &self.sequence.process,
+                    self.sequence.namespace.as_ref(),
+                )?;
                 let bytes = content.capacity();
                 let budget = budget();
                 let Some(charge) = Charge::try_new(bytes, budget) else {
@@ -527,7 +568,8 @@ fn try_bytes(bytes: &[u8]) -> Result<Vec<u8>, VfsError> {
     Ok(out)
 }
 
-type ContentGenerator = fn(ProcKind, &Weak<process::Process>) -> Result<Vec<u8>, VfsError>;
+type MountView = (Arc<super::namespace::MntNamespace>, lumen_vfs::Path);
+type ContentGenerator = fn(ProcKind, &Weak<process::Process>, Option<&MountView>) -> Result<Vec<u8>, VfsError>;
 
 /// Upgrade a bound per-pid inode's `Weak<Process>` and verify it is still
 /// registered in `PROCS`, returning [`VfsError::Srch`] once reaped (matching
@@ -537,6 +579,53 @@ fn bound(proc_weak: &Weak<process::Process>) -> Result<Arc<process::Process>, Vf
 }
 
 impl ProcfsInode {
+    /// Select the target's root/cwd after the caller has passed ptrace access.
+    fn fs_location(&self, target: &process::Process) -> Result<lumen_vfs::Path, VfsError> {
+        let (root, cwd) = target.fs_paths().ok_or(VfsError::NoEnt)?;
+        match self.kind {
+            ProcKind::PidRoot(_) => Ok(root),
+            ProcKind::PidCwd(_) => Ok(cwd),
+            _ => Err(VfsError::Inval),
+        }
+    }
+
+    fn magic_inode(&self) -> Option<Result<Arc<dyn VfsInode>, VfsError>> {
+        let target = match self.check_ptrace() {
+            Ok(target) => target,
+            Err(error) => return Some(Err(error)),
+        };
+        match self.kind {
+            ProcKind::PidNsUser(_) => Some(namespace_for(target.as_ref().expect("checked namespace"))),
+            ProcKind::PidNsMnt(_) => Some(
+                target
+                    .as_ref()
+                    .filter(|p| process::has_namespaces(p))
+                    .and_then(|p| p.try_mount_namespace())
+                    .map(|ns| mnt_ns_inode(ns) as Arc<dyn VfsInode>)
+                    .ok_or(VfsError::NoEnt),
+            ),
+            ProcKind::PidCwd(_) | ProcKind::PidRoot(_) => {
+                self.resolve_magic_path().map(|path| path.map(|p| p.inode().clone()))
+            }
+            // Mount-aware resolution returns exe_location directly. The legacy
+            // fixture resolver uses readlink and its existing symlink budget.
+            ProcKind::PidExe(_) => None,
+            ProcKind::PidFdLink(_, fd) => Some(
+                target.as_ref().and_then(|p| p.fd_target(fd.get())).and_then(|(inode, _)| inode).ok_or(VfsError::NoEnt),
+            ),
+            ProcKind::PidNsNet(_) => {
+                // The checked process is pinned; a zombie has no namespaces.
+                // Never fall back to text readlink or look up this pid again.
+                if !process::has_namespaces(target.as_ref().expect("checked namespace")) {
+                    Some(Err(VfsError::NoEnt))
+                } else {
+                    Some(Ok(init_net_ns() as Arc<dyn VfsInode>))
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn new(
         dev: DevId,
         kind: ProcKind,
@@ -548,6 +637,7 @@ impl ProcfsInode {
             lock_id: next_lock_id(),
             dev,
             kind,
+            namespace: None,
             ctime,
             fs,
             process,
@@ -559,7 +649,11 @@ impl ProcfsInode {
     fn check_ptrace(&self) -> Result<Option<Arc<process::Process>>, VfsError> {
         match self.kind {
             ProcKind::PidExe(_)
+            | ProcKind::PidCwd(_)
+            | ProcKind::PidRoot(_)
             | ProcKind::PidMaps(_)
+            | ProcKind::PidMounts(_)
+            | ProcKind::PidMountinfo(_)
             | ProcKind::PidNsUser(_)
             | ProcKind::PidNsMnt(_)
             | ProcKind::PidNsNet(_)
@@ -572,10 +666,16 @@ impl ProcfsInode {
             process::try_current_thread().is_some() || crate::sched::current_address_space().is_none(),
             "user mm without Linux thread"
         );
-        if let Some(caller) = process::try_current_thread()
-            && !caller.process().ptrace_may_access(&target, lumen_cred::PtraceMode::Fs)
-        {
-            return Err(VfsError::Acces);
+        if let Some(caller) = process::try_current_thread() {
+            let same_mount_namespace = matches!(self.kind, ProcKind::PidMounts(_) | ProcKind::PidMountinfo(_))
+                && caller
+                    .process()
+                    .try_mount_namespace()
+                    .zip(target.try_mount_namespace())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b));
+            if !same_mount_namespace && !caller.process().ptrace_may_access(&target, lumen_cred::PtraceMode::Fs) {
+                return Err(VfsError::Acces);
+            }
         }
         Ok(Some(target))
     }
@@ -588,12 +688,15 @@ impl ProcfsInode {
         match self.kind {
             ProcKind::PidDir(_)
             | ProcKind::PidExe(_)
+            | ProcKind::PidCwd(_)
+            | ProcKind::PidRoot(_)
             | ProcKind::PidComm(_)
             | ProcKind::PidLimits(_)
             | ProcKind::PidMaps(_)
             | ProcKind::PidStatus(_)
             | ProcKind::PidFdDir(_)
             | ProcKind::PidMounts(_)
+            | ProcKind::PidMountinfo(_)
             | ProcKind::PidUidMap(_)
             | ProcKind::PidGidMap(_)
             | ProcKind::PidSetgroups(_)
@@ -619,40 +722,57 @@ impl ProcfsInode {
             | ProcKind::SelfLink
             | ProcKind::InitNetNs
             | ProcKind::InitMntNs
+            | ProcKind::MntNs(_)
             | ProcKind::UserNs(_) => true,
         }
     }
 
     /// The single dispatch table for generated kinds; selecting it does not allocate.
+    fn mount_view(&self) -> Option<MountView> {
+        let initial = || {
+            let namespace = super::namespace::initial().ok()?;
+            let root = namespace.root().ok()?;
+            Some((namespace, root))
+        };
+        match self.kind {
+            ProcKind::PidMounts(_) | ProcKind::PidMountinfo(_) => self.process.upgrade().and_then(|p| p.mount_view()),
+            ProcKind::Mounts => process::try_current_thread().and_then(|t| t.process().mount_view()).or_else(initial),
+            _ => None,
+        }
+    }
+
     fn generate_content(&self) -> Option<(ContentGenerator, ReadMode)> {
         use ReadMode::{PerRead, Snapshot};
         Some(match self.kind {
             ProcKind::LocalPortRange => (
-                |_, _| {
+                |_, _, _| {
                     let (min, max) = crate::net::stack::NetStack::get().local_port_range();
                     try_format(format_args!("{min}\t{max}\n"))
                 },
                 PerRead,
             ),
             ProcKind::InotifyLimit(_) => (
-                |kind, _| {
+                |kind, _, _| {
                     let ProcKind::InotifyLimit(limit) = kind else { unreachable!() };
                     try_format(format_args!("{}\n", super::inotify::get_limit(limit)))
                 },
                 PerRead,
             ),
-            ProcKind::Cpuinfo => (|_, _| Ok(format_cpuinfo()?.into_bytes()), Snapshot),
-            ProcKind::Meminfo => (|_, _| Ok(format_meminfo()?.into_bytes()), Snapshot),
-            ProcKind::Mounts => (|_, _| Ok(format_mounts()?.into_bytes()), Snapshot),
-            ProcKind::Filesystems => (|_, _| try_bytes(lumen_vfs::procfs::FILESYSTEMS_TEXT.as_bytes()), Snapshot),
-            ProcKind::Version => (|_, _| format_version(), Snapshot),
+            ProcKind::Cpuinfo => (|_, _, _| Ok(format_cpuinfo()?.into_bytes()), Snapshot),
+            ProcKind::Meminfo => (|_, _, _| Ok(format_meminfo()?.into_bytes()), Snapshot),
+            ProcKind::Mounts => (|_, _, ns| format_mount_view(ns.ok_or(VfsError::NoEnt)?, false), Snapshot),
+            ProcKind::Filesystems => (|_, _, _| try_bytes(lumen_vfs::procfs::FILESYSTEMS_TEXT.as_bytes()), Snapshot),
+            ProcKind::Version => (|_, _, _| format_version(), Snapshot),
             // Linux pins the mount namespace at open, so an already-opened
             // `/proc/<pid>/mounts` stays readable after the process is reaped
             // (lookup still requires an active process).
-            ProcKind::PidMounts(_) => (|_, _| Ok(format_mounts()?.into_bytes()), Snapshot),
-            ProcKind::PidComm(_) => (|_, proc_weak| process::try_process_comm(&bound(proc_weak)?), Snapshot),
+            ProcKind::PidMounts(_) | ProcKind::PidMountinfo(_) => (
+                |kind, _, ns| format_mount_view(ns.ok_or(VfsError::NoEnt)?, matches!(kind, ProcKind::PidMountinfo(_))),
+                Snapshot,
+            ),
+            ProcKind::PidComm(_) => (|_, proc_weak, _| process::try_process_comm(&bound(proc_weak)?), Snapshot),
             ProcKind::PidLimits(_) => (
-                |_, proc_weak| {
+                |_, proc_weak, _| {
                     let limits = process::process_rlimits(&bound(proc_weak)?);
                     let mut text = FallibleText::default();
                     let _ = lumen_vfs::procfs::write_pid_limits(&mut text, &limits);
@@ -660,16 +780,16 @@ impl ProcfsInode {
                 },
                 Snapshot,
             ),
-            ProcKind::PidMaps(_) => (|_, proc_weak| process::try_process_maps(&bound(proc_weak)?), Snapshot),
+            ProcKind::PidMaps(_) => (|_, proc_weak, _| process::try_process_maps(&bound(proc_weak)?), Snapshot),
             ProcKind::PidStatm(_) => (
-                |_, proc_weak| {
+                |_, proc_weak, _| {
                     let statm = process::process_statm(&bound(proc_weak)?);
                     try_format(format_args!("{statm}"))
                 },
                 Snapshot,
             ),
             ProcKind::PidStatus(_) => (
-                |_, proc_weak| {
+                |_, proc_weak, _| {
                     let proc = bound(proc_weak)?;
                     let mut text = FallibleText::default();
                     let _ = writeln!(text, "Pid:\t{}", proc.pid());
@@ -716,12 +836,12 @@ impl ProcfsInode {
             // does not snapshot it: a later open after unshare sees the new one.
             ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => {
                 match self.process.upgrade().map(|p| p.creds().user_ns()) {
-                    Some(lumen_cred::UserNs::Initial) => (|_, _| try_bytes(INIT_ID_MAP), Snapshot),
-                    Some(_) => (|_, _| Ok(Vec::new()), Snapshot),
-                    None => (|_, _| Err(VfsError::Srch), Snapshot),
+                    Some(lumen_cred::UserNs::Initial) => (|_, _, _| try_bytes(INIT_ID_MAP), Snapshot),
+                    Some(_) => (|_, _, _| Ok(Vec::new()), Snapshot),
+                    None => (|_, _, _| Err(VfsError::Srch), Snapshot),
                 }
             }
-            ProcKind::PidSetgroups(_) => (|_, _| try_bytes(b"allow\n"), Snapshot),
+            ProcKind::PidSetgroups(_) => (|_, _, _| try_bytes(b"allow\n"), Snapshot),
             _ => return None,
         })
     }
@@ -865,32 +985,6 @@ fn format_meminfo() -> Result<String, VfsError> {
     out.finish()
 }
 
-fn format_mounts() -> Result<String, VfsError> {
-    try_format_mounts_of(super::try_list_mounts()?)
-}
-
-/// `/proc/mounts`' text for `mounts` (the ktests' own tables' too).
-pub(crate) fn try_format_mounts_of(mounts: Vec<lumen_vfs::MountInfo>) -> Result<String, VfsError> {
-    let mut out = FallibleText::default();
-    for m in mounts {
-        // Outside the ktests the only ext4 mount is the root, always the first
-        // virtio-blk disk `vfs::init` found; `/dev` has no block nodes yet, so
-        // the name follows Linux's (a ktest's ext4 mount is labelled the same).
-        let source = if m.fs_name == "ext4" { "/dev/vda" } else { m.fs_name };
-        // An ext4 volume errored read-only (#349) notes why, as Linux shows the
-        // option that made it so.
-        let mode = if m.errored {
-            "ro,errors=remount-ro"
-        } else if m.read_only {
-            "ro"
-        } else {
-            "rw"
-        };
-        let _ = writeln!(out, "{source} {} {} {mode} 0 0", m.mount_path, m.fs_name);
-    }
-    out.finish()
-}
-
 fn format_version() -> Result<Vec<u8>, VfsError> {
     let uts = linux::default_utsname();
     try_format(format_args!(
@@ -950,7 +1044,7 @@ impl VfsInode for ProcfsInode {
         self.kind.cacheable()
     }
 
-    fn resolve_magic_link(&self) -> Option<Result<Arc<dyn VfsInode>, VfsError>> {
+    fn resolve_magic_path(&self) -> Option<Result<lumen_vfs::Path, VfsError>> {
         #[cfg(feature = "ktest")]
         ASKED_MAGIC.fetch_add(1, Ordering::Relaxed);
         let target = match self.check_ptrace() {
@@ -958,26 +1052,22 @@ impl VfsInode for ProcfsInode {
             Err(error) => return Some(Err(error)),
         };
         match self.kind {
-            ProcKind::PidNsUser(_) => Some(namespace_for(target.as_ref().expect("checked namespace"))),
-            ProcKind::PidNsMnt(_) => Some(Ok(init_mnt_ns() as Arc<dyn VfsInode>)),
-            // Exe has only a stored path, not a held inode. Let readlink feed
-            // that path into the caller's existing MAX_SYMLINK_DEPTH budget.
-            // This also bounds cycles through another exe, fd, or ordinary link.
-            ProcKind::PidExe(_) => None,
-            ProcKind::PidFdLink(_, fd) => Some(
-                target.as_ref().and_then(|p| p.fd_target(fd.get())).and_then(|(inode, _)| inode).ok_or(VfsError::NoEnt),
-            ),
-            ProcKind::PidNsNet(_) => {
-                // The checked process is pinned; a zombie has no namespaces.
-                // Never fall back to text readlink or look up this pid again.
-                if !process::has_namespaces(target.as_ref().expect("checked namespace")) {
-                    Some(Err(VfsError::NoEnt))
-                } else {
-                    Some(Ok(init_net_ns() as Arc<dyn VfsInode>))
-                }
+            ProcKind::PidExe(_) => target.and_then(|p| p.exe_location()).map(Ok),
+            ProcKind::PidCwd(_) | ProcKind::PidRoot(_) => {
+                Some(target.ok_or(VfsError::NoEnt).and_then(|p| self.fs_location(&p)))
+            }
+            ProcKind::PidFdLink(_, fd) => Some(target.and_then(|p| p.fd_location(fd.get())).ok_or(VfsError::NoEnt)),
+            ProcKind::PidNsNet(_) | ProcKind::PidNsMnt(_) | ProcKind::PidNsUser(_) => {
+                self.magic_inode().map(|result| result.and_then(super::namespace::anonymous_path))
             }
             _ => None,
         }
+    }
+
+    fn resolve_magic_link(&self) -> Option<Result<Arc<dyn VfsInode>, VfsError>> {
+        #[cfg(feature = "ktest")]
+        ASKED_MAGIC.fetch_add(1, Ordering::Relaxed);
+        self.magic_inode()
     }
 
     fn write_policy(&self) -> WritePolicy {
@@ -1111,13 +1201,28 @@ impl VfsInode for ProcfsInode {
             ProcKind::PidNsUser(_) => {
                 Ok(format!("user:[{}]", namespace_for(target.as_ref().expect("checked namespace"))?.ino()).into_bytes())
             }
-            ProcKind::PidNsMnt(_) => Ok(b"mnt:[4026531841]".to_vec()),
+            ProcKind::PidNsMnt(_) => {
+                let p = target.as_ref().filter(|p| process::has_namespaces(p)).ok_or(VfsError::NoEnt)?;
+                Ok(format!("mnt:[{}]", ProcKind::MntNs(p.try_mount_namespace().ok_or(VfsError::NoEnt)?.id()).ino())
+                    .into_bytes())
+            }
+            ProcKind::PidCwd(_) | ProcKind::PidRoot(_) => {
+                let p = target.ok_or(VfsError::NoEnt)?;
+                let path = self.fs_location(&p)?;
+                proc_path_name(&path)
+            }
             // A kernel thread (the shell) has no pid: `/proc/self` dangles.
             ProcKind::SelfLink => Ok(format!("{}", process::try_current_pid().ok_or(VfsError::NoEnt)?).into_bytes()),
-            // No path recorded (a process not loaded from the VFS): no target,
-            // the same answer `resolve_magic_link` gives.
+            // Held VFS locations name the live inode; synthetic identities
+            // fall back to stored text, and an absent identity answers ENOENT.
             ProcKind::PidExe(_) => {
-                target.as_ref().and_then(|p| p.exe_path()).map(|path| path.to_vec()).ok_or(VfsError::NoEnt)
+                let process = target.ok_or(VfsError::NoEnt)?;
+                let Some(path) = process.exe_location() else {
+                    // Kernel-created synthetic identities (including the cycle
+                    // fixture) retain the ordinary symlink-budget fallback.
+                    return process.exe_path().map(|name| name.to_vec()).ok_or(VfsError::NoEnt);
+                };
+                proc_path_name(&path)
             }
             ProcKind::PidFdLink(_, fd) => {
                 target.as_ref().and_then(|p| p.fd_target(fd.get())).map(|(_, path)| path).ok_or(VfsError::NoEnt)
@@ -1293,7 +1398,7 @@ impl VfsInode for ProcfsInode {
         if buf.is_empty() {
             return Ok(0);
         }
-        let content = generate(self.kind, &self.process)?;
+        let content = generate(self.kind, &self.process, self.mount_view().as_ref())?;
         Ok(slice_read(&content, offset, buf))
     }
 
@@ -1396,7 +1501,7 @@ fn cached_procfs_inodes() -> (usize, usize) {
 /// while `/proc/<pid>` is not. Returns its pid.
 #[cfg(feature = "ktest")]
 fn short_process_resolving_its_proc_nodes() -> Result<u32, String> {
-    use lumen_vfs::{ResolveFlags, VfsCacheOps, resolve_path};
+    use lumen_vfs::{ResolveFlags, VfsCacheOps, resolve_inode_path};
 
     use crate::linux::process;
     use crate::mm::user_vm::AddressSpace;
@@ -1415,7 +1520,8 @@ fn short_process_resolving_its_proc_nodes() -> Result<u32, String> {
             let name = format!("{pid}");
             let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
             let follow = ResolveFlags { follow_final: true, ..nofollow };
-            let resolve = |path: &str, flags| resolve_path(tables, None, path.as_bytes(), flags).map(|r| r.inode);
+            let resolve =
+                |path: &str, flags| resolve_inode_path(tables, None, path.as_bytes(), flags).map(|r| r.inode().clone());
             let fd3 = format!("/proc/{pid}/fd/3");
 
             let null_file = process::open_kernel_file(b"/dev/null", lumen_vfs::OpenFlags::O_RDWR, 0)
@@ -1532,7 +1638,7 @@ fn short_process_resolving_its_proc_nodes() -> Result<u32, String> {
 crate::ktest!(
     fn procfs_per_process_nodes_are_never_cached() {
         use crate::{kassert, kassert_eq};
-        use lumen_vfs::{DentryCache, ResolveFlags, VfsCacheOps, resolve_path};
+        use lumen_vfs::{DentryCache, ResolveFlags, VfsCacheOps, resolve_inode_path};
 
         let tables = super::tables();
         let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
@@ -1557,8 +1663,10 @@ crate::ktest!(
             ("version", ProcKind::Version),
         ] {
             let path = format!("/proc/{name}");
-            let inode =
-                resolve_path(tables, None, path.as_bytes(), nofollow).map_err(|_| "resolve a fixed node")?.inode;
+            let inode = resolve_inode_path(tables, None, path.as_bytes(), nofollow)
+                .map_err(|_| "resolve a fixed node")?
+                .inode()
+                .clone();
             kassert!(
                 tables
                     .dentry_get(DevId::PROCFS, ProcKind::Root.ino(), name.as_bytes())
@@ -1587,9 +1695,9 @@ crate::ktest!(
                 format!("/proc/{pid}/ns"),
                 format!("/proc/{pid}/ns/net"),
             ] {
-                let res = resolve_path(tables, None, path.as_bytes(), nofollow);
+                let res = resolve_inode_path(tables, None, path.as_bytes(), nofollow);
                 if !matches!(res, Err(VfsError::NoEnt)) {
-                    log::error!(target: "vfs", "{path} after its process ended: {:?}", res.map(|r| r.inode));
+                    log::error!(target: "vfs", "{path} after its process ended: {:?}", res.map(|r| r.inode().clone()));
                     return Err("a /proc/<pid> path resolved after its process ended");
                 }
             }
@@ -1735,7 +1843,7 @@ crate::ktest!(
         use crate::user::{copy_from_user, copy_to_user};
         use crate::{kassert, kassert_eq};
         use lumen_vfs::fs::StatFs;
-        use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_path};
+        use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_inode_path};
 
         fn call(nr: u32, a: [u64; 6]) -> u64 {
             let mut frame = SyscallFrame {
@@ -1766,11 +1874,14 @@ crate::ktest!(
                     (ProcKind::Root.ino(), InodeType::Dir, ".."),
                     (ProcKind::PidComm(pid).ino(), InodeType::File, "comm"),
                     (ProcKind::PidExe(pid).ino(), InodeType::Symlink, "exe"),
+                    (ProcKind::PidCwd(pid).ino(), InodeType::Symlink, "cwd"),
+                    (ProcKind::PidRoot(pid).ino(), InodeType::Symlink, "root"),
                     (ProcKind::PidFdDir(pid).ino(), InodeType::Dir, "fd"),
                     (ProcKind::PidGidMap(pid).ino(), InodeType::File, "gid_map"),
                     (ProcKind::PidLimits(pid).ino(), InodeType::File, "limits"),
                     (ProcKind::PidMaps(pid).ino(), InodeType::File, "maps"),
                     (ProcKind::PidMounts(pid).ino(), InodeType::File, "mounts"),
+                    (ProcKind::PidMountinfo(pid).ino(), InodeType::File, "mountinfo"),
                     (ProcKind::PidNsDir(pid).ino(), InodeType::Dir, "ns"),
                     (ProcKind::PidStatm(pid).ino(), InodeType::File, "statm"),
                     (ProcKind::PidUidMap(pid).ino(), InodeType::File, "uid_map"),
@@ -1839,8 +1950,10 @@ crate::ktest!(
             // /proc/self/ns/net and /proc/<pid>/ns/net: magic symlink + shared DevId::NSFS inode.
             let mut first_inode: Option<Arc<dyn VfsInode>> = None;
             for path in [String::from("/proc/self/ns/net"), format!("/proc/{pid}/ns/net")] {
-                let link_inode =
-                    resolve_path(tables, None, path.as_bytes(), nofollow).map_err(|_| "lstat ns/net")?.inode;
+                let link_inode = resolve_inode_path(tables, None, path.as_bytes(), nofollow)
+                    .map_err(|_| "lstat ns/net")?
+                    .inode()
+                    .clone();
                 let lst = link_inode.stat().map_err(|_| "stat ns/net link")?;
                 kassert_eq!(lst.inode_type, InodeType::Symlink);
                 kassert_eq!(lst.mode, 0o777);
@@ -2046,7 +2159,7 @@ crate::ktest!(
         //   `-EACCES` on `readlink` and `resolve_magic_link` (`get_proc_task` fails);
         // - the shared `InitNetNs` inode stays live throughout.
         use crate::{kassert, kassert_eq};
-        use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_path};
+        use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_inode_path};
 
         let tables = super::tables();
         let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
@@ -2067,7 +2180,9 @@ crate::ktest!(
                 |child_pid| {
                     let held = |suffix: &str, flags: ResolveFlags| -> Result<Arc<dyn VfsInode>, &'static str> {
                         let path = format!("/proc/{child_pid}{suffix}");
-                        resolve_path(tables, None, path.as_bytes(), flags).map(|r| r.inode).map_err(|_| "resolve held")
+                        resolve_inode_path(tables, None, path.as_bytes(), flags)
+                            .map(|r| r.inode().clone())
+                            .map_err(|_| "resolve held")
                     };
                     let pid_dir = held("", nofollow)?;
                     let uid_map = held("/uid_map", nofollow)?;
@@ -2111,10 +2226,13 @@ crate::ktest!(
                         ],
                     )?;
                     let ns_path = format!("/proc/{child_pid}/ns/net");
-                    let z_link =
-                        resolve_path(tables, None, ns_path.as_bytes(), nofollow).map_err(|_| "zombie lstat ns/net")?;
-                    kassert_eq!(z_link.inode.inode_type(), InodeType::Symlink);
-                    kassert_eq!(resolve_path(tables, None, ns_path.as_bytes(), follow).err(), Some(VfsError::NoEnt));
+                    let z_link = resolve_inode_path(tables, None, ns_path.as_bytes(), nofollow)
+                        .map_err(|_| "zombie lstat ns/net")?;
+                    kassert_eq!(z_link.inode().inode_type(), InodeType::Symlink);
+                    kassert_eq!(
+                        resolve_inode_path(tables, None, ns_path.as_bytes(), follow).err(),
+                        Some(VfsError::NoEnt)
+                    );
                     kassert_eq!(readlink_at(tables, None, ns_path.as_bytes()).err(), Some(VfsError::NoEnt));
                     kassert_eq!(
                         process::open_kernel_file(ns_path.as_bytes(), OpenFlags::O_RDONLY, 0).err(),
@@ -2665,7 +2783,8 @@ crate::ktest!(
             state: SleepMutex::new(None),
             kind: ProcKind::Version,
             process: Weak::new(),
-            generate: |_, _| {
+            namespace: None,
+            generate: |_, _, _| {
                 if GENERATIONS.fetch_add(1, Ordering::Relaxed) == 0 { Ok(Vec::new()) } else { try_bytes(b"abcdef") }
             },
         };
@@ -2718,7 +2837,7 @@ crate::ktest!(
             status: Arc<dyn VfsInode>,
             maps: Arc<dyn VfsInode>,
             statm: Arc<dyn VfsInode>,
-            mounts: Arc<dyn VfsInode>,
+            mounts: ReadSequence,
             uid_map: Arc<dyn VfsInode>,
             proc_ref: Arc<process::Process>,
         }
@@ -2743,6 +2862,7 @@ crate::ktest!(
                     let maps = resolve_stable(&format!("/proc/{child_pid}/maps"))?;
                     let statm = resolve_stable(&format!("/proc/{child_pid}/statm"))?;
                     let mounts = resolve_stable(&format!("/proc/{child_pid}/mounts"))?;
+                    let mounts = read_sequence_for(&*mounts).ok_or("open mounts sequence")?;
                     let uid_map = resolve_stable(&format!("/proc/{child_pid}/uid_map"))?;
                     Ok(Child1Held { comm, limits, status, maps, statm, mounts, uid_map, proc_ref })
                 },
@@ -2767,7 +2887,7 @@ crate::ktest!(
                     kassert_eq!(held.status.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(held.maps.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(held.statm.read_at(0, &mut buf), Err(VfsError::Srch));
-                    let mn = held.mounts.read_at(0, &mut buf).map_err(|_| "reaped mounts read")?;
+                    let mn = held.mounts.read(0, &mut buf).map_err(|_| "reaped mounts read")?;
                     kassert!(mn > 0);
                     let un = held.uid_map.read_at(0, &mut buf).map_err(|_| "reaped uid_map read")?;
                     kassert_eq!(&buf[..un], INIT_ID_MAP);
@@ -2816,7 +2936,7 @@ crate::ktest!(
                     kassert_eq!(old.status.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(old.maps.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(old.statm.read_at(0, &mut buf), Err(VfsError::Srch));
-                    let mn = old.mounts.read_at(0, &mut buf).map_err(|_| "reused old mounts read")?;
+                    let mn = old.mounts.read(0, &mut buf).map_err(|_| "reused old mounts read")?;
                     kassert!(mn > 0);
                     let un = old.uid_map.read_at(0, &mut buf).map_err(|_| "reused old uid_map read")?;
                     kassert_eq!(&buf[..un], INIT_ID_MAP);
@@ -2864,7 +2984,7 @@ fn namespace_for(p: &process::Process) -> Result<Arc<dyn VfsInode>, VfsError> {
 pub(crate) fn namespace_flag(inode: &dyn VfsInode) -> Option<u32> {
     let inode = inode.as_any()?.downcast_ref::<ProcfsInode>()?;
     match inode.kind {
-        ProcKind::InitMntNs => Some(crate::linux::general::CLONE_NEWNS),
+        ProcKind::InitMntNs | ProcKind::MntNs(_) => Some(crate::linux::general::CLONE_NEWNS),
         ProcKind::InitNetNs => Some(crate::linux::general::CLONE_NEWNET),
         ProcKind::UserNs(_) => Some(crate::linux::general::CLONE_NEWUSER),
         _ => None,
@@ -2884,13 +3004,13 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_cred::*;
         fn resolve_stable(path: &str) -> Result<Arc<dyn VfsInode>, &'static str> {
-            lumen_vfs::resolve_path(
+            lumen_vfs::resolve_inode_path(
                 super::tables(),
                 None,
                 path.as_bytes(),
                 lumen_vfs::ResolveFlags { follow_final: false, empty_path: false, require_dir: false },
             )
-            .map(|p| p.inode)
+            .map(|p| p.inode().clone())
             .map_err(|_| "proc path")
         }
         process::in_test_process(|pid| {
@@ -2960,6 +3080,283 @@ crate::ktest!(
             dir.inode().readdir(0, &mut Vec::new(), 32).map_err(|_| "list fds")?;
             process::open_kernel_file(b"/proc/self/fd/0", lumen_vfs::OpenFlags::O_RDONLY, 0).map_err(|_| "own fd")?;
             lumen_vfs::ops::unlink_at(super::tables(), None, b"/tmp/cred-procfd-self", false).map_err(|_| "unlink")?;
+            Ok(())
+        })?
+    }
+);
+
+/// Linux fs/d_path.c: name relative to the reader's root, falling back to
+/// the root of the path's namespace when the reader cannot reach it.
+fn proc_path_name(path: &lumen_vfs::Path) -> Result<Vec<u8>, VfsError> {
+    let lookup = crate::vfs::lookup();
+    let root = super::namespace::current_root()?;
+    lumen_vfs::namespace::resolve::compute_path_name(&lookup, &root, path)
+}
+
+fn format_mount_view((namespace, root): &MountView, info: bool) -> Result<Vec<u8>, VfsError> {
+    format_namespace_mounts(&crate::vfs::lookup(), namespace, root, info)
+}
+
+crate::ktest!(
+    fn procfs_mountinfo_uses_target_namespace() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let parent = process::current_process();
+            let before = format_namespace_mounts(
+                &crate::vfs::lookup(),
+                &parent.mount_namespace(),
+                &parent.fs_paths().ok_or("parent root")?.0,
+                true,
+            )
+            .map_err(|_| "before")?;
+            let pid = parent.pid();
+            process::in_test_child_with(linux::general::CLONE_NEWNS | linux::general::SIGCHLD, move |_| {
+                let child = process::current_process();
+                let own = format_namespace_mounts(
+                    &crate::vfs::lookup(),
+                    &child.mount_namespace(),
+                    &child.fs_paths().ok_or("child root")?.0,
+                    true,
+                )
+                .map_err(|_| "own")?;
+                kassert!(own != before);
+                let (root, cwd) = process::current_fs_paths();
+                let start = lumen_vfs::resolve::LookupStart::Path { root: &root, start: &cwd };
+                for (name, expected) in [
+                    (alloc::format!("/proc/{pid}/mountinfo"), &before),
+                    (alloc::string::String::from("/proc/self/mountinfo"), &own),
+                ] {
+                    let inode = lumen_vfs::resolve_inode_path(
+                        super::tables(),
+                        start,
+                        name.as_bytes(),
+                        lumen_vfs::ResolveFlags { follow_final: true, ..Default::default() },
+                    )
+                    .map_err(|_| "proc lookup")?
+                    .inode()
+                    .clone();
+                    let mut data = alloc::vec![0; expected.len() + 1];
+                    let n = inode.read_at(0, &mut data).map_err(|_| "proc read")?;
+                    kassert_eq!(&data[..n], expected.as_slice());
+                }
+                kassert_eq!(
+                    format_namespace_mounts(
+                        &crate::vfs::lookup(),
+                        &parent.mount_namespace(),
+                        &parent.fs_paths().ok_or("parent root")?.0,
+                        true
+                    )
+                    .map_err(|_| "after")?,
+                    before
+                );
+                let bytes = b"/tmp/s2-mount-\xff space\\name";
+                lumen_vfs::mkdir_at(super::tables(), start, bytes, 0o755, 0).map_err(|_| "byte mountpoint")?;
+                let lookup = crate::vfs::lookup();
+                let target = lumen_vfs::namespace::resolve::resolve_path(
+                    &lookup,
+                    &root,
+                    &cwd,
+                    bytes,
+                    lumen_vfs::ResolveFlags::default(),
+                )
+                .map_err(|_| "byte path")?;
+                let namespace = child.mount_namespace();
+                let bound = namespace.bind(&target, &target, false, &lookup).map_err(|_| "byte bind")?;
+                let listing = format_namespace_mounts(
+                    &crate::vfs::lookup(),
+                    &namespace,
+                    &namespace.root().map_err(|_| "namespace root")?,
+                    true,
+                )
+                .map_err(|_| "byte listing")?;
+                let expected = b" /tmp/s2-mount-\xff\\040space\\134name ";
+                kassert!(listing.windows(expected.len()).any(|part| part == expected));
+                namespace.umount(&bound, 2).map_err(|_| "detach byte bind")?;
+                lumen_vfs::unlink_at(super::tables(), start, bytes, true).map_err(|_| "byte cleanup")?;
+                Ok(())
+            })?;
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_proc_lists_target_root_in_mount_id_order() {
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::{ResolveFlags, resolve::LookupStart};
+        process::in_test_process(|_| {
+            let process = process::current_process();
+            let (namespace, fs) = process.prepare_mount_namespace().map_err(|_| "namespace copy")?;
+            process.install_mount_namespace(namespace.clone(), fs);
+            let (root, cwd) = process::current_fs_paths();
+            let start = LookupStart::Path { root: &root, start: &cwd };
+            let full =
+                format_namespace_mounts(&crate::vfs::lookup(), &namespace, &root, true).map_err(|_| "full listing")?;
+            let full = core::str::from_utf8(&full).map_err(|_| "listing utf8")?;
+            kassert!(full.find(" /dev ").ok_or("dev row")? < full.find(" /dev/pts ").ok_or("pts row")?);
+            for name in [b"/tmp/s2-list-root".as_slice(), b"/tmp/s2-list-root/inside"] {
+                lumen_vfs::mkdir_at(super::tables(), start, name, 0o755, 0).map_err(|_| "mkdir")?;
+            }
+            let lookup = crate::vfs::lookup();
+            let walk = |name| {
+                lumen_vfs::namespace::resolve::resolve_path(&lookup, &root, &root, name, ResolveFlags::default())
+            };
+            let jail = walk(b"/tmp/s2-list-root").map_err(|_| "jail")?;
+            let target = walk(b"/tmp/s2-list-root/inside").map_err(|_| "inside")?;
+            let mounted = namespace
+                .mount(&target, super::tmpfs::Tmpfs::new(DevId::makedev(0, 65530), 64 * 4096), 0)
+                .map_err(|_| "mount inside")?;
+            let proc = walk(b"/proc/self/mountinfo").map_err(|_| "proc inode")?;
+            process.change_root(jail).map_err(|_| "chroot")?;
+            let mut buf = [0; 1024];
+            let count = proc.inode().read_at(0, &mut buf).map_err(|_| "target listing")?;
+            let listing = core::str::from_utf8(&buf[..count]).map_err(|_| "listing utf8")?;
+            kassert_eq!(listing.lines().count(), 1);
+            kassert!(listing.contains(" /inside "));
+            kassert!(!listing.contains("s2-list-root"));
+            process.change_root(root.clone()).map_err(|_| "restore root")?;
+            namespace.umount(&mounted, 2).map_err(|_| "detach")?;
+            for name in [b"/tmp/s2-list-root/inside".as_slice(), b"/tmp/s2-list-root"] {
+                lumen_vfs::unlink_at(super::tables(), start, name, true).map_err(|_| "cleanup")?;
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_proc_exe_names_live_rename_and_unlink() {
+        use crate::kassert_eq;
+        use lumen_vfs::{OpenFlags, RenameFlags, resolve::LookupStart};
+        process::in_test_process(|_| {
+            let (root, cwd) = process::current_fs_paths();
+            let start = LookupStart::Path { root: &root, start: &cwd };
+            let before = b"/tmp/s2-live-exe";
+            let after = b"/tmp/s2-renamed-exe";
+            let file =
+                process::open_kernel_file(before, OpenFlags::O_CREAT | OpenFlags::O_RDWR, 0o700).map_err(|_| "file")?;
+            process::set_exe_path(Some(Arc::from(before.as_slice())));
+            process::set_exe_location(file.open_guard().path());
+            lumen_vfs::rename_at2(super::tables(), start, before, start, after, RenameFlags::default())
+                .map_err(|_| "rename")?;
+            kassert_eq!(
+                lumen_vfs::readlink_at(super::tables(), start, b"/proc/self/exe").map_err(|_| "live exe")?,
+                after
+            );
+            // The recorded exec string is deliberately wrong: even an unlink
+            // after this rename must be named from the held location.
+            process::set_exe_path(Some(Arc::from(b"/not-the-executable".as_slice())));
+            lumen_vfs::unlink_at(super::tables(), start, after, false).map_err(|_| "unlink")?;
+            kassert_eq!(
+                lumen_vfs::readlink_at(super::tables(), start, b"/proc/self/exe").map_err(|_| "deleted exe")?,
+                b"/tmp/s2-renamed-exe (deleted)"
+            );
+            let reopened =
+                process::open_kernel_file(b"/proc/self/exe", OpenFlags::O_RDONLY, 0).map_err(|_| "open deleted exe")?;
+            kassert_eq!(reopened.inode().ino(), file.inode().ino());
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_nsfs_reuses_identity_without_pinning_retired_namespace() {
+        use crate::{kassert, kassert_eq};
+        let fs = super::tmpfs::Tmpfs::new(DevId::makedev(0, 65519), 64 * 4096);
+        let ns = super::namespace::MntNamespace::new(fs, 0).map_err(|_| "namespace")?;
+        let weak = Arc::downgrade(&ns);
+        let first = mnt_ns_inode(ns.clone());
+        let second = mnt_ns_inode(ns.clone());
+        kassert!(Arc::ptr_eq(&first, &second));
+        kassert_eq!(first.kind, ProcKind::MntNs(ns.id()));
+        drop(ns);
+        kassert!(weak.upgrade().is_some());
+        drop((first, second));
+        kassert!(weak.upgrade().is_none());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn procfs_magic_names_use_reader_root_then_path_namespace() {
+        use crate::kassert_eq;
+        use lumen_vfs::{OpenFlags, resolve::LookupStart};
+        process::in_test_process(|_| {
+            let parent = process::current_process();
+            let original = parent.mount_namespace();
+            let (root, cwd) = process::current_fs_paths();
+            let start = LookupStart::Path { root: &root, start: &cwd };
+            let dir = b"/tmp/s2-name-root";
+            let name = b"/tmp/s2-name-root/program";
+            lumen_vfs::mkdir_at(super::tables(), start, dir, 0o755, 0).map_err(|_| "mkdir")?;
+            let jail =
+                lumen_vfs::namespace::resolve::resolve_path(&super::lookup(), &root, &cwd, dir, Default::default())
+                    .map_err(|_| "jail")?;
+            let file =
+                process::open_kernel_file(name, OpenFlags::O_CREAT | OpenFlags::O_RDWR, 0o700).map_err(|_| "exe")?;
+            process::set_exe_location(file.open_guard().path());
+            let (pid, parked) = process::ktest_fork_child(|| {
+                process::record_exit(crate::user::UserExit::Exited(0));
+                let _ = process::take_current();
+            })?;
+            let child = process::active(pid).ok_or("child")?;
+            let checked = (|| {
+                child.change_root(jail).map_err(|_| "child chroot")?;
+                let read = |part: &str| {
+                    lumen_vfs::readlink_at(super::tables(), start, format!("/proc/{pid}/{part}").as_bytes())
+                };
+                kassert_eq!(read("exe").map_err(|_| "parent reads child exe")?, name);
+                kassert_eq!(read("root").map_err(|_| "parent reads child root")?, dir);
+                let (ns, fs) = parent.prepare_mount_namespace().map_err(|_| "copy")?;
+                parent.install_mount_namespace(ns, fs);
+                let (reader_root, reader_cwd) = process::current_fs_paths();
+                let reader_jail = lumen_vfs::namespace::resolve::resolve_path(
+                    &super::lookup(),
+                    &reader_root,
+                    &reader_cwd,
+                    dir,
+                    Default::default(),
+                )
+                .map_err(|_| "reader jail")?;
+                parent.change_root(reader_jail).map_err(|_| "reader chroot")?;
+                kassert_eq!(read("exe").map_err(|_| "foreign exe")?, name);
+                kassert_eq!(read("root").map_err(|_| "foreign root")?, dir);
+                kassert_eq!(read("cwd").map_err(|_| "foreign cwd")?, b"/");
+                Ok(())
+            })();
+            kassert_eq!(process::ktest_reap(pid, parked.start())?, 0);
+            parent.join_mount_namespace(original).map_err(|_| "restore")?;
+            lumen_vfs::unlink_at(super::tables(), start, name, false).map_err(|_| "unlink")?;
+            lumen_vfs::unlink_at(super::tables(), start, dir, true).map_err(|_| "rmdir")?;
+            checked
+        })?
+    }
+);
+
+crate::ktest!(
+    fn procfs_mount_lists_gate_foreign_namespaces_but_keep_same_namespace_open() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|pid| {
+            let target = process::current_process();
+            target.dumpable.store(0, Ordering::Release);
+            process::in_test_child(move |_| {
+                let reader = process::current_process();
+                let (namespace, fs) = reader.prepare_mount_namespace().map_err(|_| "copy namespace")?;
+                reader
+                    .update_creds(|_| Ok((lumen_cred::Creds::sandbox(1656, 1656, 0).unwrap(), ())))
+                    .map_err(|_| "drop credentials")?;
+                let names = [format!("/proc/{pid}/mounts"), format!("/proc/{pid}/mountinfo")];
+                for name in &names {
+                    let file = process::open_kernel_file(name.as_bytes(), 0, 0).map_err(|_| "same namespace open")?;
+                    let mut bytes = [0; 256];
+                    kassert!(file.inode().read_at(0, &mut bytes).map_err(|_| "same namespace read")? > 0);
+                }
+                reader.install_mount_namespace(namespace, fs);
+                for name in &names {
+                    kassert_eq!(process::open_kernel_file(name.as_bytes(), 0, 0).err(), Some(VfsError::Acces));
+                }
+                Ok(())
+            })?;
             Ok(())
         })?
     }

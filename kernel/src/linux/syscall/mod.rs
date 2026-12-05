@@ -84,6 +84,7 @@ mod io;
 mod lock;
 mod mem;
 mod meta;
+pub(crate) mod mount;
 mod ns;
 mod pipe;
 pub(crate) mod poll;
@@ -896,6 +897,22 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
         }
         Ok(general::__NR_getcpu) => {
             frame.rax = sys::sys_getcpu(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_mount) => {
+            frame.rax = mount::sys_mount(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), frame.r10, reg(frame.r8));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_umount2) => {
+            frame.rax = mount::sys_umount2(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_pivot_root) => {
+            frame.rax = mount::sys_pivot_root(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_chroot) => {
+            frame.rax = mount::sys_chroot(reg(frame.rdi));
             SyscallReturn::Sysret
         }
         Ok(general::__NR_unshare) => {

@@ -34,6 +34,7 @@ enum DevKind {
     Root,
     Null,
     Zero,
+    Full,
     Random,
     Urandom,
     Tty,
@@ -52,6 +53,7 @@ impl DevKind {
             Self::Root | Self::MountDir => DevId::makedev(0, 0),
             Self::Null => DevId::makedev(1, 3),
             Self::Zero => DevId::makedev(1, 5),
+            Self::Full => DevId::makedev(1, 7),
             Self::Random => DevId::makedev(1, 8),
             Self::Urandom => DevId::makedev(1, 9),
             Self::Tty => DevId::makedev(5, 0),
@@ -64,7 +66,7 @@ impl DevKind {
         match self {
             Self::Root | Self::MountDir => 0o755,
             Self::Console => 0o620,
-            Self::Null | Self::Zero | Self::Random | Self::Urandom | Self::Tty | Self::Ptmx => 0o666,
+            Self::Full | Self::Null | Self::Zero | Self::Random | Self::Urandom | Self::Tty | Self::Ptmx => 0o666,
         }
     }
 }
@@ -77,41 +79,81 @@ pub struct Devfs {
 
 impl Devfs {
     pub fn new(dev: DevId) -> Arc<Self> {
+        Self::selected(dev, None)
+    }
+
+    /// A new device view exposing only the names explicitly listed in nodes=.
+    pub fn with_nodes(dev: DevId, data: &[u8]) -> Result<Arc<Self>, VfsError> {
+        if data.is_empty() {
+            return Ok(Self::new(dev));
+        }
+        let nodes = data.strip_prefix(b"nodes=").ok_or(VfsError::Inval)?;
+        for node in nodes.split(|b| *b == b',') {
+            if ![
+                b"null".as_slice(),
+                b"zero",
+                b"full",
+                b"random",
+                b"urandom",
+                b"tty",
+                b"ptmx",
+                b"pts",
+                b"shm",
+                b"console",
+            ]
+            .contains(&node)
+            {
+                return Err(VfsError::Inval);
+            }
+        }
+        Ok(Self::selected(dev, Some(nodes)))
+    }
+
+    fn selected(dev: DevId, selected: Option<&[u8]>) -> Arc<Self> {
         let now = time::realtime_timespec();
-        let mk_dev = |ino: u64, kind: DevKind| -> Arc<DevfsInode> {
-            Arc::new_cyclic(|w| DevfsInode {
+        let root = Arc::new_cyclic(|root_weak| {
+            let mk_dev = |ino: u64, kind: DevKind| -> Arc<DevfsInode> {
+                Arc::new_cyclic(|w| DevfsInode {
+                    lock_id: next_lock_id(),
+                    dev,
+                    ino,
+                    kind,
+                    meta: SleepMutex::new(DevfsMeta::new(kind, now)),
+                    self_weak: Weak::clone(w),
+                    parent: Weak::clone(root_weak),
+                    open_count: AtomicU32::new(0),
+                    nodes: Vec::new(),
+                    locks: SleepMutex::new(AdvisoryLocks::new()),
+                })
+            };
+            let mut entries = alloc::vec![
+                ("console", mk_dev(7, DevKind::Console)),
+                ("null", mk_dev(2, DevKind::Null)),
+                ("full", mk_dev(11, DevKind::Full)),
+                ("ptmx", mk_dev(8, DevKind::Ptmx)),
+                ("pts", mk_dev(9, DevKind::MountDir)),
+                ("random", mk_dev(4, DevKind::Random)),
+                ("shm", mk_dev(10, DevKind::MountDir)),
+                ("tty", mk_dev(6, DevKind::Tty)),
+                ("urandom", mk_dev(5, DevKind::Urandom)),
+                ("zero", mk_dev(3, DevKind::Zero)),
+            ];
+            entries.retain(|(name, _)| {
+                selected.map_or(*name != "full", |list| list.split(|b| *b == b',').any(|n| n == name.as_bytes()))
+            });
+            entries.sort_by_key(|(name, _)| *name);
+            DevfsInode {
                 lock_id: next_lock_id(),
                 dev,
-                ino,
-                kind,
-                meta: SleepMutex::new(DevfsMeta::new(kind, now)),
-                self_weak: Weak::clone(w),
+                ino: 1,
+                kind: DevKind::Root,
+                meta: SleepMutex::new(DevfsMeta::new(DevKind::Root, now)),
+                self_weak: Weak::clone(root_weak),
+                parent: Weak::clone(root_weak),
                 open_count: AtomicU32::new(0),
-                nodes: Vec::new(),
+                nodes: entries,
                 locks: SleepMutex::new(AdvisoryLocks::new()),
-            })
-        };
-        let entries = alloc::vec![
-            ("console", mk_dev(7, DevKind::Console)),
-            ("null", mk_dev(2, DevKind::Null)),
-            ("ptmx", mk_dev(8, DevKind::Ptmx)),
-            ("pts", mk_dev(9, DevKind::MountDir)),
-            ("random", mk_dev(4, DevKind::Random)),
-            ("shm", mk_dev(10, DevKind::MountDir)),
-            ("tty", mk_dev(6, DevKind::Tty)),
-            ("urandom", mk_dev(5, DevKind::Urandom)),
-            ("zero", mk_dev(3, DevKind::Zero)),
-        ];
-        let root = Arc::new_cyclic(|w| DevfsInode {
-            lock_id: next_lock_id(),
-            dev,
-            ino: 1,
-            kind: DevKind::Root,
-            meta: SleepMutex::new(DevfsMeta::new(DevKind::Root, now)),
-            self_weak: Weak::clone(w),
-            open_count: AtomicU32::new(0),
-            nodes: entries,
-            locks: SleepMutex::new(AdvisoryLocks::new()),
+            }
         });
         Arc::new(Self { dev, root })
     }
@@ -170,6 +212,7 @@ pub struct DevfsInode {
     kind: DevKind,
     meta: SleepMutex<DevfsMeta>,
     self_weak: Weak<DevfsInode>,
+    parent: Weak<DevfsInode>,
     open_count: AtomicU32,
     nodes: Vec<(&'static str, Arc<DevfsInode>)>,
     locks: SleepMutex<AdvisoryLocks>,
@@ -239,7 +282,9 @@ impl VfsInode for DevfsInode {
     }
 
     fn is_tty(&self) -> bool {
-        matches!(self.kind, DevKind::Tty | DevKind::Console)
+        // A ptmx description keeps this inode and its opened mount; terminal
+        // I/O must use the attached master endpoint, never read_at/write_at.
+        matches!(self.kind, DevKind::Tty | DevKind::Console | DevKind::Ptmx)
     }
 
     fn stat(&self) -> Result<Metadata, VfsError> {
@@ -267,7 +312,8 @@ impl VfsInode for DevfsInode {
             return Err(VfsError::NotDir);
         }
         if name == b"." || name == b".." {
-            return self.self_weak.upgrade().map(|a| a as Arc<dyn VfsInode>).ok_or(VfsError::NoEnt);
+            let link = if name == b".." { &self.parent } else { &self.self_weak };
+            return link.upgrade().map(|a| a as Arc<dyn VfsInode>).ok_or(VfsError::NoEnt);
         }
         self.nodes
             .iter()
@@ -287,7 +333,7 @@ impl VfsInode for DevfsInode {
             return Err(VfsError::NotDir);
         }
         // Each entry's key is its index: the names never change.
-        let entries = [(1, InodeType::Dir, "."), (1, InodeType::Dir, "..")]
+        let entries = [(self.ino, InodeType::Dir, "."), (1, InodeType::Dir, "..")]
             .into_iter()
             .chain(self.nodes.iter().map(|&(name, ref node)| (node.ino, node.inode_type(), name)));
         fill_readdir(out, cursor, max_entries, (0u64..).zip(entries));
@@ -340,7 +386,7 @@ impl VfsInode for DevfsInode {
             DevKind::Root | DevKind::MountDir => Err(VfsError::IsDir),
             DevKind::Ptmx => Err(VfsError::Io),
             DevKind::Null => Ok(0),
-            DevKind::Zero => {
+            DevKind::Full | DevKind::Zero => {
                 buf.fill(0);
                 Ok(buf.len())
             }
@@ -369,6 +415,7 @@ impl VfsInode for DevfsInode {
             DevKind::Root | DevKind::MountDir => Err(VfsError::IsDir),
             DevKind::Ptmx => Err(VfsError::Io),
             DevKind::Null | DevKind::Zero | DevKind::Random | DevKind::Urandom => Ok(buf.len()),
+            DevKind::Full => Err(VfsError::NoSpc),
             DevKind::Tty => match process::try_current_io() {
                 Some(io) => {
                     process::write_console(&io, buf).map_err(|_| VfsError::Io)?;
@@ -588,6 +635,10 @@ crate::ktest!(
             node.readdir(0, &mut children, 32).map_err(|_| "list mountpoint")?;
             kassert_eq!(children.len(), 2);
             kassert_eq!(children[0].name.as_slice(), b".");
+            kassert_eq!(children[0].ino, node.ino());
+            kassert_eq!(children[1].ino, root.ino());
+            kassert!(Arc::ptr_eq(&node.lookup(b".").map_err(|_| "self")?, &node));
+            kassert!(Arc::ptr_eq(&node.lookup(b"..").map_err(|_| "parent")?, &root));
             kassert_eq!(children[1].name.as_slice(), b"..");
         }
         Ok(())
@@ -625,6 +676,24 @@ crate::ktest!(
         let after = root.stat().map_err(|_| "stat / after")?;
         kassert_eq!((after.mode, after.uid, after.gid), (0o755, 0, 0));
         kassert_eq!((after.mtime, after.ctime), (st.mtime, st.ctime));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_devfs_subset_and_full_device() {
+        use crate::{kassert, kassert_eq};
+        let fs = Devfs::with_nodes(DevId::makedev(0, 200000), b"nodes=null,zero,full,pts,ptmx").map_err(|_| "devfs")?;
+        let root = fs.root_inode();
+        kassert!(root.lookup(b"random").is_err());
+        let full = root.lookup(b"full").map_err(|_| "full")?;
+        kassert_eq!(full.stat().map_err(|_| "stat")?.rdev, DevId::makedev(1, 7));
+        kassert_eq!(full.write_at(0, b"x"), Err(VfsError::NoSpc));
+        let mut bytes = [1; 4];
+        kassert_eq!(full.read_at(0, &mut bytes), Ok(4));
+        kassert_eq!(bytes, [0; 4]);
+        kassert_eq!(root.lookup(b"pts").map_err(|_| "pts")?.lookup(b"..").map_err(|_| "parent")?.ino(), root.ino());
+        kassert!(Devfs::with_nodes(DevId::makedev(0, 200001), b"nodes=bogus").is_err());
         Ok(())
     }
 );
