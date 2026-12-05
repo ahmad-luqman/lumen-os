@@ -328,7 +328,8 @@ VFS_SWEEP_LINES = (
 VFS_ERRORED_LINES = (
     (
         rf"ERROR vfs: ext4 {_DEV}: (unlink|rmdir|rename|link|create|mkdir|symlink|truncate|chmod|chown|"
-        r"utimensat|writeback|fsync|sync|a read's eviction) failed writing to the device \([^()]+\); the volume is read-only "
+        r"utimensat|writeback|fsync|sync|a read's eviction|snap commit|snap|undo|mark_clean|clear_clean|mount) "
+        r"failed writing to the device \([^()]+\); the volume is read-only "
         r"until reboot \(errors=remount-ro\); run e2fsck -f"
     ),
 )
@@ -343,7 +344,9 @@ VFS_HOLDABLE_LINES = (*VFS_SWEEP_LINES, *VFS_ERRORED_LINES)
 # ext4_allocation_corruption_keeps_the_first_failure_cause's device-first leg,
 # and ext4_mount_unlink_inode_table_device_failure_is_read_only.
 # #620 adds four independently failed pwritev2 volumes.
-VFS_ERRORED_UNGUARDED = 18
+# #655 adds five volumes in snap_engine_io_errors_trip_device_latch_and_store_full_allows_undo
+# (snap, snap commit, undo, mark_clean, and rw-mount clear_clean).
+VFS_ERRORED_UNGUARDED = 23
 VFS_EXACT_LINES = {
     # #600: shared-cap refusals warn once, then re-arm after release.
     r"WARN  vfs: shared tmpfs cap: used=\d+ limit=\d+ bytes; ktest 0:241 \(200 bytes\) used=0 bytes \(ENOSPC\)": 1,

@@ -124,7 +124,7 @@ pub(crate) const MAX_SINGLE_IO: usize = 1024 * 1024;
 /// used by multi-chunk I/O loops to stop promptly like Linux's
 /// `fatal_signal_pending(current)`.
 pub(super) fn fatal_signal_pending() -> bool {
-    crate::sched::with_current(|t| t.fatal_pending()).unwrap_or(false)
+    crate::sched::current_fatal_pending()
 }
 
 /// Raw Linux x86-64 `struct iovec` layout (16 bytes, zero padding).

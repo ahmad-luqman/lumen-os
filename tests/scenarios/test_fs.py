@@ -1,5 +1,6 @@
 """POSIX VFS, PageCache, writable ext4 rootfs, tmpfs, devfs, and procfs scenarios."""
 
+import hashlib
 import re
 import shutil
 import subprocess
@@ -787,12 +788,14 @@ def test_snapshot_survives_crash_and_commit(boot, tmp_path):
 
     - Boot 1: write pre-snapshot file, `snap baseline`, write+fsync into Open
       layer, verify `blk write` refusals, hard-crash via QMP `quit`, then run
-      `e2fsck -fn` on the frozen marked base at snapshot 1.
+      `e2fsck -fn` and record the base image's SHA-256 at snapshot 1.
     - Boot 2: verify crash recovery emptied Open back to snapshot 1; write into
-      Open and run clean `shutdown` (persisting the Open map + clean mark).
+      Open, run `reboot` and verify clean attach kept the write, then write
+      again and run clean `shutdown` (persisting the Open map + clean mark).
     - Boot 3: verify clean attach kept the write; write without fsync, run
       `undo`, confirm `sync` emits no ERROR and writes/snap/commit/undo refuse
-      with EROFS, then shut down cleanly for next-boot undo.
+      with EROFS, shut down cleanly, and assert the base image hash is still
+      byte-for-byte identical.
     - Boot 4: verify boot recovery completed undo back to snapshot 1; write,
       run `snap commit`, verify 0 layers and cleared marker, shut down cleanly,
       and verify `e2fsck -fn` and `debugfs` on the base image.
@@ -836,11 +839,30 @@ def test_snapshot_survives_crash_and_commit(boot, tmp_path):
 
     # The frozen base at snapshot 1 carries the 32-byte marker and must pass e2fsck -fn.
     e2fsck_check(disk)
+    base_hash = hashlib.sha256(disk.read_bytes()).hexdigest()
 
-    # Boot 2: recovery empties the Open layer back to snapshot 1; write and clean-shutdown.
-    m2 = shell(boot, devices=devs)
+    # Boot 2: recovery empties the Open layer back to snapshot 1; verify clean
+    # `reboot` (`power.rs::reboot`'s `prepare_clean_shutdown()`) preserves the
+    # Open layer, then write again and clean-shutdown.
+    m2 = shell(boot, reboot=True, devices=devs)
     assert re.search(SNAP_CRASH_RECOVERY_WARN, m2.output, re.MULTILINE), m2.output
     assert run(m2, "vfstest cat /snap_note.txt").strip() == "before-snapshot"
+
+    assert run(m2, "vfstest write /snap_note.txt clean-reboot-kept") == "wrote 17\n"
+    m2.qmp()
+    reboot_start = len(m2.output)
+    m2.send_line("reboot")
+    m2.expect(r"reboot: restarting\n", 60)
+    assert m2.wait_event("RESET", 120)["data"]["reason"] == "guest-reset"
+    second = m2.expect(BOOTING, 120)
+    m2.expect(SHELLS, 60)
+    m2.expect(PROMPT, 60)
+    assert "sync failed" not in m2.output[reboot_start:]
+    assert_quiet_boot(m2.output[second.start() :])
+    assert re.search(SNAP_CLEAN_ATTACHED_INFO, m2.output[second.start() :], re.MULTILINE), (
+        m2.output[second.start() :]
+    )
+    assert run(m2, "vfstest cat /snap_note.txt").strip() == "clean-reboot-kept"
 
     assert run(m2, "vfstest write /snap_note.txt clean-shutdown-kept") == "wrote 19\n"
     clean_shutdown(m2)
@@ -867,6 +889,9 @@ def test_snapshot_survives_crash_and_commit(boot, tmp_path):
     assert "EROFS" in run(m3, "undo")
     assert "RoFs" in run(m3, "vfstest write /snap_note.txt nope")
     clean_shutdown(m3)
+
+    # Base image must remain byte-for-byte identical while snapshot layers exist.
+    assert hashlib.sha256(disk.read_bytes()).hexdigest() == base_hash
 
     # Boot 4: undo took effect back to snapshot 1; write, commit, and verify base.
     m4 = shell(boot, devices=devs)

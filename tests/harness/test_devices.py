@@ -283,6 +283,19 @@ def test_devices_reject_bad_values(kw):
         Devices(**kw)
 
 
+def test_devices_reject_aliased_blk_image_and_snapstore(tmp_path):
+    disk = tmp_path / "disk.img"
+    disk.touch()
+    link = tmp_path / "snap.img"
+    link.symlink_to(disk)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    with pytest.raises(ValueError, match="distinct image paths"):
+        Devices(blk_image=disk, snapstore=link)
+    with pytest.raises(ValueError, match="distinct image paths"):
+        Devices(blk_image=disk, snapstore=sub / ".." / "disk.img")
+
+
 def test_devices_normalize_forward_and_blk_image(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     d = Devices(forward=[80, 22], blk_image="d.img")  # type: ignore[arg-type]

@@ -507,7 +507,7 @@ class Devices:
         if (
             isinstance(self.snapstore, Path)
             and self.blk_image is not None
-            and self.snapstore == self.blk_image
+            and self.snapstore.resolve() == self.blk_image.resolve()
         ):
             raise ValueError("snapstore and blk_image must be distinct image paths")
         if self.blk_readonly and not self.wants_blk:

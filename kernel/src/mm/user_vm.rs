@@ -236,6 +236,21 @@ pub enum FaultResult {
     Retry,
 }
 
+/// Fatal signal became pending while [`AddressSpace::handle_page_fault_retrying`]
+/// waited at a closed snapshot gate (#655).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Killed;
+
+/// Outcome of [`AddressSpace::handle_page_fault_retrying`]: every non-`Retry`
+/// variant of [`FaultResult`] (#655).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetriedFault {
+    Resolved(Resolution),
+    Invalid,
+    OutOfMemory,
+    BusError,
+}
+
 impl FaultResult {
     /// Whether the fault was resolved and the faulting instruction can retry.
     pub const fn is_resolved(self) -> bool {
@@ -2289,6 +2304,11 @@ impl AddressSpace {
             for va in vas {
                 let page_va = VirtAddr::new(va).expect("mapped shared user va");
                 let Some(phys) = inner.pinned_pages.get(&va).map(|p| p.phys_frame()) else {
+                    log::error!(
+                        target: "mm",
+                        "write_protect_shared_file: writable shared leaf {page_va} missing from pinned_pages"
+                    );
+                    debug_assert!(false, "writable shared leaf {page_va} missing from pinned_pages");
                     continue;
                 };
                 // SAFETY: Lock 1 excludes mutations; `va` is a present shared
@@ -2566,6 +2586,30 @@ impl AddressSpace {
         self.handle_page_fault_with(fault_addr, error_code, crate::linux::process::current_stack_growth())
     }
 
+    /// Repeat [`Self::handle_page_fault_with`] past [`FaultResult::Retry`],
+    /// returning `Err(Killed)` if a fatal signal becomes pending while waiting
+    /// for a closed snap gate (#655).
+    pub fn handle_page_fault_retrying(
+        &self,
+        fault_addr: u64,
+        error_code: u64,
+        growth: StackGrowth,
+    ) -> Result<RetriedFault, Killed> {
+        loop {
+            match self.handle_page_fault_with(fault_addr, error_code, growth) {
+                FaultResult::Retry => {
+                    if crate::sched::current_fatal_pending() {
+                        return Err(Killed);
+                    }
+                }
+                FaultResult::Resolved(r) => return Ok(RetriedFault::Resolved(r)),
+                FaultResult::Invalid => return Ok(RetriedFault::Invalid),
+                FaultResult::OutOfMemory => return Ok(RetriedFault::OutOfMemory),
+                FaultResult::BusError => return Ok(RetriedFault::BusError),
+            }
+        }
+    }
+
     /// Resolve a demand-paging `#PF` at `fault_addr` with CPU `error_code` and
     /// explicit stack-growth policy `growth`. Only `StackRole::Reservation`
     /// grows: below `stack_committed`, `Deny` or growth exceeding
@@ -2598,31 +2642,13 @@ impl AddressSpace {
     ///
     /// File faults hold Lock 1 (`inner`) while [`mmap_page`] takes the
     /// inode's Locks 4 and 5 (and reads the disk), and while a
-    /// copy-on-write copy takes Lock 5 (ARCHITECTURE section 9).
+    /// copy-on-write copy takes Lock 5 (ARCHITECTURE section 9). If a file
+    /// fault finds the volume's snap gate closed, Lock 1 is dropped, the
+    /// caller waits killably for the gate to reopen, and `FaultResult::Retry`
+    /// is returned.
     /// On OOM, wake kreclaimd and reclaim once under Lock 1, possibly doing
     /// synchronous ext4 writeback, then retry. This applies to every caller,
     /// including kernel user-copy fixups, MADV_POPULATE and stack growth.
-    /// Repeat [`Self::handle_page_fault_with`] past [`FaultResult::Retry`],
-    /// returning `Err(())` if a fatal signal becomes pending while waiting for
-    /// a closed snap gate (#655).
-    pub fn handle_page_fault_retrying(
-        &self,
-        fault_addr: u64,
-        error_code: u64,
-        growth: StackGrowth,
-    ) -> Result<FaultResult, ()> {
-        loop {
-            match self.handle_page_fault_with(fault_addr, error_code, growth) {
-                FaultResult::Retry => {
-                    if crate::sched::current_fatal_pending() {
-                        return Err(());
-                    }
-                }
-                other => return Ok(other),
-            }
-        }
-    }
-
     pub fn handle_page_fault_with(&self, fault_addr: u64, error_code: u64, growth: StackGrowth) -> FaultResult {
         // Defensive RSVD guard (bit 3): `idt.rs` panics on RSVD before reaching
         // here, and direct callers must never map a frame for an RSVD fault.
@@ -2644,30 +2670,22 @@ impl AddressSpace {
 
         let mut inner = self.inner.lock();
         let mut wait_gate = None;
-        let first =
+        let mut result =
             self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth, &mut wait_gate);
+        if result == FaultResult::OutOfMemory && wait_gate.is_none() {
+            crate::vfs::page_cache::FAULT_RETRIES.fetch_add(1, Ordering::Relaxed);
+            crate::vfs::page_cache::wake_reclaimd();
+            crate::vfs::page_cache::reclaim_for_memory();
+            result =
+                self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth, &mut wait_gate);
+        }
         if let Some(gate) = wait_gate {
             drop(inner);
             // Every `Retry` caller checks `sched::current_fatal_pending()`.
             let _ = gate.wait_open();
             return FaultResult::Retry;
         }
-        if first != FaultResult::OutOfMemory {
-            return first;
-        }
-        crate::vfs::page_cache::FAULT_RETRIES.fetch_add(1, Ordering::Relaxed);
-        crate::vfs::page_cache::wake_reclaimd();
-        crate::vfs::page_cache::reclaim_for_memory();
-        let mut wait_gate = None;
-        let second =
-            self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth, &mut wait_gate);
-        if let Some(gate) = wait_gate {
-            drop(inner);
-            // Every `Retry` caller checks `sched::current_fatal_pending()`.
-            let _ = gate.wait_open();
-            return FaultResult::Retry;
-        }
-        second
+        result
     }
 
     fn injected_fault_failure(&self) -> bool {
@@ -2724,12 +2742,8 @@ impl AddressSpace {
                 }
                 return match vma.backing {
                     Backing::File(fm) if is_write && m.shared => {
-                        let _gate = match try_enter_file_gate(inner, fm.file_id) {
-                            Ok(guard) => guard,
-                            Err(gate) => {
-                                *wait_gate = Some(gate);
-                                return FaultResult::Retry;
-                            }
+                        let Some(_gate) = try_enter_file_gate(inner, fm.file_id, wait_gate) else {
+                            return FaultResult::Retry;
                         };
                         self.store_to_shared_leaf(inner, &vma, fm, page_va, from_user)
                     }
@@ -2744,12 +2758,8 @@ impl AddressSpace {
         }
 
         if let Backing::File(fm) = vma.backing {
-            let _gate = match try_enter_file_gate(inner, fm.file_id) {
-                Ok(guard) => guard,
-                Err(gate) => {
-                    *wait_gate = Some(gate);
-                    return FaultResult::Retry;
-                }
+            let Some(_gate) = try_enter_file_gate(inner, fm.file_id, wait_gate) else {
+                return FaultResult::Retry;
             };
             return match file_page(inner, &vma, fm, page_va, from_user) {
                 Ok(mapped) => self.map_file_page(inner, &vma, fm, page_va, is_write, &mapped),
@@ -6248,10 +6258,10 @@ impl AddressSpace {
                         if advice == general::MADV_POPULATE_WRITE { FAULT_WRITE } else { 0 },
                         StackGrowth::Deny,
                     ) {
-                        Ok(FaultResult::Resolved(_)) => {}
-                        Err(()) => return Err(errno::EINTR),
-                        Ok(FaultResult::OutOfMemory) => return Err(errno::ENOMEM),
-                        Ok(FaultResult::Invalid | FaultResult::BusError | FaultResult::Retry) => {
+                        Ok(RetriedFault::Resolved(_)) => {}
+                        Err(Killed) => return Err(errno::EINTR),
+                        Ok(RetriedFault::OutOfMemory) => return Err(errno::ENOMEM),
+                        Ok(RetriedFault::Invalid | RetriedFault::BusError) => {
                             return Err(errno::EFAULT);
                         }
                     }
@@ -8576,7 +8586,6 @@ crate::ktest!(
         use crate::user::{copy_from_user, copy_to_user, fault_in_writable};
         use crate::vfs::ext4::ktest_util::mount;
         use crate::{kassert, kassert_eq};
-        use core::sync::atomic::{AtomicBool, Ordering};
         use linux_raw_sys::general;
 
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 225)?;
@@ -8595,27 +8604,17 @@ crate::ktest!(
         // Deterministic closer: closes the gate, signals ready, and holds it
         // closed until `open_waiters_total` rises past `before` (confirming
         // the faulter genuinely blocked in `wait_open`), then reopens.
-        let hold_until_waiter =
-            |gate: &Arc<crate::vfs::snap_gate::SnapGate>| -> Result<(crate::sched::JoinHandle, usize), &'static str> {
-                let before = gate.open_waiters_total();
-                let ready = Arc::new(AtomicBool::new(false));
-                let g = Arc::clone(gate);
-                let r = Arc::clone(&ready);
-                let h = crate::sched::spawn("retry-closer", move || {
-                    let tok = g.close_with_timeout(2_000_000_000).expect("close");
-                    r.store(true, Ordering::Release);
-                    let _ = crate::smp::spin_until(crate::time::now_ns() + 2_000_000_000, || {
-                        g.open_waiters_total() > before
-                    });
-                    drop(tok);
-                })
-                .map_err(|_| "spawn")?;
-                if !crate::smp::spin_until(crate::time::now_ns() + 2_000_000_000, || ready.load(Ordering::Acquire)) {
-                    h.join();
-                    return Err("closer did not close gate");
-                }
-                Ok((h, before))
-            };
+        let hold_until_waiter = |gate: &Arc<crate::vfs::snap_gate::SnapGate>| -> Result<
+            (crate::vfs::snap_gate::CloserHandle, usize),
+            &'static str,
+        > {
+            let before = gate.open_waiters_total();
+            let g = Arc::clone(gate);
+            let h = crate::vfs::snap_gate::close_on_thread(gate, "retry-closer", move || {
+                g.open_waiters_total() > before
+            })?;
+            Ok((h, before))
+        };
 
         // 1. Direct handle_page_fault_with returns FaultResult::Retry after dropping
         // Lock 1 and waiting for the gate to reopen; gate is open right after Retry.
@@ -8625,7 +8624,7 @@ crate::ktest!(
         kassert!(!gate.is_closed());
         kassert!(gate.open_waiters_total() > before1);
         kassert!(file_vm_leaf(&space, base).is_none());
-        h1.join();
+        h1.finish()?;
         kassert_eq!(
             space.handle_page_fault_with(base, FAULT_USER, StackGrowth::Deny),
             FaultResult::Resolved(Resolution::File)
@@ -8635,7 +8634,7 @@ crate::ktest!(
         let va1 = base + PAGE_SIZE;
         let (h2, before2) = hold_until_waiter(&gate)?;
         kassert_eq!(space.madvise(va1, va1 + PAGE_SIZE, general::MADV_POPULATE_WRITE as i32), Ok(()));
-        h2.join();
+        h2.finish()?;
         kassert!(gate.open_waiters_total() > before2);
         kassert!(file_vm_leaf(&space, va1).ok_or("va1 leaf")?.writable);
 
@@ -8645,14 +8644,14 @@ crate::ktest!(
             let va2 = base + 2 * PAGE_SIZE;
             let (h3, before3) = hold_until_waiter(&gate)?;
             kassert_eq!(fault_in_writable(va2), Ok(()));
-            h3.join();
+            h3.finish()?;
             kassert!(gate.open_waiters_total() > before3);
             kassert!(file_vm_leaf(&space, va2).ok_or("va2 leaf")?.writable);
 
             let va3 = base + 3 * PAGE_SIZE;
             let (h4, before4) = hold_until_waiter(&gate)?;
             kassert_eq!(copy_to_user(va3, b"snap-retry"), Ok(()));
-            h4.join();
+            h4.finish()?;
             kassert!(gate.open_waiters_total() > before4);
             let mut got = [0u8; 10];
             kassert_eq!(copy_from_user(&mut got, va3), Ok(()));
@@ -8762,14 +8761,18 @@ crate::ktest!(
 fn try_enter_file_gate(
     inner: &AddressSpaceInner,
     file_id: u64,
-) -> Result<Option<crate::vfs::snap_gate::GateGuard>, Arc<crate::vfs::snap_gate::SnapGate>> {
+    wait_gate: &mut Option<Arc<crate::vfs::snap_gate::SnapGate>>,
+) -> Option<Option<crate::vfs::snap_gate::GateGuard>> {
     let file = inner.mapped_files.get(&file_id).expect("a mapped file stays in mapped_files while a VMA maps it");
     let Some(gate) = crate::vfs::ext4::snap_gate_of(file.inode().as_ref()) else {
-        return Ok(None);
+        return Some(None);
     };
     match gate.try_enter() {
-        Some(guard) => Ok(Some(guard)),
-        None => Err(gate),
+        Some(guard) => Some(Some(guard)),
+        None => {
+            *wait_gate = Some(gate);
+            None
+        }
     }
 }
 

@@ -225,6 +225,7 @@ impl StoreHeader {
 pub enum LayerState {
     Open = 1,
     Sealed = 2,
+    /// Written by N2; N1 only reads it during recovery.
     Dropping = 3,
     Committing = 4,
 }
@@ -279,9 +280,17 @@ impl LayerTable {
         Self { seq: 0, next_layer_id: 1, clean: false, undo_target: None, layers: Vec::new() }
     }
 
+    /// Return a copy of this table's metadata (`seq`, `next_layer_id`) with all
+    /// layers, `clean`, and `undo_target` cleared (used after commit).
+    pub fn cleared(&self) -> Self {
+        Self { seq: self.seq, next_layer_id: self.next_layer_id, clean: false, undo_target: None, layers: Vec::new() }
+    }
+
     /// Validate table invariants (layer order, parent chain, states,
     /// `undo_target`, label lengths, and distinct map-page store blocks).
-    pub fn validate(&self, header: Option<&StoreHeader>) -> Result<(), FormatError> {
+    ///
+    /// Returns the total number of map pages referenced across all layers.
+    pub fn validate(&self, header: Option<&StoreHeader>) -> Result<usize, FormatError> {
         if self.next_layer_id == 0 || self.layers.len() > MAX_LAYERS {
             return Err(FormatError::InvalidTable);
         }
@@ -293,7 +302,7 @@ impl LayerTable {
             if self.clean || self.undo_target.is_some() {
                 return Err(FormatError::InvalidTable);
             }
-            return Ok(());
+            return Ok(0);
         }
 
         let mut seen_pages = BTreeSet::new();
@@ -323,7 +332,6 @@ impl LayerTable {
         }
 
         let any_committing = self.layers.iter().any(|l| l.state == LayerState::Committing);
-        let any_dropping = self.layers.iter().any(|l| l.state == LayerState::Dropping);
         if any_committing {
             if !self.layers.iter().all(|l| l.state == LayerState::Committing)
                 || self.clean
@@ -331,12 +339,9 @@ impl LayerTable {
             {
                 return Err(FormatError::InvalidTable);
             }
-        } else if any_dropping {
-            // Non-empty non-Dropping prefix followed by Dropping suffix; never
-            // all Dropping, never Open below the top, never clean.
-            let Some(first_drop) = self.layers.iter().position(|l| l.state == LayerState::Dropping) else {
-                unreachable!();
-            };
+        } else if let Some(first_drop) = self.layers.iter().position(|l| l.state == LayerState::Dropping) {
+            // Non-empty Sealed prefix followed by Dropping suffix; never all
+            // Dropping, never Open below the top, never clean.
             if first_drop == 0 || self.clean {
                 return Err(FormatError::InvalidTable);
             }
@@ -359,7 +364,7 @@ impl LayerTable {
         {
             return Err(FormatError::InvalidTable);
         }
-        Ok(())
+        Ok(total_map_pages)
     }
 
     /// Truncate the table to `keep_idx`, reopening that layer as an empty Open
@@ -380,8 +385,7 @@ impl LayerTable {
     /// Refuses labels exceeding [`MAX_LABEL_LEN`] bytes instead of truncating
     /// mid-character.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        self.validate(None)?;
-        let total_map_pages: usize = self.layers.iter().map(|l| l.map_pages.len()).sum();
+        let total_map_pages = self.validate(None)?;
         let mut buf = vec![0u8; TABLE_BYTES];
         buf[0..8].copy_from_slice(&TABLE_MAGIC);
         buf[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -443,7 +447,7 @@ impl LayerTable {
         let undo_raw = read_u32(buf, 32);
         let map_list_count = read_u32(buf, 36) as usize;
 
-        if next_layer_id == 0 || layer_count > MAX_LAYERS || map_list_count > MAX_TABLE_MAP_PAGES {
+        if layer_count > MAX_LAYERS || map_list_count > MAX_TABLE_MAP_PAGES {
             return Err(FormatError::InvalidTable);
         }
         if (flags & !TABLE_FLAG_CLEAN) != 0 {
@@ -457,9 +461,6 @@ impl LayerTable {
             let parent = read_u32(buf, base + 4);
             let state = LayerState::from_u8(buf[base + 8])?;
             let label_len = usize::from(buf[base + 9]);
-            if id == 0 || id >= next_layer_id || label_len > MAX_LABEL_LEN {
-                return Err(FormatError::InvalidTable);
-            }
             let map_off = read_u32(buf, base + 12) as usize;
             let map_len = read_u32(buf, base + 16) as usize;
             let map_end = map_off.checked_add(map_len).ok_or(FormatError::InvalidTable)?;
@@ -468,6 +469,8 @@ impl LayerTable {
             }
             let created_sec = read_i64(buf, base + 20);
             let block_count = read_u64(buf, base + 28);
+            // `base + 36 + label_len <= 64 + 63*112 + 36 + 255 = 7411 < TABLE_BYTES`,
+            // so reading `label_len` bytes stays in bounds; `validate` rejects `> MAX_LABEL_LEN`.
             let label = String::from_utf8(buf[base + 36..base + 36 + label_len].to_vec())
                 .map_err(|_| FormatError::InvalidTable)?;
             let mut map_pages = Vec::with_capacity(map_len);

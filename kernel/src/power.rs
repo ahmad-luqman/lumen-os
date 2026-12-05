@@ -18,21 +18,22 @@
 
 use crate::acpi::{self, PowerOff};
 use crate::arch::{irq, reset};
+use crate::blk::SnapDevice;
+use crate::vfs::ext4::{CloseWritableError, Ext4FileSystem};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use log::{error, info, warn};
 use lumen_acpi::{AcpiMode, Fadt};
-use lumen_vfs::FileSystem;
 
 /// Holds the root volume's snap gate closed across shutdown/reboot after
 /// durably writing the Open layer map and `clean` mark (M11 N1, #655).
 ///
 /// If power-off returns, dropping this guard clears `clean` durably before
 /// dropping `_closed` (which reopens the gate).
-struct CleanShutdownGuard {
-    fs: Arc<crate::vfs::ext4::Ext4FileSystem>,
-    snap: Arc<crate::blk::SnapDevice>,
+pub(crate) struct CleanShutdownGuard {
+    fs: Arc<Ext4FileSystem>,
+    snap: Arc<SnapDevice>,
     _closed: crate::vfs::snap_gate::GateClosed,
 }
 
@@ -42,15 +43,21 @@ impl Drop for CleanShutdownGuard {
         // before writing any block; a store I/O error also trips the latch.
         if let Err(err) = self.snap.clear_clean_if_set() {
             warn!(target: "snap", "failed to clear clean mark after power-off returned: {err}");
-            if matches!(err, lumen_snap::SnapError::Io(_)) {
-                self.fs.trip_device("clear_clean");
-            }
+            self.fs.trip_if_snap_io("clear_clean", &err);
         }
     }
 }
 
-fn log_unclean_shutdown_loss(snap: &crate::blk::SnapDevice, why: core::fmt::Arguments<'_>) {
+fn log_unclean_shutdown_loss(snap: &SnapDevice, why: core::fmt::Arguments<'_>) {
+    if snap.is_committing() {
+        error!(target: "snap", "clean shutdown mark not written ({why}); commit will be redone at the next boot");
+        return;
+    }
     let st = snap.status();
+    // Already clean (e.g. a hardware read-only base attached Clean): nothing will be lost.
+    if st.clean {
+        return;
+    }
     let layer_id = st.open_layer_id.unwrap_or(0);
     error!(
         target: "snap",
@@ -60,37 +67,44 @@ fn log_unclean_shutdown_loss(snap: &crate::blk::SnapDevice, why: core::fmt::Argu
     );
 }
 
+/// Close `fs`'s snap gate, sync ext4, persist the Open map, and durably set
+/// `clean = true` when a healthy snapshotted volume is mounted.
+pub(crate) fn prepare_clean_shutdown_on(
+    fs: &Arc<Ext4FileSystem>,
+    snap: &Arc<SnapDevice>,
+) -> Option<CleanShutdownGuard> {
+    if !snap.has_layers() || snap.undo_pending().is_some() {
+        return None;
+    }
+    let closed = match fs.close_gate_and_sync_writable() {
+        Ok(c) => c,
+        Err(CloseWritableError::ReadOnly) => {
+            log_unclean_shutdown_loss(snap, format_args!("volume is read-only or errored"));
+            return None;
+        }
+        Err(CloseWritableError::GateOrSync(err)) => {
+            log_unclean_shutdown_loss(snap, format_args!("close gate/sync failed: {err:?}"));
+            return None;
+        }
+        Err(CloseWritableError::ErroredDuringSync) => {
+            log_unclean_shutdown_loss(snap, format_args!("volume errored during sync"));
+            return None;
+        }
+    };
+    if let Err(err) = snap.mark_clean() {
+        log_unclean_shutdown_loss(snap, format_args!("mark_clean failed: {err}"));
+        fs.trip_if_snap_io("mark_clean", &err);
+        return None;
+    }
+    Some(CleanShutdownGuard { fs: Arc::clone(fs), snap: Arc::clone(snap), _closed: closed })
+}
+
 /// Close the root volume's snap gate, sync ext4, persist the Open map, and
 /// durably set `clean = true` when a healthy snapshotted root is mounted.
 fn prepare_clean_shutdown() -> Option<CleanShutdownGuard> {
     let fs = crate::vfs::root_ext4()?;
     let snap = fs.snap_device()?.clone();
-    if !snap.has_layers() || snap.undo_pending().is_some() {
-        return None;
-    }
-    if fs.read_only() {
-        log_unclean_shutdown_loss(&snap, format_args!("volume is read-only or errored"));
-        return None;
-    }
-    let closed = match fs.close_gate_and_sync() {
-        Ok(c) => c,
-        Err(err) => {
-            log_unclean_shutdown_loss(&snap, format_args!("close gate/sync failed: {err:?}"));
-            return None;
-        }
-    };
-    if fs.read_only() {
-        log_unclean_shutdown_loss(&snap, format_args!("volume errored during sync"));
-        return None;
-    }
-    if let Err(err) = snap.mark_clean() {
-        log_unclean_shutdown_loss(&snap, format_args!("mark_clean failed: {err}"));
-        if matches!(err, lumen_snap::SnapError::Io(_)) {
-            fs.trip_device("mark_clean");
-        }
-        return None;
-    }
-    Some(CleanShutdownGuard { fs, snap, _closed: closed })
+    prepare_clean_shutdown_on(&fs, &snap)
 }
 
 /// How long to wait for a reset method, or S5, to take effect.

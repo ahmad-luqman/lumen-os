@@ -161,6 +161,8 @@ fn dying(space: &AddressSpace) -> bool {
 }
 
 fn retry(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGrowth) -> Option<Recovered> {
+    // Separate from `handle_page_fault_retrying` because OOM retry checks
+    // `dying(space)` (victim/exiting state too, not only `current_fatal_pending`).
     loop {
         match space.handle_page_fault_with(addr, error_code, growth) {
             FaultResult::Resolved(_) => return Some(Recovered::Resolved),

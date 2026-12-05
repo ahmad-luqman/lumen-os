@@ -1,11 +1,10 @@
 //! Per-volume snapshot admission gate (`ARCHITECTURE.md` section 8, N1; #655).
 //!
-//! Outside section 9's lock order (Lock 0a): entered at the top of ext4 VFS
-//! entry points with at most Lock 0 held (never Locks 1–10, except the ELF
-//! loader's documented Lock-1 read of a fresh unshared space); the fault path
-//! calls [`SnapGate::try_enter`] under Lock 1 and, when closed, drops Lock 1,
-//! calls [`SnapGate::wait_open`] with no lock held, and returns
-//! `FaultResult::Retry`.
+//! Outside section 9's lock order: entered at the top of ext4 VFS entry points
+//! with at most Lock 0 held (never Locks 1–10, except the ELF loader's
+//! documented Lock-1 read of a fresh unshared space); the fault path calls
+//! [`SnapGate::try_enter`] under Lock 1 and, when closed, drops Lock 1, calls
+//! [`SnapGate::wait_open`] with no lock held, and returns `FaultResult::Retry`.
 //!
 //! Closer threads take turns through a per-volume sleeping closer lock
 //! (`AtomicBool` + `WaitQueue`), wait killably with no lock held for active
@@ -37,6 +36,8 @@ pub struct SnapGate {
     closer_held: AtomicBool,
     closer_wait: WaitQueue,
     inner: SpinLock<GateState>,
+    // Mirrored atomics updated under `inner` so wait predicates can check
+    // gate state without taking the SpinLock.
     closed: AtomicBool,
     active: AtomicUsize,
     open_wait: WaitQueue,
@@ -47,6 +48,8 @@ pub struct SnapGate {
     open_waiters_total: AtomicUsize,
     #[cfg(feature = "ktest")]
     closer_waiters: AtomicUsize,
+    #[cfg(feature = "ktest")]
+    drain_waiters: AtomicUsize,
 }
 
 fn wait_killable_or_intr(queue: &WaitQueue, ready: impl Fn() -> bool) -> Result<(), VfsError> {
@@ -76,6 +79,8 @@ impl SnapGate {
             open_waiters_total: AtomicUsize::new(0),
             #[cfg(feature = "ktest")]
             closer_waiters: AtomicUsize::new(0),
+            #[cfg(feature = "ktest")]
+            drain_waiters: AtomicUsize::new(0),
         })
     }
 
@@ -170,7 +175,12 @@ impl SnapGate {
             if self.active.load(Ordering::SeqCst) == 0 {
                 return Ok(GateClosed { gate: Arc::clone(self) });
             }
-            match self.drain_wait.wait_killable(Some(deadline), || self.active.load(Ordering::SeqCst) == 0) {
+            #[cfg(feature = "ktest")]
+            self.drain_waiters.fetch_add(1, Ordering::SeqCst);
+            let wake = self.drain_wait.wait_killable(Some(deadline), || self.active.load(Ordering::SeqCst) == 0);
+            #[cfg(feature = "ktest")]
+            self.drain_waiters.fetch_sub(1, Ordering::SeqCst);
+            match wake {
                 Wake::Woken => {}
                 Wake::TimedOut => {
                     self.reopen_and_release_closer();
@@ -212,6 +222,12 @@ impl SnapGate {
     #[cfg(feature = "ktest")]
     pub fn closer_waiters(&self) -> usize {
         self.closer_waiters.load(Ordering::SeqCst)
+    }
+
+    /// Number of threads currently blocked draining active operations.
+    #[cfg(feature = "ktest")]
+    pub fn drain_waiters(&self) -> usize {
+        self.drain_waiters.load(Ordering::SeqCst)
     }
 
     fn acquire_closer(&self) -> Result<(), VfsError> {
@@ -280,34 +296,82 @@ impl Drop for GateClosed {
     }
 }
 
-/// Spawn a ktest thread that closes `gate`, waits until the gate is closed and
-/// drained, and holds `GateClosed` until the returned release flag is set true.
+/// Safety cap (30 s) for ktest effect waits so a broken wait fails the ktest
+/// instead of hanging the kernel or reopening early on a busy host.
+#[cfg(feature = "ktest")]
+pub const KTEST_SAFETY_CAP_NS: u64 = 30_000_000_000;
+
+/// Handle for a background closer thread spawned by [`close_on_thread`].
+#[cfg(feature = "ktest")]
+pub(crate) struct CloserHandle {
+    handle: sched::JoinHandle,
+    timed_out: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "ktest")]
+impl CloserHandle {
+    /// Join the closer thread and fail the ktest if it hit the safety cap.
+    pub fn finish(self) -> Result<(), &'static str> {
+        self.handle.join();
+        if self.timed_out.load(Ordering::Acquire) {
+            return Err("snap_gate closer hit safety cap before release condition");
+        }
+        Ok(())
+    }
+}
+
+/// Spawn a ktest thread that closes `gate` and holds `GateClosed` until
+/// `release()` becomes true (failing the ktest via [`CloserHandle::finish`] if
+/// `KTEST_SAFETY_CAP_NS` elapses first, never panicking or reopening early).
 #[cfg(feature = "ktest")]
 pub(crate) fn close_on_thread(
     gate: &Arc<SnapGate>,
     name: &'static str,
-) -> Result<(sched::JoinHandle, Arc<AtomicBool>), &'static str> {
-    let closed_ready = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(AtomicBool::new(false));
+    release: impl Fn() -> bool + Send + 'static,
+) -> Result<CloserHandle, &'static str> {
+    // 0 = pending, 1 = closed ok, 2 = close failed.
+    let state = Arc::new(AtomicUsize::new(0));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let g = Arc::clone(gate);
-    let ready = Arc::clone(&closed_ready);
-    let rel = Arc::clone(&release);
+    let st = Arc::clone(&state);
+    let to = Arc::clone(&timed_out);
     let handle = sched::spawn(name, move || {
-        if let Ok(tok) = g.close_with_timeout(2_000_000_000) {
-            ready.store(true, Ordering::Release);
-            while !rel.load(Ordering::Acquire) {
-                sched::yield_now();
+        let Ok(tok) = g.close_with_timeout(KTEST_SAFETY_CAP_NS) else {
+            st.store(2, Ordering::Release);
+            return;
+        };
+        st.store(1, Ordering::Release);
+        let cap = time::now_ns().saturating_add(KTEST_SAFETY_CAP_NS);
+        while !release() {
+            if time::now_ns() >= cap {
+                to.store(true, Ordering::Release);
+                break;
             }
-            drop(tok);
+            sched::yield_now();
         }
+        drop(tok);
     })
     .map_err(|_| "spawn closer")?;
-    if !crate::smp::spin_until(time::now_ns() + 2_000_000_000, || closed_ready.load(Ordering::Acquire)) {
-        release.store(true, Ordering::Release);
+    if !crate::smp::spin_until(time::now_ns() + KTEST_SAFETY_CAP_NS, || state.load(Ordering::Acquire) != 0)
+        || state.load(Ordering::Acquire) != 1
+    {
         handle.join();
         return Err("closer did not close gate");
     }
-    Ok((handle, release))
+    Ok(CloserHandle { handle, timed_out })
+}
+
+/// Convenience wrapper around [`close_on_thread`] that releases the gate when
+/// the returned flag is set true.
+#[cfg(feature = "ktest")]
+pub(crate) fn close_until_flag(
+    gate: &Arc<SnapGate>,
+    name: &'static str,
+) -> Result<(CloserHandle, Arc<AtomicBool>), &'static str> {
+    let release = Arc::new(AtomicBool::new(false));
+    let rel = Arc::clone(&release);
+    let closer = close_on_thread(gate, name, move || rel.load(Ordering::Acquire))?;
+    Ok((closer, release))
 }
 
 #[cfg(feature = "ktest")]
@@ -315,7 +379,39 @@ mod tests {
     use super::*;
     use crate::{kassert, kassert_eq};
 
-    const WAIT_NS: u64 = 2_000_000_000;
+    const WAIT_NS: u64 = KTEST_SAFETY_CAP_NS;
+
+    /// Spawn a thread that runs `op` (returning `Result<_, VfsError>`), wait
+    /// until `wait_ready()` holds, deliver SIGKILL (`set_fatal_pending` + `kick`),
+    /// join, and assert `op` returned `Err(VfsError::Intr)`.
+    fn spawn_waiter_and_kill<T: Send + 'static>(
+        name: &'static str,
+        op: impl FnOnce() -> Result<T, VfsError> + Send + 'static,
+        wait_ready: impl Fn() -> bool,
+    ) -> Result<(), &'static str> {
+        let target: Arc<SpinLock<Option<Arc<sched::Thread>>>> = Arc::new(SpinLock::new(None));
+        let result_code = Arc::new(AtomicUsize::new(0));
+        let tt = Arc::clone(&target);
+        let rc = Arc::clone(&result_code);
+        let handle = sched::spawn(name, move || {
+            *tt.lock() = sched::current();
+            let code = match op() {
+                Err(VfsError::Intr) => 1,
+                Ok(_) => 2,
+                Err(_) => 3,
+            };
+            rc.store(code, Ordering::Release);
+        })
+        .map_err(|_| "spawn killable waiter")?;
+
+        kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || { wait_ready() && target.lock().is_some() }));
+        let t = target.lock().clone().ok_or("missing thread")?;
+        t.set_fatal_pending();
+        sched::kick(&t);
+        handle.join();
+        kassert_eq!(result_code.load(Ordering::Acquire), 1);
+        Ok(())
+    }
 
     crate::ktest!(
         fn snap_gate_nested_entry_passes_while_closed() {
@@ -404,58 +500,45 @@ mod tests {
             let closed = gate.close_with_timeout(WAIT_NS).map_err(|_| "close")?;
 
             // 1. SIGKILL a depth-0 entrant waiting in enter() -> VfsError::Intr.
-            let target_thread: Arc<SpinLock<Option<Arc<sched::Thread>>>> = Arc::new(SpinLock::new(None));
-            let result_code = Arc::new(AtomicUsize::new(0));
-            let g = Arc::clone(&gate);
-            let tt = Arc::clone(&target_thread);
-            let rc = Arc::clone(&result_code);
-            let h1 = sched::spawn("gate-kill-ent", move || {
-                *tt.lock() = sched::current();
-                let code = match g.enter() {
-                    Err(VfsError::Intr) => 1,
-                    Ok(_) => 2,
-                    Err(_) => 3,
-                };
-                rc.store(code, Ordering::Release);
-            })
-            .map_err(|_| "spawn entrant")?;
-
-            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || {
-                gate.open_waiters() == 1 && target_thread.lock().is_some()
-            }));
-            let t1 = target_thread.lock().clone().ok_or("missing thread")?;
-            t1.set_fatal_pending();
-            sched::kick(&t1);
-            h1.join();
-            kassert_eq!(result_code.load(Ordering::Acquire), 1);
+            let g1 = Arc::clone(&gate);
+            spawn_waiter_and_kill("gate-kill-ent", move || g1.enter(), || gate.open_waiters() == 1)?;
 
             // 2. SIGKILL a second closer waiting in acquire_closer -> VfsError::Intr.
-            let closer_thread: Arc<SpinLock<Option<Arc<sched::Thread>>>> = Arc::new(SpinLock::new(None));
-            let closer_code = Arc::new(AtomicUsize::new(0));
             let g2 = Arc::clone(&gate);
-            let ct = Arc::clone(&closer_thread);
-            let cc = Arc::clone(&closer_code);
-            let h2 = sched::spawn("gate-kill-cls", move || {
-                *ct.lock() = sched::current();
-                let code = match g2.close_with_timeout(WAIT_NS) {
-                    Err(VfsError::Intr) => 1,
-                    Ok(_) => 2,
-                    Err(_) => 3,
-                };
-                cc.store(code, Ordering::Release);
-            })
-            .map_err(|_| "spawn closer")?;
-
-            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || {
-                gate.closer_waiters() == 1 && closer_thread.lock().is_some()
-            }));
-            let t2 = closer_thread.lock().clone().ok_or("missing closer thread")?;
-            t2.set_fatal_pending();
-            sched::kick(&t2);
-            h2.join();
-            kassert_eq!(closer_code.load(Ordering::Acquire), 1);
+            spawn_waiter_and_kill(
+                "gate-kill-cls",
+                move || g2.close_with_timeout(WAIT_NS),
+                || gate.closer_waiters() == 1,
+            )?;
 
             drop(closed);
+            kassert!(!gate.is_closed());
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
+        fn snap_gate_closer_killed_while_draining_reopens_gate() {
+            let gate = SnapGate::new();
+            let holder = gate.enter().map_err(|_| "holder enter")?;
+            kassert_eq!(gate.active_count(), 1);
+
+            // Spawn a closer that blocks draining `holder`, then SIGKILL it.
+            let g = Arc::clone(&gate);
+            spawn_waiter_and_kill(
+                "gate-kill-drn",
+                move || g.close_with_timeout(WAIT_NS),
+                || gate.is_closed() && gate.drain_waiters() == 1,
+            )?;
+
+            // Gate must have reopened and released the closer lock (kills dropping
+            // `reopen_and_release_closer()` in the `Wake::Interrupted` arm).
+            kassert!(!gate.is_closed());
+            drop(holder);
+            kassert_eq!(gate.active_count(), 0);
+            let fresh = gate.close_with_timeout(WAIT_NS).map_err(|_| "fresh close after killed drain")?;
+            kassert!(gate.is_closed());
+            drop(fresh);
             kassert!(!gate.is_closed());
             Ok(())
         }

@@ -33,7 +33,8 @@ impl SnapDevice {
     /// Open `store` paired with `base` and run boot recovery.
     ///
     /// Never formats a disk. Leaves both disks untouched on `NotAStore`,
-    /// `ForeignStore`, `CommitMapUnreadable`, or `Io`.
+    /// `ForeignStore`, or `CommitMapUnreadable`; `Io` may follow partial,
+    /// redo-safe recovery writes.
     pub fn open_and_recover(
         base: Arc<dyn BlockDevice>,
         store: Arc<dyn BlockDevice>,
@@ -76,7 +77,6 @@ impl SnapDevice {
 
     /// Whether a commit has reached step 3 (`Committing` durable) and has not
     /// completed step 5a yet.
-    #[expect(dead_code, reason = "exposed for commit retry diagnostics")]
     pub fn is_committing(&self) -> bool {
         self.state.lock().is_committing()
     }

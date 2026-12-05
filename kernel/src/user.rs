@@ -574,10 +574,11 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     // user copy would raise. Linux's GUP (`gup_vma_lookup`) never expands a
     // stack VMA, so pass `StackGrowth::Deny`, and keep it for the OOM retry.
     let error_code = 1 << 1;
-    let growth = crate::mm::user_vm::StackGrowth::Deny;
+    use crate::mm::user_vm::{Killed, RetriedFault, StackGrowth};
+    let growth = StackGrowth::Deny;
     match space.handle_page_fault_retrying(addr, error_code, growth) {
-        Ok(crate::mm::user_vm::FaultResult::Resolved(_)) => Ok(()),
-        Ok(crate::mm::user_vm::FaultResult::OutOfMemory) => {
+        Ok(RetriedFault::Resolved(_)) => Ok(()),
+        Ok(RetriedFault::OutOfMemory) => {
             use crate::mm::oom::{self, Recovered};
             match oom::recover(&space, addr, error_code, growth) {
                 Recovered::Resolved => Ok(()),
@@ -589,12 +590,7 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
                 }
             }
         }
-        Err(())
-        | Ok(
-            crate::mm::user_vm::FaultResult::Invalid
-            | crate::mm::user_vm::FaultResult::BusError
-            | crate::mm::user_vm::FaultResult::Retry,
-        ) => Err(FaultIn::Fault),
+        Err(Killed) | Ok(RetriedFault::Invalid | RetriedFault::BusError) => Err(FaultIn::Fault),
     }
 }
 

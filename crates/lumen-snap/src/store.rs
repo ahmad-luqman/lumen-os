@@ -318,8 +318,9 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// Open `store` paired with `base` and run full boot recovery.
     ///
     /// Never formats a disk. Never writes to either disk when returning
-    /// [`OpenError::NotAStore`], [`OpenError::ForeignStore`],
-    /// [`OpenError::CommitMapUnreadable`], or [`OpenError::Io`].
+    /// [`OpenError::NotAStore`], [`OpenError::ForeignStore`], or
+    /// [`OpenError::CommitMapUnreadable`]; [`OpenError::Io`] may follow
+    /// partial, redo-safe recovery writes.
     pub fn open_and_recover(base: B, store: S) -> Result<(Self, RecoveryReport), OpenError> {
         let header = match probe_header(&store) {
             Ok(Some(h)) => h,
@@ -368,10 +369,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             base.flush()?;
 
             let layer_count = table.layers.len();
-            let mut next_table = table;
-            next_table.layers.clear();
-            next_table.clean = false;
-            next_table.undo_target = None;
+            let mut next_table = table.cleared();
             let next_slot = publish_table(&store, &header, active_slot, &mut next_table)?;
 
             write_base_marker(&base, None)?;
@@ -446,16 +444,6 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
 
         let engine = Self::assemble(base, store, header, final_table, final_slot, sealed_maps, BTreeMap::new(), true);
         Ok((engine, RecoveryReport::CrashEmptiedOpen { snapshot_id: top_id, dropped_blocks }))
-    }
-
-    /// Reference to the underlying base device.
-    pub fn base(&self) -> &B {
-        &self.base
-    }
-
-    /// Reference to the underlying snapshot store device.
-    pub fn store(&self) -> &S {
-        &self.store
     }
 
     /// Base volume geometry.
@@ -562,7 +550,6 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             top.map_pages = new_pages;
             top.block_count = count;
             next.clean = true;
-            Ok(())
         })?;
         Ok(())
     }
@@ -639,7 +626,6 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             });
             next.next_layer_id = next_layer_id;
             next.clean = false;
-            Ok(())
         })?;
 
         if let Some(prev_id) = prev_top_id {
@@ -679,7 +665,6 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
                     layer.state = LayerState::Committing;
                 }
                 next.clean = false;
-                Ok(())
             })?;
         }
 
@@ -690,16 +675,12 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         self.base.flush()?;
 
         // Step 5a: clear all layers and flush `store`.
-        let mut empty_table = self.table.clone();
-        empty_table.layers.clear();
-        empty_table.clean = false;
-        empty_table.undo_target = None;
+        let empty_table = self.table.cleared();
         self.publish(empty_table)?;
 
         self.sealed_maps.clear();
         self.open_map.clear();
-        self.merged_index.clear();
-        self.free_blocks = FreeBitmap::new_all_free(self.header.data_start_block, self.header.pool_blocks());
+        self.rebuild_index_and_free_pool();
 
         Ok(CommitReport { layers: layer_count, blocks: copied })
     }
@@ -818,10 +799,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// If the table write or flush returns an I/O error, the outcome on disk is
     /// unknown so the newly allocated map pages are deliberately NOT freed
     /// (they remain reserved until boot recovery rebuilds the free pool).
-    fn publish_with_open_map(
-        &mut self,
-        mutate: impl FnOnce(&mut LayerTable, Vec<u64>, u64) -> Result<(), SnapError>,
-    ) -> Result<(), SnapError> {
+    fn publish_with_open_map(&mut self, mutate: impl FnOnce(&mut LayerTable, Vec<u64>, u64)) -> Result<(), SnapError> {
         let (old_open_pages, new_pages) = match self.table.layers.last() {
             Some(top) => {
                 let top_id = top.id;
@@ -833,10 +811,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         };
 
         let mut next = self.table.clone();
-        if let Err(e) = mutate(&mut next, new_pages.clone(), self.open_map.len() as u64) {
-            self.free_pages(&new_pages);
-            return Err(e);
-        }
+        mutate(&mut next, new_pages.clone(), self.open_map.len() as u64);
         if let Err(e) = self.publish(next) {
             // Only free if encoding failed before any table write was issued.
             if !matches!(e, FormatError::Io(_)) {
@@ -890,31 +865,22 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         let entries: Vec<(u64, u64)> = self.open_map.iter().map(|(&k, &v)| (k, v)).collect();
         let page_count = entries.len().div_ceil(MAP_ENTRIES_PER_PAGE);
         let mut allocated = Vec::with_capacity(page_count);
-        for _ in 0..page_count {
-            match self.free_blocks.alloc() {
-                Some(blk) => allocated.push(blk),
-                None => {
-                    self.free_pages(&allocated);
-                    return Err(SnapError::StoreFull);
-                }
+        let res: Result<(), SnapError> = (|| {
+            for _ in 0..page_count {
+                allocated.push(self.free_blocks.alloc().ok_or(SnapError::StoreFull)?);
             }
-        }
-        for (page_idx, (chunk, &store_blk)) in entries.chunks(MAP_ENTRIES_PER_PAGE).zip(allocated.iter()).enumerate() {
-            let page_bytes = match encode_map_page(layer_id, page_idx as u32, chunk) {
-                Ok(b) => b,
-                Err(e) => {
-                    self.free_pages(&allocated);
-                    return Err(e.into());
-                }
-            };
-            if let Err(e) = self.store.write_sectors(store_blk * SECTORS_PER_BLOCK, &page_bytes) {
-                self.free_pages(&allocated);
-                return Err(e.into());
+            for (page_idx, (chunk, &store_blk)) in
+                entries.chunks(MAP_ENTRIES_PER_PAGE).zip(allocated.iter()).enumerate()
+            {
+                let page_bytes = encode_map_page(layer_id, page_idx as u32, chunk)?;
+                self.store.write_sectors(store_blk * SECTORS_PER_BLOCK, &page_bytes)?;
             }
-        }
-        if let Err(e) = self.store.flush() {
+            self.store.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
             self.free_pages(&allocated);
-            return Err(e.into());
+            return Err(e);
         }
         Ok(allocated)
     }
@@ -1025,14 +991,13 @@ fn merge_layer_maps(
 struct BlockChunk {
     vol_blk: u64,
     sec_in_blk: usize,
-    take: usize,
     buf_off: usize,
     byte_len: usize,
 }
 
 impl BlockChunk {
     const fn is_full_block(&self) -> bool {
-        self.sec_in_blk == 0 && self.take == SECTORS_PER_BLOCK as usize
+        self.sec_in_blk == 0 && self.byte_len == BLOCK_SIZE
     }
 }
 
@@ -1061,11 +1026,11 @@ impl Iterator for BlockChunks {
         self.cur_lba += take as u64;
         self.remaining -= take as u64;
         self.buf_off += byte_len;
-        Some(BlockChunk { vol_blk, sec_in_blk, take, buf_off, byte_len })
+        Some(BlockChunk { vol_blk, sec_in_blk, buf_off, byte_len })
     }
 }
 
-fn read_newest_valid_table<S: BlockDevice + ?Sized>(
+pub(crate) fn read_newest_valid_table<S: BlockDevice + ?Sized>(
     store: &S,
     header: &StoreHeader,
 ) -> Result<(LayerTable, TableSlot), OpenError> {

@@ -132,14 +132,17 @@ def test_golden_vectors_match_lumen_snap():
     assert struct.unpack_from("<I", empty, 40)[0] == 0x5ED19AF5
 
     one = bytearray(mod.TABLE_BYTES)
-    struct.pack_into("<8sIQ6I", one, 0, mod.TABLE_MAGIC, mod.FORMAT_VERSION, 1, 2, 1, 0, 0, 0, 0)
-    struct.pack_into("<IIBBHIIqQ", one, 64, 1, 0, 1, 4, 0, 0, 0, 1_700_000_000, 0)
+    struct.pack_into("<8sIQ6I", one, 0, mod.TABLE_MAGIC, mod.FORMAT_VERSION, 1, 2, 1, 0, 0, 1, 0)
+    struct.pack_into("<IIBBHIIqQ", one, 64, 1, 0, 1, 4, 0, 0, 1, 1_700_000_000, 1)
     one[64 + 36 : 64 + 40] = b"boot"
+    struct.pack_into("<Q", one, 7232, 33)
     one_crc = mod.crc32c(bytes(one))
     struct.pack_into("<I", one, 40, one_crc)
-    assert one_crc == 0xD3686956
+    assert one_crc == 0xB06A86E0
     decoded = mod.decode_table(bytes(one))
-    assert decoded is not None and decoded["layers"][0]["label"] == "boot"
+    assert decoded is not None
+    assert decoded["layers"][0]["label"] == "boot"
+    assert decoded["layers"][0]["map_pages"] == [33]
 
 
 def test_pool_size_cap_and_table_bounds_checks():

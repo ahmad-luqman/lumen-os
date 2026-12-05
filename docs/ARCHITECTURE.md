@@ -9421,7 +9421,9 @@ together with its credentials and its descriptors:
   - **Waits are killable** (`SIGKILL` only), so an OOM victim stuck at the
     gate can exit; the operation then answers `-EINTR` as the process dies.
 - **What may be held at entry:** Lock 0 (`OpenFile::pos`, a socket or pipe
-  lock). No lock from 1 to 10 may be held.
+  lock). No lock from 1 to 10 may be held, except the ELF loader's read of a
+  fresh unshared `AddressSpace` under Lock 1 (not yet visible to any other
+  thread, so it cannot deadlock with a closer).
 - **The fault path** holds Lock 1 (`AddressSpace::inner`) when it first
   sees an ext4 file page, or a store into a write-protected shared page.
   - It calls `gate.try_enter()` there.
@@ -9566,9 +9568,10 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
 
 **Shell commands** (USING.md gets each one):
 - `snap [label]`: takes a snapshot and prints its id;
-- `snap list`: id, label, time, blocks;
+- `snap list`: id, state, parent, blocks, time, label;
 - `snap commit`;
-- `snap status`: store size and use, layer count, and the clean mark;
+- `snap status`: store id, size and use, layer count, open layer, clean mark,
+  base marker, and pending undo (when set);
 - `undo`: back to the latest snapshot;
 - `undo all`: back to the first;
 - `undo N`: back to snapshot N.
@@ -17167,7 +17170,7 @@ kernel. The kernel is the trusted computing base.
   one). The log lives on a volume the agent has no write capability for, and
   its chain head is periodically shown in the UI and included in snapshots.
 - **Undo:** filesystem effects can be reverted through snapshots. N1 (#655)
-  supplies the external block-level CoW snapshot store (`lumen-snap`,
+  supplies the external block-level redirect-on-write snapshot store (`lumen-snap`,
   `SnapDevice`, base superblock marker, `blk write` isolation), the per-volume
   snap gate with shared-mapping write-protection and `FaultResult::Retry`,
   crash/commit/next-boot-undo recovery, clean shutdown marking, and `snap` /

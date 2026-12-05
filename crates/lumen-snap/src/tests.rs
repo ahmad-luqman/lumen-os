@@ -11,13 +11,15 @@ use lumen_bcache::{BlockDevice, BlockError, BlockInfo, MemBlockDevice};
 use crate::crc32c::{crc32c, ext4_sb_crc32c};
 use crate::format::{
     BASE_MARKER_LEN, BASE_MARKER_SB_OFFSET, BLOCK_SIZE, DEFAULT_AUDIT_BLOCKS, EXT4_RO_COMPAT_METADATA_CSUM,
-    EXT4_SB_CHECKSUM_OFFSET, EXT4_SB_MAGIC_OFFSET, EXT4_SB_OFFSET, EXT4_SB_RO_COMPAT_OFFSET, EXT4_SB_SIZE, FormatError,
-    LayerMeta, LayerState, LayerTable, MAP_ENTRIES_PER_PAGE, MAX_LABEL_LEN, MAX_LAYERS, MAX_POOL_BLOCKS,
-    SECTORS_PER_BLOCK, StoreHeader, TABLE_BLOCKS, TABLE_BYTES, TableSlot, apply_base_marker_to_sb, decode_base_marker,
-    decode_map_page, encode_base_marker, encode_map_page, format_store, probe_header, read_base_marker,
-    write_base_marker,
+    EXT4_SB_CHECKSUM_OFFSET, EXT4_SB_MAGIC_OFFSET, EXT4_SB_OFFSET, EXT4_SB_RO_COMPAT_OFFSET, EXT4_SB_SIZE,
+    FORMAT_VERSION, FormatError, LayerMeta, LayerState, LayerTable, MAP_ENTRIES_PER_PAGE, MAX_LABEL_LEN, MAX_LAYERS,
+    MAX_POOL_BLOCKS, MAX_TABLE_MAP_PAGES, SECTORS_PER_BLOCK, StoreHeader, TABLE_BLOCKS, TABLE_BYTES, TABLE_MAGIC,
+    TableSlot, apply_base_marker_to_sb, decode_base_marker, decode_map_page, encode_base_marker, encode_map_page,
+    format_store, probe_header, read_base_marker, write_base_marker,
 };
-use crate::store::{CommitReport, EmptyBase, OpenError, RecoveryReport, SnapEngine, SnapError, UndoTarget};
+use crate::store::{
+    CommitReport, EmptyBase, OpenError, RecoveryReport, SnapEngine, SnapError, UndoTarget, read_newest_valid_table,
+};
 
 const STORE_ID: [u8; 16] =
     [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01];
@@ -116,26 +118,19 @@ impl BlockDevice for CutDevice {
     }
 }
 
-fn clone_mem_durable(src: &MemBlockDevice) -> Arc<MemBlockDevice> {
+fn new_mem_like(src: &MemBlockDevice) -> Arc<MemBlockDevice> {
     let info = src.info();
-    let dst = Arc::new(MemBlockDevice::with_options(
-        info.sector_size,
-        info.sector_count,
-        info.read_only,
-        info.flush_supported,
-    ));
+    Arc::new(MemBlockDevice::with_options(info.sector_size, info.sector_count, info.read_only, info.flush_supported))
+}
+
+fn clone_mem_durable(src: &MemBlockDevice) -> Arc<MemBlockDevice> {
+    let dst = new_mem_like(src);
     dst.seed(0, &src.durable_snapshot());
     dst
 }
 
 fn clone_mem_volatile_and_durable(src: &MemBlockDevice) -> Arc<MemBlockDevice> {
-    let info = src.info();
-    let dst = Arc::new(MemBlockDevice::with_options(
-        info.sector_size,
-        info.sector_count,
-        info.read_only,
-        info.flush_supported,
-    ));
+    let dst = new_mem_like(src);
     let dur = src.durable_snapshot();
     dst.seed(0, &dur);
     // Replay volatile state on top without flushing.
@@ -144,6 +139,29 @@ fn clone_mem_volatile_and_durable(src: &MemBlockDevice) -> Arc<MemBlockDevice> {
         dst.write_sectors(0, &vol).expect("replay volatile");
     }
     dst
+}
+
+struct CutRecovery {
+    engine: SnapEngine<Arc<MemBlockDevice>, Arc<MemBlockDevice>>,
+    report: RecoveryReport,
+    base: Arc<MemBlockDevice>,
+    store: Arc<MemBlockDevice>,
+}
+
+/// Clone `(base, store)`, run `open_and_recover` interrupted after `cut` flushes
+/// followed by power loss, then run a final clean recovery and return it.
+fn recover_after_cut(base: &MemBlockDevice, store: &MemBlockDevice, cut: usize) -> CutRecovery {
+    let b = clone_mem_durable(base);
+    let s = clone_mem_durable(store);
+    let budget = CutBudget::new(cut);
+    let _ = SnapEngine::open_and_recover(
+        CutDevice { inner: b.clone(), budget: budget.clone() },
+        CutDevice { inner: s.clone(), budget },
+    );
+    b.simulate_power_loss();
+    s.simulate_power_loss();
+    let (engine, report) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("final recovery after cut");
+    CutRecovery { engine, report, base: b, store: s }
 }
 
 #[test]
@@ -457,7 +475,7 @@ fn pairing_mismatch_is_rejected_without_touching_either_disk() {
 
     // M5b: Pairing check also refuses Committing, Dropping, and undo-pending tables!
     let hdr = probe_header(&*store).unwrap().unwrap();
-    let active_table = read_active_table(&store, &hdr);
+    let active_table = read_newest_valid_table(&*store, &hdr).expect("active table").0;
     let make_variant = |mutate: fn(&mut LayerTable)| {
         let s = clone_mem_durable(&store);
         let mut t = active_table.clone();
@@ -502,7 +520,7 @@ fn pairing_mismatch_is_rejected_without_touching_either_disk() {
         e2.take_snapshot_with_base_marker("s2", 2).expect("s2");
     }
     let hdr2 = probe_header(&*store2).unwrap().unwrap();
-    let mut t_drop = read_active_table(&store2, &hdr2);
+    let mut t_drop = read_newest_valid_table(&*store2, &hdr2).expect("active table").0;
     t_drop.layers[1].state = LayerState::Dropping;
     t_drop.seq += 10;
     let enc_drop = t_drop.encode().expect("encode drop");
@@ -851,18 +869,7 @@ fn power_loss_during_recovery_is_idempotent() {
 
     // Now cut recovery itself at flush 0, 1, 2, 3!
     for cut in 0..=3 {
-        let b = clone_mem_durable(&b_committing);
-        let s = clone_mem_durable(&s_committing);
-        let rec_budget = CutBudget::new(cut);
-        let _ = SnapEngine::open_and_recover(
-            CutDevice { inner: b.clone(), budget: rec_budget.clone() },
-            CutDevice { inner: s.clone(), budget: rec_budget.clone() },
-        );
-        b.simulate_power_loss();
-        s.simulate_power_loss();
-
-        // Final clean recovery must ALWAYS succeed and reach the exact committed data.
-        let (rec, rep) = SnapEngine::open_and_recover(b, s).expect("final recovery");
+        let CutRecovery { engine: rec, report: rep, .. } = recover_after_cut(&b_committing, &s_committing, cut);
         assert!(!rec.has_layers());
         let mut got = read_volume_blocks(&rec, 16);
         if matches!(rep, RecoveryReport::Empty { base: EmptyBase::MarkedOurs }) {
@@ -892,17 +899,7 @@ fn unreadable_map_drops_frozen_layers_but_fails_closed_on_commit_recovery() {
 
     // Find layer 2's map page from the active table and corrupt it.
     let hdr = probe_header(&*store).unwrap().unwrap();
-    let table_bytes = &store.durable_snapshot()[BLOCK_SIZE..BLOCK_SIZE + TABLE_BYTES];
-    let table_b_bytes = &store.durable_snapshot()
-        [(1 + TABLE_BLOCKS) as usize * BLOCK_SIZE..(1 + 2 * TABLE_BLOCKS) as usize * BLOCK_SIZE];
-    let ta = LayerTable::decode(table_bytes, &hdr).ok();
-    let tb = LayerTable::decode(table_b_bytes, &hdr).ok();
-    let active = match (ta, tb) {
-        (Some(a), Some(b)) if b.seq > a.seq => b,
-        (Some(a), _) => a,
-        (None, Some(b)) => b,
-        _ => panic!("no table"),
-    };
+    let active = read_newest_valid_table(&*store, &hdr).expect("active table").0;
     let layer2_map_blk = active.layers[1].map_pages[0];
 
     let mut corrupt_store = store.durable_snapshot();
@@ -910,12 +907,19 @@ fn unreadable_map_drops_frozen_layers_but_fails_closed_on_commit_recovery() {
     let s1 = clone_mem_durable(&store);
     s1.seed(0, &corrupt_store);
 
-    let (rec, rep) = SnapEngine::open_and_recover(base.clone(), s1).expect("recover corrupt sealed map");
+    let (rec, rep) = SnapEngine::open_and_recover(base.clone(), s1.clone()).expect("recover corrupt sealed map");
     assert_eq!(rep, RecoveryReport::CorruptMapDropped { snapshot_id: 2, dropped_layers: 1 });
     assert_eq!(read_volume_blocks(&rec, 16), expected_s2);
     assert_eq!(rec.list_layers().len(), 2);
     assert_eq!(rec.list_layers()[1].state, LayerState::Open);
     assert_eq!(rec.list_layers()[1].blocks, 0);
+    drop(rec);
+
+    // Reopening a second time with no writes must see the durable truncated table
+    // (CrashEmptiedOpen with 0 blocks, NOT CorruptMapDropped again).
+    let (rec_again, rep_again) = SnapEngine::open_and_recover(base.clone(), s1).expect("reopen after corrupt drop");
+    assert_eq!(rep_again, RecoveryReport::CrashEmptiedOpen { snapshot_id: 2, dropped_blocks: 0 });
+    assert_eq!(read_volume_blocks(&rec_again, 16), expected_s2);
 
     // 2. Committing state with corrupt layer 2 map page -> fails closed, writes nothing!
     let mut committing = active.clone();
@@ -949,25 +953,14 @@ fn map_page_validates_layer_id_and_page_index() {
     assert_eq!(decode_map_page(&page, 5, 0, &hdr).expect("decode"), vec![(1, blk), (2, blk + 1)]);
     assert_eq!(decode_map_page(&page, 6, 0, &hdr), Err(FormatError::InvalidMapPage));
     assert_eq!(decode_map_page(&page, 5, 1, &hdr), Err(FormatError::InvalidMapPage));
+    // Map entries pointing below data_start_block or into the audit region must be rejected.
+    let below_pool = encode_map_page(5, 0, &[(1, hdr.data_start_block - 1)]).expect("encode below");
+    assert_eq!(decode_map_page(&below_pool, 5, 0, &hdr), Err(FormatError::InvalidMapPage));
+    let in_audit = encode_map_page(5, 0, &[(1, hdr.audit_start_block)]).expect("encode audit");
+    assert_eq!(decode_map_page(&in_audit, 5, 0, &hdr), Err(FormatError::InvalidMapPage));
     let mut bad = page;
     bad[48] ^= 1;
     assert_eq!(decode_map_page(&bad, 5, 0, &hdr), Err(FormatError::BadChecksum));
-}
-
-fn read_active_table(store: &MemBlockDevice, hdr: &StoreHeader) -> LayerTable {
-    let snap = store.durable_snapshot();
-    let ta = LayerTable::decode(&snap[BLOCK_SIZE..BLOCK_SIZE + TABLE_BYTES], hdr).ok();
-    let tb = LayerTable::decode(
-        &snap[(1 + TABLE_BLOCKS) as usize * BLOCK_SIZE..(1 + 2 * TABLE_BLOCKS) as usize * BLOCK_SIZE],
-        hdr,
-    )
-    .ok();
-    match (ta, tb) {
-        (Some(a), Some(b)) if b.seq > a.seq => b,
-        (Some(a), _) => a,
-        (None, Some(b)) => b,
-        _ => panic!("no valid table in store"),
-    }
 }
 
 /// Device wrapper that fails reads whose sector range starts at `fail_lba`.
@@ -1104,6 +1097,54 @@ fn table_flush_failure_keeps_new_map_pages_reserved_and_consistent() {
     store2.inject_write_error(BlockError::Io);
     assert!(matches!(eng2.take_snapshot("s2", 20), Err(SnapError::Io(BlockError::Io))));
     assert_eq!(eng2.status().used_blocks, used_before);
+
+    // 3. Map-page flush fails BEFORE any table write is issued: those pages ARE freed!
+    let base3 = make_base(16, false);
+    let store3 = make_store(256, 16, STORE_ID);
+    let budget3 = CutBudget::new(usize::MAX);
+    let (mut eng3, _) = SnapEngine::open_and_recover(
+        CutDevice { inner: base3, budget: budget3.clone() },
+        CutDevice { inner: store3, budget: budget3.clone() },
+    )
+    .expect("open 3");
+    eng3.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng3.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x63, 2)).expect("w2");
+    let used_before_flush = eng3.status().used_blocks;
+    // Flushes: 0=store.flush, 1=base.flush, 2=map_pages.flush (cut right at map flush).
+    budget3.remaining.store(2, Ordering::SeqCst);
+    assert!(matches!(eng3.take_snapshot("s2", 20), Err(SnapError::Io(BlockError::Io))));
+    assert_eq!(eng3.status().used_blocks, used_before_flush);
+
+    // 4. Data-block write failure in `write_block` frees the newly allocated block.
+    let base4 = make_base(16, false);
+    let store4 = make_store(256, 16, STORE_ID);
+    let (mut eng4, _) = SnapEngine::open_and_recover(base4, store4.clone()).expect("open 4");
+    eng4.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    assert_eq!(eng4.status().used_blocks, 0);
+    store4.inject_write_error(BlockError::Io);
+    assert!(matches!(
+        eng4.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x64, 2)),
+        Err(SnapError::Io(BlockError::Io))
+    ));
+    assert_eq!(eng4.status().used_blocks, 0);
+
+    // 5. Partial map-page allocation failure (`StoreFull` on 2nd map page) frees the 1st map page.
+    let pool = (MAP_ENTRIES_PER_PAGE + 2) as u64;
+    let total = 1 + 2 * TABLE_BLOCKS + pool + 8;
+    let base5 = make_base(pool + 4, false);
+    let store5 = make_store(total, 8, STORE_ID);
+    let (mut eng5, _) = SnapEngine::open_and_recover(base5, store5).expect("open 5");
+    eng5.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    // Write 255 blocks (needs 2 map pages), leaving only 1 block free in the 256-block pool.
+    let written = (MAP_ENTRIES_PER_PAGE + 1) as u64;
+    for b in 1..=written {
+        eng5.write_sectors(b * SECTORS_PER_BLOCK, &block_pattern(0x65, b)).expect("write");
+    }
+    assert_eq!(eng5.status().used_blocks, written);
+    assert_eq!(eng5.status().free_blocks, 1);
+    assert_eq!(eng5.mark_clean(), Err(SnapError::StoreFull));
+    assert_eq!(eng5.status().used_blocks, written);
+    assert_eq!(eng5.status().free_blocks, 1);
 }
 
 #[test]
@@ -1115,13 +1156,15 @@ fn io_errors_at_open_never_drop_layers_or_fall_back() {
     eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(1, 2)).expect("w2");
     eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
     eng.write_sectors(3 * SECTORS_PER_BLOCK, &block_pattern(2, 3)).expect("w3");
+    eng.take_snapshot_with_base_marker("s3", 30).expect("s3");
+    eng.write_sectors(4 * SECTORS_PER_BLOCK, &block_pattern(3, 4)).expect("w4");
     eng.mark_clean().expect("clean");
     drop(eng);
 
     let hdr = probe_header(&*store).unwrap().unwrap();
-    let active = read_active_table(&store, &hdr);
+    let active = read_newest_valid_table(&*store, &hdr).expect("active table").0;
     let sealed_map_blk = active.layers[0].map_pages[0];
-    let open_map_blk = active.layers[1].map_pages[0];
+    let open_map_blk = active.layers[2].map_pages[0];
 
     // 1. I/O error reading table slot A or B returns OpenError::Io (never falls back to older slot).
     for table_blk in [hdr.table_a_block, hdr.table_b_block] {
@@ -1161,7 +1204,51 @@ fn io_errors_at_open_never_drop_layers_or_fall_back() {
         fail_lba: sealed_map_blk * SECTORS_PER_BLOCK,
         err: BlockError::Timeout,
     };
-    assert!(matches!(SnapEngine::open_and_recover(base, failing), Err(OpenError::Io(BlockError::Timeout))));
+    s_comm.clear_logs();
+    base.clear_logs();
+    assert!(matches!(SnapEngine::open_and_recover(base.clone(), failing), Err(OpenError::Io(BlockError::Timeout))));
+    assert!(s_comm.write_log().is_empty() && base.write_log().is_empty());
+
+    // 4. I/O error reading a lower map on pending-undo recovery returns OpenError::Io and writes nothing.
+    let mut undo_t = active.clone();
+    undo_t.clean = false;
+    undo_t.undo_target = Some(2);
+    undo_t.seq += 1;
+    let s_undo = clone_mem_durable(&store);
+    s_undo.seed(hdr.table_block(TableSlot::A) as usize * BLOCK_SIZE, &undo_t.encode().expect("encode undo"));
+    let failing_undo = FailReadAtDevice {
+        inner: s_undo.clone(),
+        fail_lba: sealed_map_blk * SECTORS_PER_BLOCK,
+        err: BlockError::Timeout,
+    };
+    s_undo.clear_logs();
+    base.clear_logs();
+    assert!(matches!(
+        SnapEngine::open_and_recover(base.clone(), failing_undo),
+        Err(OpenError::Io(BlockError::Timeout))
+    ));
+    assert!(s_undo.write_log().is_empty() && base.write_log().is_empty());
+
+    // 5. I/O error reading a lower map on Dropping recovery returns OpenError::Io and writes nothing.
+    let mut drop_t = active;
+    drop_t.clean = false;
+    drop_t.undo_target = None;
+    drop_t.layers[2].state = LayerState::Dropping;
+    drop_t.seq += 1;
+    let s_drop = clone_mem_durable(&store);
+    s_drop.seed(hdr.table_block(TableSlot::A) as usize * BLOCK_SIZE, &drop_t.encode().expect("encode drop"));
+    let failing_drop = FailReadAtDevice {
+        inner: s_drop.clone(),
+        fail_lba: sealed_map_blk * SECTORS_PER_BLOCK,
+        err: BlockError::Timeout,
+    };
+    s_drop.clear_logs();
+    base.clear_logs();
+    assert!(matches!(
+        SnapEngine::open_and_recover(base.clone(), failing_drop),
+        Err(OpenError::Io(BlockError::Timeout))
+    ));
+    assert!(s_drop.write_log().is_empty() && base.write_log().is_empty());
 }
 
 #[test]
@@ -1270,10 +1357,16 @@ fn undo_latest_and_middle_snapshot_preserve_lower_layers() {
         let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
         assert_eq!(e.schedule_undo(UndoTarget::Id(2)), Ok(2));
         drop(e);
-        let (rec, rep) = SnapEngine::open_and_recover(b, s).expect("recover mid");
+        let (rec, rep) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("recover mid");
         assert_eq!(rep, RecoveryReport::Undone { target_id: 2, dropped_layers: 1 });
         assert_eq!(read_volume_blocks(&rec, 16), expected_s2);
         assert_eq!(rec.list_layers().len(), 2);
+        drop(rec);
+        // Reopening a second time with no writes must NOT report Undone again
+        // (kills dropping `publish_table` inside `drop_above`).
+        let (rec2, rep2) = SnapEngine::open_and_recover(b, s).expect("reopen after undo");
+        assert_eq!(rep2, RecoveryReport::CrashEmptiedOpen { snapshot_id: 2, dropped_blocks: 0 });
+        assert_eq!(read_volume_blocks(&rec2, 16), expected_s2);
     }
 }
 
@@ -1298,7 +1391,7 @@ fn dropping_recovery_and_corrupt_maps_on_undo_and_clean_paths() {
     drop(eng);
 
     let hdr = probe_header(&*store).unwrap().unwrap();
-    let active = read_active_table(&store, &hdr);
+    let active = read_newest_valid_table(&*store, &hdr).expect("active table").0;
 
     // 1. Dropping recovery with [Sealed(1), Sealed(2), Dropping(3)] (no undo_target) -> target is 2!
     {
@@ -1381,108 +1474,305 @@ fn seal_frees_superseded_clean_open_map_pages_and_reopen_keeps_newest_overlap() 
 fn header_and_table_decode_validation_and_invariants() {
     let hdr = StoreHeader::new(STORE_ID, 256, 16).unwrap();
     let hdr_bytes = hdr.encode();
-    // 1. total_blocks > device_blocks rejected.
+    // 1. total_blocks > device_blocks rejected, and corrupt header geometry field (`table_blocks`) rejected.
     assert_eq!(StoreHeader::decode(&hdr_bytes, 255), Err(FormatError::InvalidGeometry));
+    let mut bad_tb_hdr = hdr_bytes;
+    bad_tb_hdr[56..64].copy_from_slice(&(TABLE_BLOCKS + 1).to_le_bytes());
+    let bad_tb_crc = crc32c(&bad_tb_hdr[..88]);
+    bad_tb_hdr[88..92].copy_from_slice(&bad_tb_crc.to_le_bytes());
+    assert_eq!(StoreHeader::decode(&bad_tb_hdr, 256), Err(FormatError::InvalidGeometry));
 
-    // Helper to encode raw bytes with valid CRC, bypassing LayerTable::encode's validate().
+    // Helper to encode raw table bytes with valid CRC, bypassing `LayerTable::validate()`.
     let re_crc_table = |raw: &mut [u8]| {
         raw[40..44].fill(0);
         let c = crc32c(raw);
         raw[40..44].copy_from_slice(&c.to_le_bytes());
     };
-
-    // Valid baseline 1-layer table.
-    let valid_layer = LayerMeta {
-        id: 1,
-        parent: 0,
-        state: LayerState::Open,
-        created_sec: 100,
-        block_count: 1,
-        label: alloc::string::String::from("s1"),
-        map_pages: vec![hdr.data_start_block],
+    let encode_raw = |t: &LayerTable| -> Vec<u8> {
+        let map_list_off = 64 + MAX_LAYERS * 112;
+        let total_pages: usize = t.layers.iter().map(|l| l.map_pages.len()).sum();
+        let mut buf = vec![0u8; TABLE_BYTES];
+        buf[0..8].copy_from_slice(&TABLE_MAGIC);
+        buf[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        buf[12..20].copy_from_slice(&t.seq.to_le_bytes());
+        buf[20..24].copy_from_slice(&t.next_layer_id.to_le_bytes());
+        buf[24..28].copy_from_slice(&(t.layers.len() as u32).to_le_bytes());
+        buf[28..32].copy_from_slice(&u32::from(t.clean).to_le_bytes());
+        buf[32..36].copy_from_slice(&t.undo_target.unwrap_or(0).to_le_bytes());
+        buf[36..40].copy_from_slice(&(total_pages as u32).to_le_bytes());
+        let mut cursor = 0usize;
+        for (i, layer) in t.layers.iter().enumerate() {
+            let base = 64 + i * 112;
+            let lb = layer.label.as_bytes();
+            buf[base..base + 4].copy_from_slice(&layer.id.to_le_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&layer.parent.to_le_bytes());
+            buf[base + 8] = layer.state as u8;
+            buf[base + 9] = lb.len() as u8;
+            buf[base + 12..base + 16].copy_from_slice(&(cursor as u32).to_le_bytes());
+            buf[base + 16..base + 20].copy_from_slice(&(layer.map_pages.len() as u32).to_le_bytes());
+            buf[base + 20..base + 28].copy_from_slice(&layer.created_sec.to_le_bytes());
+            buf[base + 28..base + 36].copy_from_slice(&layer.block_count.to_le_bytes());
+            buf[base + 36..base + 36 + lb.len()].copy_from_slice(lb);
+            for &blk in &layer.map_pages {
+                let off = map_list_off + cursor * 8;
+                buf[off..off + 8].copy_from_slice(&blk.to_le_bytes());
+                cursor += 1;
+            }
+        }
+        re_crc_table(&mut buf);
+        buf
     };
-    let valid_table =
-        LayerTable { seq: 1, next_layer_id: 2, clean: false, undo_target: None, layers: vec![valid_layer.clone()] };
+
+    let mk_layer = |id: u32, parent: u32, state: LayerState, map_pages: Vec<u64>| LayerMeta {
+        id,
+        parent,
+        state,
+        created_sec: i64::from(id),
+        block_count: map_pages.len() as u64,
+        label: alloc::string::String::from("l"),
+        map_pages,
+    };
+
+    // Valid baseline 1-layer table round-trips cleanly.
+    let valid_table = LayerTable {
+        seq: 1,
+        next_layer_id: 2,
+        clean: false,
+        undo_target: None,
+        layers: vec![mk_layer(1, 0, LayerState::Open, vec![hdr.data_start_block])],
+    };
     let base_raw = valid_table.encode().expect("encode valid");
     assert_eq!(LayerTable::decode(&base_raw, &hdr), Ok(valid_table.clone()));
 
-    // 2. id >= next_layer_id rejected on decode.
-    let mut bad_id = base_raw.clone();
-    bad_id[20..24].copy_from_slice(&1u32.to_le_bytes()); // next_layer_id = 1 == layer.id
-    re_crc_table(&mut bad_id);
-    assert_eq!(LayerTable::decode(&bad_id, &hdr), Err(FormatError::InvalidTable));
+    let s1 = mk_layer(1, 0, LayerState::Sealed, vec![hdr.data_start_block]);
+    let o2 = mk_layer(2, 1, LayerState::Open, vec![hdr.data_start_block + 1]);
+    let d2 = mk_layer(2, 1, LayerState::Dropping, vec![hdr.data_start_block + 1]);
+    let c1 = mk_layer(1, 0, LayerState::Committing, vec![hdr.data_start_block]);
+    let c2 = mk_layer(2, 1, LayerState::Committing, vec![hdr.data_start_block + 1]);
 
-    // 3. Map-page-list out-of-range block rejected on decode.
-    let mut bad_map_blk = base_raw.clone();
+    // 2. Every illegal LayerTable invariant must fail BOTH `encode()` and `decode()`.
+    let illegal_tables: &[(&str, LayerTable)] = &[
+        (
+            "next_layer_id == 0",
+            LayerTable { seq: 1, next_layer_id: 0, clean: false, undo_target: None, layers: vec![] },
+        ),
+        ("empty with clean", LayerTable { seq: 1, next_layer_id: 1, clean: true, undo_target: None, layers: vec![] }),
+        (
+            "empty with undo_target",
+            LayerTable { seq: 1, next_layer_id: 1, clean: false, undo_target: Some(1), layers: vec![] },
+        ),
+        (
+            "layer.id == 0",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 2,
+                clean: false,
+                undo_target: None,
+                layers: vec![mk_layer(0, 0, LayerState::Open, vec![hdr.data_start_block])],
+            },
+        ),
+        (
+            "layer.id >= next_layer_id",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 1,
+                clean: false,
+                undo_target: None,
+                layers: vec![mk_layer(1, 0, LayerState::Open, vec![hdr.data_start_block])],
+            },
+        ),
+        (
+            "first layer parent != 0",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 2,
+                clean: false,
+                undo_target: None,
+                layers: vec![mk_layer(1, 1, LayerState::Open, vec![hdr.data_start_block])],
+            },
+        ),
+        (
+            "broken parent chain",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: false,
+                undo_target: None,
+                layers: vec![s1.clone(), mk_layer(2, 0, LayerState::Open, vec![hdr.data_start_block + 1])],
+            },
+        ),
+        (
+            "two Open layers",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: false,
+                undo_target: None,
+                layers: vec![mk_layer(1, 0, LayerState::Open, vec![hdr.data_start_block]), o2.clone()],
+            },
+        ),
+        (
+            "all Sealed without Open top",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: false,
+                undo_target: None,
+                layers: vec![s1.clone(), mk_layer(2, 1, LayerState::Sealed, vec![hdr.data_start_block + 1])],
+            },
+        ),
+        (
+            "mixed Committing and Open",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: false,
+                undo_target: None,
+                layers: vec![c1.clone(), o2.clone()],
+            },
+        ),
+        (
+            "Committing with clean",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: true,
+                undo_target: None,
+                layers: vec![c1.clone(), c2.clone()],
+            },
+        ),
+        (
+            "Committing with undo_target",
+            LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: Some(1), layers: vec![c1, c2] },
+        ),
+        (
+            "all Dropping",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: false,
+                undo_target: None,
+                layers: vec![mk_layer(1, 0, LayerState::Dropping, vec![hdr.data_start_block]), d2.clone()],
+            },
+        ),
+        (
+            "Dropping with clean",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: true,
+                undo_target: None,
+                layers: vec![s1.clone(), d2.clone()],
+            },
+        ),
+        (
+            "non-Sealed below first Dropping",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: false,
+                undo_target: None,
+                layers: vec![mk_layer(1, 0, LayerState::Open, vec![hdr.data_start_block]), d2.clone()],
+            },
+        ),
+        (
+            "non-Dropping after first Dropping",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 4,
+                clean: false,
+                undo_target: None,
+                layers: vec![s1.clone(), d2, mk_layer(3, 2, LayerState::Open, vec![hdr.data_start_block + 2])],
+            },
+        ),
+        (
+            "undo_target with clean",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: true,
+                undo_target: Some(1),
+                layers: vec![s1.clone(), o2.clone()],
+            },
+        ),
+        (
+            "missing undo_target id",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: false,
+                undo_target: Some(99),
+                layers: vec![s1.clone(), o2.clone()],
+            },
+        ),
+        (
+            "duplicate map-page block across layers",
+            LayerTable {
+                seq: 1,
+                next_layer_id: 3,
+                clean: false,
+                undo_target: None,
+                layers: vec![s1, mk_layer(2, 1, LayerState::Open, vec![hdr.data_start_block])],
+            },
+        ),
+    ];
+    for (name, bad) in illegal_tables {
+        assert_eq!(bad.encode(), Err(FormatError::InvalidTable), "encode should reject: {name}");
+        let raw = encode_raw(bad);
+        assert_eq!(LayerTable::decode(&raw, &hdr), Err(FormatError::InvalidTable), "decode should reject: {name}");
+    }
+
+    // 3. `total_map_pages > MAX_TABLE_MAP_PAGES` rejected on both encode (distinct blocks) and decode.
+    let too_many_pages = LayerTable {
+        seq: 1,
+        next_layer_id: 2,
+        clean: false,
+        undo_target: None,
+        layers: vec![mk_layer(
+            1,
+            0,
+            LayerState::Open,
+            (hdr.data_start_block..hdr.data_start_block + MAX_TABLE_MAP_PAGES as u64 + 1).collect(),
+        )],
+    };
+    assert_eq!(too_many_pages.encode(), Err(FormatError::InvalidTable));
+    let mut bad_map_count = base_raw.clone();
+    bad_map_count[36..40].copy_from_slice(&((MAX_TABLE_MAP_PAGES + 1) as u32).to_le_bytes());
+    re_crc_table(&mut bad_map_count);
+    assert_eq!(LayerTable::decode(&bad_map_count, &hdr), Err(FormatError::InvalidTable));
+
+    // 4. Label > MAX_LABEL_LEN rejected by both encode (multi-byte UTF-8) and decode (raw wire len = 65).
+    let mut overlong = valid_table;
+    overlong.layers[0].label = alloc::string::String::from("é").repeat(MAX_LABEL_LEN); // 128 bytes
+    assert_eq!(overlong.encode(), Err(FormatError::InvalidTable));
+    let mut bad_label_len = base_raw.clone();
+    bad_label_len[64 + 9] = (MAX_LABEL_LEN + 1) as u8; // trailing bytes are 0x00 (valid UTF-8)
+    re_crc_table(&mut bad_label_len);
+    assert_eq!(LayerTable::decode(&bad_label_len, &hdr), Err(FormatError::InvalidTable));
+
+    // 5. Wire-only checks: out-of-range map-page block, unknown flags bits, `map_end > map_list_count` / overflow.
     let map_list_off = 64 + MAX_LAYERS * 112;
+    let mut bad_map_blk = base_raw.clone();
     bad_map_blk[map_list_off..map_list_off + 8].copy_from_slice(&hdr.audit_start_block.to_le_bytes());
     re_crc_table(&mut bad_map_blk);
     assert_eq!(LayerTable::decode(&bad_map_blk, &hdr), Err(FormatError::InvalidTable));
 
-    // 4. Label > MAX_LABEL_LEN refused by encode (never sliced mid-UTF-8 char).
-    let mut overlong = valid_table.clone();
-    overlong.layers[0].label = alloc::string::String::from("é").repeat(MAX_LABEL_LEN); // 128 bytes
-    assert_eq!(overlong.encode(), Err(FormatError::InvalidTable));
+    let mut bad_flags = base_raw.clone();
+    bad_flags[28..32].copy_from_slice(&(1u32 << 1).to_le_bytes());
+    re_crc_table(&mut bad_flags);
+    assert_eq!(LayerTable::decode(&bad_flags, &hdr), Err(FormatError::InvalidTable));
 
-    // 5. LayerTable::validate rejects illegal state combinations.
-    let l1 = LayerMeta {
-        id: 1,
-        parent: 0,
-        state: LayerState::Sealed,
-        created_sec: 1,
-        block_count: 0,
-        label: alloc::string::String::new(),
-        map_pages: vec![hdr.data_start_block],
-    };
-    let l2 = LayerMeta {
-        id: 2,
-        parent: 1,
-        state: LayerState::Open,
-        created_sec: 2,
-        block_count: 0,
-        label: alloc::string::String::new(),
-        map_pages: vec![hdr.data_start_block + 1],
-    };
+    let mut bad_map_end = base_raw.clone();
+    bad_map_end[64 + 12..64 + 16].copy_from_slice(&0u32.to_le_bytes()); // map_off = 0
+    bad_map_end[64 + 16..64 + 20].copy_from_slice(&2u32.to_le_bytes()); // map_len = 2 > map_list_count (1)
+    re_crc_table(&mut bad_map_end);
+    assert_eq!(LayerTable::decode(&bad_map_end, &hdr), Err(FormatError::InvalidTable));
 
-    // Out-of-order / broken parent chain.
-    let mut bad =
-        LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1.clone(), l2.clone()] };
-    bad.layers[1].parent = 0;
-    assert_eq!(bad.encode(), Err(FormatError::InvalidTable));
-
-    // Two Open layers.
-    let mut two_open =
-        LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1.clone(), l2.clone()] };
-    two_open.layers[0].state = LayerState::Open;
-    assert_eq!(two_open.encode(), Err(FormatError::InvalidTable));
-
-    // Mixed Committing + Open.
-    let mut mixed =
-        LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1.clone(), l2.clone()] };
-    mixed.layers[0].state = LayerState::Committing;
-    assert_eq!(mixed.encode(), Err(FormatError::InvalidTable));
-
-    // All Dropping.
-    let mut all_drop =
-        LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1.clone(), l2.clone()] };
-    all_drop.layers[0].state = LayerState::Dropping;
-    all_drop.layers[1].state = LayerState::Dropping;
-    assert_eq!(all_drop.encode(), Err(FormatError::InvalidTable));
-
-    // Missing undo_target id.
-    let bad_undo = LayerTable {
-        seq: 1,
-        next_layer_id: 3,
-        clean: false,
-        undo_target: Some(99),
-        layers: vec![l1.clone(), l2.clone()],
-    };
-    assert_eq!(bad_undo.encode(), Err(FormatError::InvalidTable));
-
-    // Duplicate map-page store block across layers.
-    let mut dup_page = LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1, l2] };
-    dup_page.layers[1].map_pages = vec![hdr.data_start_block];
-    assert_eq!(dup_page.encode(), Err(FormatError::InvalidTable));
+    let mut overflow_map_end = base_raw;
+    overflow_map_end[64 + 12..64 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+    overflow_map_end[64 + 16..64 + 20].copy_from_slice(&1u32.to_le_bytes());
+    re_crc_table(&mut overflow_map_end);
+    assert_eq!(LayerTable::decode(&overflow_map_end, &hdr), Err(FormatError::InvalidTable));
 }
 
 #[test]
@@ -1499,19 +1789,18 @@ fn power_loss_at_every_flush_boundary_of_crash_undo_and_corrupt_recovery() {
         eng.clear_clean_if_set().expect("clear clean"); // table still holds Open map_pages with clean=false
         s1
     };
+    let hdr1 = probe_header(&*store).unwrap().unwrap();
     for cut in 0..=1 {
-        let b = clone_mem_durable(&base);
-        let s = clone_mem_durable(&store);
-        let budget = CutBudget::new(cut);
-        let _ = SnapEngine::open_and_recover(
-            CutDevice { inner: b.clone(), budget: budget.clone() },
-            CutDevice { inner: s.clone(), budget: budget.clone() },
-        );
-        b.simulate_power_loss();
-        s.simulate_power_loss();
-        let (rec, _) = SnapEngine::open_and_recover(b, s).expect("final crash recovery");
+        let CutRecovery { engine: rec, base: b, store: s, .. } = recover_after_cut(&base, &store, cut);
         assert_eq!(read_volume_blocks(&rec, 16), expected_s1);
         assert_eq!(rec.status().used_blocks, 0);
+        // Active table on disk must have cleared Open's stale map_pages and block_count (kills X4/X5).
+        let active = read_newest_valid_table(&*s, &hdr1).expect("active table").0;
+        assert!(active.layers[0].map_pages.is_empty());
+        assert_eq!(active.layers[0].block_count, 0);
+        drop(rec);
+        let (_rec2, rep2) = SnapEngine::open_and_recover(b, s).expect("reopen after crash clear");
+        assert_eq!(rep2, RecoveryReport::CrashEmptiedOpen { snapshot_id: 1, dropped_blocks: 0 });
     }
 
     // 2. Undo recovery power loss at every flush boundary (0, 1).
@@ -1527,16 +1816,7 @@ fn power_loss_at_every_flush_boundary_of_crash_undo_and_corrupt_recovery() {
         s1
     };
     for cut in 0..=1 {
-        let b = clone_mem_durable(&base2);
-        let s = clone_mem_durable(&store2);
-        let budget = CutBudget::new(cut);
-        let _ = SnapEngine::open_and_recover(
-            CutDevice { inner: b.clone(), budget: budget.clone() },
-            CutDevice { inner: s.clone(), budget: budget.clone() },
-        );
-        b.simulate_power_loss();
-        s.simulate_power_loss();
-        let (rec, _) = SnapEngine::open_and_recover(b, s).expect("final undo recovery");
+        let CutRecovery { engine: rec, .. } = recover_after_cut(&base2, &store2, cut);
         assert_eq!(read_volume_blocks(&rec, 16), expected_u1);
         assert_eq!(rec.list_layers().len(), 1);
     }
@@ -1555,21 +1835,12 @@ fn power_loss_at_every_flush_boundary_of_crash_undo_and_corrupt_recovery() {
         s2
     };
     let hdr3 = probe_header(&*store3).unwrap().unwrap();
-    let active3 = read_active_table(&store3, &hdr3);
+    let active3 = read_newest_valid_table(&*store3, &hdr3).expect("active table").0;
     let mut corrupt = store3.durable_snapshot();
     corrupt[active3.layers[1].map_pages[0] as usize * BLOCK_SIZE + 40] ^= 0xff;
     store3.seed(0, &corrupt);
     for cut in 0..=1 {
-        let b = clone_mem_durable(&base3);
-        let s = clone_mem_durable(&store3);
-        let budget = CutBudget::new(cut);
-        let _ = SnapEngine::open_and_recover(
-            CutDevice { inner: b.clone(), budget: budget.clone() },
-            CutDevice { inner: s.clone(), budget: budget.clone() },
-        );
-        b.simulate_power_loss();
-        s.simulate_power_loss();
-        let (rec, _) = SnapEngine::open_and_recover(b, s).expect("final corrupt recovery");
+        let CutRecovery { engine: rec, .. } = recover_after_cut(&base3, &store3, cut);
         assert_eq!(read_volume_blocks(&rec, 16), expected_c2);
         assert_eq!(rec.list_layers().len(), 2);
     }
@@ -1618,14 +1889,18 @@ fn golden_header_and_one_layer_table_vectors() {
             parent: 0,
             state: LayerState::Open,
             created_sec: 1_700_000_000,
-            block_count: 0,
+            block_count: 1,
             label: alloc::string::String::from("boot"),
-            map_pages: Vec::new(),
+            map_pages: vec![33],
         }],
     }
     .encode()
     .expect("one-layer table");
     let one_crc = u32::from_le_bytes(one_layer[40..44].try_into().unwrap());
-    assert_eq!(one_crc, 0xd368_6956);
+    assert_eq!(one_crc, 0xb06a_86e0);
+    assert_eq!(u32::from_le_bytes(one_layer[36..40].try_into().unwrap()), 1); // map_list_count
+    assert_eq!(u32::from_le_bytes(one_layer[64 + 12..64 + 16].try_into().unwrap()), 0); // map_off
+    assert_eq!(u32::from_le_bytes(one_layer[64 + 16..64 + 20].try_into().unwrap()), 1); // map_len
     assert_eq!(&one_layer[64 + 36..64 + 40], b"boot");
+    assert_eq!(u64::from_le_bytes(one_layer[7232..7240].try_into().unwrap()), 33); // map_pages[0] at 64 + 64*112
 }

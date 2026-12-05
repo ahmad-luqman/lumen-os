@@ -303,10 +303,16 @@ fn has_ext4_magic(cache: &dyn ext4::BlockCacheBackend) -> Result<bool, lumen_bca
 }
 
 /// Outcome of pairing a candidate ext4 base volume with available snapshot stores (#655).
-struct AttachOutcome {
-    snap: Option<Arc<crate::blk::SnapDevice>>,
-    force_ro: bool,
-    protect_base: bool,
+pub(crate) struct AttachOutcome {
+    pub(crate) snap: Option<Arc<crate::blk::SnapDevice>>,
+    pub(crate) force_ro: bool,
+    pub(crate) protect_base: bool,
+}
+
+impl AttachOutcome {
+    const fn read_only() -> Self {
+        Self { snap: None, force_ro: true, protect_base: true }
+    }
 }
 
 fn log_recovery(base_blk_id: usize, store_blk_id: usize, report: lumen_snap::RecoveryReport) {
@@ -367,7 +373,7 @@ fn attach_store(
         Ok(m) => m,
         Err(err) => {
             warn!(target: "snap", "blk{base_blk_id}: can't read snapshot base marker ({err}); mounting read-only");
-            return AttachOutcome { snap: None, force_ro: true, protect_base: true };
+            return AttachOutcome::read_only();
         }
     };
 
@@ -381,51 +387,73 @@ fn attach_store(
     for idx in candidates {
         let (s_blk_id, ref s_dev, ref hdr) = snap_stores[idx];
         let is_matching_id = base_marker == Some(hdr.store_id);
+        reported_stores.push(s_blk_id);
         match crate::blk::SnapDevice::open_and_recover(base_dev.clone(), s_dev.clone()) {
             Ok((snap_dev, report)) => {
-                reported_stores.push(s_blk_id);
                 log_recovery(base_blk_id, s_blk_id, report);
                 return AttachOutcome { snap: Some(snap_dev), force_ro: hw_ro, protect_base: true };
             }
             Err(lumen_snap::OpenError::ForeignStore) => {
                 error!(target: "snap", "store on blk{s_blk_id} belongs to another volume; ignored");
-                reported_stores.push(s_blk_id);
             }
             Err(lumen_snap::OpenError::CommitMapUnreadable { layer_id }) => {
                 error!(
                     target: "snap",
                     "commit recovery can't read layer {layer_id}'s map; volume mounted read-only"
                 );
-                reported_stores.push(s_blk_id);
-                return AttachOutcome { snap: None, force_ro: true, protect_base: true };
+                return AttachOutcome::read_only();
             }
             Err(err) => {
-                error!(target: "snap", "store on blk{s_blk_id} failed recovery ({err:?}); ignored");
-                reported_stores.push(s_blk_id);
                 if is_matching_id {
+                    error!(target: "snap", "store on blk{s_blk_id} failed recovery ({err:?}); volume mounted read-only");
                     // Never fall through to another store when the base's own store failed.
-                    return AttachOutcome { snap: None, force_ro: true, protect_base: true };
+                    return AttachOutcome::read_only();
                 }
+                error!(target: "snap", "store on blk{s_blk_id} failed recovery ({err:?}); ignored");
             }
         }
     }
 
     if base_marker.is_some() {
         error!(target: "snap", "blk{base_blk_id} was snapshotted but its store is missing; mounted read-only");
-        return AttachOutcome { snap: None, force_ro: true, protect_base: true };
+        return AttachOutcome::read_only();
     }
     AttachOutcome { snap: None, force_ro: hw_ro, protect_base: false }
+}
+
+/// Mount an ext4 filesystem honouring `outcome.force_ro` and clearing the
+/// snapshot store's `clean` flag on a read-write mount (#655).
+pub(crate) fn mount_ext4_with_outcome(
+    id: usize,
+    mount_cache: Arc<dyn ext4::LatchableCache>,
+    dev_id: DevId,
+    outcome: &AttachOutcome,
+) -> Result<Arc<ext4::Ext4FileSystem>, VfsError> {
+    let fs = ext4::Ext4FileSystem::mount_with_snap(mount_cache, dev_id, outcome.force_ro, outcome.snap.clone())?;
+    // Mounting read-write clears `clean` durably before the first store write (#655).
+    // Even if clearing fails, `SnapEngine::write_sectors` clears `clean`
+    // before writing any block, and a store I/O error trips the latch.
+    if !fs.read_only()
+        && let Some(ref snap_dev) = outcome.snap
+        && let Err(err) = snap_dev.clear_clean_if_set()
+    {
+        warn!(target: "snap", "blk{id}: failed to clear clean mark on rw mount: {err}");
+        fs.trip_if_snap_io("mount", &err);
+    }
+    Ok(fs)
 }
 
 /// Initialize the kernel VFS and mount `/`, `/tmp`, `/dev`, `/proc`, `/dev/pts`, and `/dev/shm`.
 ///
 /// Called from `kmain_on_kernel_stack` right after `drivers::probe_all()` and
-/// `rng::init()`. Scans bound `virtio-blk` devices in PCI address order and
-/// mounts the first valid `ext4` volume at `/`; if none is found, falls back
-/// to `tmpfs` at `/`. A disk without the ext4 magic (a blank scratch disk in
-/// `test_blk`) is skipped with only a `debug` line; a disk whose superblock
-/// can't be read, or that has the magic but won't mount, is a `WARN`, so a
-/// lost rootfs is never silent.
+/// `rng::init()`. Pass 1 probes bound `virtio-blk` devices in PCI address order
+/// for snapshot store headers (marking them write-protected for `blk write`
+/// without formatting or mounting them); pass 2 pairs each candidate ext4
+/// volume with a matching store via [`attach_store`] and mounts the first valid
+/// `ext4` volume at `/`; if none is found, falls back to `tmpfs` at `/`. A disk
+/// without the ext4 magic (a blank scratch disk in `test_blk`) is skipped with
+/// only a `debug` line; a disk whose superblock can't be read, or that has the
+/// magic but won't mount, is a `WARN`, so a lost rootfs is never silent.
 /// Missing `/tmp`, `/dev` and `/proc` directories are created on any writable
 /// root (a writable ext4 disk included); the closing `INFO` line names only
 /// the mounts that succeeded. `/dev/pts` and `/dev/shm` are devfs's fixed
@@ -451,6 +479,11 @@ pub fn init() {
                 snap_stores.push((entry.id, entry.dev.clone() as Arc<dyn BlockDevice>, hdr));
             }
             Ok(None) => {}
+            Err(lumen_snap::FormatError::Io(err)) => {
+                warn!(target: "snap", "blk{}: can't read block 0 ({err}); ignored", entry.id);
+                crate::blk::set_write_protected(entry.id, true);
+                store_ids.push(entry.id);
+            }
             Err(err) => {
                 warn!(target: "snap", "blk{}: corrupt snapshot store header ({err:?}); ignored", entry.id);
                 crate::blk::set_write_protected(entry.id, true);
@@ -511,20 +544,8 @@ pub fn init() {
             cache_raw
         };
 
-        match ext4::Ext4FileSystem::mount_with_snap(mount_cache, DevId::ROOT, outcome.force_ro, outcome.snap.clone()) {
+        match mount_ext4_with_outcome(id, mount_cache, DevId::ROOT, &outcome) {
             Ok(fs) => {
-                // Mounting read-write clears `clean` durably before the first store write (#655).
-                // Even if clearing fails, `SnapEngine::write_sectors` clears `clean`
-                // before writing any block, and a store I/O error trips the latch.
-                if !fs.read_only()
-                    && let Some(ref snap_dev) = outcome.snap
-                    && let Err(err) = snap_dev.clear_clean_if_set()
-                {
-                    warn!(target: "snap", "blk{id}: failed to clear clean mark on rw mount: {err}");
-                    if matches!(err, lumen_snap::SnapError::Io(_)) {
-                        fs.trip_device("mount");
-                    }
-                }
                 EXT4_FILESYSTEMS.lock().push(Arc::clone(&fs));
                 *ROOT_EXT4.lock() = Some(Arc::clone(&fs));
                 mounted_ext4 = Some((id, fs));
@@ -2209,6 +2230,63 @@ crate::ktest!(
         kassert!(o4.snap.is_none());
         kassert!(o4.force_ro);
         kassert!(o4.protect_base);
+
+        // 5. Matching store in Committing state with corrupt map page -> CommitMapUnreadable:
+        //    forces read-only, protects base, writes nothing to either disk.
+        let comm_store = Arc::new(MemBlockDevice::new(512, 64 * lumen_snap::SECTORS_PER_BLOCK));
+        let hdr_c = lumen_snap::format_store(&*comm_store, store_a_id, 4).map_err(|_| "format c")?;
+        let map_blk = hdr_c.data_start_block;
+        let comm_table = lumen_snap::format::LayerTable {
+            seq: 1,
+            next_layer_id: 2,
+            clean: false,
+            undo_target: None,
+            layers: alloc::vec![lumen_snap::format::LayerMeta {
+                id: 1,
+                parent: 0,
+                state: lumen_snap::LayerState::Committing,
+                created_sec: 100,
+                block_count: 1,
+                label: alloc::string::String::from("c1"),
+                map_pages: alloc::vec![map_blk],
+            }],
+        };
+        let enc_c = comm_table.encode().map_err(|_| "encode comm")?;
+        comm_store.seed(hdr_c.table_a_block as usize * lumen_snap::BLOCK_SIZE, &enc_c);
+        // Leave `map_blk` zeroed (bad magic/CRC -> CommitMapUnreadable { layer_id: 1 }).
+        base.clear_logs();
+        comm_store.clear_logs();
+        reported.clear();
+        let stores_c = alloc::vec![(1usize, comm_store.clone() as Arc<dyn BlockDevice>, hdr_c)];
+        let o5 = attach_store(
+            0,
+            base.clone() as Arc<dyn BlockDevice>,
+            Ok(Some(store_a_id)),
+            &stores_c,
+            false,
+            &mut reported,
+        );
+        kassert!(o5.snap.is_none());
+        kassert!(o5.force_ro);
+        kassert!(o5.protect_base);
+        kassert!(base.write_log().is_empty());
+        kassert!(comm_store.write_log().is_empty());
+
+        // 6. `mount_ext4_with_outcome` actually honours `outcome.force_ro` on mount.
+        let ro_cache = Arc::new(SleepMutex::new(
+            lumen_bcache::BlockCache::new(base.clone() as Arc<dyn BlockDevice>, 32).map_err(|_| "bcache")?,
+        ));
+        let ro_fs = mount_ext4_with_outcome(0, ro_cache, DevId::makedev(0, 227), &o5).map_err(|_| "mount ro")?;
+        kassert!(ro_fs.read_only());
+        kassert_eq!(ro_fs.root_inode().create(b"denied", 0o644).err(), Some(VfsError::RoFs));
+
+        // 7. Verify all three snap ERROR lines were logged as pinned by `test_klog.py`.
+        let mut log_buf = alloc::vec![0u8; crate::klog::RING_BYTES];
+        let (n, _) = crate::klog::copy_recent(&mut log_buf);
+        let recent = core::str::from_utf8(&log_buf[..n]).unwrap_or("");
+        kassert!(recent.contains("ERROR snap: blk0 was snapshotted but its store is missing; mounted read-only"));
+        kassert!(recent.contains("ERROR snap: store on blk1 belongs to another volume; ignored"));
+        kassert!(recent.contains("ERROR snap: commit recovery can't read layer 1's map; volume mounted read-only"));
         Ok(())
     }
 );

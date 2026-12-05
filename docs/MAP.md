@@ -408,7 +408,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
   `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
-  `flush`, straight to the device, past its cache; `mark_write_protected` makes `blk write` refuse snapshot stores and their snapshotted base). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
+  `flush`, straight to the device, past its cache; `set_write_protected` makes `blk write` refuse snapshot stores and their snapshotted base). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
   `sources`, `stats` (the shell's `random`, rhai's `random()`),
   `is_seeded`, `poll_seeded`, `SEED_WAIT` and `mix_seed` (seeding wait queue for devfs, #547), RDRAND and
   the virtio-rng driver (its own queue, one deadline per request, dropped
@@ -1464,7 +1464,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `crates/lumen-snap` (M11 N1, #655; ARCHITECTURE section 8): `no_std`
   block-level redirect-on-write snapshot store engine (`crc32c.rs` software
   RFC 3720 CRC-32C and ext4 superblock checksum; `format.rs` 4 KiB header,
-  A/B 64 KiB layer tables, 4 KiB map pages, 16 MiB trailing audit region,
+  A/B 64 KiB layer tables, 4 KiB map pages, trailing audit region (default
+  16 MiB; start and size in the header),
   32-byte ext4 superblock base marker at `s_reserved` `0x3d8..0x3f8`, paired
   with `vendor/ext4plus` superblock marker preservation; `store.rs` `SnapEngine`
   with merged read index, 1-bit-per-block `FreeBitmap` rebuilt at boot, 64-layer
@@ -2012,7 +2013,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   pass over the groups, only `NoSpace` retried shorter, a count/bitmap
   mismatch reported as its own error; #655: `Superblock::set_lumen_snap_marker`
   preserves the 32-byte base marker at `s_reserved` `0x3d8..0x3f8` across
-  superblock writes before recomputing `s_checksum`).
+  superblock writes before recomputing `s_checksum`, host-tested in
+  `crates/lumen-vfs/tests/ext4plus_snap_marker.rs`).
 - `apps/`: the WASM apps (M5), their own cargo workspace (out of the root
   one; every directory but dot ones a member, named after its crate; output
   in `target-apps/`) for `wasm32-unknown-unknown`, `no_std`
