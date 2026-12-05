@@ -1484,6 +1484,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   read uncached, `read_uncached`; `stop_writeback`/`thaw` behind the `test-util`
   feature, the ktest kernel's) and `MemBlockDevice` (in memory: injected
   errors, power loss) (host-tested).
+- `crates/lumen-audit` (M11 C1 dependency, #659; ARCHITECTURE section 8):
+  `no_std`, allocation-free `sha256(&[u8]) -> [u8; 32]` over RustCrypto
+  `sha2` 0.10.9 with `force-soft` and no default features (MIT elected).
+  Host tests pin NIST empty, abc, 448-bit, 896-bit, million-a and CAVP byte
+  vectors; `kernel/src/app/wire.rs::sha256_matches_nist_vectors` links and
+  exercises abc and 448-bit hashes for the ktest ELF's codegen audit.
+  Record framing and the log belong to C1 #660.
 - `crates/lumen-snap` (M11 N1, #655; ARCHITECTURE section 8): `no_std`
   block-level redirect-on-write snapshot store engine (`crc32c.rs` software
   RFC 3720 CRC-32C and ext4 superblock checksum; `format.rs` 4 KiB header,
