@@ -577,7 +577,7 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     let growth = crate::mm::user_vm::StackGrowth::Deny;
     match space.handle_page_fault_with(addr, error_code, growth) {
         crate::mm::user_vm::FaultResult::Resolved(_) => Ok(()),
-        crate::mm::user_vm::FaultResult::OutOfMemory => {
+        crate::mm::user_vm::FaultResult::OutOfMemory | crate::mm::user_vm::FaultResult::BudgetExceeded => {
             use crate::mm::oom::{self, Recovered};
             match oom::recover(&space, addr, error_code, growth) {
                 Recovered::Resolved => Ok(()),

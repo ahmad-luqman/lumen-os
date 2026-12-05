@@ -442,6 +442,10 @@ impl RecvDone {
 ///   [`InFlightFile`] the family already took or dequeued must be dropped only
 ///   after releasing its locks (ARCHITECTURE section 9's end-release rule).
 pub trait SockOps: Pollable + Send + Sync {
+    /// The creation namespace remains attached across process namespace switches.
+    fn net_namespace(&self) -> Arc<super::namespace::NetNs> {
+        super::namespace::NetNs::initial()
+    }
     fn family(&self) -> Family;
     fn kind(&self) -> SockKind;
     fn bind(&self, addr: &SockAddr) -> Result<(), u32>;

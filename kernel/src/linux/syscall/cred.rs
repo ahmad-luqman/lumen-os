@@ -121,7 +121,7 @@ pub(crate) fn namespace_flags(flags: u32) -> Result<(), u32> {
     {
         return Err(errno::EPERM);
     }
-    if flags & (other & !(general::CLONE_NEWCGROUP | general::CLONE_NEWNS)) != 0 {
+    if flags & (other & !(general::CLONE_NEWCGROUP | general::CLONE_NEWNS | general::CLONE_NEWNET)) != 0 {
         return Err(errno::EINVAL);
     }
     Ok(())
@@ -160,6 +160,11 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
         } else {
             None
         };
+        let net = if flags & general::CLONE_NEWNET != 0 {
+            Some(crate::net::namespace::NetNs::new(0, None).map_err(|e| e.to_errno().unwrap_or(errno::ENOMEM))?)
+        } else {
+            None
+        };
         let fs = if mount.is_none() && flags & (general::CLONE_FS | general::CLONE_NEWUSER) != 0 {
             Some(p.prepare_unshare_fs().map_err(lumen_vfs::VfsError::to_errno)?)
         } else {
@@ -169,6 +174,9 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
             p.update_creds(|old| child_namespace(old).map(|new| (new, ())))?;
         }
         // No fallible operation follows the credential publication.
+        if let Some(net) = net {
+            p.install_net_namespace(net);
+        }
         if let Some(files) = files {
             process::commit_unshare(files);
         }
@@ -186,6 +194,14 @@ pub(super) fn sys_setns(fd: super::at::Fd, kind: u32) -> u64 {
     finish((|| {
         let file = fd.file()?;
         let inode = file.inode().as_ref();
+        if let Some(namespace) = crate::vfs::procfs::net_namespace(inode) {
+            if kind != 0 && kind != general::CLONE_NEWNET {
+                return Err(errno::EINVAL);
+            }
+            namespace_flags(general::CLONE_NEWNET)?;
+            process::current_process().install_net_namespace(namespace);
+            return Ok(0);
+        }
         if let Some(namespace) = crate::vfs::procfs::mount_namespace(inode) {
             if kind != 0 && kind != general::CLONE_NEWNS {
                 return Err(errno::EINVAL);
@@ -635,3 +651,35 @@ mod tests {
         }
     );
 }
+
+crate::ktest!(
+    fn network_namespace_unshare_setns_and_nsfs_identity() {
+        use super::fd::{ktest_open, sys_close};
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|pid| {
+            let p = process::current_process();
+            let original = p.net_namespace();
+            let path = alloc::format!("/proc/{pid}/ns/net");
+            let oldfd = ktest_open(0, path.as_bytes(), 0).map_err(|_| "old nsfd")?;
+            kassert_eq!(sys_unshare(general::CLONE_NEWNET), 0);
+            let private = p.net_namespace();
+            kassert!(private.id() != original.id());
+            kassert!(private.policy().is_none());
+            let nsfd = ktest_open(1, path.as_bytes(), 0).map_err(|_| "nsfd")?;
+            let again = ktest_open(2, path.as_bytes(), 0).map_err(|_| "nsfd again")?;
+            let first = nsfd.file().map_err(|_| "file")?;
+            let second = again.file().map_err(|_| "file again")?;
+            kassert!(alloc::sync::Arc::ptr_eq(first.inode(), second.inode()));
+            kassert_eq!(sys_setns(nsfd, general::CLONE_NEWNS), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_setns(oldfd, 0), 0);
+            kassert_eq!(p.net_namespace().id(), original.id());
+            kassert_eq!(sys_setns(nsfd, general::CLONE_NEWNET), 0);
+            kassert_eq!(p.net_namespace().id(), private.id());
+            kassert_eq!(sys_setns(oldfd, general::CLONE_NEWNET), 0);
+            kassert_eq!(sys_close(oldfd), 0);
+            kassert_eq!(sys_close(nsfd), 0);
+            kassert_eq!(sys_close(again), 0);
+            Ok(())
+        })?
+    }
+);

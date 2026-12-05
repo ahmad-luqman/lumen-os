@@ -70,6 +70,7 @@ pub(super) fn accept(_socket: &InetSocket, _nonblock: bool) -> Result<(Arc<dyn S
 pub(super) fn connect(socket: &InetSocket, addr: &SockAddr, _nonblock: bool) -> Result<(), u32> {
     let _send = socket.send_lock.lock();
     let (ep, route) = udp_peer_endpoint(socket.family(), addr)?;
+    socket.check_destination(ep)?;
     let sizes = socket.buffer_sizes();
     let budget = NetStack::get().budget();
     prepared(

@@ -11,6 +11,7 @@ extern crate std;
 
 pub mod device;
 mod memory;
+pub mod namespace;
 mod packet;
 mod port;
 mod stack;

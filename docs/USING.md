@@ -240,14 +240,32 @@ sync                               # write everything to the disk
 ```
 
 Use `sandbox` to launch a program with a separate non-root identity and
-private mount namespace (#653, #656):
+private mount and network namespaces (#653, #656, #657):
 
 ```text
 sandbox -- /bin/busybox id
 sandbox --uid 1001 --gid 1001 -- /bin/busybox ash -i
 sandbox --caps net_bind_service -- m11_cred --exec-self
 sandbox --root /srv/box --bind /srv/data:/data:ro -- m11_escape
+sandbox --net allow=10.0.2.100:7/tcp --mem 32M -- m11_net
 ```
+
+Networking defaults to `--net none`: only private IPv4/IPv6 loopback is
+available. `--net allow=IP[/PREFIX]:PORT[-PORT][/tcp|udp|any],…` grants
+external peers through the boot uplink; bracket IPv6 addresses. A denied
+peer returns `EACCES`. Wildcard or non-loopback TCP listeners and ICMP
+are refused with an uplink. Bind/send/connect fixes a socket to private
+loopback or the uplink; a later destination requiring the other stack
+returns `ENETUNREACH`. Abstract UNIX socket names are private too.
+
+`--mem SIZE` limits resident pages plus user page tables for the process
+and its descendants, across fork and exec. Sizes are page-aligned bytes or
+uppercase `K`, `M`, `G` binary units. Page tables may overshoot slightly;
+the next page reservation sees that charge. On exhaustion the largest
+member is killed; processes outside the budget are not candidates unless
+the whole machine runs out of frames. This does not bound kernel heap,
+pipe/socket buffers, unmapped page cache or tmpfs contents. Without
+`--mem` there is no per-sandbox memory limit.
 
 The default uid is 100000 plus the sandbox number; the gid defaults to that
 uid and supplementary groups are empty. Sandbox numbers restart each boot;

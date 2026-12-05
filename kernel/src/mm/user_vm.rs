@@ -16,7 +16,20 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use lumen_elf::loader::{ElfLoadError, LoadedElf, MappedRange, PageAction, Perm};
 use lumen_elf::stack::{AuxvInfo, InitialStack, StackBuildError, build_initial_stack};
-use lumen_mm::paging::{Attrs, MapError, WalkEnd};
+use lumen_mm::paging::{Attrs, MapError as PagingMapError, WalkEnd};
+use lumen_proc::budget::{MemBudget, Reservation};
+
+#[derive(Debug)]
+enum MapError {
+    OutOfMemory,
+    Budget,
+    Paging(PagingMapError),
+}
+impl From<PagingMapError> for MapError {
+    fn from(error: PagingMapError) -> Self {
+        if error == PagingMapError::OutOfMemory { Self::OutOfMemory } else { Self::Paging(error) }
+    }
+}
 use lumen_mm::{FRAME_SIZE, PhysFrame, VirtAddr};
 use lumen_trace::kind::FaultOutcome;
 pub use lumen_trace::kind::Resolution;
@@ -219,6 +232,8 @@ pub enum FaultResult {
     Invalid,
     /// Valid demand-paging fault, but physical memory is exhausted.
     OutOfMemory,
+    /// The address space's sandbox refused a resident-page reservation.
+    BudgetExceeded,
     /// A file-backed page that can't be had: wholly past the file's end, its
     /// disk read failed (`ext4` logs that, naming the device, inode and
     /// page), or the page cache refused it for any other reason than a
@@ -242,7 +257,7 @@ impl FaultResult {
             Self::Resolved(r) => r.outcome(),
             Self::Invalid => FaultOutcome::Segv,
             Self::BusError => FaultOutcome::Bus,
-            Self::OutOfMemory => FaultOutcome::Oom,
+            Self::OutOfMemory | Self::BudgetExceeded => FaultOutcome::Oom,
         }
     }
 }
@@ -355,6 +370,7 @@ fn next_user_leaf(root: PhysFrame, addr: &mut u64, end: u64) -> Option<(VirtAddr
 fn map_error_vm(err: MapError) -> UserVmError {
     match err {
         MapError::OutOfMemory => UserVmError::OutOfMemory,
+        MapError::Budget => UserVmError::Vm(VmError::NoMem),
         _ => UserVmError::InvalidArg,
     }
 }
@@ -370,11 +386,12 @@ unsafe fn map_user_frame(
     va: VirtAddr,
     reference: frame::UserFrame,
     attrs: Attrs,
+    reservation: &mut Reservation<'_>,
 ) -> Result<(), MapError> {
     assert!(!attrs.shared(), "a counted leaf cannot be a page-cache leaf");
     // SAFETY: caller holds Lock 1 and supplies valid root/address/rights;
     // the token keeps the frame allocated until the leaf takes it.
-    unsafe { space.map_leaf(va, reference.frame(), attrs) }?;
+    unsafe { space.map_leaf(va, reference.frame(), attrs, reservation) }?;
     let _ = reference.into_raw();
     Ok(())
 }
@@ -384,9 +401,20 @@ unsafe fn map_user_frame(
 /// # Safety
 /// The caller meets map_user_frame's locking and mapping requirements.
 unsafe fn map_zeroed_user_page(space: &AddressSpace, va: VirtAddr, attrs: Attrs) -> Result<(), MapError> {
+    let mut reservation = space.reserve(1)?;
+    // SAFETY: caller supplies the same locking and mapping requirements.
+    unsafe { map_zeroed_reserved(space, va, attrs, &mut reservation) }
+}
+
+unsafe fn map_zeroed_reserved(
+    space: &AddressSpace,
+    va: VirtAddr,
+    attrs: Attrs,
+    reservation: &mut Reservation<'_>,
+) -> Result<(), MapError> {
     let reference = frame::alloc_user().ok_or(MapError::OutOfMemory)?;
     // SAFETY: caller supplies the required lock, root, address and rights.
-    unsafe { map_user_frame(space, va, reference, attrs) }
+    unsafe { map_user_frame(space, va, reference, attrs, reservation) }
 }
 
 /// Translate allocation failure; any other mapping error violates fork's
@@ -394,7 +422,8 @@ unsafe fn map_zeroed_user_page(space: &AddressSpace, va: VirtAddr, attrs: Attrs)
 fn fork_map_error(err: MapError) -> UserVmError {
     match err {
         MapError::OutOfMemory => UserVmError::OutOfMemory,
-        err => panic!("fork maps a missing lower-half leaf with valid user attributes: {err:?}"),
+        MapError::Budget => UserVmError::Vm(VmError::NoMem),
+        MapError::Paging(err) => panic!("fork maps a missing lower-half leaf with valid user attributes: {err:?}"),
     }
 }
 
@@ -1182,6 +1211,7 @@ pub struct AddressSpace {
     /// User leaves (private, shared-anon, PTE_SHARED and PROT_NONE): statm's
     /// resident set, maintained by map_leaf/unmap_leaves.
     rss_pages: AtomicU64,
+    pub(crate) budget: Option<Arc<MemBudget>>,
     pub(crate) oom: super::oom::Record,
     inner: SleepMutex<AddressSpaceInner>,
 }
@@ -1189,6 +1219,12 @@ pub struct AddressSpace {
 impl AddressSpace {
     /// Allocate a fresh empty user address space copying kernel `L4[256..512]`.
     pub fn new() -> Result<Self, UserVmError> {
+        let budget = crate::linux::process::try_current_thread().and_then(|t| t.process().budget.clone());
+        Self::new_with_budget(budget)
+    }
+
+    /// Construct with the creator's immutable budget; exec and fork retain it.
+    pub fn new_with_budget(budget: Option<Arc<MemBudget>>) -> Result<Self, UserVmError> {
         let root = paging::new_user_root().ok_or(UserVmError::OutOfMemory)?;
         let brk = Brk::with_limit(USER_MIN, MMAP_TOP).expect("USER_MIN..MMAP_TOP is valid");
         Ok(Self {
@@ -1198,6 +1234,7 @@ impl AddressSpace {
             root,
             table_pages: AtomicUsize::new(0),
             rss_pages: AtomicU64::new(0),
+            budget,
             oom: super::oom::Record::new(),
             inner: SleepMutex::new(AddressSpaceInner {
                 stack_bottom: USER_STACK_BOTTOM,
@@ -1220,6 +1257,18 @@ impl AddressSpace {
         })
     }
 
+    fn reserve(&self, pages: u64) -> Result<Reservation<'_>, MapError> {
+        Reservation::new(self.budget.as_deref(), pages).map_err(|_| MapError::Budget)
+    }
+    fn uncharge(&self, pages: u64) {
+        if let Some(budget) = &self.budget {
+            budget.uncharge(pages);
+        }
+    }
+    fn uncharge_tables(&self) {
+        self.uncharge(self.table_pages.swap(0, Ordering::Relaxed) as u64);
+    }
+
     /// Resident user leaves, including shared and PROT_NONE leaves, without a walk.
     pub(crate) fn rss_pages(&self) -> u64 {
         self.rss_pages.load(Ordering::Relaxed)
@@ -1236,9 +1285,18 @@ impl AddressSpace {
     /// The caller holds Lock 1 (or exclusive lower-half ownership), the leaf
     /// is missing, and phys meets paging::map_user_page_counted's rules: a
     /// counted private reference, or a pinned cache frame with attrs.shared().
-    unsafe fn map_leaf(&self, va: VirtAddr, phys: PhysFrame, attrs: Attrs) -> Result<(), MapError> {
+    unsafe fn map_leaf(
+        &self,
+        va: VirtAddr,
+        phys: PhysFrame,
+        attrs: Attrs,
+        reservation: &mut Reservation<'_>,
+    ) -> Result<(), MapError> {
         // SAFETY: caller guarantees the mapping's lifetime, rights and exclusion.
-        unsafe { paging::map_user_page_counted(self.root, va, phys, attrs, &self.table_pages) }?;
+        unsafe {
+            paging::map_user_page_counted(self.root, va, phys, attrs, &self.table_pages, self.budget.as_deref())
+        }?;
+        reservation.consume();
         self.rss_pages.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1255,6 +1313,7 @@ impl AddressSpace {
             paging::unmap_user_range(self.root, start, end, |leaf| {
                 let before = self.rss_pages.fetch_sub(1, Ordering::Relaxed);
                 debug_assert!(before > 0, "resident leaf count underflow");
+                self.uncharge(1);
                 removed(leaf);
             });
         }
@@ -1473,7 +1532,7 @@ impl AddressSpace {
     ) -> Result<Arc<Self>, UserVmError> {
         // Declared first: rollback drops the child (and its `Mapped` entries)
         // only after both Lock 1s are released.
-        let child = Arc::new(Self::new()?);
+        let child = Arc::new(Self::new_with_budget(self.budget.clone())?);
         child.membarrier_registered.store(self.membarrier_registered(), Ordering::Release);
         let parent = self.inner.lock();
         if parent.torn_down {
@@ -1607,6 +1666,30 @@ impl AddressSpace {
         _copied: &mut AddressSpaceInner,
         sizes: &BTreeMap<u64, u64>,
     ) -> Result<(), UserVmError> {
+        let mut count = 0;
+        let mut addr = USER_MIN;
+        while let Some((va, leaf)) = next_user_leaf(self.root, &mut addr, USER_MAX) {
+            let vma = parent.vmas.find(va.as_u64()).expect("every user leaf has a VMA");
+            if leaf.shared || vma.flags.contains(VmaFlags::DONTFORK) {
+                continue;
+            }
+            if let Backing::SharedAnon { .. } = vma.backing {
+                let Some((object, offset)) = shared_anon_page(parent, vma, va.as_u64()) else {
+                    continue;
+                };
+                if !object.pages.lock().get(&offset).is_some_and(|p| p.frame() == leaf.phys) {
+                    continue;
+                }
+            }
+            if let Backing::File(fm) = vma.backing
+                && fm.offset + (va.as_u64() - vma.start)
+                    >= *sizes.get(&fm.file_id).expect("every file VMA has a mapped_files entry and a size")
+            {
+                continue; // never inherit a private copy wholly past EOF
+            }
+            count += 1;
+        }
+        let mut reservation = child.reserve(count).map_err(fork_map_error)?;
         let mut addr = USER_MIN;
         while let Some((va, leaf)) = next_user_leaf(self.root, &mut addr, USER_MAX) {
             let vma = parent.vmas.find(va.as_u64()).expect("every user leaf has a VMA");
@@ -1648,7 +1731,7 @@ impl AddressSpace {
             })?;
             // SAFETY: child Lock 1 is held and its missing leaf takes the
             // additional counted reference.
-            unsafe { map_user_frame(child, va, reference, attrs) }.map_err(fork_map_error)?;
+            unsafe { map_user_frame(child, va, reference, attrs, &mut reservation) }.map_err(fork_map_error)?;
         }
         Ok(())
     }
@@ -2605,9 +2688,14 @@ impl AddressSpace {
             }
         }
 
+        let mut reservation = match self.reserve(1) {
+            Ok(token) => token,
+            Err(error) => return map_error_fault(error),
+        };
+
         if let Backing::File(fm) = vma.backing {
             return match file_page(inner, &vma, fm, page_va, from_user) {
-                Ok(mapped) => self.map_file_page(inner, &vma, fm, page_va, is_write, &mapped),
+                Ok(mapped) => self.map_file_page(inner, &vma, fm, page_va, is_write, &mapped, &mut reservation),
                 Err(fail) => fail,
             };
         }
@@ -2634,14 +2722,16 @@ impl AddressSpace {
                 return FaultResult::BusError;
             };
             // SAFETY: Lock 1 is held, this shared anonymous leaf is missing.
-            return match unsafe { self.map_shared_anon(object, offset, page_va, prot_to_attrs(vma.prot)) } {
+            return match unsafe {
+                self.map_shared_anon_reserved(object, offset, page_va, prot_to_attrs(vma.prot), &mut reservation)
+            } {
                 Ok(()) => FaultResult::Resolved(Resolution::Anon),
                 Err(err) => map_error_fault(err),
             };
         }
 
         // SAFETY: Lock 1 is held and this valid anonymous leaf is missing.
-        if let Err(err) = unsafe { map_zeroed_user_page(self, page_va, prot_to_attrs(vma.prot)) } {
+        if let Err(err) = unsafe { map_zeroed_reserved(self, page_va, prot_to_attrs(vma.prot), &mut reservation) } {
             return map_error_fault(err);
         }
         if inner.stack_bounds().uncommitted(&vma, page_va.as_u64()) {
@@ -2662,9 +2752,22 @@ impl AddressSpace {
         va: VirtAddr,
         attrs: Attrs,
     ) -> Result<(), MapError> {
+        let mut reservation = self.reserve(1)?;
+        // SAFETY: caller guarantees Lock 1 and a missing shared anonymous leaf.
+        unsafe { self.map_shared_anon_reserved(object, object_offset, va, attrs, &mut reservation) }
+    }
+
+    unsafe fn map_shared_anon_reserved(
+        &self,
+        object: &Arc<SharedAnon>,
+        object_offset: u64,
+        va: VirtAddr,
+        attrs: Attrs,
+        reservation: &mut Reservation<'_>,
+    ) -> Result<(), MapError> {
         let page = object.page(object_offset)?;
         // SAFETY: caller holds Lock 1; the reference belongs to shared storage.
-        unsafe { map_user_frame(self, va, page, attrs) }
+        unsafe { map_user_frame(self, va, page, attrs, reservation) }
     }
 
     /// Resolve a write to a counted private leaf while Lock 1 is held.
@@ -2687,6 +2790,10 @@ impl AddressSpace {
             }
             return FaultResult::Resolved(Resolution::Cow);
         }
+        let mut reservation = match self.reserve(1) {
+            Ok(token) => token,
+            Err(error) => return map_error_fault(error),
+        };
         #[cfg(feature = "ktest")]
         cow_split_seam::hit(old);
         let Some(copy) = frame::alloc_owned() else {
@@ -2720,7 +2827,7 @@ impl AddressSpace {
         tlb::shoot_down(self, Shoot::Pages(va.as_u64()..va.as_u64() + PAGE_SIZE));
         // SAFETY: Lock 1 is held and the leaf is now missing. Its tables
         // remain, so replacing it cannot allocate or run out of frames.
-        unsafe { map_user_frame(self, va, copy, attrs) }.expect("retained private leaf tables");
+        unsafe { map_user_frame(self, va, copy, attrs, &mut reservation) }.expect("retained private leaf tables");
         // SAFETY: this is the counted leaf just removed, and `tlb::shoot_down`
         // retired it from every CPU that had this space loaded before we drop
         // its reference.
@@ -2733,6 +2840,7 @@ impl AddressSpace {
     /// `MAP_PRIVATE` store, else the cache's frame itself (`PTE_SHARED`,
     /// pinned in `pinned_pages`), writable only for a `MAP_SHARED` store,
     /// whose [`WritableMap`] is taken before the PTE becomes writable.
+    #[allow(clippy::too_many_arguments)] // The reservation accompanies the existing fault context.
     fn map_file_page(
         &self,
         inner: &mut AddressSpaceInner,
@@ -2741,9 +2849,10 @@ impl AddressSpace {
         page_va: VirtAddr,
         is_write: bool,
         mapped: &MappedPage,
+        reservation: &mut Reservation<'_>,
     ) -> FaultResult {
         if is_write && !fm.shared {
-            return self.map_private_copy(page_va, mapped, prot_to_attrs(vma.prot));
+            return self.map_private_copy(page_va, mapped, prot_to_attrs(vma.prot), reservation);
         }
         let writable = is_write && fm.may_write;
         if writable && mapped.volume_read_only() {
@@ -2771,7 +2880,7 @@ impl AddressSpace {
             Err(MapError::OutOfMemory)
         } else {
             // SAFETY: Lock 1 and the cache pin protect this missing leaf.
-            unsafe { self.map_leaf(page_va, page.phys_frame(), attrs) }
+            unsafe { self.map_leaf(page_va, page.phys_frame(), attrs, reservation) }
         };
         if let Err(err) = result {
             if let Some(guard) = guard {
@@ -2790,23 +2899,36 @@ impl AddressSpace {
 
     /// Map a private copy of `mapped` (its bytes below the file's size,
     /// zeros after) at the not-present `page_va` with `attrs`.
-    fn map_private_copy(&self, page_va: VirtAddr, mapped: &MappedPage, attrs: Attrs) -> FaultResult {
+    fn map_private_copy(
+        &self,
+        page_va: VirtAddr,
+        mapped: &MappedPage,
+        attrs: Attrs,
+        reservation: &mut Reservation<'_>,
+    ) -> FaultResult {
         let Some(mut copy) = frame::alloc_owned() else {
             return FaultResult::OutOfMemory;
         };
         mapped.copy_to_frame(&mut copy);
-        self.map_copy(page_va, copy, attrs, Resolution::File)
+        self.map_copy(page_va, copy, attrs, Resolution::File, reservation)
     }
 
     /// Map the private frame `copy` at the not-present `page_va`.
-    fn map_copy(&self, page_va: VirtAddr, copy: frame::OwnedFrame, attrs: Attrs, outcome: Resolution) -> FaultResult {
+    fn map_copy(
+        &self,
+        page_va: VirtAddr,
+        copy: frame::OwnedFrame,
+        attrs: Attrs,
+        outcome: Resolution,
+        reservation: &mut Reservation<'_>,
+    ) -> FaultResult {
         let copy = frame::UserFrame::from_owned(copy);
         debug_assert_eq!(frame::user_count(copy.frame()), 1, "private copy has one counted reference");
         // SAFETY: `self.root` is owned by `self`, the caller holds `inner`,
         // `page_va` is in `USER_MIN..USER_MAX` and not present, and `copy`
         // holds the only counted reference, transferred to the leaf only
         // if mapping succeeds (otherwise the token releases it).
-        match unsafe { map_user_frame(self, page_va, copy, attrs) } {
+        match unsafe { map_user_frame(self, page_va, copy, attrs, reservation) } {
             Ok(()) => FaultResult::Resolved(outcome),
             Err(err) => map_error_fault(err), // the unmapped reference was released
         }
@@ -2839,6 +2961,14 @@ impl AddressSpace {
             Err(fail) => return fail, // out of memory: the leaf stays as it was
         };
         let current = inner.pinned_pages.get(&va).is_some_and(|pin| Arc::ptr_eq(pin, mapped.page()));
+        let mut reservation = if !fm.shared || !current {
+            match self.reserve(1) {
+                Ok(token) => Some(token),
+                Err(error) => return map_error_fault(error),
+            }
+        } else {
+            None
+        };
         if !fm.shared {
             // Copy-on-write: the copy is taken first (the bytes below the
             // file's size now), then the shared leaf is cleared, flushed and
@@ -2852,12 +2982,26 @@ impl AddressSpace {
             };
             mapped.copy_to_frame(&mut copy);
             self.unmap_page_locked(inner, page_va);
-            return self.map_copy(page_va, copy, prot_to_attrs(vma.prot), Resolution::Cow);
+            return self.map_copy(
+                page_va,
+                copy,
+                prot_to_attrs(vma.prot),
+                Resolution::Cow,
+                reservation.as_mut().expect("copy reservation"),
+            );
         }
         if !current {
             // A page the cache has let go: map the one the file has now.
             self.unmap_page_locked(inner, page_va);
-            return self.map_file_page(inner, vma, fm, page_va, true, &mapped);
+            return self.map_file_page(
+                inner,
+                vma,
+                fm,
+                page_va,
+                true,
+                &mapped,
+                reservation.as_mut().expect("replacement reservation"),
+            );
         }
         // Dirty promotion: counted before the PTE becomes writable.
         if !fm.may_write {
@@ -2960,7 +3104,7 @@ impl AddressSpace {
         // SAFETY: the root is inactive and every leaf has been removed and
         // released. Only this space's exclusively owned tables remain.
         unsafe { paging::clear_user_lower_half(self.root, |_| unreachable!("all user leaves removed")) };
-        self.table_pages.store(0, Ordering::Relaxed);
+        self.uncharge_tables();
         inner.writable_maps.clear();
         inner.pinned_pages.clear();
         inner.images.clear();
@@ -2972,7 +3116,7 @@ impl AddressSpace {
         finish_gone_files(gone_files.into_values());
         drop(exe_files);
         debug_assert_eq!(self.rss_pages(), 0);
-        self.oom.reaped();
+        self.oom.reaped(self.budget.as_deref());
     }
 
     /// [`format_maps`](Self::format_maps) as text, for the ktests that
@@ -3483,6 +3627,7 @@ pub(crate) mod release_order {
 fn map_error_fault(err: MapError) -> FaultResult {
     match err {
         MapError::OutOfMemory => FaultResult::OutOfMemory,
+        MapError::Budget => FaultResult::BudgetExceeded,
         _ => FaultResult::Invalid,
     }
 }
@@ -3592,7 +3737,7 @@ impl Drop for AddressSpace {
             // SAFETY: all leaves were removed above; only exclusively owned
             // empty tables remain, and no CPU holds this root.
             unsafe { paging::destroy_user_root(self.root, |_| unreachable!("all user leaves removed")) };
-            self.table_pages.store(0, Ordering::Relaxed);
+            self.uncharge_tables();
             // No CPU holds this `CR3`: that was the flush. Dropping each
             // `Mapped` unregisters from its inode's leaf `Mappers` spinlock
             // and drops its open reference. A final mount release can take
@@ -6104,7 +6249,7 @@ impl AddressSpace {
                         StackGrowth::Deny,
                     ) {
                         FaultResult::Resolved(_) => (),
-                        FaultResult::OutOfMemory => return Err(errno::ENOMEM),
+                        FaultResult::OutOfMemory | FaultResult::BudgetExceeded => return Err(errno::ENOMEM),
                         _ => return Err(errno::EFAULT),
                     }
                 }
@@ -6381,6 +6526,7 @@ impl AddressSpace {
                 file: r.file.clone(),
             })
         }));
+        let mut reservation = self.reserve(leaves.len() as u64).map_err(|_| errno::ENOMEM)?;
         // Destination is already clear (unmapped above for FIXED, free for non-FIXED).
         for (va, leaf) in &leaves {
             let new_va = VirtAddr::new(dest + va.as_u64() - old).expect("validated destination");
@@ -6389,7 +6535,7 @@ impl AddressSpace {
                 let pin = Arc::clone(inner.pinned_pages.get(&va.as_u64()).expect("cache leaf pin"));
                 // SAFETY: Lock 1 is held, destination is clear, and the cloned
                 // cache pin keeps the read-only alias alive.
-                let result = unsafe { self.map_leaf(new_va, leaf.phys, attrs.with_shared(true)) };
+                let result = unsafe { self.map_leaf(new_va, leaf.phys, attrs.with_shared(true), &mut reservation) };
                 if result.is_ok() {
                     inner.pinned_pages.insert(new_va.as_u64(), pin);
                 }
@@ -6401,7 +6547,7 @@ impl AddressSpace {
                     Some(reference) => {
                         // SAFETY: destination is missing and takes the new reference;
                         // the temporary alias is read-only until the old leaf retires.
-                        unsafe { map_user_frame(self, new_va, reference, attrs) }
+                        unsafe { map_user_frame(self, new_va, reference, attrs, &mut reservation) }
                     }
                     None => Err(MapError::OutOfMemory),
                 }
@@ -8427,3 +8573,138 @@ crate::ktest!(
 fn prepare_shared_write(inner: &AddressSpaceInner, id: u64) -> Result<(), lumen_vfs::VfsError> {
     crate::vfs::cred::remove_privs(inner.mapped_files.get(&id).expect("mapped file").guard().inode().as_ref())
 }
+
+crate::ktest!(
+    fn sandbox_budget_balances_fork_unmap_and_exit() {
+        use crate::{kassert, kassert_eq};
+        let budget = Arc::new(MemBudget::new(657, 64));
+        let parent = Arc::new(AddressSpace::new_with_budget(Some(budget.clone())).map_err(|_| "space")?);
+        let a = parent
+            .map_anon_at(MapPlace::Hint(None), 2 * PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "anon")?;
+        for va in [a, a + PAGE_SIZE] {
+            kassert!(parent.handle_page_fault(va, FAULT_WRITE).is_resolved());
+        }
+        let parent_charge = 2 + parent.vm_status().page_table_bytes / PAGE_SIZE;
+        kassert_eq!(budget.charged(), parent_charge);
+        let child = parent.fork_copy().map_err(|_| "fork")?;
+        kassert!(Arc::ptr_eq(child.budget.as_ref().ok_or("child budget")?, &budget));
+        let child_charge = 2 + child.vm_status().page_table_bytes / PAGE_SIZE;
+        kassert_eq!(budget.charged(), parent_charge + child_charge);
+        // A CoW replacement reserves its new leaf, then uncharges the old one.
+        kassert!(child.handle_page_fault(a, FAULT_PRESENT | FAULT_WRITE).is_resolved());
+        kassert_eq!(budget.charged(), parent_charge + child_charge);
+        child.munmap(a, 2 * PAGE_SIZE).map_err(|_| "unmap")?;
+        kassert_eq!(budget.charged(), parent_charge + child_charge - 2);
+        child.teardown();
+        kassert_eq!(budget.charged(), parent_charge);
+        parent.teardown();
+        kassert_eq!(budget.charged(), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn sandbox_budget_refusal_and_spurious_fault_do_not_take_frames() {
+        use crate::{kassert, kassert_eq};
+        let budget = Arc::new(MemBudget::new(658, 4));
+        let space = Arc::new(AddressSpace::new_with_budget(Some(budget.clone())).map_err(|_| "space")?);
+        let a = space
+            .map_anon_at(MapPlace::Hint(None), 2 * PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "anon")?;
+        kassert!(space.handle_page_fault(a, FAULT_WRITE).is_resolved());
+        kassert_eq!(budget.charged(), 4);
+        let low_water = frame::LowWaterGuard::reset();
+        let before = frame::free_frames();
+        kassert_eq!(space.handle_page_fault(a + PAGE_SIZE, FAULT_WRITE), FaultResult::BudgetExceeded);
+        kassert_eq!(frame::free_frames(), before);
+        // An allocate-then-refund implementation also restores free_frames,
+        // but would lower the allocator's watermark and fail this assertion.
+        kassert_eq!(frame::counts().min_free, before);
+        drop(low_water);
+        kassert_eq!(budget.charged(), 4);
+        kassert!(file_vm_leaf(&space, a + PAGE_SIZE).is_none());
+        // The competing fault already installed the leaf: no reservation is
+        // needed on the now-spurious path, even with the budget exhausted.
+        kassert_eq!(
+            space.handle_page_fault(a, FAULT_PRESENT | FAULT_WRITE),
+            FaultResult::Resolved(Resolution::Spurious)
+        );
+        kassert_eq!(budget.charged(), 4);
+        kassert!(space.fork_copy().is_err());
+        kassert_eq!(budget.charged(), 4);
+        space.teardown();
+        kassert_eq!(budget.charged(), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn sandbox_budget_unused_fault_reservation_is_refunded() {
+        use crate::{kassert, kassert_eq};
+        let budget = Arc::new(MemBudget::new(659, 32));
+        let space = Arc::new(AddressSpace::new_with_budget(Some(budget.clone())).map_err(|_| "space")?);
+        let a = space
+            .map_anon_at(MapPlace::Hint(None), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "anon")?;
+        let before = budget.charged();
+        let token = space.reserve(1).map_err(|_| "reservation")?;
+        // Model a competing winner while this token is outstanding. Lock 1
+        // serializes actual installs; a retry sees Spurious and drops its token.
+        kassert!(space.handle_page_fault(a, FAULT_WRITE).is_resolved());
+        let installed = 1 + space.vm_status().page_table_bytes / PAGE_SIZE;
+        kassert_eq!(budget.charged(), before + installed + 1);
+        kassert!(space.handle_page_fault(a, FAULT_PRESENT | FAULT_WRITE).is_resolved());
+        drop(token);
+        kassert_eq!(budget.charged(), before + installed);
+        drop(space);
+        kassert_eq!(budget.charged(), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn sandbox_budget_file_fault_and_mremap_balance() {
+        use crate::{kassert, kassert_eq};
+        let fixture = crate::linux::exec::ExecFixture::new("/tmp/s3-budget-file", &[0x5a; PAGE_SIZE as usize])?;
+        let budget = Arc::new(MemBudget::new(665, 64));
+        let space = Arc::new(AddressSpace::new_with_budget(Some(budget.clone())).map_err(|_| "space")?);
+        let a = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                RW,
+                file_vm_open(&fixture.inode)?,
+                0,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "file map")?;
+        kassert_eq!(budget.charged(), 0);
+        kassert!(space.handle_page_fault(a, FAULT_USER).is_resolved());
+        kassert_eq!(budget.charged(), 1 + space.table_pages());
+        kassert!(space.handle_page_fault(a, FAULT_PRESENT | FAULT_USER | FAULT_WRITE).is_resolved());
+        kassert_eq!(budget.charged(), 1 + space.table_pages());
+        let b = 0x1000_0000;
+        kassert_eq!(
+            space.mremap(
+                a,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                b,
+                u64::MAX,
+                VmLimits::UNLIMITED
+            ),
+            Ok(b)
+        );
+        kassert!(file_vm_leaf(&space, a).is_none());
+        kassert!(file_vm_leaf(&space, b).is_some());
+        kassert_eq!(budget.charged(), 1 + space.table_pages());
+        space.munmap(b, PAGE_SIZE).map_err(|_| "unmap")?;
+        kassert_eq!(budget.charged(), space.table_pages());
+        space.teardown();
+        kassert_eq!(budget.charged(), 0);
+        Ok(())
+    }
+);

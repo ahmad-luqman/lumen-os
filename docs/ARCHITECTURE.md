@@ -10608,7 +10608,7 @@ this order, each `-EINVAL`:
 | `CLONE_CHILD_SETTID` | the child's tid written to `child_tid` in the child's memory by the child itself, with no lock held, before it first returns to user mode (a fault ignored, as Linux's `schedule_tail`) |
 | `CLONE_CHILD_CLEARTID` | `clear_child_tid = child_tid` |
 | `CLONE_SYSVSEM`, `CLONE_DETACHED`, `CLONE_IO`, `CLONE_PTRACE`, `CLONE_UNTRACED` | accepted, no effect (no System V semaphores, no ptrace; `CLONE_DETACHED` is ignored by Linux's `clone` too) |
-| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWNS` copies the mount tree and remaps the child root/cwd (#656); `CLONE_NEWUSER` creates S1's unmapped child user namespace; combining NEWUSER with FS/THREAD, or NEWNS with FS, gives `-EINVAL` before privilege checks; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
+| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWNS` copies the mount tree and remaps the child root/cwd (#656); `CLONE_NEWNET` creates a loopback-only network namespace with initial-namespace `CAP_SYS_ADMIN` (#657), and is refused with `CLONE_THREAD` because namespace membership is process-wide; `CLONE_NEWUSER` creates S1's unmapped child user namespace; combining NEWUSER with FS/THREAD, or NEWNS with FS, gives `-EINVAL` before privilege checks; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
 | `CLONE_CLEAR_SIGHAND`, `CLONE_INTO_CGROUP` | `clone3`-only flags above bit 31; they cannot reach legacy `clone` after its 32-bit mask (`clone3` stays `-ENOSYS`) |
 
 The census (#337) saw exactly two flag sets: `0x4111` (`posix_spawn`'s
@@ -14526,8 +14526,8 @@ charges with atomics and drops retired snapshots after both guards.
        state), M11's Process::creds (replacing Process::groups) and
        initial_creds::INITIAL (neither allocates or takes another lock),
        Process::exe_location, MNT_NAMESPACES, vfs::namespace::INITIAL,
-       Process::net_ns, NET_NAMESPACES,
-       NetNs::uplink and C1's audit queue, the devpts SLAVES table (taken under Tty::lock),
+       Process::net_ns, NET_NAMESPACES (#657; retire final namespace Arcs outside locks),
+       NetNs::uplink (#657), atomics-only MemBudget (reserve before frames; table charges never allocate), and C1's audit queue, the devpts SLAVES table (taken under Tty::lock),
        Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf
        under Process::signal, allocates on arm, #599), an inode's mappers list
        (section 5), FIFO slot and `PipePoll::end` (section 10), and `syscall/lock.rs`'s POSIX_WAITERS (a
@@ -17151,7 +17151,9 @@ kernel. The kernel is the trusted computing base.
   paths. File mappings enforce their open mount's `noexec` policy and retain
   its write references through partial unmap, remap and fork, blocking read-only
   remounts while writable descriptions remain mapped. The `sandbox` launcher builds a private root and removes its old
-  tree before dropping credentials; network policy remains S3.
+  tree before dropping credentials. S3 (#657) adds private loopback and abstract
+  UNIX names, address/port/protocol uplink grants, EACCES refusal logs and
+  immutable inherited memory budgets with OOM victims confined to the budget.
 - **Human in the loop for new authority:** capability prompts are rendered by
   the system (not by the agent or the app), state the scope in plain words, and
   cannot be clicked by agents (agents have no input-injection path at all).

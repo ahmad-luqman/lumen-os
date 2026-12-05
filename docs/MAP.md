@@ -16,6 +16,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/features/net.toml`).
 - `crates/lumen-net` (#459 PR 2, M9): Linux TCP/UDP semantics over the
   pinned smoltcp, with separate loopback and Ethernet interfaces/socket sets.
+  M11 S3 (#657): `namespace.rs` owns `NetPolicy`, `IpPrefix`, `Peer`,
+  protocol/port matching, mapped IPv4 normalization and fixed `StackChoice`;
+  `tests/namespaces.rs` checks isolated stacks and unbound-state migration.
   TCP_CONGESTION (#542): `lumen-net::TcpCongestion` defines the unrestricted
   `none`/`reno`/`cubic` reported selections; `congestion_tests` pins the default
   to smoltcp's actual `NoControl`. `lumen-sockabi::abi::TCP_CA_NAME_MAX` and
@@ -256,6 +259,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   MMIO window, crash-report walk; `protect_user_range_with`, one walk
   deciding each user leaf's rights, #375). `arch/x86_64/paging.rs`: CR3, TLB, NX/WP,
   PAT.
+  M11 S3 (#657): `AddressSpace::budget` owns resident/table charges;
+  `map_leaf` consumes Reservation tokens, fork reserves copied leaves,
+  unmap/teardown refund charges, and exec retains the process budget.
+  `mm/oom.rs::Scope` filters victims by budget and tracks independent pending
+  kills while sharing teardown generations.
   `mm/oom.rs` (#643): `recover` selects under `process::oom_decide` / `ProcTable::oom_decide`,
   marks the per-space `Record` through consuming `Selection` → `Marked` tokens,
   sends allocation-free thread-directed SI_KERNEL kills through `oom_kill_group`
@@ -1040,6 +1048,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `readlink`, `symlink`, `Start::link`, `Start::rename`) and
   `stat_from_metadata`/`statx_from_metadata`; the handlers' rules are in
   ARCHITECTURE section 8, "Handlers".
+  M11 S3 (#657): `net/namespace.rs` owns `NetNs`, the weak `NET_NAMESPACES`
+  registry, immutable socket namespace ownership, peer authority and refusal
+  rate limiting. The one `net/stack.rs` worker polls boot and private stacks;
+  `inet.rs` selects Own/Uplink once, checks sends and received datagrams;
+  `unix.rs` keys abstract names by namespace and type. `Process::net_ns`,
+  NEWNET clone/unshare/setns, and procfs net nsfs inodes retain namespace
+  identity. `sandbox.rs` parses `--net` and `--mem`; `tools/linux-m11/m11_net.c`
+  and `m11_mem.c` drive the S3 rows in `tests/scenarios/test_sandbox.py`.
   `net/` (M9; ARCHITECTURE sections 7, 8 and 10): `net/mod.rs` (`net::init`,
   called at boot after `linux::init`, #472/#474) and
   `net/virtio_net.rs` (#473: `VirtioNetDevice` implements lumen-net's
@@ -1094,7 +1110,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `DnsServers` and private-field `StaticConfig`/`DhcpLease` with `Display`,
   fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
-  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483, #540, #544: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
+  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483, #540, #544: `InetSocket`, `from_id_in`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
   Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, `rcvbuf_locked`, timeouts, `LingerState`, `EchoedSockOpts`, `passcred` (#540), separate `IP_RECVERR`/`IPV6_RECVERR`, separate `AF_INET6` `IP_TTL` (`inet->uc_ttl`, echoed-only deviation because smoltcp has one `hop_limit` per socket, used by `IPV6_UNICAST_HOPS`), bind reuse flags),
   `KernelPollHead`, readiness mapping, shared `accepts_sol_ip` and `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER` preserving stored seconds when toggled off — negative `l_linger` clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent `int` truncation — `SO_KEEPALIVE`, per-socket `SO_PASSCRED` (#540), `SO_PEERCRED` returning `invalid_abi_cred` (#540), `CAP_NET_ADMIN`-gated `SO_DEBUG` -> `-EACCES` (#540), `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK` (#540), `CAP_NET_ADMIN`-gated `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` above `rmem_max`/`wmem_max` via `sock_buf_size` (#540), `SO_RCVLOWAT` with TCP capped via `tcp_set_rcvlowat` using Lumen's default buffer `131_072 >> 1 = 65_536` (deviation from Linux's 3 MiB default cap) or stored `sk_rcvbuf >> 1`, get-only `SO_SNDLOWAT`, and `SOL_IP` forwarding on non-raw `AF_INET6` per `ipv6_setsockopt`/`ipv6_getsockopt`; logs `log::error!` before `-EIO` on unexpected `NetOpt`),
   shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` (timeouts already tick-quantized in `lumen-sockabi`, #482) helpers,
@@ -1802,7 +1818,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   edge cases and S1 departures; `tests/r2.rs` covers reviewer mutants and
   round 2 regressions; `tests/invariant.rs` checks fixed-seed
   sequences of all credential transitions and confinement to sandbox grants.
-- `crates/lumen-proc`: the POSIX process tree as logic (M8, #341;
+- `crates/lumen-proc`: M11 S3 (#657) adds atomic `budget::MemBudget` and
+  refunding `Reservation` tokens, plus `oom::choose_victim_in_scope` with
+  host tests for filtering, ordering, overage, overflow and concurrency.
+  The POSIX process tree as logic (M8, #341;
   ARCHITECTURE section 8): `ProcTree` (pids from 2 to a maximum, wrapping,
   never one in use as a pid, pgid or sid; `spawn_init`, `spawn_root`,
   `fork`, `exec`, `exit` with a reaper giving an `ExitOutcome` of

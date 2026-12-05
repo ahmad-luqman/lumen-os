@@ -1,5 +1,5 @@
 //! Dynamic `/proc` virtual filesystem (`procfs`, `dev = 0:4`), plus the
-//! shared initial network namespace inode on unmounted `nsfs` (`DevId::NSFS`,
+//! per-network-namespace nsfs inode inode on unmounted `nsfs` (`DevId::NSFS`,
 //! `dev = 0:10`).
 //!
 //! Virtual regular files report `st_size == 0`. Seq-file content is generated
@@ -193,20 +193,43 @@ const _: () = {
     }
 };
 
-/// Single kernel-wide initial network namespace inode on `DevId::NSFS` (`0:10`),
-/// shared across every `procfs` mount so every `/proc/<pid>/ns/net` resolves
-/// to the exact same `Arc` (matching Linux's `init_net.ns`).
-static INIT_NET_NS: SleepMutex<Option<Arc<ProcfsInode>>> = SleepMutex::new(None);
+/// nsfs descriptors pin their network namespace, as Linux v6.12 fs/nsfs.c
+/// ns_get_path does. Weak caching preserves identity without pinning teardown.
+fn net_ns_inode(namespace: Arc<crate::net::namespace::NetNs>) -> Arc<ProcfsInode> {
+    type Entry = (u64, Weak<ProcfsInode>);
+    static INODES: SleepMutex<Vec<Entry>> = SleepMutex::new(Vec::new());
+    let mut inodes = INODES.lock();
+    if let Some(inode) = inodes.iter().find(|(id, _)| *id == namespace.id()).and_then(|(_, inode)| inode.upgrade()) {
+        return inode;
+    }
+    let id = namespace.id();
+    let inode = Arc::new(ProcfsInode {
+        lock_id: next_lock_id(),
+        dev: DevId::NSFS,
+        kind: ProcKind::InitNetNs,
+        namespace: None,
+        net_namespace: Some(namespace),
+        ctime: time::realtime_timespec(),
+        fs: Weak::new(),
+        process: Weak::new(),
+        open_count: AtomicU32::new(0),
+        locks: SleepMutex::new(AdvisoryLocks::new()),
+    });
+    inodes.retain(|(_, inode)| inode.strong_count() != 0);
+    inodes.push((id, Arc::downgrade(&inode)));
+    inode
+}
 
 fn init_net_ns() -> Arc<ProcfsInode> {
-    let mut slot = INIT_NET_NS.lock();
-    if let Some(existing) = slot.as_ref() {
-        return Arc::clone(existing);
-    }
-    let created =
-        ProcfsInode::new(DevId::NSFS, ProcKind::InitNetNs, time::realtime_timespec(), Weak::new(), Weak::new());
-    *slot = Some(Arc::clone(&created));
-    created
+    net_ns_inode(crate::net::namespace::NetNs::initial())
+}
+
+pub(crate) fn net_namespace(inode: &dyn VfsInode) -> Option<Arc<crate::net::namespace::NetNs>> {
+    inode.as_any()?.downcast_ref::<ProcfsInode>()?.net_namespace.clone()
+}
+
+fn net_ns_ino(namespace: &crate::net::namespace::NetNs) -> u64 {
+    if namespace.id() == 0 { lumen_vfs::procfs::INO_INIT_NET_NS } else { 0x2_0000_0000 + namespace.id() }
 }
 
 fn mnt_ns_inode(namespace: Arc<super::namespace::MntNamespace>) -> Arc<ProcfsInode> {
@@ -226,6 +249,7 @@ fn mnt_ns_inode(namespace: Arc<super::namespace::MntNamespace>) -> Arc<ProcfsIno
         dev: DevId::NSFS,
         kind: ProcKind::MntNs(namespace.id()),
         namespace: Some(namespace),
+        net_namespace: None,
         ctime: time::realtime_timespec(),
         fs: Weak::new(),
         process: Weak::new(),
@@ -377,6 +401,7 @@ pub struct ProcfsInode {
     dev: DevId,
     kind: ProcKind,
     namespace: Option<Arc<super::namespace::MntNamespace>>,
+    net_namespace: Option<Arc<crate::net::namespace::NetNs>>,
     ctime: Timespec,
     fs: Weak<ProcfsShared>,
     process: Weak<process::Process>,
@@ -619,7 +644,9 @@ impl ProcfsInode {
                 if !process::has_namespaces(target.as_ref().expect("checked namespace")) {
                     Some(Err(VfsError::NoEnt))
                 } else {
-                    Some(Ok(init_net_ns() as Arc<dyn VfsInode>))
+                    Some(Ok(
+                        net_ns_inode(target.as_ref().expect("checked namespace").net_namespace()) as Arc<dyn VfsInode>
+                    ))
                 }
             }
             _ => None,
@@ -638,6 +665,7 @@ impl ProcfsInode {
             dev,
             kind,
             namespace: None,
+            net_namespace: None,
             ctime,
             fs,
             process,
@@ -1021,7 +1049,7 @@ impl VfsInode for ProcfsInode {
     }
 
     fn ino(&self) -> Ino {
-        self.kind.ino()
+        self.net_namespace.as_ref().map_or_else(|| self.kind.ino(), |ns| net_ns_ino(ns))
     }
 
     fn inode_type(&self) -> InodeType {
@@ -1079,7 +1107,8 @@ impl VfsInode for ProcfsInode {
     }
 
     fn pseudo_path(&self) -> Option<&'static [u8]> {
-        matches!(self.kind, ProcKind::InitNetNs).then_some(INIT_NET_NS_NAME)
+        (matches!(self.kind, ProcKind::InitNetNs) && self.net_namespace.as_ref().is_none_or(|ns| ns.id() == 0))
+            .then_some(INIT_NET_NS_NAME)
     }
 
     fn stat(&self) -> Result<Metadata, VfsError> {
@@ -1231,7 +1260,8 @@ impl VfsInode for ProcfsInode {
                 if !process::has_namespaces(target.as_ref().expect("checked namespace")) {
                     Err(VfsError::NoEnt)
                 } else {
-                    Ok(INIT_NET_NS_NAME.to_vec())
+                    Ok(format!("net:[{}]", net_ns_ino(&target.as_ref().expect("checked namespace").net_namespace()))
+                        .into_bytes())
                 }
             }
             _ => Err(VfsError::Inval),

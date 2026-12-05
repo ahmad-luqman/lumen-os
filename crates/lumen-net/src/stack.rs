@@ -51,6 +51,16 @@ struct Options {
     v6only: bool,
     maxseg: u16,
 }
+
+/// Allocation-free state transferable before a socket's first route choice.
+/// No port, transport, queue or namespace-owned reference is included.
+#[derive(Clone, Copy)]
+pub struct UnboundState {
+    options: Options,
+    rd: bool,
+    wr: bool,
+    error: Option<NetError>,
+}
 impl Options {
     fn fin_wait2_deadline(&self, now: Instant) -> Option<Instant> {
         self.linger2.timeout().map(|timeout| now + timeout)
@@ -583,6 +593,27 @@ impl<D: NetDevice> Stack<D> {
         self.entries[idx] = Some(e);
         self.live.push(idx);
         Ok(id)
+    }
+
+    /// Snapshot only a socket which has never acquired a local binding or
+    /// transport. The owner serializes this with operations on that socket.
+    pub fn unbound_state(&self, id: SockId) -> Result<UnboundState, NetError> {
+        let e = self.entry(id)?;
+        if !e.bound.is_none() || e.role != Role::Fresh || e.handles.iter().any(Option::is_some) {
+            return Err(NetError::Inval);
+        }
+        Ok(UnboundState { options: e.options, rd: e.rd, wr: e.wr, error: e.error })
+    }
+
+    /// Restore pre-route options and shutdown state into a newly opened slot.
+    pub fn install_unbound_state(&mut self, id: SockId, state: UnboundState) -> Result<(), NetError> {
+        self.unbound_state(id)?;
+        let e = self.entry_mut(id)?;
+        e.options = state.options;
+        e.rd = state.rd;
+        e.wr = state.wr;
+        e.error = state.error;
+        Ok(())
     }
     fn live_entries(&self) -> impl Iterator<Item = &Entry> {
         self.live.iter().map(|&i| self.entries[i].as_ref().unwrap())

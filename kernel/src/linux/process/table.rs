@@ -867,18 +867,44 @@ impl ProcTable {
 
     /// No allocation and no Lock 1: read counters, mark one space, and kill
     /// all its non-exiting sharers before releasing PROCS.
-    pub(super) fn oom_decide(&mut self, began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
+    pub(super) fn oom_decide_scoped(
+        &mut self,
+        began: u64,
+        last_chance: &mut bool,
+        scope: &crate::mm::oom::Scope,
+    ) -> crate::mm::oom::Decision {
         use crate::mm::oom::{self, Decision, KillReport};
-        let selection = match oom::before_selection(began, last_chance) {
+        let selection = match oom::before_selection_scoped(began, last_chance, scope) {
             Ok(selection) => selection,
             Err(decision) => return decision,
         };
-        let choose = || lumen_proc::oom::choose_victim(self.procs.values().filter_map(|p| self.oom_candidate(p)));
+        let choose = || {
+            lumen_proc::oom::choose_victim_in_scope(
+                scope.id(),
+                self.procs.values().filter_map(|p| {
+                    let candidate = self.oom_candidate(p)?;
+                    let mm = p.mm.lock();
+                    let space = mm.as_ref()?;
+                    if space.oom.is_victim() {
+                        return None;
+                    }
+                    let budget = space.budget.as_ref().map(|b| b.id);
+                    Some((candidate, budget))
+                }),
+            )
+        };
         #[cfg(feature = "ktest")]
-        let winner = oom::test_choice().unwrap_or_else(choose);
+        let winner = if scope.id().is_none() { oom::test_choice().unwrap_or_else(choose) } else { choose() };
         #[cfg(not(feature = "ktest"))]
         let winner = choose();
-        let Some(pid) = winner else { return Decision::Fallback };
+        let Some(pid) = winner else {
+            let retiring = self.procs.values().any(|p| {
+                p.mm.lock().as_ref().is_some_and(|mm| {
+                    mm.oom.is_victim() && (scope.id().is_none() || mm.budget.as_ref().map(|b| b.id) == scope.id())
+                })
+            });
+            return if retiring { selection.wait() } else { Decision::Fallback };
+        };
         let Some(process) = self.procs.get(&pid) else {
             debug_assert!(false, "OOM winner {pid} not in PROCS");
             return Decision::Retry;

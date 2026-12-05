@@ -296,3 +296,107 @@ def test_boot_namespace_bind_keeps_process_launch_paths(boot, tmp_path):
         assert "exit=0" in detached, detached
     cleaned = run(m, "linux /bin/rmdir /tmp/s2-root-bind /tmp/s2-dev-bind", 90)
     assert "exit=0" in cleaned, cleaned
+
+
+def test_network_policy_blocks_disallowed_peer(boot, artifacts, tmp_path):
+    """S3 routes allowed peers, refuses HTTP, and retains private lo/abstract names."""
+    from lumen_harness.klog import SANDBOX_NET_DENIED
+    from lumen_harness.netfix import NetFixture
+    from lumen_harness.qemu import require_user_network, wait_restricted_dhcp_lease
+
+    require_user_network()
+    with NetFixture(artifacts=artifacts) as net:
+        m = boot_with_virtio_rng(
+            boot,
+            "qemutest",
+            devices=Devices(blk_image=copy_rootfs(tmp_path), services=net.services, rng=True),
+        )
+        m.expect(r"lumen> ", 60)
+        wait_restricted_dhcp_lease(m)
+        listener = run(m, "linux /usr/local/bin/m11_net --listen", 90)
+        listener_pid = int(re.search(r"ready (\d+)", listener)[1])
+        control = run(m, "linux /usr/local/bin/m11_net --control", 90)
+        assert "ok abstract_control" in control and "FAIL" not in control, control
+        out = run(
+            m,
+            "sandbox --net allow=10.0.2.100:7 -- m11_net",
+            120,
+            allow=SANDBOX_NET_DENIED,
+        )
+        for check in (
+            "allowed_connect",
+            "echo",
+            "denied_connect",
+            "abstract_isolated",
+            "own_loopback",
+            "own_accept",
+        ):
+            assert f"ok {check}" in out, out
+        assert "FAIL" not in out and "sandbox: exit=0" in out, out
+        denials = [
+            found
+            for line in m.output.splitlines()
+            if (found := re.fullmatch(SANDBOX_NET_DENIED, without_stamp(line)))
+        ]
+        assert len(denials) == 1, m.output
+        assert denials[0]["address"] == "10.0.2.100" and denials[0]["port"] == "80"
+        assert net.accepted("echo") >= 1
+        assert net.accepted("http") == 0
+        isolated = run(m, "linux /bin/busybox unshare -n /usr/local/bin/m11_net --isolated", 90)
+        assert "ok no_uplink" in isolated and "FAIL" not in isolated, isolated
+        parked = run(m, "sandbox --net none -- m11_net --park", 90)
+        target = int(re.search(r"ready (\d+)", parked)[1])
+        entered = run(
+            m, f"linux /bin/busybox nsenter -t {target} -n /usr/local/bin/m11_net --interfaces", 90
+        )
+        assert "ok only_lo" in entered and "FAIL" not in entered, entered
+        run(m, f"linux /bin/busybox kill -9 {target} {listener_pid}", 90)
+        m.close()
+
+
+def test_sandbox_memory_budget_kills_inside_only(boot, tmp_path):
+    """Budget OOM picks the 24 MiB member while the larger outsider survives."""
+    from lumen_harness.klog import SANDBOX_OOM_KILL
+
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="512M", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    parked = run(m, "linux /usr/local/bin/m11_mem --park 96", 120)
+    outside = int(re.search(r"ready (\d+)", parked)[1])
+    script = (
+        "m11_mem --hold 24 /tmp/s3-ready & first=$!; "
+        "while [ ! -s /tmp/s3-ready ]; do sleep 0.01; done; "
+        "m11_mem --fill 16; second=$?; wait $first; victim=$?; "
+        "echo victim_pid=$first victim_status=$victim fill_status=$second"
+    )
+    # Keep each serial shell command below its 160-column limit; the complete
+    # script enters through a read-only bind into the fresh sandbox root.
+    import base64
+
+    encoded = base64.b64encode(script.encode()).decode()
+    for start in range(0, len(encoded), 64):
+        run(m, f"linux /bin/sh -c 'echo {encoded[start : start + 64]} >> /tmp/s3-b64'", 90)
+    run(m, "linux /bin/sh -c 'base64 -d /tmp/s3-b64 > /tmp/s3-mem'", 90)
+    out = run(
+        m,
+        "sandbox --bind /tmp/s3-mem:/script:ro --mem 32M -- /bin/sh /script",
+        180,
+        allow=SANDBOX_OOM_KILL,
+    )
+    ready = re.search(r"ready (\d+)", out)
+    assert ready, out
+    victim = int(ready[1])
+    assert "done" in out and "sandbox: exit=0" in out, out
+    assert f"victim_pid={victim} victim_status=137 fill_status=0" in out, out
+    kills = [
+        found
+        for line in m.output.splitlines()
+        if (found := re.fullmatch(SANDBOX_OOM_KILL, without_stamp(line)))
+    ]
+    assert len(kills) == 1, m.output
+    assert int(kills[0]["victim"]) == victim and kills[0]["limit"] == "32768"
+    assert int(kills[0]["faulter"]) != victim
+    alive = run(m, f"linux /bin/sh -c 'kill -0 {outside} && echo OUTSIDE_ALIVE'", 90)
+    assert "OUTSIDE_ALIVE" in alive, alive
+    run(m, f"linux /bin/busybox kill -9 {outside}", 90)

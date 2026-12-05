@@ -490,7 +490,7 @@ fn start_connect(socket: &InetSocket, remote: IpEndpoint) -> Result<(), NetError
 /// (lumen-net answers `Already` while the handshake runs), taken without
 /// notifying inside the wait; the change is notified after it.
 fn wait_connected(socket: &InetSocket, remote: IpEndpoint) -> Result<(), u32> {
-    let net = NetStack::get();
+    let net = socket.net();
     let id = socket.id();
     let dl = deadline(socket.opts().lock().sndtimeo);
     let mut outcome = None;
@@ -552,7 +552,7 @@ fn accept_inet(socket: &InetSocket, state: &TcpState, nonblock: bool) -> Result<
                 }
                 let tcp_state = state.clone_state();
                 // Registered outside the stack lock, as from_id_with_opts requires.
-                let child = InetSocket::from_id_with_opts(child, family, Proto::Tcp(tcp_state), opts);
+                let child = socket.accepted(child, Proto::Tcp(tcp_state), opts);
                 return Ok((child, address(family, peer)));
             }
             // accept succeeds when a listener has a queued child (`readable`)

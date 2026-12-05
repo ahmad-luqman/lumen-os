@@ -143,7 +143,7 @@ pub fn now() -> Instant {
 }
 
 impl NetStack {
-    fn new(budget: &'static Budget, seed: u64) -> Result<Self, NetError> {
+    pub(super) fn new(budget: &'static Budget, seed: u64) -> Result<Self, NetError> {
         let stack = Stack::try_new(Loopback::try_new(LO_MTU, 16)?, now(), seed)?;
         let mut entries = reserved(NET_ENTRIES)?;
         entries.resize_with(NET_ENTRIES, || None);
@@ -209,6 +209,11 @@ impl NetStack {
     pub fn kick(&self) {
         self.kicked.store(true, Ordering::Release);
         self.wake.wake_one();
+        if let Some(boot) = Self::try_get()
+            && !core::ptr::eq(boot, self)
+        {
+            boot.kick();
+        }
     }
     /// Shared budget for preparations made before taking the stack lock.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // C3/C4/C6 preparations
@@ -424,6 +429,89 @@ impl NetStack {
             entry.warned = false;
         }
     }
+    fn poll_once(&self, notifications: &mut Notifications, shortfalls: &mut Shortfalls) -> (u64, bool, u64, u64) {
+        let (more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome) = {
+            let mut inner = self.lock();
+            // Sample immediately before looking at the device, including
+            // IRQs that arrived while acquisition of inner was blocked.
+            let before_poll = virtio_net::BELL.rings();
+            let before = inner.stack.device_mut().map(|device| device.completions());
+            if let Some(device) = inner.stack.device_mut() {
+                device.selftest_step();
+            }
+            let now_ns = crate::time::now_ns();
+            let time = now();
+            let round = inner.stack.poll_round(time);
+            let lease_outcome = match round.lease {
+                Some(Ok(event)) => inner.eth.apply_lease(event).map(Ok),
+                Some(Err(err)) => inner.eth.note_dhcp_config_error().then_some(Err(err)),
+                None => None,
+            };
+            let (usable, full) = inner.stack.device_mut().map_or((true, false), |d| (d.usable(), d.tx_full()));
+            let next = lumen_net::worker_deadline(
+                usable,
+                full,
+                inner.stack.poll_at(time),
+                inner.stack.poll_at_while_eth_blocked(time),
+            );
+            let answered = inner.stack.device_mut().map(|device| device.completions()) != before;
+            let NetInner { stack, entries, .. } = &mut *inner;
+            for id in stack.changed() {
+                if let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade()) {
+                    let current = sock.id() == *id;
+                    // Even a mismatched last Arc must be dropped outside
+                    // inner: InetSocket::drop takes this lock again.
+                    debug_assert!(notifications.len() < notifications.capacity());
+                    notifications.push((sock, current));
+                }
+            }
+            for &(id, iface, count) in stack.shortfalls() {
+                if let Some(sizes) = stack.listener_sizes(id) {
+                    debug_assert!(shortfalls.len() < shortfalls.capacity());
+                    shortfalls.push((id, iface, count, sizes));
+                }
+            }
+            // A ring during the round is an answered interrupt, not a
+            // missed one. Keep before_poll as seen so it prompts a recheck.
+            let after_poll = virtio_net::BELL.rings();
+            (round.more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome)
+        };
+        match lease_outcome {
+            Some(Ok(change)) => config::log_lease_change(change),
+            Some(Err(error)) => config::log_dhcp_config_error(error),
+            None => {}
+        }
+        for (sock, current) in notifications.drain(..) {
+            if current {
+                sock.notify();
+            }
+        }
+        let mut installed = false;
+        for (id, iface, count, sizes) in shortfalls.drain(..) {
+            for _ in 0..count {
+                let result =
+                    prepare_tcp(self.budget, sizes).and_then(|prep| self.with(|s| s.refill(id, iface, prep, now())));
+                match result {
+                    Ok(true) => {
+                        installed = true;
+                        self.refill_succeeded(id);
+                    }
+                    Ok(false) => break,
+                    Err(error) => {
+                        self.refill_failed(id, error);
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "ktest")]
+        self.rounds.fetch_add(1, Ordering::SeqCst);
+        // Immediate receive work wins over Ethernet backpressure. An
+        // expired egress deadline on a full TX queue must not busy-loop.
+        let deadline = if more || installed { 0 } else { idle_deadline(now_ns, time, next) };
+        (deadline, answered, before_poll, after_poll)
+    }
+
     fn run(&self, mut notifications: Notifications, mut shortfalls: Shortfalls) -> ! {
         // Reserved before spawn; neither vector grows while inner is held.
         let mut seen = virtio_net::BELL.rings();
@@ -450,91 +538,20 @@ impl NetStack {
             // visible at the next wait. B2 also rings after 16 bad RX entries.
             self.kicked.store(false, Ordering::Release);
             let silent_deadline = !woke && started < deadline;
-            let (more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome) = {
-                let mut inner = self.lock();
-                // Sample immediately before looking at the device, including
-                // IRQs that arrived while acquisition of inner was blocked.
-                let before_poll = virtio_net::BELL.rings();
-                let before = inner.stack.device_mut().map(|device| device.completions());
-                if let Some(device) = inner.stack.device_mut() {
-                    device.selftest_step();
-                }
-                let now_ns = crate::time::now_ns();
-                let time = now();
-                let round = inner.stack.poll_round(time);
-                let lease_outcome = match round.lease {
-                    Some(Ok(event)) => inner.eth.apply_lease(event).map(Ok),
-                    Some(Err(err)) => inner.eth.note_dhcp_config_error().then_some(Err(err)),
-                    None => None,
-                };
-                let (usable, full) = inner.stack.device_mut().map_or((true, false), |d| (d.usable(), d.tx_full()));
-                let next = lumen_net::worker_deadline(
-                    usable,
-                    full,
-                    inner.stack.poll_at(time),
-                    inner.stack.poll_at_while_eth_blocked(time),
-                );
-                let answered = inner.stack.device_mut().map(|device| device.completions()) != before;
-                let NetInner { stack, entries, .. } = &mut *inner;
-                for id in stack.changed() {
-                    if let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade()) {
-                        let current = sock.id() == *id;
-                        // Even a mismatched last Arc must be dropped outside
-                        // inner: InetSocket::drop takes this lock again.
-                        debug_assert!(notifications.len() < notifications.capacity());
-                        notifications.push((sock, current));
-                    }
-                }
-                for &(id, iface, count) in stack.shortfalls() {
-                    if let Some(sizes) = stack.listener_sizes(id) {
-                        debug_assert!(shortfalls.len() < shortfalls.capacity());
-                        shortfalls.push((id, iface, count, sizes));
-                    }
-                }
-                // A ring during the round is an answered interrupt, not a
-                // missed one. Keep before_poll as seen so it prompts a recheck.
-                let after_poll = virtio_net::BELL.rings();
-                (round.more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome)
-            };
-            match lease_outcome {
-                Some(Ok(change)) => config::log_lease_change(change),
-                Some(Err(error)) => config::log_dhcp_config_error(error),
-                None => {}
-            }
+            let (next, answered, before_poll, after_poll) = self.poll_once(&mut notifications, &mut shortfalls);
             if silent_deadline && before_poll == seen && after_poll == seen && answered {
                 // The IRQ can still be in flight after the final sample. This
                 // recovery observation must not make a healthy boot warn.
                 virtio_net::BELL.note_missed_info(None);
             }
             seen = before_poll;
-            for (sock, current) in notifications.drain(..) {
-                if current {
-                    sock.notify();
-                }
+            deadline = next;
+            let mut cursor = 0;
+            while let Some(ns) = super::namespace::next(cursor) {
+                cursor = ns.id();
+                let (next, _, _, _) = ns.stack().poll_once(&mut notifications, &mut shortfalls);
+                deadline = deadline.min(next);
             }
-            let mut installed = false;
-            for (id, iface, count, sizes) in shortfalls.drain(..) {
-                for _ in 0..count {
-                    let result = prepare_tcp(self.budget, sizes)
-                        .and_then(|prep| self.with(|s| s.refill(id, iface, prep, now())));
-                    match result {
-                        Ok(true) => {
-                            installed = true;
-                            self.refill_succeeded(id);
-                        }
-                        Ok(false) => break,
-                        Err(error) => {
-                            self.refill_failed(id, error);
-                            break;
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "ktest")]
-            self.rounds.fetch_add(1, Ordering::SeqCst);
-            // Immediate receive work wins over Ethernet backpressure. An
-            // expired egress deadline on a full TX queue must not busy-loop.
-            deadline = if more || installed { 0 } else { idle_deadline(now_ns, time, next) };
         }
     }
 }
@@ -758,11 +775,12 @@ fn first_ipv4(addrs: &[lumen_net::IpCidr]) -> Option<lumen_net::Ipv4Cidr> {
 /// stack (`None` if unconfigured, so `SIOCGIFADDR` returns `-EADDRNOTAVAIL`).
 /// Only when `NetStack` has not initialized (e.g. no entropy) does `lo` fall
 /// back to `127.0.0.1/8`.
-fn list_interfaces() -> [Option<NetIfInfo>; 2] {
+fn list_interfaces(namespace: &super::namespace::NetNs) -> [Option<NetIfInfo>; 2] {
     use crate::linux::{ifreq, net::net_device_flags as iff};
     use lumen_net::{Ipv4Address, Ipv4Cidr, NetDevice as _};
 
-    let (lo_ipv4, eth) = if let Some(net) = NetStack::try_get() {
+    let (lo_ipv4, eth) = if NetStack::try_get().is_some() {
+        let net = namespace.stack();
         let inner = net.lock();
         let lo_v4 = first_ipv4(inner.stack.interface_addresses(IfaceId::Lo));
         let eth_v4 = first_ipv4(inner.stack.interface_addresses(IfaceId::Eth0));
@@ -928,7 +946,7 @@ fn encode_ifconf(
     ((written * ifreq::IFREQ_LEN) as i32, written)
 }
 
-fn gifconf_ioctl(arg: u64) -> Result<u64, u32> {
+fn gifconf_ioctl(arg: u64, namespace: &super::namespace::NetNs) -> Result<u64, u32> {
     use crate::linux::{errno, ifreq};
     use crate::user::{copy_from_user, copy_to_user};
 
@@ -938,7 +956,7 @@ fn gifconf_ioctl(arg: u64) -> Result<u64, u32> {
     let ifc_buf =
         u64::from_le_bytes(raw[ifreq::IFCONF_BUF_OFFSET..ifreq::IFCONF_BUF_OFFSET + 8].try_into().expect("8 bytes"));
 
-    let slots = list_interfaces();
+    let slots = list_interfaces(namespace);
     let mut active = [slots[0].unwrap(); 2];
     let count = if let Some(eth) = slots[1] {
         active[1] = eth;
@@ -959,7 +977,12 @@ fn gifconf_ioctl(arg: u64) -> Result<u64, u32> {
     Ok(0)
 }
 
-fn gifreq_ioctl(cmd: u32, family: lumen_sockabi::Family, arg: u64) -> Result<u64, u32> {
+fn gifreq_ioctl(
+    cmd: u32,
+    family: lumen_sockabi::Family,
+    arg: u64,
+    namespace: &super::namespace::NetNs,
+) -> Result<u64, u32> {
     use crate::linux::{errno, ifreq};
     use crate::user::{copy_from_user, copy_to_user};
 
@@ -969,7 +992,7 @@ fn gifreq_ioctl(cmd: u32, family: lumen_sockabi::Family, arg: u64) -> Result<u64
     let mut raw = [0u8; ifreq::IFREQ_LEN];
     copy_from_user(&mut raw, arg).map_err(|_| errno::EFAULT)?;
 
-    let slots = list_interfaces();
+    let slots = list_interfaces(namespace);
     let mut active = [slots[0].unwrap(); 2];
     let count = if let Some(eth) = slots[1] {
         active[1] = eth;
@@ -993,10 +1016,15 @@ fn gifreq_ioctl(cmd: u32, family: lumen_sockabi::Family, arg: u64) -> Result<u64
 ///   return `-ENOTTY`, matching Linux).
 ///
 /// Never holds `NetStack::inner` across user memory copies.
-pub(crate) fn netdev_ioctl(cmd: u32, family: lumen_sockabi::Family, arg: u64) -> Result<u64, u32> {
+pub(crate) fn netdev_ioctl(
+    cmd: u32,
+    family: lumen_sockabi::Family,
+    arg: u64,
+    namespace: &super::namespace::NetNs,
+) -> Result<u64, u32> {
     match cmd {
-        crate::linux::ioctl::SIOCGIFCONF => gifconf_ioctl(arg),
-        _ => gifreq_ioctl(cmd, family, arg),
+        crate::linux::ioctl::SIOCGIFCONF => gifconf_ioctl(arg, namespace),
+        _ => gifreq_ioctl(cmd, family, arg, namespace),
     }
 }
 

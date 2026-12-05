@@ -672,6 +672,9 @@ pub fn free_frames() -> usize {
 }
 
 #[cfg(feature = "ktest")]
+pub(super) use checks::LowWaterGuard;
+
+#[cfg(feature = "ktest")]
 mod checks {
     //! Helpers for the in-kernel tests below.
 

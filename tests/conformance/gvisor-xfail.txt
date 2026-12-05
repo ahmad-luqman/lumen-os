@@ -132,9 +132,3 @@ socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTes
 socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/7 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
 socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/8 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
 socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/9 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/0 # needs network namespaces (M11) #540
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/1 # needs network namespaces (M11) #540
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/2 # needs network namespaces (M11) #540
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/3 # needs network namespaces (M11) #540
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/4 # needs network namespaces (M11) #540
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/5 # needs network namespaces (M11) #540

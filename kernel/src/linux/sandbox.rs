@@ -24,6 +24,8 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let mut grant = 0;
     let mut root_dir = None;
     let mut binds = Vec::new();
+    let mut net_policy = None;
+    let mut memory_pages = None;
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
         let Some(value) = args.get(i + 1) else {
@@ -31,6 +33,22 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         };
         match args[i].as_str() {
             "--root" => root_dir = Some(value.clone()),
+            "--net" => {
+                net_policy = if value == "none" {
+                    None
+                } else if let Some(rules) = value.strip_prefix("allow=") {
+                    match rules.parse::<lumen_net::namespace::NetPolicy>() {
+                        Ok(policy) => Some(Arc::new(policy)),
+                        Err(_) => return ctx.fail("sandbox: invalid network allowlist"),
+                    }
+                } else {
+                    return ctx.fail("sandbox: expected --net none|allow=IP:PORT[/tcp|udp],...");
+                };
+            }
+            "--mem" => match memory_limit(value) {
+                Some(pages) => memory_pages = Some(pages),
+                None => return ctx.fail("sandbox: invalid memory size (bytes or K, M, G)"),
+            },
             "--bind" => match Bind::parse(value) {
                 Some(bind) => binds.push(bind),
                 None => return ctx.fail("sandbox: expected --bind SRC:DST[:ro] with an absolute destination"),
@@ -88,7 +106,12 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         alloc::format!("/usr/local/bin/{}", command[0])
     };
     let command: Vec<String> = command.to_vec();
-    let space = match crate::mm::user_vm::AddressSpace::new() {
+    let namespace = match crate::net::namespace::NetNs::new(u64::from(number), net_policy) {
+        Ok(ns) => ns,
+        Err(_) => return ctx.fail("sandbox: network namespace allocation failed"),
+    };
+    let budget = memory_pages.map(|pages| Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), pages)));
+    let space = match crate::mm::user_vm::AddressSpace::new_with_budget(budget) {
         Ok(space) => space,
         Err(_) => return ctx.fail("sandbox: address space allocation failed"),
     };
@@ -107,6 +130,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let handle = match crate::sched::spawn_user_on(crate::arch::cpu_index(), thread_name, Arc::new(space), move || {
         let pid = process::register_current(io, false, Vec::new(), None, stdio);
         let p = process::current_process();
+        p.install_net_namespace(namespace);
 
         // Resolve and load with the sandbox's credentials, including directory
         // search and interpreter permissions, before entering any user code.
@@ -343,6 +367,31 @@ crate::ktest!(
         crate::kassert!(Bind::parse(":rw").is_none());
         crate::kassert!(Bind::parse("/src:/dst").is_some());
         crate::kassert!(Bind::parse("/src:/dst:ro").is_some());
+        Ok(())
+    }
+);
+
+/// Parse positive, page-aligned binary sizes without wrapping or rounding up.
+fn memory_limit(value: &str) -> Option<u64> {
+    let (number, scale) = match value.as_bytes().last()? {
+        b'K' => (&value[..value.len() - 1], 1024u64),
+        b'M' => (&value[..value.len() - 1], 1024u64 * 1024),
+        b'G' => (&value[..value.len() - 1], 1024u64 * 1024 * 1024),
+        _ => (value, 1),
+    };
+    let bytes = number.parse::<u64>().ok()?.checked_mul(scale)?;
+    (bytes >= 4096 && bytes.is_multiple_of(4096)).then_some(bytes / 4096)
+}
+
+crate::ktest!(
+    fn sandbox_memory_size_validates_units_alignment_and_overflow() {
+        use crate::kassert_eq;
+        for (input, pages) in [("4096", 1), ("4K", 1), ("32M", 8192), ("1G", 262144)] {
+            kassert_eq!(memory_limit(input), Some(pages));
+        }
+        for input in ["0", "1", "4097", "1K", "-1M", "32m", "18446744073709551615G", ""] {
+            kassert_eq!(memory_limit(input), None);
+        }
         Ok(())
     }
 );

@@ -11,6 +11,29 @@ use crate::{linux::process, sched};
 const NONE: u8 = 0;
 const VICTIM: u8 = 1;
 const REAPED: u8 = 2;
+const BUDGET_VICTIM: u8 = 3;
+
+/// An empty frame allocator is global; budget refusals can kill only members.
+#[derive(Clone)]
+pub(crate) enum Scope {
+    Global,
+    Budget(Arc<lumen_proc::budget::MemBudget>),
+}
+
+impl Scope {
+    pub(crate) fn id(&self) -> Option<u64> {
+        match self {
+            Self::Global => None,
+            Self::Budget(b) => Some(b.id),
+        }
+    }
+    fn pending(&self) -> bool {
+        match self {
+            Self::Global => OOM_PENDING.load(Ordering::SeqCst) != 0,
+            Self::Budget(b) => b.pending.load(Ordering::SeqCst),
+        }
+    }
+}
 static OOM_PENDING: AtomicUsize = AtomicUsize::new(0);
 static OOM_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "ktest")]
@@ -25,13 +48,28 @@ impl Record {
         Self(AtomicU8::new(NONE))
     }
 
-    pub(super) fn is_victim(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == VICTIM
+    pub(crate) fn is_victim(&self) -> bool {
+        matches!(self.0.load(Ordering::SeqCst), VICTIM | BUDGET_VICTIM)
     }
 
     /// Called by selection under PROCS (and by ktests). Publish the count before the flag
     /// so a racing teardown cannot decrement an uncounted victim.
+    #[cfg(feature = "ktest")]
     fn mark(&self) -> bool {
+        self.mark_scoped(&Scope::Global)
+    }
+
+    fn mark_scoped(&self, scope: &Scope) -> bool {
+        if let Scope::Budget(budget) = scope {
+            if budget.pending.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+            if self.0.compare_exchange(NONE, BUDGET_VICTIM, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                budget.pending.store(false, Ordering::SeqCst);
+                return false;
+            }
+            return true;
+        }
         OOM_PENDING.fetch_add(1, Ordering::SeqCst);
         if self.0.compare_exchange(NONE, VICTIM, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             OOM_PENDING.fetch_sub(1, Ordering::SeqCst);
@@ -42,17 +80,17 @@ impl Record {
 
     /// Called after teardown releases all user leaves, lower-half tables and Lock 1, never
     /// from Drop: a final Arc may be dropped under a scheduler queue lock.
-    pub(super) fn reaped(&self) {
-        if self.0.swap(REAPED, Ordering::SeqCst) == VICTIM {
-            // Publish freed memory before pending reaches zero.
-            OOM_GEN.fetch_add(1, Ordering::SeqCst);
-            let old = OOM_PENDING.fetch_sub(1, Ordering::SeqCst);
-            debug_assert!(old > 0);
-            // A waiter that sampled the first bump while pending was nonzero
-            // still needs a later generation before wake_all.
-            OOM_GEN.fetch_add(1, Ordering::SeqCst);
-            OOM_WAIT.wake_all();
+    pub(super) fn reaped(&self, budget: Option<&lumen_proc::budget::MemBudget>) {
+        let old = self.0.swap(REAPED, Ordering::SeqCst);
+        OOM_GEN.fetch_add(1, Ordering::SeqCst);
+        if old == VICTIM {
+            let count = OOM_PENDING.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(count > 0);
+        } else if old == BUDGET_VICTIM {
+            budget.expect("budget victim retains its budget").pending.store(false, Ordering::SeqCst);
         }
+        OOM_GEN.fetch_add(1, Ordering::SeqCst);
+        OOM_WAIT.wake_all();
     }
 }
 
@@ -85,8 +123,9 @@ pub(crate) enum Decision {
 /// Permission to mark a candidate after the generation and pending checks.
 /// Production callers keep PROCS held from this check through mark and kill.
 #[must_use]
-pub(crate) struct Selection {
+pub(crate) struct Selection<'a> {
     seen: u64,
+    scope: &'a Scope,
 }
 
 /// One successful mark; consuming it completes exactly one victim decision.
@@ -101,10 +140,15 @@ pub(crate) struct Victim {
     report: KillReport,
 }
 
-impl Selection {
+impl Selection<'_> {
+    /// Existing victims may still release pages when this scope has no fresh candidate.
+    pub(crate) fn wait(self) -> Decision {
+        Decision::Wait(self.seen)
+    }
+
     /// Consume the token so one selection cannot mark multiple spaces.
     pub(crate) fn mark(self, record: &Record) -> Result<Marked, Decision> {
-        if record.mark() { Ok(Marked { seen: self.seen }) } else { Err(Decision::Retry) }
+        if record.mark_scoped(self.scope) { Ok(Marked { seen: self.seen }) } else { Err(Decision::Retry) }
     }
 }
 
@@ -117,17 +161,26 @@ impl Marked {
 /// Last chance first: consume it and Retry if generation moved since began.
 /// Otherwise capture generation before pending and recheck after observing zero:
 /// a teardown completing between these loads earns Retry instead of another kill.
-pub(crate) fn before_selection(began: u64, last_chance: &mut bool) -> Result<Selection, Decision> {
+#[cfg(feature = "ktest")]
+pub(crate) fn before_selection(began: u64, last_chance: &mut bool) -> Result<Selection<'static>, Decision> {
+    before_selection_scoped(began, last_chance, &Scope::Global)
+}
+
+pub(crate) fn before_selection_scoped<'a>(
+    began: u64,
+    last_chance: &mut bool,
+    scope: &'a Scope,
+) -> Result<Selection<'a>, Decision> {
     let seen = OOM_GEN.load(Ordering::SeqCst);
     if seen != began && !*last_chance {
         *last_chance = true;
         Err(Decision::Retry)
-    } else if OOM_PENDING.load(Ordering::SeqCst) != 0 {
+    } else if scope.pending() {
         Err(Decision::Wait(seen))
     } else if OOM_GEN.load(Ordering::SeqCst) != seen {
         Err(Decision::Retry)
     } else {
-        Ok(Selection { seen })
+        Ok(Selection { seen, scope })
     }
 }
 
@@ -160,12 +213,17 @@ fn dying(space: &AddressSpace) -> bool {
         || process::try_current_thread().is_some_and(|t| t.is_exiting() || t.process().oom_exiting())
 }
 
-fn retry(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGrowth) -> Option<Recovered> {
+fn retry(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGrowth) -> Result<Recovered, Scope> {
     match space.handle_page_fault_with(addr, error_code, growth) {
-        FaultResult::Resolved(_) => Some(Recovered::Resolved),
-        FaultResult::Invalid => Some(Recovered::Failed(FaultFailure::Invalid)),
-        FaultResult::BusError => Some(Recovered::Failed(FaultFailure::Bus)),
-        FaultResult::OutOfMemory => None,
+        FaultResult::Resolved(_) => Ok(Recovered::Resolved),
+        FaultResult::Invalid => Ok(Recovered::Failed(FaultFailure::Invalid)),
+        FaultResult::BusError => Ok(Recovered::Failed(FaultFailure::Bus)),
+        FaultResult::OutOfMemory => Err(Scope::Global),
+        FaultResult::BudgetExceeded => Err(if super::frame::free_frames() == 0 {
+            Scope::Global
+        } else {
+            Scope::Budget(space.budget.clone().expect("refused reservation has a budget"))
+        }),
     }
 }
 
@@ -194,14 +252,15 @@ pub fn recover(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGr
         return Recovered::Dying;
     }
     // Memory may have been freed between the caller's failed fault and began.
-    if let Some(result) = retry(space, addr, error_code, growth) {
-        return result;
-    }
+    let mut scope = match retry(space, addr, error_code, growth) {
+        Ok(result) => return result,
+        Err(scope) => scope,
+    };
     loop {
         if dying(space) {
             return Recovered::Dying;
         }
-        let wait = match process::oom_decide(began, &mut last_chance) {
+        let wait = match process::oom_decide_scoped(began, &mut last_chance, &scope) {
             Decision::Retry => None,
             Decision::Wait(seen) => Some(seen),
             Decision::Victim(Victim { seen, report }) => {
@@ -210,7 +269,14 @@ pub fn recover(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGr
                 let faulter = process::try_current_pid().unwrap_or(0);
                 if killed {
                     let kb = rss_pages * (lumen_vm::PAGE_SIZE / 1024);
-                    log::warn!(target: "mm", "out of memory: killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}");
+                    match &scope {
+                        Scope::Global => {
+                            log::warn!(target: "mm", "out of memory: killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}")
+                        }
+                        Scope::Budget(b) => {
+                            log::warn!(target: "mm", "out of memory in sandbox {} (limit {} kB): killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}", b.id, b.limit_pages * 4)
+                        }
+                    }
                 } else {
                     log::info!(target: "mm", "out of memory: waiting for exiting pid {pid} ({comm}), faulting pid {faulter}, killed {sharers_killed} sharing processes");
                 }
@@ -243,9 +309,10 @@ pub fn recover(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGr
             }
             last_chance = true;
         }
-        if let Some(result) = retry(space, addr, error_code, growth) {
-            return result;
-        }
+        scope = match retry(space, addr, error_code, growth) {
+            Ok(result) => return result,
+            Err(scope) => scope,
+        };
     }
 }
 
@@ -470,26 +537,25 @@ crate::ktest!(
             )
             .map_err(|_| "kill third faulter")?;
             let third_status = process::ktest_reap(third, third_handle)?;
+            // S3 wakes every scope on any teardown. The injected shortage is
+            // gone, so both retries succeed even while the victim is gated.
+            let recovered = waiter.join()?;
+            let second_recovered = second_waiter.join()?;
             gates[0].release();
             let first_status = process::ktest_reap(first, first_handle)?;
             let still_pending = OOM_PENDING.load(Ordering::SeqCst);
             let still_seen = OOM_GEN.load(Ordering::SeqCst);
-            let still_waiting =
-                OOM_WAIT.has_blocked_waiter(waiter.thread()) && OOM_WAIT.has_blocked_waiter(second_waiter.thread());
             gates[1].release();
             let second_status = process::ktest_reap(second, second_handle)?;
-            let recovered = waiter.join()?;
-            let second_recovered = second_waiter.join()?;
             kassert!(blocked && second_blocked && third_blocked && both_killed);
             kassert_eq!(third_status, 9);
             kassert_eq!(*result.lock(), Some(Recovered::Dying));
             kassert_eq!((first_status, second_status), (9, 9));
             kassert_eq!(still_pending, 1);
-            kassert_eq!(still_seen, seen);
-            kassert!(still_waiting);
+            kassert_eq!(still_seen, seen + 2);
             kassert_eq!(recovered, Recovered::Resolved);
             kassert_eq!(second_recovered, Recovered::Resolved);
-            kassert_eq!(OOM_GEN.load(Ordering::SeqCst), seen + 2);
+            kassert_eq!(OOM_GEN.load(Ordering::SeqCst), seen + 4);
             kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), 0);
             kassert_eq!(victim.rss_pages(), 0);
             Ok(())
@@ -887,6 +953,77 @@ crate::ktest!(
             kassert_eq!(result, Recovered::Resolved);
             kassert_eq!(status, 9);
             kassert!(resumed.load(Ordering::SeqCst));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn sandbox_budget_pending_is_independent_and_teardown_wakes() {
+        use crate::{kassert, kassert_eq};
+        let first = Arc::new(lumen_proc::budget::MemBudget::new(661, 4));
+        let second = Arc::new(lumen_proc::budget::MemBudget::new(662, 4));
+        let first_scope = Scope::Budget(first.clone());
+        let second_scope = Scope::Budget(second.clone());
+        let a = Record::new();
+        let b = Record::new();
+        let other = Record::new();
+        let global_before = OOM_PENDING.load(Ordering::SeqCst);
+        kassert!(a.mark_scoped(&first_scope));
+        kassert!(!other.mark_scoped(&first_scope));
+        kassert!(first_scope.pending());
+        kassert!(!second_scope.pending());
+        kassert!(b.mark_scoped(&second_scope));
+        kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), global_before);
+        let generation = OOM_GEN.load(Ordering::SeqCst);
+        a.reaped(Some(&first));
+        kassert!(!first_scope.pending());
+        kassert!(second_scope.pending());
+        kassert!(OOM_GEN.load(Ordering::SeqCst) != generation);
+        b.reaped(Some(&second));
+        kassert!(!second_scope.pending());
+        kassert!(!a.mark_scoped(&first_scope));
+        kassert!(!first_scope.pending());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn sandbox_budget_selection_skips_another_scopes_pending_victim() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let budget = Arc::new(lumen_proc::budget::MemBudget::new(663, 64));
+            let first = Arc::new(AddressSpace::new_with_budget(Some(budget.clone())).map_err(|_| "space")?);
+            let second = Arc::new(AddressSpace::new_with_budget(Some(budget.clone())).map_err(|_| "space")?);
+            for (space, pages) in [(&first, 2), (&second, 1)] {
+                space
+                    .map_eager_with_bytes(TEST_ADDR, pages * 4096, lumen_vm::Prot::READ | lumen_vm::Prot::WRITE, &[])
+                    .map_err(|_| "map")?;
+            }
+            let a = Arc::new(TestGate::default());
+            let b = Arc::new(TestGate::default());
+            let ga = a.clone();
+            let gb = b.clone();
+            let (first_pid, first_handle) = process::oom_test_child(first.clone(), move || ga.wait())?;
+            let (second_pid, second_handle) = process::oom_test_child(second.clone(), move || gb.wait())?;
+            first.drop_user();
+            second.drop_user();
+            let marked = first.oom.mark_scoped(&Scope::Global);
+            let scope = Scope::Budget(budget.clone());
+            let decision = process::oom_decide_scoped(OOM_GEN.load(Ordering::SeqCst), &mut false, &scope);
+            let picked = match decision {
+                Decision::Victim(victim) => Some(victim.report.pid),
+                _ => None,
+            };
+            // Cleanup precedes assertions so a regression cannot strand a pending mark.
+            a.release();
+            b.release();
+            let _ = process::ktest_reap(first_pid, first_handle)?;
+            let _ = process::ktest_reap(second_pid, second_handle)?;
+            kassert!(marked);
+            kassert_eq!(picked, Some(second_pid));
+            kassert_eq!(budget.charged(), 0);
+            kassert!(!budget.pending.load(Ordering::SeqCst));
             Ok(())
         })?
     }

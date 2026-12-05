@@ -864,6 +864,8 @@ pub struct Process {
     /// Namespace and fs_struct are published/snapshotted together under one
     /// 10c leaf. Retired references always leave the guard before dropping.
     fs_context: SpinLock<ProcessFs>,
+    net_ns: SpinLock<Arc<crate::net::namespace::NetNs>>,
+    pub(crate) budget: Option<Arc<lumen_proc::budget::MemBudget>>,
     /// Its signal dispositions, and each thread's mask.
     signal: SpinLock<SignalState>,
     /// Lock-free mirror of the soft `RLIMIT_AS` (`u64::MAX` for unlimited),
@@ -1086,10 +1088,12 @@ impl Process {
             .then(|| crate::vfs::namespace::initial().expect("VFS precedes process initialization"));
         Self {
             pid: AtomicU32::new(0),
+            budget: mm.as_ref().and_then(|mm| mm.budget.clone()),
             mm: SpinLock::new(mm),
             files: SpinLock::new(files),
             files_access: FilesAccess::new(),
             fs_context: SpinLock::new(ProcessFs { fs, mnt_ns }),
+            net_ns: SpinLock::new(crate::net::namespace::NetNs::initial()),
             signal: SpinLock::new(signal),
             rlimit_as_soft,
             exe_path: SpinLock::new(exe_path),
@@ -1121,6 +1125,17 @@ impl Process {
             vfork_done: SpinLock::new(None),
             trace: TraceCounters::new(),
         }
+    }
+
+    /// Sockets snapshot this Arc; switching namespaces never moves them.
+    pub fn net_namespace(&self) -> Arc<crate::net::namespace::NetNs> {
+        self.net_ns.lock().clone()
+    }
+
+    /// Publish a namespace and retire the previous one outside the leaf lock.
+    pub fn install_net_namespace(&self, namespace: Arc<crate::net::namespace::NetNs>) {
+        let old = core::mem::replace(&mut *self.net_ns.lock(), namespace);
+        drop(old);
     }
 
     /// Per-process exact Linux trace counters (M11, X).
@@ -1578,6 +1593,7 @@ impl Process {
         let exe = self.exe_path.lock().take();
         drop(exe);
         drop(namespace);
+        self.install_net_namespace(crate::net::namespace::NetNs::initial());
     }
 
     fn inherit_signals(&self, parent: &SignalState) {
@@ -1612,9 +1628,15 @@ impl Process {
         } else {
             creds
         };
-        let new = NewProcess::empty(console, parent.allow_test_syscalls, exe);
+        let new = NewProcess::empty(console, parent.allow_test_syscalls, exe, parent.budget.clone());
         let location = parent.exe_location.lock().clone();
         *new.process.exe_location.lock() = location;
+        let net_ns = if flags & general::CLONE_NEWNET != 0 {
+            crate::net::namespace::NetNs::new(0, None).map_err(|e| e.to_errno().unwrap_or(errno::ENOMEM))?
+        } else {
+            parent.net_namespace()
+        };
+        new.process.install_net_namespace(net_ns);
         let (namespace, fs) = parent.mount_fs_snapshot();
         // Fork shares the credential Arc, so identical ids also pass linkat's f_cred identity check.
         let creds = Credentials::new(creds);
@@ -1943,11 +1965,15 @@ struct NewProcess {
 }
 
 impl NewProcess {
-    fn empty(console: ConsoleState, allow_test_syscalls: bool, exe: Option<Arc<[u8]>>) -> Self {
-        Self {
-            process: Arc::new(Process::new(None, None, None, SignalState::new(), console, allow_test_syscalls, exe)),
-            armed: true,
-        }
+    fn empty(
+        console: ConsoleState,
+        allow_test_syscalls: bool,
+        exe: Option<Arc<[u8]>>,
+        budget: Option<Arc<lumen_proc::budget::MemBudget>>,
+    ) -> Self {
+        let mut process = Process::new(None, None, None, SignalState::new(), console, allow_test_syscalls, exe);
+        process.budget = budget;
+        Self { process: Arc::new(process), armed: true }
     }
 
     fn linked(mut self) {
@@ -2344,8 +2370,12 @@ static PROCS: SpinLock<ProcTable> = SpinLock::new(ProcTable::new(PID_MAX));
 
 /// Decide, mark and signal in one process-table hold. Owning references in
 /// the result are released by recovery only after this guard is gone.
-pub(crate) fn oom_decide(began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
-    PROCS.lock().oom_decide(began, last_chance)
+pub(crate) fn oom_decide_scoped(
+    began: u64,
+    last_chance: &mut bool,
+    scope: &crate::mm::oom::Scope,
+) -> crate::mm::oom::Decision {
+    PROCS.lock().oom_decide_scoped(began, last_chance, scope)
 }
 
 /// Each process's `RusageSlot` value: any unique number, taken before its
@@ -4008,9 +4038,17 @@ pub(crate) const KTEST_USER_LEN: u64 = 4 * 4096;
 /// whatever `f` returned.
 #[cfg(feature = "ktest")]
 pub(crate) fn in_test_process<R: Send + 'static>(f: impl FnOnce(u32) -> R + Send + 'static) -> Result<R, &'static str> {
+    in_test_process_with_budget(None, f)
+}
+
+#[cfg(feature = "ktest")]
+fn in_test_process_with_budget<R: Send + 'static>(
+    budget: Option<Arc<lumen_proc::budget::MemBudget>>,
+    f: impl FnOnce(u32) -> R + Send + 'static,
+) -> Result<R, &'static str> {
     use lumen_vm::Prot;
 
-    let space = Arc::new(AddressSpace::new().map_err(|_| "out of frames for AddressSpace")?);
+    let space = Arc::new(AddressSpace::new_with_budget(budget).map_err(|_| "out of frames for AddressSpace")?);
     if space.map_eager_with_bytes(KTEST_USER_VA, KTEST_USER_LEN, Prot::READ | Prot::WRITE, &[]).is_err() {
         space.teardown();
         return Err("map the test process's user memory");
@@ -5043,7 +5081,7 @@ crate::ktest!(
             let before = file.fd_ref_count();
             // A private two-pid table forces the same fork refusal as a
             // full production table, without exhausting the whole kernel.
-            let root = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None);
+            let root = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None, None);
             let leader = Arc::new(UserThread::unbound_for_ktest(Arc::clone(&root.process)));
             let mut table = ProcTable::new(2);
             kassert_eq!(table.link_root(&leader), Some(2));
@@ -6903,7 +6941,7 @@ pub(crate) fn oom_test_child(
     run: impl FnOnce() + Send + 'static,
 ) -> Result<(u32, sched::JoinHandle), &'static str> {
     let caller = current_thread();
-    let new = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None);
+    let new = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None, None);
     if !space.add_user() {
         return Err("retired OOM fixture space");
     }
@@ -7446,5 +7484,68 @@ crate::ktest!(
             kassert_eq!(report.status().word(), 0);
             Ok(())
         })?
+    }
+);
+
+crate::ktest!(
+    fn sandbox_budget_exec_retains_authority_and_releases_old_charges() {
+        use crate::{kassert, kassert_eq};
+        let _image = crate::linux::exec::ExecFixture::new("/tmp/s3-exec", &crate::mm::user_vm::build_relro_test_elf())?;
+        let budget = Arc::new(lumen_proc::budget::MemBudget::new(660, 4096));
+        let held = budget.clone();
+        in_test_process_with_budget(Some(budget.clone()), move |_| {
+            let process = current_process();
+            kassert!(Arc::ptr_eq(process.budget.as_ref().ok_or("process budget")?, &held));
+            let old = process.address_space().ok_or("old mm")?;
+            let exec = crate::linux::exec::Exec::from_path("/tmp/s3-exec").map_err(|_| "exec plan")?;
+            let (new, _) = exec.load(&[b"s3-exec"], &[], b"/tmp/s3-exec").map_err(|_| "exec load")?;
+            kassert!(Arc::ptr_eq(new.budget.as_ref().ok_or("exec budget")?, &held));
+            let new_charge = new.rss_pages() + new.vm_status().page_table_bytes / 4096;
+            let old_charge = old.rss_pages() + old.vm_status().page_table_bytes / 4096;
+            kassert_eq!(held.charged(), new_charge + old_charge);
+            replace_current_mm(Arc::new(new));
+            kassert_eq!(held.charged(), new_charge);
+            Ok(())
+        })??;
+        kassert_eq!(budget.charged(), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_clone_and_setns_preserve_memory_budget() {
+        use crate::{kassert, kassert_eq};
+        let budget = Arc::new(lumen_proc::budget::MemBudget::new(664, 4096));
+        let held = budget.clone();
+        in_test_process_with_budget(Some(budget.clone()), move |_| {
+            let parent = current_process();
+            let own = crate::net::namespace::NetNs::new(0, Some(Arc::new(lumen_net::namespace::NetPolicy::default())))
+                .map_err(|_| "namespace")?;
+            parent.install_net_namespace(own.clone());
+            for flags in [0, general::CLONE_NEWNET] {
+                let request = clone_flags(flags | general::SIGCHLD, 0).map_err(|_| "clone flags")?;
+                let child = Process::copy_for_fork(&parent, request.bits()).map_err(|_| "fork")?;
+                kassert!(Arc::ptr_eq(child.process.budget.as_ref().ok_or("child budget")?, &held));
+                kassert!(Arc::ptr_eq(
+                    child.process.address_space().ok_or("child mm")?.budget.as_ref().ok_or("mm budget")?,
+                    &held
+                ));
+                let inherited = child.process.net_namespace();
+                kassert_eq!(inherited.id() == own.id(), flags == 0);
+                kassert_eq!(inherited.policy().is_some(), flags == 0);
+                // Namespace switching has no authority to replace the budget.
+                child.process.install_net_namespace(crate::net::namespace::NetNs::initial());
+                kassert!(Arc::ptr_eq(child.process.budget.as_ref().ok_or("switched budget")?, &held));
+                drop(child);
+            }
+            parent
+                .update_creds(|_| Ok((lumen_cred::Creds::sandbox(100000, 100000, 0).map_err(|_| errno::EINVAL)?, ())))
+                .map_err(|_| "credentials")?;
+            kassert_eq!(clone_flags(general::CLONE_NEWNET | general::SIGCHLD, 0).err(), Some(errno::EPERM));
+            kassert_eq!(parent.net_namespace().id(), own.id());
+            Ok(())
+        })??;
+        kassert_eq!(budget.charged(), 0);
+        Ok(())
     }
 );
