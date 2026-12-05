@@ -282,7 +282,9 @@ impl VfsInode for DevfsInode {
     }
 
     fn is_tty(&self) -> bool {
-        matches!(self.kind, DevKind::Tty | DevKind::Console)
+        // A ptmx description keeps this inode and its opened mount; terminal
+        // I/O must use the attached master endpoint, never read_at/write_at.
+        matches!(self.kind, DevKind::Tty | DevKind::Console | DevKind::Ptmx)
     }
 
     fn stat(&self) -> Result<Metadata, VfsError> {

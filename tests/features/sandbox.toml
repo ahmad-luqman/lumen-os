@@ -192,3 +192,14 @@ tests = [
     "ktest:lumen_kernel::vfs::procfs::mount_namespace_nsfs_reuses_identity_without_pinning_retired_namespace",
     "ktest:lumen_kernel::vfs::namespace::mount_namespace_sync_visits_private_filesystems_once_and_skips_expired",
 ]
+
+[[feature]]
+name = "Mount-preserving ptmx descriptions retain terminal I/O routing (#656 round 1 regression)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::vfs::devpts::ptmx_mounted_description_routes_read_and_readv_to_master",
+    "ktest:lumen_kernel::vfs::devpts::ptmx_master_reads_sendfile_payload_from_slave",
+    "scenario:test_linux_io::test_pty_termios_and_job_control",
+    "scenario:test_linux_io::test_ptyrun_console_relay",
+    "scenario:test_linux_io::test_splice_tee_sendfile_copy_file_range",
+]

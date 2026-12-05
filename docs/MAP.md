@@ -658,6 +658,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tmpfs_memfd_and_regular_file_seals`),
   `vfs/devfs.rs` (`null`, `zero`, `random`, `urandom`, `tty`, `console`,
   `ptmx` with `TerminalOpen::{Ptmx, Alias, Console}` and `terminal_open`, #388, #389;
+  `ptmx` is classified as a tty so mount-preserving descriptions route reads,
+  readv and positional-I/O checks through their terminal endpoint (#656),
   `DevKind::MountDir`, the fixed `pts` and `shm` directories other
   filesystems mount over, #433; `random_poll_mask` and RNG seeding wait queue
   subscription, #547; random-device poll/select and epoll ktests),
@@ -665,7 +667,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   dev 0:5, `PTY_MAX` = 256, `TtyEnd` open-description lifetime, `open`
   allocating PTY pairs on `/dev/ptmx`, resolving `/dev/tty`, rejecting
   `/dev/console` with `ENXIO` for `ConsoleIo::Pty`, `console_file`,
-  `pty_slave_file` kernel opener for locked slaves, and `allocate_pty`),
+  `pty_slave_file` kernel opener for locked slaves, and `allocate_pty`;
+  #656 syscall regression tests cover mounted master read/readv before and
+  after slave open/close, and reading a sendfile payload written to its slave),
   `vfs/anon.rs` (M9 B0, #471; M10 C1, #601: unmounted anonymous inodes on `ANON_DEV` `0:9`
   with shared `ANON_INO`, `InodeType::Anon` giving `st_mode == 0600` with no
   `S_IFMT` bits, and `AnonKind`/`AnonInode`/`new_inode` naming

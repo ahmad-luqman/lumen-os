@@ -473,3 +473,89 @@ crate::ktest!(
         })?
     }
 );
+
+crate::ktest!(
+    fn ptmx_mounted_description_routes_read_and_readv_to_master() {
+        use crate::linux::{general, ioctl};
+        use crate::net::sock::ktest_support::{neg, syscall as call};
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let flags = general::O_RDWR | general::O_NOCTTY | general::O_NONBLOCK;
+            let file = process::open_kernel_file(b"/dev/ptmx", flags, 0).map_err(|_| "ptmx path")?;
+            let location = file.open_guard().path().ok_or("ptmx mount")?;
+            let master = open(file, OpenFlags::from_bits(flags)).map_err(|_| "ptmx open")?;
+            kassert_eq!(master.open_guard().path(), Some(location));
+            let tty = master.tty().ok_or("master endpoint")?.tty.clone();
+            let slave_path = alloc::format!("/dev/pts/{}", tty.number);
+            let master = process::install_current_fd(master, false).map_err(|_| "master fd")? as u64;
+            let base = process::KTEST_USER_VA;
+            kassert_eq!(test_open(slave_path.as_bytes(), flags).err(), Some(errno::EIO));
+            kassert_eq!(tty.slave_opens(), 0);
+            kassert_eq!(call(general::__NR_read, [master, base, 1, 0, 0, 0]), neg(errno::EAGAIN));
+            kassert!(!tty.poll(true, AccessMode::ReadWrite, None).0.intersects(PollMask::IN | PollMask::HUP));
+            kassert_eq!(call(general::__NR_lseek, [master, 0, 0, 0, 0, 0]), neg(errno::ESPIPE));
+            kassert_eq!(call(general::__NR_pread64, [master, base, 1, 0, 0, 0]), neg(errno::ESPIPE));
+
+            copy_to_user(base, &0i32.to_ne_bytes()).map_err(|_| "unlock arg")?;
+            kassert_eq!(call(general::__NR_ioctl, [master, u64::from(ioctl::TIOCSPTLCK), base, 0, 0, 0]), 0);
+            let slave = test_open(slave_path.as_bytes(), flags).map_err(|_| "slave open")?;
+            let slave = process::install_current_fd(slave, false).map_err(|_| "slave fd")? as u64;
+            kassert_eq!(tty.slave_opens(), 1);
+            copy_to_user(base, b"abcdefgh").map_err(|_| "payload")?;
+            kassert_eq!(call(general::__NR_write, [slave, base, 8, 0, 0, 0]), 8);
+            let iovs = [base, 4, base + 4, 4].map(u64::to_ne_bytes).concat();
+            copy_to_user(base + 64, &iovs).map_err(|_| "iovecs")?;
+            copy_to_user(base, &[0; 8]).map_err(|_| "clear output")?;
+            // TTY readv consumes the first nonempty span, not every span as a file would.
+            kassert_eq!(call(general::__NR_readv, [master, base + 64, 2, 0, 0, 0]), 4);
+            kassert_eq!(call(general::__NR_read, [master, base + 4, 4, 0, 0, 0]), 4);
+            let mut received = [0; 8];
+            copy_from_user(&mut received, base).map_err(|_| "read output")?;
+            kassert_eq!(&received, b"abcdefgh");
+            kassert_eq!(call(general::__NR_close, [slave, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(tty.slave_opens(), 0);
+            kassert!(tty.poll(true, AccessMode::ReadWrite, None).0.intersects(PollMask::HUP));
+            kassert_eq!(call(general::__NR_read, [master, base, 1, 0, 0, 0]), neg(errno::EIO));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ptmx_master_reads_sendfile_payload_from_slave() {
+        use crate::kassert_eq;
+        use crate::linux::{general, ioctl};
+        use crate::net::sock::ktest_support::syscall as call;
+        use crate::user::{copy_from_user, copy_to_user};
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let flags = general::O_RDWR | general::O_NOCTTY | general::O_NONBLOCK;
+            let master = test_open(b"/dev/ptmx", flags).map_err(|_| "master open")?;
+            let slave_path = alloc::format!("/dev/pts/{}", master.tty().ok_or("master endpoint")?.tty.number);
+            let master = process::install_current_fd(master, false).map_err(|_| "master fd")? as u64;
+            let base = process::KTEST_USER_VA;
+            copy_to_user(base, &0i32.to_ne_bytes()).map_err(|_| "unlock arg")?;
+            kassert_eq!(call(general::__NR_ioctl, [master, u64::from(ioctl::TIOCSPTLCK), base, 0, 0, 0]), 0);
+            let slave = test_open(slave_path.as_bytes(), flags).map_err(|_| "slave open")?;
+            let slave = process::install_current_fd(slave, false).map_err(|_| "slave fd")? as u64;
+            copy_to_user(base, b"ptmx-sendfile\0").map_err(|_| "memfd name")?;
+            let input = call(general::__NR_memfd_create, [base, 0, 0, 0, 0, 0]);
+            crate::kassert!((input as i64) >= 0);
+            copy_to_user(base, b"abcdefghij").map_err(|_| "payload")?;
+            kassert_eq!(call(general::__NR_write, [input, base, 10, 0, 0, 0]), 10);
+            copy_to_user(base + 64, &0u64.to_ne_bytes()).map_err(|_| "source offset")?;
+            kassert_eq!(call(general::__NR_sendfile, [slave, input, base + 64, 10, 0, 0]), 10);
+            copy_to_user(base, &[0; 10]).map_err(|_| "clear output")?;
+            kassert_eq!(call(general::__NR_read, [master, base, 10, 0, 0, 0]), 10);
+            let mut received = [0; 10];
+            copy_from_user(&mut received, base).map_err(|_| "read output")?;
+            kassert_eq!(&received, b"abcdefghij");
+            let mut offset = [0; 8];
+            copy_from_user(&mut offset, base + 64).map_err(|_| "read offset")?;
+            kassert_eq!(u64::from_ne_bytes(offset), 10);
+            Ok(())
+        })?
+    }
+);
