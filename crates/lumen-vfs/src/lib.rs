@@ -23,6 +23,7 @@ pub mod fs;
 pub mod fsnotify;
 pub mod locks;
 pub mod mount;
+pub mod namespace;
 pub mod nlink;
 pub mod ops;
 pub mod page;
@@ -47,6 +48,7 @@ pub use locks::{
     RecordLockOutcome, WaitSearch, Waiter,
 };
 pub use mount::{MountInfo, MountTable, VfsCacheOps, VfsTables};
+pub use namespace::{MntNamespace, Mount, MountId, MountTree, MountWriteGuard, NamespaceCopy, Path};
 pub use ops::{
     Opened, link_at, mkdir_at, mknod_at, open_inode, open_inode_guarded, open_inode_guarded_with_truncate_error,
     readlink_at, rename_at2, symlink_at, unlink_at,

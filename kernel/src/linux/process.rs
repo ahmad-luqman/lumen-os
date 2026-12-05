@@ -595,6 +595,7 @@ const CAPTURE_STDOUT_LIMIT: usize = 4096;
 /// `/proc/<pid>/fd` path is joined to.
 pub struct Cwd {
     guard: OpenGuard,
+    location: lumen_vfs::Path,
     path: Arc<[u8]>,
 }
 
@@ -605,12 +606,20 @@ impl Cwd {
         if guard.inode().inode_type() != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
-        Ok(Self { guard, path: Arc::from(path) })
+        let location = match guard.path() {
+            Some(path) => path,
+            None => crate::vfs::namespace::boot_inode_path(guard.inode().clone())?,
+        };
+        Ok(Self { guard, location, path: Arc::from(path) })
     }
 
     /// Underlying inode; description-aware reads must use [`KernelFile::read_at`].
     pub fn inode(&self) -> &Arc<dyn VfsInode> {
         self.guard.inode()
+    }
+
+    pub fn location(&self) -> &lumen_vfs::Path {
+        &self.location
     }
 
     pub fn path(&self) -> &Arc<[u8]> {
@@ -622,7 +631,22 @@ impl Cwd {
 /// and, if it creates the file, `mode`: the guarded open `openat` makes,
 /// for kernel callers (a process's stdio, `vfstest`, the ktests). May sleep.
 pub fn open_kernel_file(path: &[u8], flags: u32, mode: u16) -> Result<KernelFile, VfsError> {
-    let opened = open_inode_guarded(crate::vfs::tables(), None, path, OpenFlags::from_bits(flags), mode, 0)?;
+    let root = match try_current_thread().and_then(|thread| thread.process().fs_paths()) {
+        Some((root, _)) => root,
+        None => crate::vfs::namespace::initial()?.root()?,
+    };
+    open_kernel_file_at(&root, path, flags, mode)
+}
+
+fn open_kernel_file_at(root: &lumen_vfs::Path, path: &[u8], flags: u32, mode: u16) -> Result<KernelFile, VfsError> {
+    let opened = open_inode_guarded(
+        crate::vfs::tables(),
+        lumen_vfs::resolve::LookupStart::Path { root, start: root },
+        path,
+        OpenFlags::from_bits(flags),
+        mode,
+        0,
+    )?;
     KernelFile::from_opened(opened)
 }
 
@@ -675,10 +699,11 @@ impl Stdio {
             drop(fds.insert_at(fd, Arc::clone(&slave), false).map_err(VfsError::to_errno)?);
             slave.inc_fd_ref();
         }
-        let root = crate::vfs::resolve_path_from_root("/").map_err(VfsError::to_errno)?;
+        let root = Self::root().map_err(VfsError::to_errno)?;
         Ok(Self {
             fds,
-            cwd: Cwd::new(OpenGuard::try_new(root).map_err(VfsError::to_errno)?, b"/").map_err(VfsError::to_errno)?,
+            cwd: Cwd::new(OpenGuard::try_from_path(&root).map_err(VfsError::to_errno)?, b"/")
+                .map_err(VfsError::to_errno)?,
         })
     }
 
@@ -688,10 +713,15 @@ impl Stdio {
         Self::open_bound(console, None)
     }
 
+    fn root() -> Result<lumen_vfs::Path, VfsError> {
+        Ok(lumen_vfs::namespace::resolve::follow_mounts(&crate::vfs::namespace::initial()?.root()?))
+    }
+
     fn open_bound(console: &[u8], tty: Option<Arc<crate::tty::Tty>>) -> Result<Self, VfsError> {
+        let root = Self::root()?;
         let mut fds = FdTable::new();
         for (fd, flags) in [(0, OpenFlags::O_RDONLY), (1, OpenFlags::O_WRONLY), (2, OpenFlags::O_WRONLY)] {
-            let file = open_kernel_file(console, flags, 0)?;
+            let file = open_kernel_file_at(&root, console, flags, 0)?;
             let file = match &tty {
                 Some(tty) => crate::vfs::devpts::console_file(file, Arc::clone(tty)).map_err(|_| VfsError::Io)?,
                 None => file,
@@ -700,8 +730,7 @@ impl Stdio {
             // A fresh table: nothing is displaced.
             drop(fds.insert_at(fd, file, false)?);
         }
-        let root = crate::vfs::resolve_path_from_root("/")?;
-        Ok(Self { fds, cwd: Cwd::new(OpenGuard::try_new(root)?, b"/")? })
+        Ok(Self { fds, cwd: Cwd::new(OpenGuard::try_from_path(&root)?, b"/")? })
     }
 }
 
@@ -829,6 +858,8 @@ pub struct Process {
     files_access: FilesAccess,
     /// Its working directory and umask.
     fs: SpinLock<Option<Arc<FsState>>>,
+    /// Mount namespace, a 10c leaf. Replaced references leave the guard before dropping.
+    mnt_ns: SpinLock<Arc<crate::vfs::namespace::MntNamespace>>,
     /// Its signal dispositions, and each thread's mask.
     signal: SpinLock<SignalState>,
     /// Lock-free mirror of the soft `RLIMIT_AS` (`u64::MAX` for unlimited),
@@ -840,6 +871,7 @@ pub struct Process {
     /// The executable's canonical byte path for `/proc/<pid>/exe`, when known.
     /// A snapshot: subsequent renames can leave it stale.
     exe_path: SpinLock<Option<Arc<[u8]>>>,
+    exe_location: SpinLock<Option<lumen_vfs::Path>>,
     /// Immutable credentials; level-10c leaf, never held while allocating.
     creds: SpinLock<Credentials>,
     /// Tasks charged to this process, including its retained leader; under PROCS.
@@ -916,9 +948,11 @@ impl Process {
             files: SpinLock::new(files),
             files_access: FilesAccess::new(),
             fs: SpinLock::new(fs),
+            mnt_ns: SpinLock::new(crate::vfs::namespace::initial().expect("VFS precedes process initialization")),
             signal: SpinLock::new(signal),
             rlimit_as_soft,
             exe_path: SpinLock::new(exe_path),
+            exe_location: SpinLock::new(None),
             creds: SpinLock::new(Credentials::new(initial_creds())),
             charged_tasks: AtomicU64::new(0),
             no_new_privs: AtomicBool::new(false),
@@ -1111,6 +1145,73 @@ impl Process {
         PROCS.lock().has_extra_threads(self.pid())
     }
 
+    pub fn mount_namespace(&self) -> Arc<crate::vfs::namespace::MntNamespace> {
+        self.mnt_ns.lock().clone()
+    }
+
+    /// Snapshot both locations under one FsState leaf, with no topology lock.
+    pub fn fs_paths(&self) -> Option<(lumen_vfs::Path, lumen_vfs::Path)> {
+        let fs = self.fs.lock().clone()?;
+        Some(fs.with_inner(|inner| (inner.root.clone(), inner.cwd().location().clone())))
+    }
+
+    /// Prepare a private fs_struct and copied mount tree before publishing either.
+    /// Linux v6.12 fs/namespace.c:copy_mnt_ns remaps only paths in this tree.
+    pub(crate) fn prepare_mount_namespace(
+        &self,
+    ) -> Result<(Arc<crate::vfs::namespace::MntNamespace>, Arc<FsState>), u32> {
+        let fs = self.prepare_unshare_fs()?;
+        let (root, cwd) = fs.with_inner(|inner| (inner.root.clone(), inner.cwd().location().clone()));
+        let copy = self.mount_namespace().copy_mnt_ns(&root, &cwd).map_err(VfsError::to_errno)?;
+        let guard = OpenGuard::try_from_path(&copy.cwd).map_err(VfsError::to_errno)?;
+        let display = fs.with_inner(|inner| inner.cwd().path().clone());
+        let cwd = Cwd::new(guard, &display).map_err(VfsError::to_errno)?;
+        let root_guard = OpenGuard::try_from_path(&copy.root).map_err(VfsError::to_errno)?;
+        let retired = fs.with_inner(|inner| (inner.swap_root(copy.root, root_guard), inner.swap_cwd(cwd)));
+        drop(retired);
+        crate::vfs::namespace::register(&copy.namespace);
+        Ok((copy.namespace, fs))
+    }
+
+    pub(crate) fn install_mount_namespace(
+        &self,
+        namespace: Arc<crate::vfs::namespace::MntNamespace>,
+        fs: Arc<FsState>,
+    ) {
+        self.commit_unshare_fs(fs);
+        let retired = core::mem::replace(&mut *self.mnt_ns.lock(), namespace);
+        drop(retired);
+    }
+
+    /// Linux mntns_install resets both root and cwd; a shared fs_struct is refused.
+    pub(crate) fn join_mount_namespace(&self, namespace: Arc<crate::vfs::namespace::MntNamespace>) -> Result<(), u32> {
+        let creds = self.creds();
+        if !creds.capable(lumen_cred::CAP_SYS_ADMIN) || !creds.capable(lumen_cred::CAP_SYS_CHROOT) {
+            return Err(errno::EPERM);
+        }
+        if self.shared_fs() {
+            return Err(errno::EINVAL);
+        }
+        let root = lumen_vfs::namespace::resolve::follow_mounts(&namespace.root().map_err(VfsError::to_errno)?);
+        let cwd =
+            Cwd::new(OpenGuard::try_from_path(&root).map_err(VfsError::to_errno)?, b"/").map_err(VfsError::to_errno)?;
+        let fs = self.prepare_unshare_fs()?;
+        let root_guard = OpenGuard::try_from_path(&root).map_err(VfsError::to_errno)?;
+        let retired = fs.with_inner(|inner| (inner.swap_root(root, root_guard), inner.swap_cwd(cwd)));
+        drop(retired);
+        self.install_mount_namespace(namespace, fs);
+        Ok(())
+    }
+
+    /// chroot changes only root, leaving an outside cwd intact (fs/open.c).
+    pub(crate) fn change_root(&self, root: lumen_vfs::Path) -> Result<(), VfsError> {
+        let root_guard = OpenGuard::try_from_path(&root)?;
+        let fs = self.fs.lock().clone().expect("live fs");
+        let retired = fs.with_inner(|inner| inner.swap_root(root, root_guard));
+        drop(retired);
+        Ok(())
+    }
+
     pub fn prepare_unshare_fs(&self) -> Result<Arc<FsState>, u32> {
         let fs = self.fs.lock().clone().expect("live fs");
         Ok(Arc::new(fs.fork_copy().map_err(|e| e.to_errno())?))
@@ -1299,6 +1400,8 @@ impl Process {
         if let Some(inode) = cwd_inode {
             crate::vfs::inotify::recheck_after_drop(&inode);
         }
+        let location = self.exe_location.lock().take();
+        drop(location);
         let exe = self.exe_path.lock().take();
         drop(exe);
     }
@@ -1336,6 +1439,11 @@ impl Process {
             creds
         };
         let new = NewProcess::empty(console, parent.allow_test_syscalls, exe);
+        let location = parent.exe_location.lock().clone();
+        *new.process.exe_location.lock() = location;
+        let namespace = parent.mount_namespace();
+        let retired = core::mem::replace(&mut *new.process.mnt_ns.lock(), namespace);
+        drop(retired);
         // Fork shares the credential Arc, so identical ids also pass linkat's f_cred identity check.
         let creds = Credentials::new(creds);
         let retired = core::mem::replace(&mut *new.process.creds.lock(), creds);
@@ -1349,6 +1457,10 @@ impl Process {
             Arc::new(fs.fork_copy().map_err(|e| e.to_errno())?)
         };
         *new.process.fs.lock() = Some(child_fs);
+        if flags & general::CLONE_NEWNS != 0 {
+            let (namespace, fs) = new.process.prepare_mount_namespace()?;
+            new.process.install_mount_namespace(namespace, fs);
+        }
         let files_access = parent.files_access.read();
         let files = parent.files.lock().clone().expect("live process's files");
         let child_files = if flags & general::CLONE_FILES != 0 { files.share() } else { Arc::new(files.fork_copy(0)) };
@@ -1457,6 +1569,11 @@ fn clone_window() {
 }
 
 /// Publish the replacement image's raw identity, clearing any old path if unnamed.
+pub fn set_exe_location(path: Option<lumen_vfs::Path>) {
+    let retired = core::mem::replace(&mut *current_process().exe_location.lock(), path);
+    drop(retired);
+}
+
 pub fn set_exe_path(path: Option<Arc<[u8]>>) {
     let old = core::mem::replace(&mut *current_process().exe_path.lock(), path);
     drop(old);
@@ -2795,8 +2912,30 @@ fn with_current_fs<R>(f: impl FnOnce(&mut FsInner) -> R) -> R {
     current_process().with_fs(f).expect("a running process has its working directory")
 }
 
-/// The current process's working directory: its inode and its stored path
-/// (clones).
+/// The root boundary and cwd from one filesystem-state snapshot. Kernel
+/// callers without a process use the initial namespace root.
+pub fn current_fs_paths() -> (lumen_vfs::Path, lumen_vfs::Path) {
+    if let Some(thread) = try_current_thread() {
+        return thread.process().fs_paths().expect("running process has fs paths");
+    }
+    let root = crate::vfs::namespace::initial().expect("initialized VFS").root().expect("namespace root");
+    (root.clone(), root)
+}
+
+/// One fs_struct snapshot for pathname operations: the boundary, location and
+/// display name cannot come from different concurrent chdir/chroot updates.
+pub fn current_lookup_start() -> (lumen_vfs::Path, lumen_vfs::Path, Arc<[u8]>) {
+    if let Some(thread) = try_current_thread() {
+        return thread
+            .process()
+            .with_fs(|fs| (fs.root.clone(), fs.cwd().location().clone(), fs.cwd().path().clone()))
+            .expect("live fs");
+    }
+    let (root, cwd) = current_fs_paths();
+    (root, cwd, Arc::from(b"/".as_slice()))
+}
+
+#[cfg(feature = "ktest")]
 pub fn current_cwd() -> (Arc<dyn VfsInode>, Arc<[u8]>) {
     with_current_fs(|fs| (Arc::clone(fs.cwd().inode()), Arc::clone(fs.cwd().path())))
 }
@@ -3052,13 +3191,22 @@ pub fn process_fd_target(pid: u32, fd: i32) -> Option<FdTarget> {
 }
 
 impl Process {
+    pub(crate) fn exe_location(&self) -> Option<lumen_vfs::Path> {
+        self.exe_location.lock().clone()
+    }
     pub(crate) fn exe_path(&self) -> Option<Arc<[u8]>> {
         self.exe_path.lock().clone()
+    }
+    pub(crate) fn fd_location(&self, fd: i32) -> Option<lumen_vfs::Path> {
+        let file = self.with_files(|t| t.get(fd).map(|e| Arc::clone(&e.file)))??;
+        file.open_guard().path().or_else(|| crate::vfs::namespace::anonymous_path(file.inode().clone()).ok())
     }
     pub(crate) fn fd_target(&self, fd: i32) -> Option<FdTarget> {
         let file = self.with_files(|t| t.get(fd).map(|e| Arc::clone(&e.file)))??;
         let inode = Arc::clone(file.inode());
-        let mut path = file.path.to_vec();
+        let mut path = crate::vfs::procfs::mount_namespace(inode.as_ref())
+            .map(|ns| alloc::format!("mnt:[{}]", 0xf000_0000u64 + ns.id()).into_bytes())
+            .unwrap_or_else(|| file.path.to_vec());
         drop(file);
         let unlinked = inode.is_detached() || inode.stat().ok().is_some_and(|m| m.nlink == 0);
         if unlinked && !path.ends_with(lumen_vfs::DELETED_SUFFIX) {
@@ -4581,6 +4729,8 @@ crate::ktest!(
                 for _ in 0..8 {
                     let child = Process::copy_for_fork(&parent, flags).map_err(|_| "copy child")?;
                     let held = Arc::clone(&child.process);
+                    kassert!(Arc::ptr_eq(&held.mount_namespace(), &parent.mount_namespace()));
+                    kassert_eq!(held.fs_paths(), parent.fs_paths());
                     let thread = Arc::new(UserThread::unbound_for_ktest(Arc::clone(&held)));
                     let shared = flags & general::CLONE_FILES != 0;
                     kassert_eq!(mm.users(), 2);
@@ -6717,6 +6867,110 @@ crate::ktest!(
                 Ok(())
             })?;
             kassert!(!parent.shared_fs());
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_fork_inherits_private_tree_and_paths() {
+        use crate::{kassert, kassert_eq};
+        in_test_process(|_| {
+            let parent = current_process();
+            let (root, cwd) = parent.fs_paths().ok_or("parent paths")?;
+            let copied = parent.mount_namespace().copy_mnt_ns(&root, &cwd).map_err(|_| "copy namespace")?;
+            crate::vfs::namespace::register(&copied.namespace);
+            let display = current_cwd().1;
+            let next_cwd = Cwd::new(OpenGuard::try_from_path(&copied.cwd).map_err(|_| "cwd guard")?, &display)
+                .map_err(|_| "cwd")?;
+            let fs = parent.fs.lock().clone().ok_or("parent fs")?;
+            let root_guard = OpenGuard::try_from_path(&copied.root).map_err(|_| "root guard")?;
+            let retired =
+                fs.with_inner(|inner| (inner.swap_root(copied.root.clone(), root_guard), inner.swap_cwd(next_cwd)));
+            drop(retired);
+            let retired = core::mem::replace(&mut *parent.mnt_ns.lock(), copied.namespace.clone());
+            drop(retired);
+            for flags in [general::CLONE_VM, general::CLONE_VM | general::CLONE_FS] {
+                let child = Process::copy_for_fork(&parent, flags).map_err(|_| "fork")?;
+                kassert!(Arc::ptr_eq(&child.process.mount_namespace(), &copied.namespace));
+                kassert_eq!(child.process.fs_paths(), Some((copied.root.clone(), copied.cwd.clone())));
+                let child_fs = child.process.fs.lock().clone().ok_or("child fs")?;
+                kassert_eq!(Arc::ptr_eq(&fs, &child_fs), flags & general::CLONE_FS != 0);
+                drop(child);
+            }
+            Ok(())
+        })?
+    }
+);
+
+/// Linux chroot_fs_refs: collect participants under PROCS, release it before
+/// any filesystem work, then replace matching roots/cwds under their leaves.
+pub(crate) fn pivot_fs_refs(
+    namespace: &Arc<crate::vfs::namespace::MntNamespace>,
+    old: &lumen_vfs::Path,
+    new: &lumen_vfs::Path,
+) {
+    let states = {
+        let procs = PROCS.lock();
+        let mut states = Vec::new();
+        for pid in procs.active_pids() {
+            let process = procs.lookup(pid).expect("active process");
+            // Compare while borrowed: a temporary namespace Arc could become
+            // its last reference during concurrent setns and drop under PROCS.
+            let same = Arc::ptr_eq(&*process.mnt_ns.lock(), namespace);
+            if same {
+                let fs = process.fs.lock().clone();
+                if let Some(fs) = fs
+                    && !states.iter().any(|kept| Arc::ptr_eq(kept, &fs))
+                {
+                    states.push(fs);
+                }
+            }
+        }
+        states
+    };
+    for fs in states {
+        // Pre-acquire the replacement reference outside the spinlock.
+        let cwd = Cwd::new(OpenGuard::try_from_path(new).expect("pivot root retained"), b"/").expect("pivot directory");
+        let mut next_cwd = Some(cwd);
+        let mut root_guard = Some(OpenGuard::try_from_path(new).expect("pivot root retained"));
+        let retired = fs.with_inner(|inner| {
+            let root = if inner.root == *old {
+                Some(inner.swap_root(new.clone(), root_guard.take().expect("once")))
+            } else {
+                None
+            };
+            let cwd =
+                if inner.cwd().location() == old { Some(inner.swap_cwd(next_cwd.take().expect("once"))) } else { None };
+            (root, cwd)
+        });
+        drop(retired);
+    }
+}
+
+crate::ktest!(
+    fn mount_namespace_setns_rejects_shared_fs_and_clone_remaps_paths() {
+        use crate::{kassert, kassert_eq};
+        in_test_process(|_| {
+            let parent = current_process();
+            let original = parent.mount_namespace();
+            let check = original.clone();
+            in_test_child_with(general::CLONE_FS | general::SIGCHLD, move |_| {
+                kassert_eq!(current_process().join_mount_namespace(check), Err(errno::EINVAL));
+                Ok(())
+            })?;
+            in_test_child_with(general::CLONE_NEWNS | general::SIGCHLD, move |_| {
+                let child = current_process();
+                kassert!(!Arc::ptr_eq(&child.mount_namespace(), &original));
+                let (root, cwd) = child.fs_paths().ok_or("child paths")?;
+                kassert_eq!(child.mount_namespace().check_mnt(&root), Ok(()));
+                kassert_eq!(child.mount_namespace().check_mnt(&cwd), Ok(()));
+                child.join_mount_namespace(original.clone()).map_err(|_| "join")?;
+                kassert!(Arc::ptr_eq(&child.mount_namespace(), &original));
+                let root = original.root().map_err(|_| "original root")?;
+                kassert_eq!(child.fs_paths(), Some((root.clone(), root)));
+                Ok(())
+            })?;
             Ok(())
         })?
     }

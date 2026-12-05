@@ -45,8 +45,8 @@ use crate::fs::{OpenGuard, Refused, VfsInode};
 use crate::fsnotify::{self, FsEvent, ResolvedParent, WatchParent};
 use crate::mount::VfsCacheOps;
 use crate::resolve::{
-    Final, MAX_INODE_RACE_RETRIES, ResolveFlags, check_write_policy, cross_mounts_down, resolve_and_unify_magic_target,
-    resolve_parent, resolve_parent_with_depth, resolve_path, resolve_path_with_depth,
+    Final, LookupStart, MAX_INODE_RACE_RETRIES, ResolveFlags, check_write_policy, cross_mounts_down,
+    resolve_and_unify_magic_target, resolve_parent, resolve_parent_with_depth, resolve_path, resolve_path_with_depth,
 };
 use crate::types::{DevId, Ino, InodeType, OpenFlags, RenameFlags};
 use crate::{MAX_SYMLINK_DEPTH, PATH_MAX};
@@ -317,14 +317,16 @@ impl Opened {
 /// detach the file instead of freeing it, which on ext4 copies it into
 /// detached memory and can fail that unlink with `ENOSPC` over the quota.
 /// A failed `O_TRUNC` here unmaps nothing, even if it shrank the inode.
-pub fn open_inode(
+pub fn open_inode<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: OpenFlags,
     mode: u16,
     umask: u16,
 ) -> Result<(Arc<dyn VfsInode>, Vec<u8>), VfsError> {
+    let start_dir = start_dir.into();
+
     // Kernel-internal opens drop their guard immediately and never install a
     // descriptor (so they never emit a matching `IN_CLOSE_*`). Skip `IN_OPEN`
     // while still emitting `IN_CREATE`/`IN_MODIFY` on mutation and checking
@@ -357,14 +359,16 @@ pub fn open_inode(
 /// A failed `O_TRUNC` here unmaps nothing, even if it shrank the inode;
 /// syscall `openat` uses [`open_inode_guarded_with_truncate_error`] to
 /// invalidate mappings on that path.
-pub fn open_inode_guarded(
+pub fn open_inode_guarded<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: OpenFlags,
     mode: u16,
     umask: u16,
 ) -> Result<Opened, VfsError> {
+    let start_dir = start_dir.into();
+
     open_inode_guarded_with_truncate_error(env, start_dir, path, flags, mode, umask, &mut |_| {})
 }
 
@@ -374,22 +378,24 @@ pub fn open_inode_guarded(
 /// the original error. This lets a syscall invalidate mappings even when
 /// a failed truncate changed the in-memory size. Other open errors and
 /// `O_PATH` opens never call it.
-pub fn open_inode_guarded_with_truncate_error(
+pub fn open_inode_guarded_with_truncate_error<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: OpenFlags,
     mode: u16,
     umask: u16,
     on_truncate_error: &mut dyn FnMut(&dyn VfsInode),
 ) -> Result<Opened, VfsError> {
+    let start_dir = start_dir.into();
+
     open_inode_guarded_inner(env, start_dir, path, flags, mode, umask, true, on_truncate_error)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn open_inode_guarded_inner(
+fn open_inode_guarded_inner<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: OpenFlags,
     mode: u16,
@@ -397,10 +403,13 @@ fn open_inode_guarded_inner(
     emit_open: bool,
     on_truncate_error: &mut dyn FnMut(&dyn VfsInode),
 ) -> Result<Opened, VfsError> {
+    let start_dir = start_dir.into();
+
     for _ in 0..=MAX_CREAT_RACE_RETRIES {
         if let Some((mut guard, path, watch_parent)) =
             open_once(env, start_dir, path, flags, mode, umask, emit_open, on_truncate_error)?
         {
+            guard.hold_mount(env)?;
             if flags.is_writable() {
                 guard.hold_mount_writer(env)?;
             }
@@ -417,9 +426,9 @@ type OpenedOnce = (OpenGuard, Arc<[u8]>, Option<WatchParent>);
 /// One attempt of [`open_inode_guarded`]: `Ok(None)` when an `O_CREAT` open
 /// found a file that an unlink freed before the reference went up.
 #[allow(clippy::too_many_arguments)]
-fn open_once(
+fn open_once<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: OpenFlags,
     mode: u16,
@@ -427,6 +436,8 @@ fn open_once(
     emit_open: bool,
     on_truncate_error: &mut dyn FnMut(&dyn VfsInode),
 ) -> Result<Option<OpenedOnce>, VfsError> {
+    let start_dir = start_dir.into();
+
     if flags.has_tmpfile() {
         return Err(VfsError::OpNotSupp);
     }
@@ -442,35 +453,56 @@ fn open_once(
             ResolveFlags { follow_final: !flags.has_nofollow(), empty_path: false, require_dir: flags.has_directory() },
         )?;
         let watch_parent = resolved.parent.map(|(p, n)| WatchParent::new(&p, &n));
-        let guard = OpenGuard::try_new(resolved.inode)?;
+        let mut guard = OpenGuard::try_new(resolved.inode)?;
+        guard.set_location(resolved.location.as_ref());
         let path_str = guard.inode().pseudo_path().map(Arc::from).unwrap_or(path_str);
         return Ok(Some((guard, path_str, watch_parent)));
     }
 
+    let mut location = None;
     let (inode, parent_info): (Arc<dyn VfsInode>, Option<ResolvedParent>) = if flags.has_creat() {
         let mut symlink_depth = 0usize;
         let mut first_hop = true;
-        let mut cur_start_dir: Option<Arc<dyn VfsInode>> = start_dir.map(Arc::clone);
+        let mut cur_start_dir = match start_dir {
+            LookupStart::Inode(i) => i.cloned(),
+            LookupStart::Path { start, .. } => Some(start.inode().clone()),
+        };
+        let mut cur_location = match start_dir {
+            LookupStart::Path { start, .. } => Some(start.clone()),
+            LookupStart::Inode(_) => None,
+        };
         let mut cur_path: Vec<u8> = path.to_vec();
 
         'follow: loop {
-            let target = resolve_parent_with_depth(env, cur_start_dir.as_ref(), &cur_path, &mut symlink_depth)?;
+            let target = resolve_parent_with_depth(
+                env,
+                match (&cur_start_dir, &cur_location, start_dir) {
+                    (_, Some(start), LookupStart::Path { root, .. }) => LookupStart::Path { root, start },
+                    _ => LookupStart::Inode(cur_start_dir.as_ref()),
+                },
+                &cur_path,
+                &mut symlink_depth,
+            )?;
             // `.` or `..` (without `O_EXCL`): the directory it names.
             let mut dots_dir = |dots: &[u8]| -> Result<(Arc<dyn VfsInode>, Option<ResolvedParent>), VfsError> {
                 let r = resolve_path_with_depth(
                     env,
-                    Some(&target.parent),
+                    start_dir.at(&target.parent, target.location.as_ref()),
                     dots,
                     ResolveFlags { follow_final: !flags.has_nofollow(), empty_path: false, require_dir: true },
                     &mut symlink_depth,
                 )?;
+                location = r.location;
                 Ok((r.inode, r.parent))
             };
             // Rustc doesn't count this guarded arm toward covering every
             // case: a case added to `Final` needs adding to it by hand.
             let name = match target.final_component() {
                 Final::Root | Final::Dot | Final::DotDot if flags.has_excl() => return Err(VfsError::Exist),
-                Final::Root => break 'follow (cross_mounts_down(env, Arc::clone(&target.parent)), None),
+                Final::Root => {
+                    location = target.location.clone();
+                    break 'follow (crossed_inode(env, &target.parent, &mut location)?, None);
+                }
                 Final::Dot => break 'follow dots_dir(b".")?,
                 Final::DotDot => break 'follow dots_dir(b"..")?,
                 Final::Name(name) => name,
@@ -492,7 +524,8 @@ fn open_once(
             }
 
             let mut step: Option<CreatStep> = None;
-            let fs_opt = env.fs_by_dev(target.parent.dev_id());
+            let mut creation_writer = None;
+            let fs_opt = parent_fs(env, &target);
             let mut run_creat = || -> Result<(), VfsError> {
                 let mut creat_retries = 0usize;
                 let mut inode_retries = 0usize;
@@ -552,9 +585,10 @@ fn open_once(
                             if flags.has_directory() {
                                 return Err(VfsError::NotDir);
                             }
-                            if env.fs_read_only(target.parent.dev_id()) {
+                            if parent_read_only(env, &target) {
                                 return Err(VfsError::RoFs);
                             }
+                            creation_writer = parent_writer(&target)?;
                             let eff_mode = (mode & 0o7777) & !umask;
                             let (dentry_gen, inode_gen) = env.cache_gens();
                             match create_owned(env, &target.parent, name, || target.parent.create(name, eff_mode)) {
@@ -590,7 +624,12 @@ fn open_once(
                 None => run_creat()?,
             }
             match step.expect("run_creat returns Ok only after setting step") {
-                CreatStep::Created(guard) => {
+                CreatStep::Created(mut guard) => {
+                    let location = child_location(target.location.as_ref(), guard.inode().clone())?;
+                    guard.set_location(location.as_ref());
+                    if flags.is_writable() {
+                        guard.hold_mount_writer(env)?;
+                    }
                     // Lock 3 has dropped; deliver IN_CREATE, then (for fd opens)
                     // IN_OPEN on parent first, then child (Linux order).
                     env.emit_fsnotify(FsEvent::on_child(&target.parent, fsnotify::CREATE, 0, name));
@@ -603,7 +642,8 @@ fn open_once(
                 }
                 CreatStep::Done(existing) => {
                     // Follow stacked mountpoints if `existing` is a mountpoint directory.
-                    let crossed = cross_mounts_down(env, Arc::clone(&existing));
+                    location = child_location(target.location.as_ref(), existing.clone())?;
+                    let crossed = crossed_inode(env, &existing, &mut location)?;
                     let parent = if Arc::ptr_eq(&crossed, &existing) {
                         Some((Arc::clone(&target.parent), name.to_vec()))
                     } else {
@@ -619,7 +659,20 @@ fn open_once(
                     if symlink_depth > MAX_SYMLINK_DEPTH {
                         return Err(VfsError::Loop);
                     }
-                    if let Some(magic_target) = resolve_and_unify_magic_target(env, &existing)? {
+                    if target.location.is_some()
+                        && let Some(magic_target) = existing.resolve_magic_path()
+                    {
+                        let magic = crate::namespace::resolve::follow_mounts(&magic_target?);
+                        if target.has_trailing_slash && magic.inode().inode_type() != InodeType::Dir {
+                            return Err(VfsError::NotDir);
+                        }
+                        let inode = magic.inode().clone();
+                        location = Some(magic);
+                        break 'follow (inode, None);
+                    }
+                    if target.location.is_none()
+                        && let Some(magic_target) = resolve_and_unify_magic_target(env, &existing)?
+                    {
                         let resolved = cross_mounts_down(env, magic_target);
                         if target.has_trailing_slash && resolved.inode_type() != InodeType::Dir {
                             return Err(VfsError::NotDir);
@@ -643,6 +696,14 @@ fn open_once(
                         link_target.push(b'/');
                     }
                     first_hop = false;
+                    cur_location = if link_target.starts_with(b"/") {
+                        match start_dir {
+                            LookupStart::Path { root, .. } => Some(root.clone()),
+                            LookupStart::Inode(_) => None,
+                        }
+                    } else {
+                        target.location.clone()
+                    };
                     cur_start_dir = if link_target.starts_with(b"/") { None } else { Some(Arc::clone(&target.parent)) };
                     cur_path = link_target;
                     continue 'follow;
@@ -656,6 +717,7 @@ fn open_once(
             path,
             ResolveFlags { follow_final: !flags.has_nofollow(), empty_path: false, require_dir: flags.has_directory() },
         )?;
+        location = resolved.location;
         (resolved.inode, resolved.parent)
     };
 
@@ -669,7 +731,10 @@ fn open_once(
         return Err(VfsError::IsDir);
     }
     if matches!(inode.inode_type(), InodeType::CharDevice | InodeType::BlockDevice)
-        && (crate::mount::Path { inode: &*inode, mounts: env }).nodev()
+        && location.as_ref().map_or_else(
+            || (crate::mount::Path { inode: &*inode, mounts: env }).nodev(),
+            |p| p.mount().flags() & crate::mount::MountPolicy::NODEV != 0,
+        )
     {
         return Err(VfsError::Acces);
     }
@@ -685,7 +750,19 @@ fn open_once(
     #[cfg(test)]
     inode.at_rofs_check();
     if flags.is_writable() || flags.has_trunc() {
-        check_write_policy(env, &*inode, true)?;
+        if let Some(path) = &location {
+            if inode.write_policy() != crate::WritePolicy::SkipRoMount
+                && !inode.inode_type().is_special()
+                && path.mount().readonly()
+            {
+                return Err(VfsError::RoFs);
+            }
+            if inode.write_policy() == crate::WritePolicy::Immutable {
+                return Err(VfsError::Perm);
+            }
+        } else {
+            check_write_policy(env, &*inode, true)?;
+        }
     }
     // The open reference, then the last liveness check (inside `try_new`),
     // then the truncate: never a truncate of, or a guard on, a freed inode.
@@ -698,6 +775,8 @@ fn open_once(
         Err(Refused::Freed) if flags.has_creat() => return Ok(None),
         Err(r) => return Err(r.into()),
     };
+    guard.set_location(location.as_ref());
+    guard.hold_mount(env)?;
     if flags.is_writable() || flags.has_trunc() {
         guard.hold_mount_writer(env)?;
     }
@@ -747,23 +826,26 @@ fn open_once(
 /// kernel's `mkdirat` hands it `Mode::dir_perm` (`mode & 0o1777`: no setuid
 /// or setgid, as Linux's `vfs_mkdir`), so only sticky survives of the
 /// special bits there.
-pub fn mkdir_at(
+pub fn mkdir_at<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     mode: u16,
     umask: u16,
 ) -> Result<Arc<dyn VfsInode>, VfsError> {
+    let start_dir = start_dir.into();
+
     let target = resolve_parent(env, start_dir, path)?;
     let name = match target.final_component() {
         Final::Root | Final::Dot | Final::DotDot => return Err(VfsError::Exist),
         Final::Name(name) => name,
     };
-    if env.fs_read_only(target.parent.dev_id()) {
+    if parent_read_only(env, &target) {
         return Err(VfsError::RoFs);
     }
+    let _writer = parent_writer(&target)?;
     let eff_mode = (mode & 0o1777) & !umask;
-    let fs_opt = env.fs_by_dev(target.parent.dev_id());
+    let fs_opt = parent_fs(env, &target);
     let mut created_dir: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
@@ -785,15 +867,17 @@ pub fn mkdir_at(
 /// new inode into `InodeCache`/`DentryCache`. A trailing slash returns `EEXIST`
 /// if the name exists and `ENOENT` (or `lookup`'s error) otherwise; a read-only
 /// mount returns `EROFS`.
-pub fn mknod_at(
+pub fn mknod_at<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     inode_type: InodeType,
     mode: u16,
     umask: u16,
     rdev: DevId,
 ) -> Result<Arc<dyn VfsInode>, VfsError> {
+    let start_dir = start_dir.into();
+
     let target = resolve_parent(env, start_dir, path)?;
     let name = match target.final_component() {
         Final::Root | Final::Dot | Final::DotDot => return Err(VfsError::Exist),
@@ -805,11 +889,12 @@ pub fn mknod_at(
             Err(e) => Err(e),
         };
     }
-    if env.fs_read_only(target.parent.dev_id()) {
+    if parent_read_only(env, &target) {
         return Err(VfsError::RoFs);
     }
+    let _writer = parent_writer(&target)?;
     let eff_mode = (mode & 0o7777) & !umask;
-    let fs_opt = env.fs_by_dev(target.parent.dev_id());
+    let fs_opt = parent_fs(env, &target);
     let mut created_node: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
@@ -833,12 +918,14 @@ pub fn mknod_at(
 /// `inode_begin_removal`/`inode_end_removal` around the filesystem's
 /// removal, and performs post-mutation `nlink == 0`/`is_detached`
 /// cleanup so open-unlinked inodes never alias reused inode numbers.
-pub fn unlink_at(
+pub fn unlink_at<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     remove_dir: bool,
 ) -> Result<(), VfsError> {
+    let start_dir = start_dir.into();
+
     let target = resolve_parent(env, start_dir, path)?;
     // A last component that isn't a name: Linux's `do_unlinkat` says
     // `-EISDIR` for all three; `do_rmdir` tells them apart.
@@ -848,11 +935,12 @@ pub fn unlink_at(
         Final::DotDot => return Err(if remove_dir { VfsError::NotEmpty } else { VfsError::IsDir }),
         Final::Name(name) => name,
     };
-    if env.fs_read_only(target.parent.dev_id()) {
+    if parent_read_only(env, &target) {
         return Err(VfsError::RoFs);
     }
+    let _writer = parent_writer(&target)?;
 
-    let fs_opt = env.fs_by_dev(target.parent.dev_id());
+    let fs_opt = parent_fs(env, &target);
     let mut removed_child: Option<Arc<dyn VfsInode>> = None;
     let mut post_err: Option<VfsError> = None;
     let mut run = || -> Result<(), VfsError> {
@@ -872,6 +960,9 @@ pub fn unlink_at(
                 return Err(VfsError::NotDir);
             }
 
+            if is_mountpoint(env, target.location.as_ref(), &child) {
+                return Err(VfsError::Busy);
+            }
             let old_dev = child.dev_id();
             let old_ino = child.ino();
             let old_nlink = child.stat()?.nlink;
@@ -923,7 +1014,7 @@ pub fn unlink_at(
             if child.inode_type() != InodeType::Dir {
                 return Err(VfsError::NotDir);
             }
-            if env.is_mountpoint(child.dev_id(), child.ino()) {
+            if is_mountpoint(env, target.location.as_ref(), &child) {
                 return Err(VfsError::Busy);
             }
 
@@ -998,15 +1089,18 @@ pub fn unlink_at(
 /// trailing slash too) and a trailing slash on a free one `-ENOENT`, before
 /// a read-only filesystem (`-EROFS`), a cross-mount target (`-EXDEV`) and a
 /// directory (`-EPERM`), in Linux's order.
-pub fn link_at(
+pub fn link_at<'s>(
     env: &dyn VfsCacheOps,
-    old_dir: Option<&Arc<dyn VfsInode>>,
+    old_dir: impl Into<LookupStart<'s>>,
     old_path: &[u8],
-    new_dir: Option<&Arc<dyn VfsInode>>,
+    new_dir: impl Into<LookupStart<'s>>,
     new_path: &[u8],
     follow_symlinks: bool,
     empty_path: bool,
 ) -> Result<(), VfsError> {
+    let old_dir = old_dir.into();
+    let new_dir = new_dir.into();
+
     let old = resolve_path(
         env,
         old_dir,
@@ -1030,17 +1124,20 @@ pub fn link_at(
         Err(VfsError::NoEnt) => {}
         Err(e) => return Err(e),
     }
-    if env.fs_read_only(new_target.parent.dev_id()) {
+    if parent_read_only(env, &new_target) {
         return Err(VfsError::RoFs);
     }
-    if old.inode.dev_id() != new_target.parent.dev_id() {
+    let _writer = parent_writer(&new_target)?;
+    if different_mounts(old.location.as_ref(), new_target.location.as_ref())
+        || old.inode.dev_id() != new_target.parent.dev_id()
+    {
         return Err(VfsError::XDev);
     }
     if old.inode.inode_type() == InodeType::Dir {
         return Err(VfsError::Perm);
     }
 
-    let fs_opt = env.fs_by_dev(new_target.parent.dev_id());
+    let fs_opt = parent_fs(env, &new_target);
     let mut run = || -> Result<(), VfsError> {
         if old.inode.is_detached() || old.inode.stat()?.nlink == 0 {
             return Err(VfsError::NoEnt);
@@ -1068,12 +1165,14 @@ pub fn link_at(
 }
 
 /// `symlinkat(2)`: create a symbolic link with verbatim non-empty `target`.
-pub fn symlink_at(
+pub fn symlink_at<'s>(
     env: &dyn VfsCacheOps,
     target: &[u8],
-    new_dir: Option<&Arc<dyn VfsInode>>,
+    new_dir: impl Into<LookupStart<'s>>,
     linkpath: &[u8],
 ) -> Result<Arc<dyn VfsInode>, VfsError> {
+    let new_dir = new_dir.into();
+
     if target.is_empty() {
         return Err(VfsError::NoEnt);
     }
@@ -1095,11 +1194,12 @@ pub fn symlink_at(
             Err(e) => Err(e),
         };
     }
-    if env.fs_read_only(parent.parent.dev_id()) {
+    if parent_read_only(env, &parent) {
         return Err(VfsError::RoFs);
     }
+    let _writer = parent_writer(&parent)?;
 
-    let fs_opt = env.fs_by_dev(parent.parent.dev_id());
+    let fs_opt = parent_fs(env, &parent);
     let mut created_sym: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
@@ -1119,11 +1219,13 @@ pub fn symlink_at(
 /// Supports `path == b""` on an `O_PATH | O_NOFOLLOW` symlink descriptor. Not
 /// a symlink: `-EINVAL`, or `-ENOENT` for an empty path (Linux's
 /// `do_readlinkat`, `fs/stat.c`).
-pub fn readlink_at(
+pub fn readlink_at<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
 ) -> Result<Vec<u8>, VfsError> {
+    let start_dir = start_dir.into();
+
     let resolved = resolve_path(
         env,
         start_dir,
@@ -1163,14 +1265,17 @@ fn is_same_or_descendant(ancestor: &Arc<dyn VfsInode>, candidate: &Arc<dyn VfsIn
 
 /// `renameat2(2)`: atomic rename supporting flags `0`, `RENAME_NOREPLACE`, and
 /// `RENAME_EXCHANGE`.
-pub fn rename_at2(
+pub fn rename_at2<'s>(
     env: &dyn VfsCacheOps,
-    old_dir: Option<&Arc<dyn VfsInode>>,
+    old_dir: impl Into<LookupStart<'s>>,
     old_path: &[u8],
-    new_dir: Option<&Arc<dyn VfsInode>>,
+    new_dir: impl Into<LookupStart<'s>>,
     new_path: &[u8],
     flags: RenameFlags,
 ) -> Result<(), VfsError> {
+    let old_dir = old_dir.into();
+    let new_dir = new_dir.into();
+
     let flags = flags.validate()?;
 
     let old_target = resolve_parent(env, old_dir, old_path)?;
@@ -1181,7 +1286,8 @@ pub fn rename_at2(
     // the old side; on the new side such a name is `-EEXIST` with
     // `RENAME_NOREPLACE`, else `-EBUSY`.
     let dev = old_target.parent.dev_id();
-    if dev != new_target.parent.dev_id() {
+    if different_mounts(old_target.location.as_ref(), new_target.location.as_ref()) || dev != new_target.parent.dev_id()
+    {
         return Err(VfsError::XDev);
     }
     let old_name = match old_target.final_component() {
@@ -1195,9 +1301,10 @@ pub fn rename_at2(
         }
         Final::Name(name) => name,
     };
-    if env.fs_read_only(dev) {
+    if parent_read_only(env, &old_target) {
         return Err(VfsError::RoFs);
     }
+    let _writer = parent_writer(&old_target)?;
 
     enum RenameOutcome {
         NoOp,
@@ -1218,7 +1325,7 @@ pub fn rename_at2(
         },
     }
 
-    let fs_opt = env.fs_by_dev(dev);
+    let fs_opt = parent_fs(env, &old_target);
     let mut outcome = RenameOutcome::NoOp;
     let mut run = || -> Result<(), VfsError> {
         // The checks below follow Linux's `do_renameat2` and `vfs_rename`, in
@@ -1303,8 +1410,8 @@ pub fn rename_at2(
                 return Err(VfsError::IsDir);
             }
         }
-        if env.is_mountpoint(old_inode.dev_id(), old_inode.ino())
-            || new_inode_opt.as_ref().is_some_and(|n| env.is_mountpoint(n.dev_id(), n.ino()))
+        if is_mountpoint(env, old_target.location.as_ref(), &old_inode)
+            || new_inode_opt.as_ref().is_some_and(|n| is_mountpoint(env, new_target.location.as_ref(), n))
         {
             return Err(VfsError::Busy);
         }
@@ -1532,4 +1639,48 @@ fn create_owned(
         return Err(error);
     }
     Ok(inode)
+}
+
+fn different_mounts(a: Option<&crate::Path>, b: Option<&crate::Path>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.mount().id() != b.mount().id(),
+        _ => false,
+    }
+}
+fn parent_read_only(env: &dyn VfsCacheOps, parent: &crate::resolve::ParentTarget<'_>) -> bool {
+    parent.location.as_ref().map_or_else(|| env.fs_read_only(parent.parent.dev_id()), |p| p.mount().readonly())
+}
+fn parent_fs(env: &dyn VfsCacheOps, parent: &crate::resolve::ParentTarget<'_>) -> Option<Arc<dyn crate::FileSystem>> {
+    parent.location.as_ref().map(|p| p.mount().filesystem().clone()).or_else(|| env.fs_by_dev(parent.parent.dev_id()))
+}
+fn child_location(parent: Option<&crate::Path>, child: Arc<dyn VfsInode>) -> Result<Option<crate::Path>, VfsError> {
+    parent.map(|p| crate::namespace::resolve::within_mount(p, child)).transpose()
+}
+fn crossed_inode(
+    env: &dyn VfsCacheOps,
+    inode: &Arc<dyn VfsInode>,
+    location: &mut Option<crate::Path>,
+) -> Result<Arc<dyn VfsInode>, VfsError> {
+    if let Some(path) = location {
+        *path = crate::namespace::resolve::follow_mounts(path);
+        Ok(path.inode().clone())
+    } else {
+        Ok(cross_mounts_down(env, inode.clone()))
+    }
+}
+
+fn is_mountpoint(env: &dyn VfsCacheOps, parent: Option<&crate::Path>, inode: &Arc<dyn VfsInode>) -> bool {
+    match parent {
+        Some(parent) => {
+            let path = crate::namespace::resolve::within_mount(parent, inode.clone()).expect("same filesystem child");
+            crate::namespace::resolve::follow_mounts(&path) != path
+        }
+        None => env.is_mountpoint(inode.dev_id(), inode.ino()),
+    }
+}
+
+fn parent_writer(
+    parent: &crate::resolve::ParentTarget<'_>,
+) -> Result<Option<crate::namespace::MountWriteGuard>, VfsError> {
+    parent.location.as_ref().map(|p| p.mount().writer()).transpose()
 }

@@ -281,7 +281,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mm/user_vm.rs`: per-process address spaces (`AddressSpace`: VMAs,
   ELF loading, streaming `from_images_with_stack` from `ImageSource` with
   `rlimit`-sized stack (#381), anonymous and file-backed `mmap` (`mmap_file`, `Sharing`,
-  #255), `munmap`/`mprotect`/`brk`, the page-fault paths (zero-fill, the
+  #255), per-open-mount `NOEXEC`/`VM_MAYEXEC` and mapping writer references
+  (#656: `mmap_zero_with_limits` preserves the execute ceiling for `/dev/zero`;
+  `OpenGuard::take_mount_refs` separates per-description mount/writer
+  references from the single inode guard; `Mapped::kept` retains each through
+  unmap, replacement, remap and fork; retired references drop after Lock 1),
+  `munmap`/`mprotect`/`brk`, the page-fault paths (zero-fill, the
   page cache's pages, copy-on-write, dirty promotion, `FaultResult::BusError`),
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
@@ -506,6 +511,27 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   32 MiB quota limit, `O_EXCL` create, write charge, open-unlinked detach,
   and return on unlink and the last close without filling `/tmp`, reporting
   both primary and cleanup unlink errors, #507, #510);
+  `vfs/namespace.rs` (#656) owns the initial `MntNamespace`, weak
+  `MNT_NAMESPACES` registry (first weak entry inline, additional entries lazy)
+  and `BootMounts` compatibility adapter. Boot mount setup reuses resolved
+  mountpoint inodes without adding redundant cached names. The boot
+  VFS tables hold no legacy `MountTable`; mount objects are their sole
+  topology and policy source. Mount listings reconstruct directory names
+  through the tree, including devfs's parent links for `pts` and `shm`.
+  Process `mnt_ns` inherits across fork; `FsState::root` and
+  `Cwd::location` retain `Path`s and open references. Kernel process launches
+  open stdio and cwd with explicit boot Paths even after binds duplicate a
+  filesystem (`test_boot_namespace_bind_keeps_process_launch_paths`). `linux/syscall/at.rs`
+  starts Linux pathname operations at the caller root and the cwd/dirfd mount;
+  `linux/syscall/mount.rs` owns mount, umount2, pivot_root and chroot.
+  `linux/syscall/cred.rs` handles NEWNS unshare/setns and `process/clone.rs`
+  handles NEWNS cloning. `vfs/procfs.rs` exposes per-target mountinfo/mounts,
+  checked cwd/root magic Paths and namespace-bound nsfs descriptors.
+  `linux/sandbox.rs` builds private roots and restricted binds before dropping
+  credentials; `tools/linux-m11/m11_escape.c` and `test_sandbox.py` exercise
+  the resulting filesystem boundary and the busybox namespace commands.
+  `mount_namespace_fork_inherits_private_tree_and_paths` checks both private
+  and shared `FsState` inheritance from a copied namespace.
   `vfs/tests.rs` the ktests of `mod.rs`'s code (`lumen_kernel::vfs::tests::`,
   incl. `vfs_tmp_quota_check_passes_with_scarce_frames` chaining held frames
   intrusively until at most half `/tmp`'s 32 MiB quota in free physical frames
@@ -1368,7 +1394,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `USER_STACK_TOP`/`USER_STACK_SIZE`/`USER_STACK_BOTTOM`, `StackLimit` and
   `StackSize::from_rlimit`/`arg_limit`, #381, #391), `Prot`, `Vma`s
   anonymous (`Backing::Anonymous` private, `Backing::SharedAnon` with object identity and offset) or
-  file-backed (`Backing`, `Backing::is_shared`, `FileMapping`), the `VmaMap` (sorted
+  file-backed (`Backing`, `Backing::is_shared`, `FileMapping`; #656's `open_id`
+  prevents distinct descriptions and their mounts merging across splits/remaps), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
   `map_stack` (`Vma::stack: StackRole { None, Reservation, Moved }`, #613), `unmap`, `protect`/`protect_with_limits`, coalescing,
   `VmLimits`, `StackBounds::uncommitted`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
@@ -1393,6 +1420,27 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   feature, the ktest kernel's) and `MemBlockDevice` (in memory: injected
   errors, power loss) (host-tested).
 - `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9): the
+  M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
+  `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
+  bind/recursive-bind, namespace copy, remount, detach and pivot topology.
+  `namespace/resolve.rs` owns `PathLookup`/`CachedLookup`, physical path
+  and symlink walks with a shared depth budget and final-parent identity,
+  root clamping, bind connectivity, mount-aware getcwd and mount crossings
+  through the path's namespace. `OpenGuard::try_from_path` keeps the mount
+  and charges that mount's writer policy; ordinary boot opens also retain
+  their uniquely identified mount before handing back a guard. `mount::MountBackend` connects
+  the kernel boot namespace to the shared inode/dentry caches without a
+  second topology; legacy host fixtures still use `MountTable`.
+  `tests/mount_namespace.rs` checks these with existing in-memory filesystems
+  and instrumented Lock 9, including destructor and stale-snapshot checks.
+  `LookupStart::Path` routes Linux operations through that resolver while
+  retaining the inode-only fixture API. Open descriptions and exec keep
+  mount identity; link/rename compare mount IDs even on the same filesystem.
+  `named_magic_path_recovers_renamed_file_without_following_reused_name`
+  checks exec naming from a retained Path when the descriptor text goes stale,
+  including reuse of the old pathname and preservation of the symlink budget.
+  Bind roots pin their inodes across source unlink, and procfs names file
+  mountpoints as well as directories.
   `FileSystem`/`VfsInode` traits (`StatFs`, #391; names as bytes, #268; `Escaped`, a name's
   bytes as text, never lossily; `FileSystem::errored`, read-only after an
   error, a `MountInfo`'s `errored`, #349), the path and symlink resolver
@@ -2322,7 +2370,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   raw ABI/error ordering, clock/accounting brackets, fork/exec membarrier
   registration, and inclusive close_range/CLOEXEC/CLONE_FILES checks, booted
   on two CPUs by `test_linux_proc::test_post_m10_small_syscalls`;
-  `m8_proc` (`fork-wait`, plus submodules `exec.rs` (#381), `signals.rs`
+  `m8_proc` (`fork-wait`, plus submodules `exec.rs` (#381; #656 checks
+  renamed-fd identities and unlinked-fd ` (deleted)` identities with reopened
+  ELF bytes, including a CLOEXEC source descriptor), `signals.rs`
   (#384, #599: `ucontext-recovery` covering `SIGSEGV` ucontext recovery,
   `#AC`, x87 `#MF`, SSE `#XM`, `ITIMER_VIRTUAL`/`ITIMER_PROF`),
   `signal_waits.rs` (#385), `futex.rs` (#383, #390), `threads.rs`

@@ -121,7 +121,7 @@ pub(crate) fn namespace_flags(flags: u32) -> Result<(), u32> {
     {
         return Err(errno::EPERM);
     }
-    if flags & (other & !general::CLONE_NEWCGROUP) != 0 {
+    if flags & (other & !(general::CLONE_NEWCGROUP | general::CLONE_NEWNS)) != 0 {
         return Err(errno::EINVAL);
     }
     Ok(())
@@ -155,7 +155,8 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
         }
         namespace_flags(flags)?;
         let files = if flags & general::CLONE_FILES != 0 { Some(process::prepare_exec_files()?) } else { None };
-        let fs = if flags & (general::CLONE_FS | general::CLONE_NEWUSER) != 0 {
+        let mount = if flags & general::CLONE_NEWNS != 0 { Some(p.prepare_mount_namespace()?) } else { None };
+        let fs = if mount.is_none() && flags & (general::CLONE_FS | general::CLONE_NEWUSER) != 0 {
             Some(p.prepare_unshare_fs()?)
         } else {
             None
@@ -170,6 +171,9 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
         if let Some(fs) = fs {
             p.commit_unshare_fs(fs);
         }
+        if let Some((namespace, fs)) = mount {
+            p.install_mount_namespace(namespace, fs);
+        }
         Ok(0)
     })())
 }
@@ -178,6 +182,13 @@ pub(super) fn sys_setns(fd: super::at::Fd, kind: u32) -> u64 {
     finish((|| {
         let file = fd.file()?;
         let inode = file.inode().as_ref();
+        if let Some(namespace) = crate::vfs::procfs::mount_namespace(inode) {
+            if kind != 0 && kind != general::CLONE_NEWNS {
+                return Err(errno::EINVAL);
+            }
+            process::current_process().join_mount_namespace(namespace)?;
+            return Ok(0);
+        }
         let Some(ns) = crate::vfs::procfs::user_namespace_id(inode) else {
             let flag = crate::vfs::procfs::namespace_flag(inode).ok_or(errno::EINVAL)?;
             if kind != 0 && kind != flag {
@@ -527,7 +538,7 @@ mod tests {
         fn credentials_child_namespace_ids_caps_and_net_admin() {
             process::in_test_process(|_| {
                 kassert_eq!(sys_unshare(general::CLONE_NEWUSER | general::CLONE_NEWNS), neg_errno(errno::EPERM));
-                kassert_eq!(sys_unshare(general::CLONE_NEWNS), neg_errno(errno::EINVAL));
+                kassert_eq!(sys_unshare(general::CLONE_NEWNS), 0);
                 kassert_eq!(sys_unshare(general::CLONE_NEWTIME), neg_errno(errno::EINVAL));
                 kassert_eq!(sys_unshare(general::SIGCHLD), neg_errno(errno::EINVAL));
                 kassert_eq!(sys_unshare(general::CLONE_NEWUSER | general::CLONE_NEWTIME), neg_errno(errno::EPERM));

@@ -2,6 +2,7 @@
 
 import re
 
+from lumen_harness.klog import SANDBOX_MOUNT_ROOT, without_stamp
 from lumen_harness.qemu import Devices
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
@@ -18,7 +19,7 @@ def test_sandbox_drops_capabilities_and_uid(boot, tmp_path):
     m.expect(r"lumen> ", 60)
     parked = run(m, f"linux {PROBE} --park", 90)
     target = int(re.search(r"ready (\d+)", parked)[1])
-    out = run(m, f"sandbox -- m11_cred --probe {target}", 90)
+    out = run(m, f"sandbox --root / -- m11_cred --probe {target}", 90)
     uid = int(re.search(r"uid=(\d+) euid=\d+", out)[1])
     assert uid >= 100000, out
     for name in ("CapPrm", "CapEff", "CapBnd", "CapAmb"):
@@ -91,3 +92,151 @@ def test_sandbox_drops_capabilities_and_uid(boot, tmp_path):
     assert re.search(r"ready (\d+)", parked_user), parked_user
     refused = run(m, "sandbox --uid 1000 -- m11_cred", 90)
     assert "uid belongs to a live process" in refused, refused
+
+
+def test_linux_mount_namespace_tools(boot, tmp_path):
+    """Busybox unshare/pivot_root/chroot/nsenter use the Linux namespace ABI."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    before = run(m, "linux /bin/busybox cat /proc/self/mountinfo", 90)
+    script = (
+        "set -e; mkdir -p /tmp/s2-tools/bin /tmp/s2-tools/lib "
+        "/tmp/s2-tools/usr /tmp/s2-tools/old; "
+        "echo S2_ROOT_MARKER > /tmp/s2-tools/marker; "
+        "mount --bind /tmp/s2-tools /tmp/s2-tools; "
+        "mount --bind /bin /tmp/s2-tools/bin; "
+        "mount --bind /lib /tmp/s2-tools/lib; "
+        "mount --bind /usr /tmp/s2-tools/usr; "
+        "/bin/busybox chroot /tmp/s2-tools /bin/cat /marker; "
+        "/bin/busybox pivot_root /tmp/s2-tools /tmp/s2-tools/old; "
+        "umount -l /old; cat /marker; "
+        "exec /usr/local/bin/m11_cred --park-user"
+    )
+    for command in script.split("; "):
+        run(m, f"linux /bin/sh -c 'echo \"{command}\" >> /tmp/s2-script'", 90)
+    out = run(m, "linux /bin/busybox unshare -m /bin/sh /tmp/s2-script", 90)
+    assert out.count("S2_ROOT_MARKER") == 2, out
+    target = int(re.search(r"ready (\d+)", out)[1])
+    entered = run(m, f"linux /bin/busybox nsenter -t {target} -m /bin/cat /marker", 90)
+    assert "S2_ROOT_MARKER" in entered, entered
+    after = run(m, "linux /bin/busybox cat /proc/self/mountinfo", 90)
+    rows = lambda text: [line for line in text.splitlines() if " - " in line]
+    assert rows(after) == rows(before), (before, after)
+    run(m, f"linux /bin/busybox kill -9 {target}", 90)
+    run(m, "linux /bin/busybox rm -rf /tmp/s2-tools /tmp/s2-script", 90)
+
+
+def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
+    """The launcher drops outside paths, capabilities and writable bind access."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    parked = run(m, f"linux {PROBE} --park", 90)
+    target = int(re.search(r"ready (\d+)", parked)[1])
+    out = run(
+        m,
+        f"sandbox --root /srv/box --bind /srv/data:/data:ro -- m11_escape {target}",
+        90,
+    )
+    expected = {
+        "root_dotdot",
+        "bind_dotdot",
+        "absolute_symlink",
+        "hidden_host",
+        "chroot",
+        "mount",
+        "umount",
+        "pivot",
+        "unshare",
+        "own_namespace",
+        "setns",
+        "open_handle",
+        "create",
+        "write_open",
+        "truncate_open",
+        "truncate",
+        "mkdir",
+        "unlink",
+        "rmdir",
+        "symlink",
+        "link_ro",
+        "rename_ro",
+        "chmod",
+        "chown",
+        "utimens",
+        "mknod",
+        "link_cross_mount",
+        "rename_cross_mount",
+        "read_data",
+        "fchmod",
+        "fchown",
+        "mmap_write",
+        "mountinfo",
+        "outside_root",
+        "outside_cwd",
+        "outside_fd",
+        "outside_ns",
+        "only_stdio",
+    }
+    assert set(re.findall(r"^ok (\w+)", out, re.MULTILINE)) == expected, out
+    assert "FAIL" not in out and "sandbox: exit=0" in out, out
+    mount_logs = [re.fullmatch(SANDBOX_MOUNT_ROOT, without_stamp(log)) for log in out.logs]
+    assert any(
+        match and match["root"] == "/srv/box" and match["binds"] == "1" for match in mount_logs
+    ), out.logs
+    default = run(m, "sandbox -- /bin/busybox ls /", 90)
+    assert "sandbox: exit=0" in default, default
+    for hidden in ("srv", "home", "run", "var"):
+        assert hidden not in default.split(), default
+    run(m, "linux /bin/busybox ln -s /tmp /srv/box/trap", 90)
+    refused = run(
+        m, "sandbox --root /srv/box --bind /srv/data:/trap -- /bin/busybox echo ESCAPED", 90
+    )
+    assert "mount setup:" in refused and "ESCAPED" not in refused, refused
+
+
+def test_mount_nosuid_without_no_new_privs(boot, tmp_path):
+    """A bind's nosuid flag suppresses set-ID with NNP explicitly clear."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    plain = run(m, f"linux {PROBE} --as 1000 -- {SUID}", 90)
+    assert "uid=1000 euid=0 suid=0" in plain, plain
+    assert re.search(r"NoNewPrivs:\s+0", plain), plain
+    for command in (
+        "set -e",
+        "mkdir /tmp/s2-suid",
+        "mount --bind /usr/local/bin /tmp/s2-suid",
+        "mount -o remount,bind,nosuid /tmp/s2-suid",
+        "exec /usr/local/bin/m11_cred --as 1000 -- /tmp/s2-suid/m11_cred_suid",
+    ):
+        run(m, f"linux /bin/sh -c 'echo \"{command}\" >> /tmp/s2-nosuid'", 90)
+    out = run(m, "linux /bin/busybox unshare -m /bin/sh /tmp/s2-nosuid", 90)
+    assert "uid=1000 euid=1000 suid=1000" in out, out
+    assert re.search(r"NoNewPrivs:\s+0", out), out
+    assert re.search(r"CapPrm:\s+0000000000000000", out), out
+
+
+def test_boot_namespace_bind_keeps_process_launch_paths(boot, tmp_path):
+    """Two views of root/devfs cannot make the next launch's cwd/stdio ambiguous."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    run(m, "linux /bin/mkdir /tmp/s2-root-bind /tmp/s2-dev-bind", 90)
+    first = run(m, "linux /bin/mount --bind / /tmp/s2-root-bind", 90)
+    assert "exit=0" in first, first
+    second = run(m, "linux /bin/mount --bind /dev /tmp/s2-dev-bind", 90)
+    assert "exit=0" in second, second
+    launched = run(m, "linux /bin/sh -c 'pwd; echo BOOT_BIND_OK > /tmp/s2-dev-bind/null'", 90)
+    assert re.search(r"^/\r?$", launched, re.MULTILINE), launched
+    assert "exit=0" in launched, launched
+    for target in ("/tmp/s2-dev-bind", "/tmp/s2-root-bind"):
+        detached = run(m, f"linux /bin/umount {target}", 90)
+        assert "exit=0" in detached, detached
+    cleaned = run(m, "linux /bin/rmdir /tmp/s2-root-bind /tmp/s2-dev-bind", 90)
+    assert "exit=0" in cleaned, cleaned

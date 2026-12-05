@@ -1,0 +1,436 @@
+//! Mount-aware path walking, following Linux v6.12 fs/namei.c's root and
+//! bind-subtree rules. All inode/cache/permission callbacks run outside Lock 9.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use super::{MountId, Path};
+use crate::{InodeType, MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX, ResolveFlags, VfsError, VfsInode};
+
+/// Adapter for cached inode lookup, directory search permission, and procfs
+/// magic paths. A magic path must keep the target's mount, not the caller's.
+/// An inode-only magic target must never be silently placed on the link's mount.
+///
+/// Parent lookup includes removed-directory fallback. Callers of ancestry
+/// checks used to authorize mutations must serialize filesystem renames through
+/// the entire check and mutation; this interface never acquires a tree lock
+/// across a filesystem callback. Lookup must return an inode in dir's filesystem.
+pub trait PathLookup {
+    fn lookup(&self, dir: &Path, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError>;
+    fn parent(&self, dir: &Path) -> Result<Arc<dyn VfsInode>, VfsError>;
+    fn search(&self, dir: &Path) -> Result<(), VfsError>;
+    fn magic_link(&self, link: &Path) -> Option<Result<Path, VfsError>>;
+}
+
+/// Cached lookup over the VFS's shared per-filesystem caches. Mount crossings
+/// are deliberately left to this module, never inferred from a device number.
+pub struct CachedLookup<'a> {
+    pub caches: &'a dyn crate::VfsCacheOps,
+    pub real_access: bool,
+}
+impl PathLookup for CachedLookup<'_> {
+    fn lookup(&self, dir: &Path, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+        crate::resolve::lookup_component(self.caches, dir.inode(), name)
+    }
+    fn parent(&self, dir: &Path) -> Result<Arc<dyn VfsInode>, VfsError> {
+        crate::resolve::lookup_dotdot(self.caches, dir.inode())
+    }
+    fn search(&self, dir: &Path) -> Result<(), VfsError> {
+        use crate::mount::Permission;
+        let permission = if self.real_access { Permission::AccessReal(1) } else { Permission::Access(1) };
+        self.caches.permission(dir.inode().as_ref(), permission)
+    }
+    fn magic_link(&self, link: &Path) -> Option<Result<Path, VfsError>> {
+        link.inode().resolve_magic_path()
+    }
+}
+
+pub(crate) fn within_mount(path: &Path, inode: Arc<dyn VfsInode>) -> Result<Path, VfsError> {
+    if inode.dev_id() != path.mnt.fs.dev_id() {
+        return Err(VfsError::Inval);
+    }
+    Ok(Path { mnt: path.mnt.clone(), inode })
+}
+
+/// Cross mounts in the namespace of the current path, including paths retained
+/// across setns. A detached mount has neither children nor a parent.
+pub fn follow_mounts(path: &Path) -> Path {
+    let mut path = path.clone();
+    loop {
+        let next = path.mnt.ns.upgrade().and_then(|ns| ns.child(path.mnt.id, path.inode.ino()));
+        match next {
+            Some(next) => path = next,
+            None => return path,
+        }
+    }
+}
+
+/// Linux v6.12 fs/namei.c:path_connected: a bind's parent must remain under
+/// the bound root. Filesystem-root mounts have no bind-subtree restriction.
+pub fn path_connected(path: &Path, lookup: &dyn PathLookup) -> Result<bool, VfsError> {
+    if path.mnt.root_ino() == path.mnt.fs_root {
+        return Ok(true);
+    }
+    let mut cur = path.clone();
+    for _ in 0..PATH_MAX {
+        if cur.is_mount_root() {
+            return Ok(true);
+        }
+        let parent = within_mount(&cur, lookup.parent(&cur)?)?;
+        if parent == cur {
+            return Ok(false);
+        }
+        cur = parent;
+    }
+    Err(VfsError::Loop)
+}
+
+/// Linux v6.12 fs/namei.c:follow_dotdot: first clamp at the caller's root,
+/// then climb mountpoints (including stacks), then take one directory parent.
+/// Detached mount roots stay put, and a renamed-out bind parent yields ENOENT.
+pub fn follow_dotdot(path: &Path, root: &Path, lookup: &dyn PathLookup) -> Result<Path, VfsError> {
+    let mut cur = path.clone();
+    loop {
+        if cur == *root {
+            return Ok(cur);
+        }
+        if !cur.is_mount_root() {
+            break;
+        }
+        let parent = cur.mnt.ns.upgrade().and_then(|ns| ns.parent(cur.mnt.id));
+        match parent {
+            Some(parent) => cur = parent,
+            None => return Ok(cur),
+        }
+    }
+    let parent = within_mount(&cur, lookup.parent(&cur)?)?;
+    if !path_connected(&parent, lookup)? {
+        return Err(VfsError::NoEnt);
+    }
+    Ok(follow_mounts(&parent))
+}
+
+/// Ancestry in a single topology snapshot, without following down into mounts.
+/// Mount root transitions check their mountpoint before taking its parent.
+pub(super) fn is_under(
+    path: &Path,
+    ancestor: &Path,
+    lookup: &dyn PathLookup,
+    parent_mount: &dyn Fn(MountId) -> Option<Path>,
+) -> Result<bool, VfsError> {
+    let mut cur = path.clone();
+    for _ in 0..PATH_MAX {
+        if cur == *ancestor {
+            return Ok(true);
+        }
+        if cur.is_mount_root() {
+            let Some(parent) = parent_mount(cur.mnt.id) else { return Ok(false) };
+            cur = parent;
+        } else {
+            let parent = within_mount(&cur, lookup.parent(&cur)?)?;
+            if parent == cur || !path_connected(&parent, lookup)? {
+                return Ok(false);
+            }
+            cur = parent;
+        }
+    }
+    Err(VfsError::Loop)
+}
+
+/// Resolve components physically; absolute names and absolute symlink targets
+/// restart at root (Linux v6.12 fs/namei.c:nd_jump_root). The caller supplies
+/// cwd or a directory descriptor as start, including an outside retained fd.
+/// No lexical dot-dot simplification is performed.
+pub fn resolve_path(
+    lookup: &dyn PathLookup,
+    root: &Path,
+    start: &Path,
+    path: &[u8],
+    flags: ResolveFlags,
+) -> Result<Path, VfsError> {
+    resolve_with_depth(lookup, root, start, path, flags, &mut 0).map(|result| result.path)
+}
+
+/// A resolved location and its final named parent for inode notifications.
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub path: Path,
+    pub parent: Option<(Path, Vec<u8>)>,
+    pub has_trailing_slash: bool,
+    pub(crate) named: Option<(Path, Vec<u8>)>,
+    pub(crate) magic: Option<(Path, Result<Vec<u8>, VfsError>)>,
+}
+
+/// Resolve with a shared symlink budget, including the final O_CREAT symlink
+/// chain. Parent names disappear at mount crossings and magic-link jumps.
+pub fn resolve_with_depth(
+    lookup: &dyn PathLookup,
+    root: &Path,
+    start: &Path,
+    path: &[u8],
+    flags: ResolveFlags,
+    links: &mut usize,
+) -> Result<Resolved, VfsError> {
+    if path.len() >= PATH_MAX {
+        return Err(VfsError::NameTooLong);
+    }
+    if path.contains(&0) {
+        return Err(VfsError::Inval);
+    }
+    if path.is_empty() {
+        if !flags.empty_path {
+            return Err(VfsError::NoEnt);
+        }
+        if flags.require_dir && start.inode.inode_type() != InodeType::Dir {
+            return Err(VfsError::NotDir);
+        }
+        return Ok(Resolved { path: start.clone(), parent: None, has_trailing_slash: false, named: None, magic: None });
+    }
+    let mut cur = if path.starts_with(b"/") { follow_mounts(root) } else { start.clone() };
+    let mut remaining = path.to_vec();
+    let mut cursor = 0;
+    let mut parent_entry = None;
+    let mut named = None;
+    let mut magic = None;
+    let mut trailing_slash = path.ends_with(b"/");
+    let mut require_dir = flags.require_dir || path.ends_with(b"/");
+    loop {
+        while cursor < remaining.len() && remaining[cursor] == b'/' {
+            cursor += 1;
+        }
+        if cursor == remaining.len() {
+            break;
+        }
+        if cur.inode.inode_type() != InodeType::Dir {
+            return Err(VfsError::NotDir);
+        }
+        lookup.search(&cur)?;
+        let end = remaining[cursor..].iter().position(|b| *b == b'/').map_or(remaining.len(), |n| cursor + n);
+        let component = &remaining[cursor..end];
+        if component.len() > NAME_MAX {
+            return Err(VfsError::NameTooLong);
+        }
+        if component == b"." {
+            cursor = end;
+            continue;
+        }
+        if component == b".." {
+            cur = follow_dotdot(&cur, root, lookup)?;
+            parent_entry = None;
+            named = None;
+            magic = None;
+            cursor = end;
+            continue;
+        }
+        let child = within_mount(&cur, lookup.lookup(&cur, component)?)?;
+        let tail = &remaining[end..];
+        let last = tail.iter().all(|b| *b == b'/');
+        if child.inode.inode_type() == InodeType::Symlink && (!last || flags.follow_final || !tail.is_empty()) {
+            *links += 1;
+            if *links > MAX_SYMLINK_DEPTH {
+                return Err(VfsError::Loop);
+            }
+            if let Some(target) = lookup.magic_link(&child) {
+                magic = if last { Some((cur.clone(), child.inode().readlink())) } else { None };
+                named = None;
+                cur = follow_mounts(&target?);
+                parent_entry = None;
+                cursor = end;
+                continue;
+            }
+            let target = child.inode.readlink()?;
+            if target.is_empty() {
+                return Err(VfsError::NoEnt);
+            }
+            if target.contains(&0) {
+                return Err(VfsError::Inval);
+            }
+            let len = target.len().checked_add(tail.len()).ok_or(VfsError::NameTooLong)?;
+            if len >= PATH_MAX {
+                return Err(VfsError::NameTooLong);
+            }
+            let mut next = Vec::with_capacity(len);
+            next.extend_from_slice(&target);
+            next.extend_from_slice(tail);
+            trailing_slash = next.ends_with(b"/");
+            require_dir = flags.require_dir || trailing_slash;
+            parent_entry = None;
+            if target.starts_with(b"/") {
+                cur = follow_mounts(root);
+            }
+            remaining = next;
+            cursor = 0;
+        } else {
+            let crossed = follow_mounts(&child);
+            named = if last { Some((cur.clone(), component.to_vec())) } else { None };
+            magic = None;
+            parent_entry =
+                if last && crossed.mount().id() == cur.mount().id() { Some((cur, component.to_vec())) } else { None };
+            cur = crossed;
+            cursor = end;
+        }
+    }
+    if require_dir && cur.inode.inode_type() != InodeType::Dir {
+        return Err(VfsError::NotDir);
+    }
+    Ok(Resolved { path: cur, parent: parent_entry, has_trailing_slash: trailing_slash, named, magic })
+}
+
+/// Reconstruct a directory's name beneath the caller's root, crossing mount
+/// roots through their own namespace. Outside or detached roots are ENOENT.
+/// As with Linux getcwd, removed directories have no absolute pathname.
+pub fn compute_cwd_path(lookup: &dyn PathLookup, root: &Path, cwd: &Path) -> Result<Vec<u8>, VfsError> {
+    if cwd.inode().inode_type() != InodeType::Dir {
+        return Err(VfsError::NotDir);
+    }
+    for _ in 0..=64 {
+        if cwd.inode().stat()?.nlink == 0 || cwd.inode().is_detached() {
+            return Err(VfsError::NoEnt);
+        }
+        match directory_name_once(lookup, root, cwd) {
+            Err(VfsError::NoEnt) => continue,
+            result => return result,
+        }
+    }
+    Err(VfsError::NoEnt)
+}
+
+fn directory_name_once(lookup: &dyn PathLookup, root: &Path, cwd: &Path) -> Result<Vec<u8>, VfsError> {
+    let mut cur = cwd.clone();
+    let mut components: Vec<Vec<u8>> = Vec::new();
+    let mut len = 0;
+    for _ in 0..PATH_MAX {
+        if cur == *root {
+            let mut result = Vec::with_capacity(len.max(1));
+            if components.is_empty() {
+                result.push(b'/');
+            }
+            for name in components.iter().rev() {
+                result.push(b'/');
+                result.extend_from_slice(name);
+            }
+            return Ok(result);
+        }
+        if cur.is_mount_root() {
+            cur = cur.mnt.ns.upgrade().and_then(|ns| ns.parent(cur.mnt.id)).ok_or(VfsError::NoEnt)?;
+            continue;
+        }
+        let parent = within_mount(&cur, lookup.parent(&cur)?)?;
+        if parent == cur || !path_connected(&parent, lookup)? {
+            return Err(VfsError::NoEnt);
+        }
+        let name = crate::resolve::find_child_name_in_dir(parent.inode(), cur.inode().ino())?;
+        if cur.inode().stat()?.nlink == 0 || cur.inode().is_detached() {
+            return Err(VfsError::NoEnt);
+        }
+        len += 1 + name.len();
+        if len >= PATH_MAX {
+            return Err(VfsError::NameTooLong);
+        }
+        components.push(name);
+        cur = parent;
+    }
+    Err(VfsError::NameTooLong)
+}
+
+/// A filesystem-relative name, without following mounts or symlinks. Directory
+/// parents are authoritative; file names are found by walking directory entries
+/// because VfsInode has no dentry backpointer. A hard-linked file may have more
+/// than one valid name. Used for procfs's bind-subtree field, not authorization.
+pub fn filesystem_name(root: &Arc<dyn VfsInode>, inode: &Arc<dyn VfsInode>) -> Result<Vec<u8>, VfsError> {
+    if root.dev_id() != inode.dev_id() {
+        return Err(VfsError::NoEnt);
+    }
+    if root.ino() == inode.ino() {
+        return Ok(alloc::vec![b'/']);
+    }
+    if inode.inode_type() == InodeType::Dir {
+        let mut current = inode.clone();
+        let mut names = Vec::new();
+        let mut len = 0;
+        while current.ino() != root.ino() {
+            let parent = current.lookup(b"..")?;
+            if parent.ino() == current.ino() {
+                return Err(VfsError::NoEnt);
+            }
+            let name = crate::resolve::find_child_name_in_dir(&parent, current.ino())?;
+            len += name.len() + 1;
+            if len >= PATH_MAX {
+                return Err(VfsError::NameTooLong);
+            }
+            names.push(name);
+            current = parent;
+        }
+        let mut result = Vec::with_capacity(len);
+        for name in names.iter().rev() {
+            result.push(b'/');
+            result.extend_from_slice(name);
+        }
+        return Ok(result);
+    }
+    let mut pending = alloc::vec![(root.clone(), Vec::new())];
+    let mut visited = alloc::collections::BTreeSet::new();
+    while let Some((dir, prefix)) = pending.pop() {
+        if !visited.insert(dir.ino()) {
+            continue;
+        }
+        let mut cursor = 0;
+        loop {
+            let mut entries = Vec::new();
+            dir.readdir(cursor, &mut entries, 64)?;
+            if entries.is_empty() {
+                break;
+            }
+            let previous = cursor;
+            for entry in entries {
+                cursor = entry.next_cursor;
+                if entry.name == b"." || entry.name == b".." {
+                    continue;
+                }
+                let mut name = prefix.clone();
+                name.push(b'/');
+                name.extend_from_slice(&entry.name);
+                if name.len() >= PATH_MAX {
+                    continue;
+                }
+                if entry.ino == inode.ino() {
+                    return Ok(name);
+                }
+                if entry.inode_type == InodeType::Dir {
+                    match dir.lookup(&entry.name) {
+                        Ok(child) => pending.push((child, name)),
+                        Err(VfsError::NoEnt) => (),
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if cursor == previous {
+                return Err(VfsError::Io);
+            }
+        }
+    }
+    Err(VfsError::NoEnt)
+}
+
+/// Name a retained location including a file bind's mountpoint. Linux getcwd
+/// keeps its directory-only contract; procfs may also name file mounts.
+pub fn compute_path_name(lookup: &dyn PathLookup, root: &Path, path: &Path) -> Result<Vec<u8>, VfsError> {
+    if path.inode().inode_type() == InodeType::Dir {
+        return compute_cwd_path(lookup, root, path);
+    }
+    let mut path = path.clone();
+    while path.is_mount_root() {
+        path = path.mnt.ns.upgrade().and_then(|ns| ns.parent(path.mnt.id)).ok_or(VfsError::NoEnt)?;
+    }
+    let mount_root = path.mnt.root_path();
+    let suffix = filesystem_name(mount_root.inode(), path.inode())?;
+    let mut name = compute_cwd_path(lookup, root, &mount_root)?;
+    if name == b"/" {
+        name.clear();
+    }
+    name.extend_from_slice(&suffix);
+    if name.len() >= PATH_MAX {
+        return Err(VfsError::NameTooLong);
+    }
+    Ok(name)
+}

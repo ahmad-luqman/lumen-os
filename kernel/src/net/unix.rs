@@ -449,10 +449,11 @@ fn lookup_unix_target(name: &UnixName, unix_type: UnixType) -> Result<Arc<UnixSo
     match *name {
         UnixName::Path(bytes) => {
             let path = bytes.as_bytes();
-            let start = if path.starts_with(b"/") { None } else { Some(process::current_cwd().0) };
+            let (root, cwd) = process::current_fs_paths();
+            let start = lumen_vfs::resolve::LookupStart::Path { root: &root, start: &cwd };
             let resolved = lumen_vfs::resolve_path(
                 tables(),
-                start.as_ref(),
+                start,
                 path,
                 ResolveFlags { follow_final: true, empty_path: false, require_dir: false },
             )
@@ -481,14 +482,13 @@ fn lookup_unix_target(name: &UnixName, unix_type: UnixType) -> Result<Arc<UnixSo
 /// Create an `S_IFSOCK` inode on the VFS for `bind(2)` (`mode & !umask`,
 /// `-EADDRINUSE` if the name already exists, `-EROFS` on a read-only mount).
 fn mknod_unix_path(path: &[u8]) -> Result<Arc<dyn lumen_vfs::VfsInode>, u32> {
-    let start = if path.starts_with(b"/") { None } else { Some(process::current_cwd().0) };
+    let (root, cwd) = process::current_fs_paths();
+    let start = lumen_vfs::resolve::LookupStart::Path { root: &root, start: &cwd };
     let umask = process::current_umask();
-    lumen_vfs::mknod_at(tables(), start.as_ref(), path, InodeType::Socket, 0o777, umask, DevId::default()).map_err(
-        |e| match e {
-            VfsError::Exist => errno::EADDRINUSE,
-            other => other.to_errno(),
-        },
-    )
+    lumen_vfs::mknod_at(tables(), start, path, InodeType::Socket, 0o777, umask, DevId::default()).map_err(|e| match e {
+        VfsError::Exist => errno::EADDRINUSE,
+        other => other.to_errno(),
+    })
 }
 
 /// Format `num` (low 20 bits) into 5 lowercase ASCII hex digits.

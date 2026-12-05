@@ -33,7 +33,8 @@ pub(crate) fn clone_flags(flags: u32, tls: u64) -> Result<ProcessClone, u32> {
     {
         return Err(errno::EINVAL);
     }
-    let allowed = general::CLONE_NEWUSER
+    let allowed = general::CLONE_NEWNS
+        | general::CLONE_NEWUSER
         | general::CLONE_NEWCGROUP
         | general::CSIGNAL
         | general::CLONE_VM

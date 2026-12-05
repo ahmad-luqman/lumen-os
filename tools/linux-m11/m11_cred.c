@@ -51,15 +51,17 @@ int main(int argc, char **argv) {
             if (setgid(1000) || setuid(1000)) return 2;
         } else {
             mkdir("/root", 0700);
+            mkdir("/cred-fixtures", 01777);
+            if (chmod("/cred-fixtures", 01777)) return 2;
             int x = open("/root/x", O_CREAT|O_WRONLY, 0644);
-            int sticky = open("/tmp/cred-sticky", O_CREAT|O_WRONLY, 0644);
+            int sticky = open("/cred-fixtures/cred-sticky", O_CREAT|O_WRONLY, 0644);
             if (x < 0 || sticky < 0) return 2;
             close(x); close(sticky);
-            mkdir("/tmp/cred-sgid", 0777);
-            if (chown("/tmp/cred-sgid", 0, 42) || chmod("/tmp/cred-sgid", 02777)) return 2;
+            mkdir("/cred-fixtures/cred-sgid", 0777);
+            if (chown("/cred-fixtures/cred-sgid", 0, 42) || chmod("/cred-fixtures/cred-sgid", 02777)) return 2;
             int sock = socket(AF_UNIX, SOCK_STREAM, 0);
             struct sockaddr_un un = {.sun_family = AF_UNIX};
-            strcpy(un.sun_path, "/tmp/cred-socket");
+            strcpy(un.sun_path, "/cred-fixtures/cred-socket");
             unlink(un.sun_path);
             if (sock < 0 || bind(sock, (void *)&un, sizeof(un)) || chmod(un.sun_path, 0600) || listen(sock, 1)) return 2;
         }
@@ -107,7 +109,7 @@ int main(int argc, char **argv) {
     denied("truncate", truncate("/etc/passwd", 0), EACCES);
     denied("otrunc", open("/etc/passwd", O_RDONLY|O_TRUNC), EACCES);
     denied("faccessat", faccessat(AT_FDCWD, "/etc/passwd", W_OK, 0), EACCES);
-    denied("sticky", unlink("/tmp/cred-sticky"), EPERM);
+    denied("sticky", unlink("/cred-fixtures/cred-sticky"), EPERM);
     struct timespec times[2] = {{1, 0}, {1, 0}};
     denied("utimensat", utimensat(AT_FDCWD, "/etc/passwd", times, 0), EPERM);
     denied("priority", setpriority(PRIO_PROCESS, target, 1), EPERM);
@@ -125,7 +127,7 @@ int main(int argc, char **argv) {
     denied("raw", socket(AF_INET, SOCK_RAW, IPPROTO_ICMP), EPERM);
     sock = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un un = {.sun_family = AF_UNIX};
-    strcpy(un.sun_path, "/tmp/cred-socket");
+    strcpy(un.sun_path, "/cred-fixtures/cred-socket");
     if (sock < 0) return 2;
     denied("unix", connect(sock, (void *)&un, sizeof(un)), EACCES);
     close(sock);
@@ -155,10 +157,10 @@ int main(int argc, char **argv) {
     checked("owner", fstat(fd, &st) == 0 && st.st_uid == getuid());
     // A creator owns its file but cannot retain SGID for an unrelated group.
     denied("chown", fchown(fd, 0, (gid_t)-1), EPERM);
-    int groupfd = open("/tmp/cred-sgid/x", O_CREAT|O_RDWR, 0600);
+    int groupfd = open("/cred-fixtures/cred-sgid/x", O_CREAT|O_RDWR, 0600);
     if (groupfd < 0) return 2;
     checked("chmod_sgid", fchmod(groupfd, 02755) == 0 && fstat(groupfd, &st) == 0 && !(st.st_mode & S_ISGID));
-    close(groupfd); unlink("/tmp/cred-sgid/x");
+    close(groupfd); unlink("/cred-fixtures/cred-sgid/x");
     close(fd); unlink("/tmp/cred-owned");
     char path[128], buf[128];
     snprintf(path, sizeof(path), "/proc/%d/exe", target);

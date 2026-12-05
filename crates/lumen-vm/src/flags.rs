@@ -296,7 +296,7 @@ mod tests {
     fn flags_split_preserve_offsets_and_fork_clears_locks() {
         let mut map = VmaMap::new();
         let base = USER_MIN;
-        let file = FileMapping { file_id: 17, offset: 2 * PAGE_SIZE, shared: true, may_write: true };
+        let file = FileMapping { open_id: 0, file_id: 17, offset: 2 * PAGE_SIZE, shared: true, may_write: true };
         map.map_file(MapPlace::Fixed(base), 4 * PAGE_SIZE, Prot::READ, file).unwrap();
         map.set_flag(base + PAGE_SIZE, PAGE_SIZE, VmaFlags::DONTFORK, true).unwrap();
         map.set_flag(base, 3 * PAGE_SIZE, VmaFlags::LOCKED, true).unwrap();
@@ -324,7 +324,7 @@ mod tests {
         let mut map = VmaMap::new();
         let a = USER_MIN;
         let b = a + 16 * PAGE_SIZE;
-        let file = FileMapping { file_id: 596, offset: 3 * PAGE_SIZE, shared: true, may_write: true };
+        let file = FileMapping { open_id: 0, file_id: 596, offset: 3 * PAGE_SIZE, shared: true, may_write: true };
         map.map_file(MapPlace::Fixed(a), 4 * PAGE_SIZE, Prot::READ, file).unwrap();
         map.set_flag(a, 4 * PAGE_SIZE, VmaFlags::LOCKED, true).unwrap();
         map.map_fixed_noreplace(b, 4 * PAGE_SIZE, Prot::READ).unwrap();
@@ -419,6 +419,7 @@ mod review_tests {
         }
         for backing in [
             Backing::File(FileMapping {
+                open_id: 0,
                 file_id: 1,
                 offset: u64::MAX - 2 * PAGE_SIZE + 1,
                 shared: true,

@@ -64,6 +64,23 @@ if [[ -f "$STAGE/usr/local/bin/m11_cred" ]]; then
     chmod 0600 "$STAGE/srv/secret"
 fi
 
+# S2's persistent root contains only its programs and dependencies.
+if [[ -f "$STAGE/usr/local/bin/m11_escape" ]]; then
+    mkdir -p "$STAGE/srv/box" "$STAGE/srv/data/dir"
+    chmod 0777 "$STAGE/srv/box" "$STAGE/srv/data" "$STAGE/srv/data/dir"
+    cp -a "$STAGE/bin" "$STAGE/lib" "$STAGE/etc" "$STAGE/srv/box/"
+    mkdir -p "$STAGE/srv/box/usr/local/bin" "$STAGE/srv/box/tmp" "$STAGE/srv/box/proc" "$STAGE/srv/box/dev"
+    for probe in m11_escape m11_cred m11_cred_suid; do
+        cp "$STAGE/usr/local/bin/$probe" "$STAGE/srv/box/usr/local/bin/$probe"
+    done
+    chmod 4755 "$STAGE/srv/box/usr/local/bin/m11_cred_suid"
+    printf 'sif /srv/box/usr/local/bin/m11_cred_suid mode 0104755\n' >> "$STAGE-metadata"
+    printf 'S2_BOX_MARKER\n' > "$STAGE/srv/box/marker"
+    ln -s /marker "$STAGE/srv/box/absolute-marker"
+    printf 'S2_BIND_DATA\n' > "$STAGE/srv/data/file"
+    chmod 0666 "$STAGE/srv/data/file"
+fi
+
 if [[ -f "$STAGE/usr/local/lib/libm7.so" ]]; then
     PYTHONPATH="$ROOT/tools/harness" uv run --frozen --project "$ROOT" \
         python -m lumen_harness.rootfs "$STAGE/usr/local/lib/libm7.so" --rootfs-dir "$STAGE" --no-interp

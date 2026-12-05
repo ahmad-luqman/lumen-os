@@ -115,8 +115,7 @@ fn execve(path: UserPtr, argv: UserPtr, envp: UserPtr) -> Result<crate::mm::user
 }
 
 fn open_exec(path: &[u8]) -> Result<crate::linux::exec::ExecFile, lumen_vfs::VfsError> {
-    let cwd = process::current_cwd();
-    crate::linux::exec::open_path(Some(&cwd.0), path)
+    crate::linux::exec::open_path(path)
 }
 
 fn copy_exec_args(
@@ -175,6 +174,7 @@ struct PreparedExec {
     space: alloc::sync::Arc<crate::mm::user_vm::AddressSpace>,
     files: process::PreparedFiles,
     exe: Option<alloc::sync::Arc<[u8]>>,
+    exe_location: Option<lumen_vfs::Path>,
     name: crate::sched::TaskName,
     credential_facts: lumen_cred::ExecFile,
     aux_start: u64,
@@ -189,7 +189,8 @@ fn prepare_exec(
     stack: lumen_vm::StackSize,
 ) -> Result<(PreparedExec, crate::mm::user_vm::LoadedProgram), u32> {
     let exe = file.image.as_ref().map(|image| alloc::sync::Arc::clone(&image.path));
-    let exec = crate::linux::exec::Exec::from_source(file.source, file.image, open_exec).map_err(|e| e.to_errno())?;
+    let exe_location = file.location.clone();
+    let exec = crate::linux::exec::Exec::from_file(file, open_exec).map_err(|e| e.to_errno())?;
     let credential_facts = exec.credential_facts().map_err(|e| e.to_errno())?;
     let has_base = exec.has_interp();
     let argc = argv.refs()?.len();
@@ -204,6 +205,7 @@ fn prepare_exec(
             space: alloc::sync::Arc::new(space),
             files,
             exe,
+            exe_location,
             name,
             credential_facts,
             aux_start: program.aux_start(argc, envc),
@@ -253,6 +255,7 @@ fn commit_exec(prepared: PreparedExec) {
     p.dumpable.store(u8::from(result.dumpable), core::sync::atomic::Ordering::Release);
     process::mark_exec();
     process::set_exe_path(prepared.exe);
+    process::set_exe_location(prepared.exe_location);
     crate::sched::restore_signal_fpu(None);
     crate::sched::set_current_fs_base(0);
     crate::sched::set_restart_block(None);

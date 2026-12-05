@@ -18,11 +18,12 @@ use crate::types::{DevId, Ino, InodeType};
 #[derive(Default)]
 pub struct MountPolicy(core::sync::atomic::AtomicU64);
 impl MountPolicy {
+    pub const NOATIME: u64 = 1 << 59;
     pub const RDONLY: u64 = 1 << 60;
     pub const NOSUID: u64 = 1 << 61;
     pub const NODEV: u64 = 1 << 62;
     pub const NOEXEC: u64 = 1 << 63;
-    const FLAGS: u64 = Self::RDONLY | Self::NOSUID | Self::NODEV | Self::NOEXEC;
+    const FLAGS: u64 = Self::NOATIME | Self::RDONLY | Self::NOSUID | Self::NODEV | Self::NOEXEC;
     pub fn flags(&self) -> u64 {
         self.0.load(core::sync::atomic::Ordering::Acquire) & Self::FLAGS
     }
@@ -41,7 +42,7 @@ impl MountPolicy {
     pub fn writer(self: &Arc<Self>) -> Result<MountWriter, VfsError> {
         self.0
             .try_update(core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire, |old| {
-                if old & Self::RDONLY != 0 || old & !Self::FLAGS >= Self::RDONLY - 1 { None } else { Some(old + 1) }
+                if old & Self::RDONLY != 0 || old & !Self::FLAGS == !Self::FLAGS { None } else { Some(old + 1) }
             })
             .map_err(|_| VfsError::RoFs)?;
         Ok(MountWriter(self.clone()))
@@ -58,8 +59,8 @@ impl Drop for MountWriter {
         self.0.0.fetch_sub(1, core::sync::atomic::Ordering::Release);
     }
 }
-/// A path on today's single mount of each filesystem. S2 supplies mount
-/// identity separately from the inode when bind mounts become possible.
+/// Filesystem policy for inode-only kernel clients and legacy host fixtures.
+/// Bind-aware callers must use [`crate::Path`] to preserve mount identity.
 pub struct Path<'a> {
     pub inode: &'a dyn VfsInode,
     pub mounts: &'a dyn VfsCacheOps,
@@ -115,6 +116,32 @@ struct MountRecord {
     fs_root_ino: Ino,
     parent_mountpoint: Option<Arc<dyn VfsInode>>,
     mount_path: String,
+}
+
+/// Mount summaries paired with retained filesystem references.
+pub type MountRows = Vec<(MountInfo, Arc<dyn FileSystem>)>;
+
+/// Kernel namespace adapter for the compatibility inode-only entry points.
+/// New mount-aware callers carry Path explicitly; these probes are for boot
+/// setup and clients which only ever address the initial namespace.
+/// Every returned reference outlives all topology locks.
+pub trait MountBackend: Send + Sync {
+    fn root(&self) -> Result<crate::Path, VfsError>;
+    fn snapshot(&self) -> Vec<(crate::Path, Option<crate::Path>)>;
+    fn mount_root(&self, fs: Arc<dyn FileSystem>) -> Result<(), VfsError>;
+    fn mount(&self, target: Arc<dyn VfsInode>, name: &str, fs: Arc<dyn FileSystem>) -> Result<(), VfsError>;
+    fn umount(&self, dev: DevId, ino: Ino) -> Result<Arc<dyn FileSystem>, VfsError>;
+    fn list_mounts(&self) -> Result<MountRows, VfsError>;
+
+    fn by_dev(&self, dev: DevId) -> Option<crate::Path> {
+        self.snapshot().into_iter().find(|(path, _)| path.inode().dev_id() == dev).map(|(path, _)| path)
+    }
+    fn at(&self, dev: DevId, ino: Ino) -> Option<crate::Path> {
+        self.snapshot()
+            .into_iter()
+            .find(|(_, parent)| parent.as_ref().is_some_and(|p| p.inode().dev_id() == dev && p.inode().ino() == ino))
+            .map(|(path, _)| path)
+    }
 }
 
 /// Global mount table tracking root and submounts, parent-mountpoint `..`
@@ -364,6 +391,12 @@ type InitOwnerHook = fn(&dyn VfsInode, &dyn VfsInode) -> Result<(), VfsError>;
 type PermissionHook = for<'a> fn(&dyn VfsInode, Permission<'a>) -> Result<(), VfsError>;
 
 pub trait VfsCacheOps {
+    /// Mount identity for inode-only boot opens. Namespace-aware opens already
+    /// carry a Path; anonymous descriptions have no mounted filesystem.
+    fn inode_path(&self, _inode: &Arc<dyn VfsInode>) -> Result<Option<crate::Path>, VfsError> {
+        Ok(None)
+    }
+
     fn init_owner(&self, _inode: &dyn VfsInode, _parent: &dyn VfsInode) -> Result<(), VfsError> {
         Ok(())
     }
@@ -514,7 +547,8 @@ pub trait VfsCacheOps {
 /// require each to answer without locking or blocking (from an atomic or
 /// fixed state in every kernel filesystem).
 pub struct VfsTables<F: LockFamily> {
-    mounts: F::Lock<MountTable>,
+    mounts: Option<F::Lock<MountTable>>,
+    backend: Option<&'static dyn MountBackend>,
     dentries: F::Lock<DentryCache>,
     inodes: F::Lock<InodeCache>,
     hooks: Option<FsNotifyHooks>,
@@ -523,6 +557,23 @@ pub struct VfsTables<F: LockFamily> {
 }
 
 impl<F: LockFamily> VfsTables<F> {
+    /// Namespace-backed caches. No legacy mount table is allocated: the
+    /// backend's namespace is the sole authority for topology and policy.
+    pub const fn from_namespace_backend(
+        backend: &'static dyn MountBackend,
+        dentries: F::Lock<DentryCache>,
+        inodes: F::Lock<InodeCache>,
+        hooks: FsNotifyHooks,
+        permission: PermissionHook,
+        init_owner: InitOwnerHook,
+    ) -> Self {
+        Self { mounts: None, backend: Some(backend), dentries, inodes, hooks: Some(hooks), permission, init_owner }
+    }
+
+    fn legacy_mounts(&self) -> &F::Lock<MountTable> {
+        self.mounts.as_ref().expect("legacy-only table operation")
+    }
+
     /// Replace both credential hooks together; constructors require both too.
     pub const fn with_credentials(mut self, permission: PermissionHook, init_owner: InitOwnerHook) -> Self {
         self.permission = permission;
@@ -544,7 +595,7 @@ impl<F: LockFamily> VfsTables<F> {
         permission: PermissionHook,
         init_owner: InitOwnerHook,
     ) -> Self {
-        Self { mounts, dentries, inodes, hooks: None, permission, init_owner }
+        Self { mounts: Some(mounts), backend: None, dentries, inodes, hooks: None, permission, init_owner }
     }
 
     /// Like [`from_locks`](Self::from_locks), installing post-lock filesystem
@@ -557,7 +608,7 @@ impl<F: LockFamily> VfsTables<F> {
         permission: PermissionHook,
         init_owner: InitOwnerHook,
     ) -> Self {
-        Self { mounts, dentries, inodes, hooks: Some(hooks), permission, init_owner }
+        Self { mounts: Some(mounts), backend: None, dentries, inodes, hooks: Some(hooks), permission, init_owner }
     }
 
     /// Empty tables: [`DentryCache::DEFAULT_CAPACITY`] names and
@@ -590,9 +641,13 @@ impl<F: LockFamily> VfsTables<F> {
     /// refused `fs`, like every `Arc` here, drops after the locks are
     /// released (#320).
     pub fn mount_root(&self, fs: Arc<dyn FileSystem>) -> Result<(), VfsError> {
+        if let Some(backend) = self.backend {
+            backend.mount_root(fs)?;
+            return Ok(());
+        }
         let root = fs.root_inode();
         let root_ino = root.ino();
-        self.mounts.lock().mount_root_with_ino(&fs, root_ino)?;
+        self.legacy_mounts().lock().mount_root_with_ino(&fs, root_ino)?;
         let _seeded = self.with_inodes(|inodes, released| inodes.get_or_insert(root, released));
         Ok(())
     }
@@ -602,6 +657,9 @@ impl<F: LockFamily> VfsTables<F> {
     /// a refused mount's `Arc`s, like every one here, drop after they are
     /// released (#320).
     pub fn mount(&self, mountpoint: Arc<dyn VfsInode>, path: &str, fs: Arc<dyn FileSystem>) -> Result<(), VfsError> {
+        if let Some(backend) = self.backend {
+            return backend.mount(mountpoint, path, fs);
+        }
         let mp_dev = mountpoint.dev_id();
         let mp_ino = mountpoint.ino();
         let mp_type = mountpoint.inode_type();
@@ -609,7 +667,7 @@ impl<F: LockFamily> VfsTables<F> {
         let root_ino = root.ino();
         let mut released = Released::new();
         let _seeded = {
-            let mut mounts = self.mounts.lock();
+            let mut mounts = self.legacy_mounts().lock();
             let mut dentries = self.dentries.lock();
             let mut inodes = self.inodes.lock();
             mounts.mount_with_ino(&mountpoint, mp_type, path, &fs, root_ino)?;
@@ -625,8 +683,22 @@ impl<F: LockFamily> VfsTables<F> {
     /// path) after the locks are released (#320: the mount's reference to
     /// its mountpoint may be the last).
     pub fn umount(&self, mountpoint_dev: DevId, mountpoint_ino: Ino) -> Result<Arc<dyn FileSystem>, VfsError> {
+        if let Some(backend) = self.backend {
+            let fs = backend.umount(mountpoint_dev, mountpoint_ino)?;
+            let dev = fs.dev_id();
+            let evicted = {
+                let mut dentries = self.dentries.lock();
+                let mut inodes = self.inodes.lock();
+                dentries.invalidate_fs(dev);
+                dentries.invalidate_dir(mountpoint_dev, mountpoint_ino);
+                inodes.evict_fs(dev)
+            };
+            drop(evicted);
+            self.emit_fsnotify(FsEvent::Unmount { dev });
+            return Ok(fs);
+        }
         let (record, evicted) = {
-            let mut mounts = self.mounts.lock();
+            let mut mounts = self.legacy_mounts().lock();
             let mut dentries = self.dentries.lock();
             let mut inodes = self.inodes.lock();
             let record = mounts.umount(mountpoint_dev, mountpoint_ino)?;
@@ -646,7 +718,10 @@ impl<F: LockFamily> VfsTables<F> {
 
     /// Every mounted filesystem, the lock released before the caller uses them.
     pub fn snapshot_filesystems(&self) -> Vec<Arc<dyn FileSystem>> {
-        self.mounts.lock().snapshot_filesystems()
+        if let Some(backend) = self.backend {
+            return backend.snapshot().into_iter().map(|(path, _)| path.mount().filesystem().clone()).collect();
+        }
+        self.legacy_mounts().lock().snapshot_filesystems()
     }
 
     /// Every cached inode, the lock released before the caller uses them.
@@ -667,7 +742,10 @@ impl<F: LockFamily> VfsTables<F> {
 
     /// Fallible snapshot for procfs generation; filesystem queries happen outside Lock 9.
     pub fn try_list_mounts(&self) -> Result<Vec<MountInfo>, VfsError> {
-        let mounts = self.mounts.lock().try_snapshot_mounts()?;
+        if let Some(backend) = self.backend {
+            return backend.list_mounts().map(|rows| rows.into_iter().map(|(info, _)| info).collect());
+        }
+        let mounts = self.legacy_mounts().lock().try_snapshot_mounts()?;
         let mut out = Vec::new();
         out.try_reserve_exact(mounts.len()).map_err(|_| VfsError::NoMem)?;
         for (fs, path) in mounts {
@@ -682,7 +760,10 @@ impl<F: LockFamily> VfsTables<F> {
     /// a tmpfs mount for its quota). The lock is released before the
     /// filesystems are asked, and before the caller uses them.
     pub fn mounts_with_fs(&self) -> Vec<(MountInfo, Arc<dyn FileSystem>)> {
-        let mounts = self.mounts.lock().snapshot_mounts();
+        if let Some(backend) = self.backend {
+            return backend.list_mounts().unwrap_or_default();
+        }
+        let mounts = self.legacy_mounts().lock().snapshot_mounts();
         mounts.into_iter().map(|(fs, path)| (MountInfo::of(fs.as_ref(), path), fs)).collect()
     }
 
@@ -724,66 +805,117 @@ impl<F: LockFamily> VfsTables<F> {
     /// Whether a filesystem with `dev` is mounted.
     #[cfg(test)]
     pub(crate) fn is_dev_mounted(&self, dev: DevId) -> bool {
-        self.mounts.lock().is_dev_mounted(dev)
+        self.legacy_mounts().lock().is_dev_mounted(dev)
     }
 }
 
 /// The `Released` rule (#320): [`VfsTables::with_inodes`].
 impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
+    fn inode_path(&self, inode: &Arc<dyn VfsInode>) -> Result<Option<crate::Path>, VfsError> {
+        let Some(backend) = self.backend else { return Ok(None) };
+        let mounts = backend.snapshot();
+        let mut matches = mounts.iter().filter(|(path, _)| path.inode().dev_id() == inode.dev_id());
+        let Some((path, _)) = matches.next() else { return Ok(None) };
+        if matches.next().is_some() {
+            return Err(VfsError::Inval);
+        }
+        path.mount().filesystem_path(inode.clone()).map(Some)
+    }
+
     fn init_owner(&self, inode: &dyn VfsInode, parent: &dyn VfsInode) -> Result<(), VfsError> {
         (self.init_owner)(inode, parent)
     }
 
     fn mount_policy(&self, dev: DevId) -> Option<Arc<MountPolicy>> {
-        self.mounts.lock().policy(dev)
+        if let Some(backend) = self.backend {
+            return backend.by_dev(dev).map(|path| path.mount().policy().clone());
+        }
+        self.legacy_mounts().lock().policy(dev)
     }
     fn permission(&self, inode: &dyn VfsInode, operation: Permission<'_>) -> Result<(), VfsError> {
         (self.permission)(inode, operation)
     }
 
     fn root_inode(&self) -> Result<Arc<dyn VfsInode>, VfsError> {
-        let root_fs = self.mounts.lock().root_fs().ok_or(VfsError::NoEnt)?;
+        if let Some(backend) = self.backend {
+            return backend.root().map(|path| path.inode().clone());
+        }
+        let root_fs = self.legacy_mounts().lock().root_fs().ok_or(VfsError::NoEnt)?;
         Ok(root_fs.root_inode())
     }
 
     fn is_global_root(&self, dev: DevId, ino: Ino) -> bool {
-        self.mounts.lock().is_global_root(dev, ino)
+        if let Some(backend) = self.backend {
+            return backend.root().is_ok_and(|p| p.inode().dev_id() == dev && p.inode().ino() == ino);
+        }
+        self.legacy_mounts().lock().is_global_root(dev, ino)
     }
 
     fn mount_at(&self, dev: DevId, ino: Ino) -> Option<Arc<dyn FileSystem>> {
-        self.mounts.lock().mount_at(dev, ino)
+        if let Some(backend) = self.backend {
+            return backend.at(dev, ino).map(|path| path.mount().filesystem().clone());
+        }
+        self.legacy_mounts().lock().mount_at(dev, ino)
     }
 
     fn mount_at_with_id(&self, dev: DevId, ino: Ino) -> Option<(Arc<dyn FileSystem>, u64)> {
-        self.mounts.lock().mount_at_with_id(dev, ino)
+        if let Some(backend) = self.backend {
+            return backend.at(dev, ino).map(|path| (path.mount().filesystem().clone(), path.mount().id().get()));
+        }
+        self.legacy_mounts().lock().mount_at_with_id(dev, ino)
     }
 
     fn parent_mount(&self, mounted_dev: DevId) -> Option<Arc<dyn VfsInode>> {
-        self.mounts.lock().parent_mount(mounted_dev)
+        if let Some(backend) = self.backend {
+            return backend
+                .snapshot()
+                .into_iter()
+                .find(|(p, _)| p.inode().dev_id() == mounted_dev)
+                .and_then(|(_, parent)| parent)
+                .map(|p| p.inode().clone());
+        }
+        self.legacy_mounts().lock().parent_mount(mounted_dev)
     }
 
     fn parent_mount_if_root(&self, dev: DevId, ino: Ino) -> Option<Arc<dyn VfsInode>> {
-        self.mounts.lock().parent_mount_if_root(dev, ino)
+        if let Some(backend) = self.backend {
+            return backend
+                .snapshot()
+                .into_iter()
+                .find(|(p, _)| p.inode().dev_id() == dev && p.inode().ino() == ino)
+                .and_then(|(_, parent)| parent)
+                .map(|p| p.inode().clone());
+        }
+        self.legacy_mounts().lock().parent_mount_if_root(dev, ino)
     }
 
     fn is_mountpoint(&self, dev: DevId, ino: Ino) -> bool {
-        self.mounts.lock().is_mountpoint(dev, ino)
+        if let Some(backend) = self.backend {
+            return backend.at(dev, ino).is_some();
+        }
+        self.legacy_mounts().lock().is_mountpoint(dev, ino)
     }
 
     fn fs_read_only(&self, dev: DevId) -> bool {
+        if let Some(backend) = self.backend {
+            return backend.by_dev(dev).is_some_and(|p| p.mount().readonly());
+        }
         // The guard is released before `read_only` runs, as `root_inode`
         // does before `root_inode()` (`fs_by_dev` still asks the root
         // filesystem's `dev_id()` under it; the struct doc lists what runs
         // under the guards).
         let (fs, policy) = {
-            let mounts = self.mounts.lock();
+            let mounts = self.legacy_mounts().lock();
             (mounts.fs_by_dev(dev), mounts.policy(dev))
         };
         policy.is_some_and(|p| p.flags() & MountPolicy::RDONLY != 0) || fs.is_some_and(|fs| fs.read_only())
     }
 
     fn fs_by_dev(&self, dev: DevId) -> Option<Arc<dyn FileSystem>> {
-        self.mounts.lock().fs_by_dev(dev)
+        if let Some(backend) = self.backend {
+            return backend.by_dev(dev).map(|path| path.mount().filesystem().clone());
+        }
+        self.legacy_mounts().lock().fs_by_dev(dev)
     }
 
     fn cache_gens(&self) -> (u64, u64) {
@@ -816,17 +948,17 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         expected_inode_gen: u64,
     ) -> Result<Arc<dyn VfsInode>, Arc<dyn VfsInode>> {
         let mut released = Released::new();
-        let mounts = self.mounts.lock();
+        let mounts = self.mounts.as_ref().map(|mounts| mounts.lock());
         let mut dentries = self.dentries.lock();
         let mut inodes = self.inodes.lock();
-        if !mounts.is_dev_mounted(inode.dev_id()) {
+        if mounts.as_ref().is_some_and(|mounts| !mounts.is_dev_mounted(inode.dev_id())) {
             return Err(inode);
         }
         if !inode.cacheable() {
             return Ok(inode);
         }
         let unified = inodes.get_or_insert_if_fresh(inode, expected_inode_gen, &mut released)?;
-        if !mounts.is_mountpoint(parent_dev, parent_ino) {
+        if !mounts.as_ref().is_some_and(|mounts| mounts.is_mountpoint(parent_dev, parent_ino)) {
             let _ = dentries.insert_if_gen(
                 parent_dev,
                 parent_ino,
@@ -848,10 +980,10 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         expected_inode_gen: u64,
     ) -> Result<Arc<dyn VfsInode>, Arc<dyn VfsInode>> {
         let mut released = Released::new();
-        let mounts = self.mounts.lock();
+        let mounts = self.mounts.as_ref().map(|mounts| mounts.lock());
         let mut dentries = self.dentries.lock();
         let mut inodes = self.inodes.lock();
-        if !mounts.is_dev_mounted(inode.dev_id()) {
+        if mounts.as_ref().is_some_and(|mounts| !mounts.is_dev_mounted(inode.dev_id())) {
             return Err(inode);
         }
         if !inode.cacheable() {
@@ -860,7 +992,7 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         // A live entry's clone, never the last reference.
         let was_cached = inodes.get(inode.dev_id(), inode.ino()).is_some();
         let unified = inodes.get_or_insert_created_if_fresh(inode, expected_inode_gen, &mut released)?;
-        if !was_cached && !mounts.is_mountpoint(parent_dev, parent_ino) {
+        if !was_cached && !mounts.as_ref().is_some_and(|mounts| mounts.is_mountpoint(parent_dev, parent_ino)) {
             let _ = dentries.insert_if_gen(
                 parent_dev,
                 parent_ino,
@@ -896,9 +1028,9 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         target: DentryTarget,
         expected_gen: u64,
     ) -> bool {
-        let mounts = self.mounts.lock();
+        let mounts = self.mounts.as_ref().map(|mounts| mounts.lock());
         let mut dentries = self.dentries.lock();
-        if mounts.is_mountpoint(parent_dev, parent_ino) {
+        if mounts.as_ref().is_some_and(|mounts| mounts.is_mountpoint(parent_dev, parent_ino)) {
             return false;
         }
         dentries.insert_if_gen(parent_dev, parent_ino, name, target, expected_gen)
@@ -934,10 +1066,15 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         mount_id: u64,
         inode: Arc<dyn VfsInode>,
     ) -> Option<Arc<dyn VfsInode>> {
+        if let Some(backend) = self.backend
+            && !backend.at(mp_dev, mp_ino).is_some_and(|path| path.mount().id().get() == mount_id)
+        {
+            return None;
+        }
         let mut released = Released::new();
-        let mounts = self.mounts.lock();
+        let mounts = self.mounts.as_ref().map(|mounts| mounts.lock());
         let mut inodes = self.inodes.lock();
-        if !mounts.has_mount_id(mp_dev, mp_ino, mount_id) {
+        if mounts.as_ref().is_some_and(|mounts| !mounts.has_mount_id(mp_dev, mp_ino, mount_id)) {
             // `inode` drops after the guards, a parameter.
             return None;
         }
@@ -953,9 +1090,9 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         since_gen: u64,
     ) -> Result<Arc<dyn VfsInode>, Arc<dyn VfsInode>> {
         let mut released = Released::new();
-        let mounts = self.mounts.lock();
+        let mounts = self.mounts.as_ref().map(|mounts| mounts.lock());
         let mut inodes = self.inodes.lock();
-        if !mounts.is_dev_mounted(inode.dev_id()) {
+        if mounts.as_ref().is_some_and(|mounts| !mounts.is_dev_mounted(inode.dev_id())) {
             return Err(inode);
         }
         if !inode.cacheable() {
@@ -1049,7 +1186,7 @@ mod policy_tests {
 #[cfg(test)]
 #[test]
 fn mount_writer_count_cannot_carry_into_flags() {
-    let policy = Arc::new(MountPolicy(core::sync::atomic::AtomicU64::new(MountPolicy::RDONLY - 1)));
+    let policy = Arc::new(MountPolicy(core::sync::atomic::AtomicU64::new(!MountPolicy::FLAGS)));
     assert!(matches!(policy.writer(), Err(VfsError::RoFs)));
     assert_eq!(policy.flags(), 0);
 }

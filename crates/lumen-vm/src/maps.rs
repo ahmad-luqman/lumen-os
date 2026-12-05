@@ -391,7 +391,7 @@ mod tests {
     }
 
     fn file_id(file_id: u64, start: u64, end: u64, prot: Prot, offset: u64, shared: bool) -> Vma {
-        let fm = FileMapping { file_id, offset, shared, may_write: !shared };
+        let fm = FileMapping { open_id: 0, file_id, offset, shared, may_write: !shared };
         Vma { stack: StackRole::None, flags: crate::VmaFlags::NONE, start, end, prot, backing: Backing::File(fm) }
     }
 
@@ -799,7 +799,7 @@ mod tests {
         vmas.map(MapPlace::Fixed(0x40_2000), 2 * P, RW, Backing::Anonymous).unwrap();
         let mut brk = Brk::new(0x40_4000).unwrap();
         assert!(brk.set(&mut vmas, 0x40_5800).succeeded);
-        let fm = FileMapping { file_id: 7, offset: 0x2000, shared: false, may_write: true };
+        let fm = FileMapping { open_id: 0, file_id: 7, offset: 0x2000, shared: false, may_write: true };
         vmas.map_file(MapPlace::Fixed(0x7f00_0000_0000), P, Prot::READ, fm).unwrap();
         vmas.map(MapPlace::Fixed(USER_STACK_BOTTOM), USER_STACK_TOP - USER_STACK_BOTTOM, RW, Backing::Anonymous)
             .unwrap();

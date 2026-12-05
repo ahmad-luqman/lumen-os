@@ -3,7 +3,7 @@
 //! Provides unified [`page_cache::PageCache`], writable [`ext4::Ext4FileSystem`]
 //! over [`lumen_bcache::BlockCache`], [`tmpfs::Tmpfs`], [`devfs::Devfs`],
 //! [`procfs::Procfs`], Lock-9 [`KernelVfsTables`] (lumen-vfs's `VfsTables`
-//! over `SleepMutex`: `MountTable -> DentryCache -> InodeCache`), boot-time
+//! over `SleepMutex`: `MntNamespace::tree -> DentryCache -> InodeCache`), boot-time
 //! [`init()`] mounting, shell commands (`mount`, `sync`, `vfstest`), and the
 //! `#248` `ext4plus` smoke check (`exercise_ext4_smoke`;
 //! its ktest, `ext4_crate_smoke`, is in `vfs/tests.rs` with the others of
@@ -15,6 +15,7 @@ pub mod devfs;
 pub mod devpts;
 pub mod ext4;
 pub mod inotify;
+pub mod namespace;
 pub mod page_cache;
 pub mod procfs;
 #[cfg(feature = "ktest")]
@@ -44,9 +45,9 @@ use log::{debug, error, info, warn};
 use lumen_bcache::BlockDevice;
 use lumen_shell::pipe::{self, Align, Column, Kind, Value};
 use lumen_vfs::{
-    DentryCache, DevId, Escaped, FileSystem, InodeCache, InodeType, LockFamily, MountInfo, MountTable, OpenFile,
-    OpenFlags, RenameFlags, ResolveFlags, VfsError, VfsInode, VfsLock, VfsTables, mkdir_at, open_inode,
-    open_inode_guarded, readlink_at, rename_at2, resolve_path, symlink_at, unlink_at,
+    DentryCache, DevId, Escaped, FileSystem, InodeCache, InodeType, LockFamily, OpenFile, OpenFlags, RenameFlags,
+    ResolveFlags, VfsError, VfsInode, VfsLock, VfsTables, mkdir_at, open_inode, open_inode_guarded, readlink_at,
+    rename_at2, resolve_path, symlink_at, unlink_at,
 };
 
 use crate::shell::{Ctx, sysinfo, write_in_chunks};
@@ -153,8 +154,8 @@ pub fn lazy_poll_head(slot: &SpinLock<Option<KernelPollHead>>) -> KernelPollHead
 /// ones its host tests run) over `SleepMutex`.
 pub type KernelVfsTables = VfsTables<KernelLocks>;
 
-static TABLES: KernelVfsTables = KernelVfsTables::from_locks_with_hooks(
-    KernelVfsLock::new_const(MountTable::new()),
+static TABLES: KernelVfsTables = KernelVfsTables::from_namespace_backend(
+    &namespace::BOOT_MOUNTS,
     KernelVfsLock::new_const(DentryCache::with_default_capacity()),
     KernelVfsLock::new_const(InodeCache::new()),
     lumen_vfs::FsNotifyHooks { next_cookie: inotify::next_cookie, emit: inotify::emit_from_vfs },
@@ -179,12 +180,13 @@ pub fn tables() -> &'static KernelVfsTables {
 }
 
 /// Fallibly snapshot all active mounts (`VfsTables::try_list_mounts`).
-pub fn try_list_mounts() -> Result<Vec<MountInfo>, VfsError> {
+#[cfg(feature = "ktest")]
+pub fn try_list_mounts() -> Result<Vec<lumen_vfs::MountInfo>, VfsError> {
     TABLES.try_list_mounts()
 }
 
 #[cfg(feature = "ktest")]
-pub fn list_mounts() -> Vec<MountInfo> {
+pub fn list_mounts() -> Vec<lumen_vfs::MountInfo> {
     TABLES.list_mounts()
 }
 

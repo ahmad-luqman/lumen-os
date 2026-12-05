@@ -69,6 +69,7 @@ struct MemInode {
     registry: InodeRegistry,
     next_ino: Arc<AtomicU64>,
     magic_target: Mutex<Option<Arc<dyn VfsInode>>>,
+    magic_path: Mutex<Option<crate::Path>>,
     locks: Mutex<AdvisoryLocks>,
     inner: Mutex<MemInodeData>,
 }
@@ -97,6 +98,7 @@ impl MemInode {
             registry,
             next_ino,
             magic_target: Mutex::new(None),
+            magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
                 mode,
@@ -129,6 +131,7 @@ impl MemInode {
             registry,
             next_ino,
             magic_target: Mutex::new(None),
+            magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
                 mode,
@@ -172,6 +175,7 @@ impl MemInode {
             registry,
             next_ino,
             magic_target: Mutex::new(None),
+            magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
                 mode,
@@ -210,6 +214,7 @@ impl MemInode {
             registry,
             next_ino,
             magic_target: Mutex::new(None),
+            magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
                 mode: 0o777,
@@ -377,6 +382,15 @@ impl VfsInode for MemInode {
 
     fn resolve_magic_link(&self) -> Option<Result<Arc<dyn VfsInode>, VfsError>> {
         self.magic_target.lock().unwrap().clone().map(Ok)
+    }
+
+    fn resolve_magic_path(&self) -> Option<Result<crate::Path, VfsError>> {
+        self.magic_path
+            .lock()
+            .unwrap()
+            .clone()
+            .map(Ok)
+            .or_else(|| self.resolve_magic_link().map(|target| target.and(Err(VfsError::Inval))))
     }
 
     fn stat(&self) -> Result<Metadata, VfsError> {
@@ -3580,7 +3594,7 @@ fn assert_test_lock9_free() {
 /// by `'static` for a `TypeId`.
 fn lock9_level<T>() -> u8 {
     let name = core::any::type_name::<T>();
-    if name.ends_with("::MountTable") {
+    if name.ends_with("::MountTable") || name.ends_with("::MountTree") {
         0
     } else if name.ends_with("::DentryCache") {
         1
@@ -9663,6 +9677,8 @@ fn mknod_at_creates_fifo_and_regular_and_checks_errors() {
 }
 
 mod hazards;
+
+mod mount_namespace;
 
 #[test]
 fn named_resolution_follows_links_dotdot_and_magic_identities() {

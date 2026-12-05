@@ -303,3 +303,10 @@ def unexpected_warnings(out: str, target: str | None = None, accel: str | None =
     tag = re.escape(target) if target else r"[^ \n]+"
     lines = re.findall(rf"{STAMP} (?:ERROR|WARN ) {tag}: [^\n]*", out)
     return [line for line in lines if not is_host_timed(line, accel)]
+
+
+# S2's root setup, emitted before dropping launcher credentials.
+SANDBOX_MOUNT_ROOT = (
+    r"INFO  sandbox: sandbox (?P<number>\d+): root (?P<root>[^,]+), "
+    r"(?P<binds>\d+) binds, mount ns (?P<namespace>\d+)$"
+)

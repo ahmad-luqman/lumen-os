@@ -286,6 +286,9 @@ pub struct FsState {
 
 /// What [`FsState`] holds.
 pub struct FsInner {
+    /// Absolute lookup boundary; independent of cwd, as Linux fs_struct::root.
+    pub(super) root: lumen_vfs::Path,
+    root_guard: OpenGuard,
     /// The working directory (`set_current_cwd` swaps it).
     cwd: Cwd,
     /// The file mode creation mask (`0o777` bits only).
@@ -309,19 +312,32 @@ impl FsState {
     }
 
     pub(super) fn new(cwd: Cwd) -> Self {
-        Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { cwd, umask: DEFAULT_UMASK }) }
+        let root = crate::vfs::namespace::initial().and_then(|namespace| namespace.root()).expect("boot root");
+        let root_guard = OpenGuard::try_from_path(&root).expect("boot root retained");
+        Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { root, root_guard, cwd, umask: DEFAULT_UMASK }) }
     }
     pub(super) fn fork_copy(&self) -> Result<Self, VfsError> {
-        let (inode, path, umask) = {
+        let (root, root_guard, location, path, umask) = {
             let inner = self.inner.lock();
-            (Arc::clone(inner.cwd.inode()), Arc::clone(inner.cwd.path()), inner.umask)
+            (
+                inner.root.clone(),
+                inner.root_guard.clone(),
+                inner.cwd.location().clone(),
+                Arc::clone(inner.cwd.path()),
+                inner.umask,
+            )
         };
-        let cwd = Cwd::new(OpenGuard::try_new(inode)?, &path)?;
-        Ok(Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { cwd, umask }) })
+        let cwd = Cwd::new(OpenGuard::try_from_path(&location)?, &path)?;
+        Ok(Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { root, root_guard, cwd, umask }) })
     }
 }
 
 impl FsInner {
+    /// Transfer the old references to the caller for dropping outside the leaf.
+    pub(super) fn swap_root(&mut self, root: lumen_vfs::Path, guard: OpenGuard) -> (lumen_vfs::Path, OpenGuard) {
+        debug_assert_eq!(guard.path().as_ref(), Some(&root));
+        (core::mem::replace(&mut self.root, root), core::mem::replace(&mut self.root_guard, guard))
+    }
     pub(super) fn cwd(&self) -> &Cwd {
         &self.cwd
     }

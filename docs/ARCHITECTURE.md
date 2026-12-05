@@ -10520,7 +10520,7 @@ this order, each `-EINVAL`:
 | `CLONE_CHILD_SETTID` | the child's tid written to `child_tid` in the child's memory by the child itself, with no lock held, before it first returns to user mode (a fault ignored, as Linux's `schedule_tail`) |
 | `CLONE_CHILD_CLEARTID` | `clear_child_tid = child_tid` |
 | `CLONE_SYSVSEM`, `CLONE_DETACHED`, `CLONE_IO`, `CLONE_PTRACE`, `CLONE_UNTRACED` | accepted, no effect (no System V semaphores, no ptrace; `CLONE_DETACHED` is ignored by Linux's `clone` too) |
-| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWUSER` creates S1's unmapped child user namespace; combining NEWUSER with FS/THREAD, or NEWNS with FS, gives `-EINVAL` before privilege checks; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
+| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWNS` copies the mount tree and remaps the child root/cwd (#656); `CLONE_NEWUSER` creates S1's unmapped child user namespace; combining NEWUSER with FS/THREAD, or NEWNS with FS, gives `-EINVAL` before privilege checks; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
 | `CLONE_CLEAR_SIGHAND`, `CLONE_INTO_CGROUP` | `clone3`-only flags above bit 31; they cannot reach legacy `clone` after its 32-bit mask (`clone3` stays `-ENOSYS`) |
 
 The census (#337) saw exactly two flag sets: `0x4111` (`posix_spawn`'s
@@ -10793,10 +10793,13 @@ untouched):
      returns them unchanged; maps text and comm escape non-UTF-8 paths.
      `NamedPath` separates the resolved inode from `identity: Result<Vec<u8>,
      VfsError>`. Only an identity ENOMEM aborts exec; any other naming failure
-     is debug-logged and runs the reached file unnamed, with unnamed maps
-     lines and `/proc/<pid>/exe` returning ENOENT. This includes fd execution
-     after rename, where the descriptor still reaches the file but its
-     recorded path is stale.
+     is debug-logged and runs the reached file with unnamed maps lines and
+     an ENOENT executable readlink; opening the retained executable Path
+     still reaches its inode. M11 S2 (#656) recovers a renamed fd's current
+     name from its mount-aware Path, so `/proc/<pid>/exe` reads the new name
+     and opens the executable, as on Linux. An unlinked fd exec retains its
+     absolute ` (deleted)` name and opens the held inode even after CLOEXEC
+     closes the source descriptor.
 7. Return to the new image's entry through `iretq` with M6's initial
    register state (section 8, "ELF64 loader").
 
@@ -14350,8 +14353,8 @@ charges with atomics and drops retired snapshots after both guards.
     closer waits with no lock held
  8. BlockDevice request lock (SleepMutex)
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
-    MountTable -> DentryCache -> InodeCache (from M11's S2 the head is the
-    caller's MntNamespace::tree, one namespace's at a time)
+    MntNamespace::tree -> DentryCache -> InodeCache (M11 S2, #656;
+    the current Path's namespace, one namespace's tree at a time)
     (the kernel's mounted-ext4 registry, `vfs::EXT4_FILESYSTEMS`, is held
     the same way: cloned out and released before any lock 1-8;
     `vfs::procfs::INIT_NET_NS` is a leaf `SleepMutex` holding the single
@@ -14404,7 +14407,7 @@ charges with atomics and drops retired snapshots after both guards.
        Process::exe_path, Process::console and Process::exit (B1's M7
        state), M11's Process::creds (replacing Process::groups) and
        initial_creds::INITIAL (neither allocates or takes another lock),
-       Process::mnt_ns, MNT_NAMESPACES, Process::net_ns, NET_NAMESPACES,
+       Process::mnt_ns, Process::exe_location, MNT_NAMESPACES, Process::net_ns, NET_NAMESPACES,
        NetNs::uplink and C1's audit queue, the devpts SLAVES table (taken under Tty::lock),
        Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf
        under Process::signal, allocates on arm, #599), an inode's mappers list
@@ -17012,7 +17015,12 @@ kernel. The kernel is the trusted computing base.
   isolated VFS mount namespace and network policy with *no* grants except its
   control socket to the agent runtime. Each grant is narrow (a mounted subtree,
   one host allowlist entry, one app's named automation actions), time-boxed to
-  the session, and revocable.
+  the session, and revocable. S2 (#656) supplies private mount trees, bind
+  restrictions, root-clamped pathname resolution and ptrace-checked procfs
+  paths. File mappings enforce their open mount's `noexec` policy and retain
+  its write references through unmap, remap and fork, blocking read-only
+  remounts while writable descriptions remain mapped. The `sandbox` launcher builds a private root and removes its old
+  tree before dropping credentials; network policy remains S3.
 - **Human in the loop for new authority:** capability prompts are rendered by
   the system (not by the agent or the app), state the scope in plain words, and
   cannot be clicked by agents (agents have no input-injection path at all).
@@ -17603,8 +17611,10 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   readlink and subsequent open succeed. Each absolute, relative and nested
   script tail selects exactly one argv shape. Self-reexec via `/proc/self/exe`
   and fd aliases leaves a real binary identity that can be opened. A renamed
-  fd still execs, clearing the old identity to ENOENT; AT_RANDOM differs
-  between two exec'd children.
+  fd exec reports `/tmp/c2-after` and opens the executable; an unlinked fd
+  exec reports `/tmp/c2-unlinked (deleted)` and opens the held ELF after its
+  source descriptor closes on exec (M11 S2, #656). AT_RANDOM differs between
+  two exec'd children.
   `comm` is checked
   by the exec frame ktest. C2 checks CLOEXEC, ignored signals, handled
   disposition reset, a cleared alternate stack, FPU reset, E2BIG and the

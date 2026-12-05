@@ -239,12 +239,14 @@ mount                              # what is mounted where
 sync                               # write everything to the disk
 ```
 
-Use `sandbox` to launch a program with a separate non-root identity (#653):
+Use `sandbox` to launch a program with a separate non-root identity and
+private mount namespace (#653, #656):
 
 ```text
 sandbox -- /bin/busybox id
 sandbox --uid 1001 --gid 1001 -- /bin/busybox ash -i
 sandbox --caps net_bind_service -- m11_cred --exec-self
+sandbox --root /srv/box --bind /srv/data:/data:ro -- m11_escape
 ```
 
 The default uid is 100000 plus the sandbox number; the gid defaults to that
@@ -254,10 +256,23 @@ an earlier boot. UID 0, gids below 1000, and a uid
 held by another live process are refused. Capabilities default to empty;
 only `net_bind_service` and `ipc_lock` may be granted. The grant survives
 exec, while `no_new_privs` prevents set-user-ID programs from raising
-privilege. This S1 command changes credentials; mount and network isolation
-are added by S2 and S3. Programs start with just their three console
+privilege. Without `--root`, a fresh tmpfs root contains read-only binds of
+`/bin`, `/lib`, `/usr` and `/etc`; `/srv`, `/home`, `/run` and `/var` are absent.
+`--root DIR` uses a persistent directory, and repeatable `--bind SRC:DST[:ro]`
+adds a subtree or file at an absolute destination inside it. Binds are
+`nosuid,nodev`, with `ro` when requested. Mountpoint symlinks are refused.
+Every launch gets fresh `/tmp`, `/proc` and a limited `/dev`; the old root
+is detached before exec. Network isolation remains S3. Programs start with just their three console
 file descriptors. Use an absolute executable path, a boot-module name such as `busybox`, or a
 probe name from `/usr/local/bin`.
+
+Root Linux programs can use busybox `unshare -m`, `mount --bind`,
+`mount -o remount,bind,ro`, `pivot_root`, `chroot` and `nsenter -t PID -m`.
+`/proc/PID/mountinfo` and `mounts` describe that process's namespace.
+Mount propagation is private only; shared/slave/unbindable and `MS_MOVE`
+are rejected. New tmpfs, proc, devfs and the shared devpts are supported;
+mounting another ext4 block device is not. `chroot` deliberately leaves
+cwd unchanged, so it is not a confinement mechanism on its own.
 
 The disk is attached read-write, so changes persist in
 `build/alpine-rootfs.ext4`. To start over with a fresh image, delete it and

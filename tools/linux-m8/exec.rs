@@ -464,6 +464,7 @@ pub fn run() -> c_int {
         ("fork-cow", &cow),
         ("exec-self-identity", &self_reexec),
         ("exec-renamed-fd", &renamed_fd_exec),
+        ("exec-unlinked-fd", &unlinked_fd_exec),
         ("exec-random-fresh", &random_fresh),
         ("exec-shebang-state", &scripts),
         ("exec-refusals", &refusals),
@@ -490,11 +491,36 @@ pub fn child_byte() -> c_int {
     42
 }
 
-pub fn child_unnamed() -> c_int {
+pub fn child_renamed() -> c_int {
+    child_identity(b"/tmp/c2-after")
+}
+
+pub fn child_unlinked() -> c_int {
+    if sys(SYS_FCNTL, [90, F_GETFD, 0, 0, 0, 0]) != -EBADF {
+        return 97;
+    }
+    child_identity(b"/tmp/c2-unlinked (deleted)")
+}
+
+fn child_identity(expected: &[u8]) -> c_int {
     let mut path = [0; 128];
     let link = sys(SYS_READLINK, [c"/proc/self/exe".as_ptr() as u64, path.as_mut_ptr() as u64, 128, 0, 0, 0]);
     let fd = sys(SYS_OPEN, [c"/proc/self/exe".as_ptr() as u64, O_RDONLY, 0, 0, 0, 0]);
-    if link == -ENOENT && fd == -ENOENT { 42 } else { 97 }
+    let mut magic = [0; 4];
+    let read = if fd >= 0 {
+        let read = sys(SYS_READ, [fd as u64, magic.as_mut_ptr() as u64, 4, 0, 0, 0]);
+        sys(SYS_CLOSE, [fd as u64, 0, 0, 0, 0, 0]);
+        read
+    } else {
+        fd
+    };
+    if link == expected.len() as i64 && &path[..expected.len()] == expected && read == 4 && magic == *b"\x7fELF" {
+        42
+    } else {
+        let count = if link >= 0 { (link as usize).min(path.len()) } else { 0 };
+        say!("FAIL executable identity: readlink={link}, path={:?}, open={fd}, read={read}", &path[..count]);
+        97
+    }
 }
 
 fn renamed_fd_exec() -> R {
@@ -508,7 +534,7 @@ fn renamed_fd_exec() -> R {
     )?;
     let pid = fork()?;
     if pid == 0 {
-        exec(c"/proc/self/fd/90", &[SELF.as_ptr() as u64, c"exec-unnamed".as_ptr() as u64, 0]);
+        exec(c"/proc/self/fd/90", &[SELF.as_ptr() as u64, c"exec-renamed".as_ptr() as u64, 0]);
         exit(99);
     }
     wait(pid, 42)?;
@@ -516,6 +542,22 @@ fn renamed_fd_exec() -> R {
         eq("close renamed fd", sys(SYS_CLOSE, [fd, 0, 0, 0, 0, 0]), 0)?;
     }
     eq("unlink renamed executable", sys(SYS_UNLINK, [c"/tmp/c2-after".as_ptr() as u64, 0, 0, 0, 0, 0]), 0)
+}
+
+fn unlinked_fd_exec() -> R {
+    let path = c"/tmp/c2-unlinked";
+    copy_self(path)?;
+    let fd = ok("open before unlink", sys(SYS_OPEN, [path.as_ptr() as u64, O_RDONLY, 0, 0, 0, 0]))? as u64;
+    eq("unlinked executable fd", sys(SYS_FCNTL, [fd, F_DUPFD_CLOEXEC, 90, 0, 0, 0]), 90)?;
+    eq("close original unlinked fd", sys(SYS_CLOSE, [fd, 0, 0, 0, 0, 0]), 0)?;
+    eq("unlink executable", sys(SYS_UNLINK, [path.as_ptr() as u64, 0, 0, 0, 0, 0]), 0)?;
+    let pid = fork()?;
+    if pid == 0 {
+        exec(c"/proc/self/fd/90", &[SELF.as_ptr() as u64, c"exec-unlinked".as_ptr() as u64, 0]);
+        exit(99);
+    }
+    wait(pid, 42)?;
+    eq("close unlinked fd", sys(SYS_CLOSE, [90, 0, 0, 0, 0, 0]), 0)
 }
 
 pub fn child_random() -> c_int {

@@ -260,7 +260,7 @@ PLANNED: dict[str, frozenset[str]] = {
         "fallocate", "inotify_init1", "preadv", "pwritev", "memfd_create",
         "mlock2", "preadv2", "pwritev2",
     }),
-    "M11": frozenset({"setuid", "setgid", "setreuid", "setregid", "setresuid", "setresgid", "setfsuid", "setfsgid", "capget", "capset", "setgroups", "prctl", "unshare", "setns"}),
+    "M11": frozenset({"setuid", "setgid", "setreuid", "setregid", "setresuid", "setresgid", "setfsuid", "setfsgid", "capget", "capset", "setgroups", "prctl", "unshare", "setns", "mount", "umount2", "pivot_root", "chroot"}),
     POST_M10: frozenset({
         "gettimeofday", "time", "times", "sched_setparam", "sched_getparam",
         "sched_setscheduler", "sched_getscheduler", "sched_get_priority_max",

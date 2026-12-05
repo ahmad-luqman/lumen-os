@@ -257,6 +257,7 @@ pub enum ProcKind {
     InitNetNs,
     /// Shared initial mount namespace identity.
     InitMntNs,
+    MntNs(u64),
     /// User namespace setgroups policy.
     PidSetgroups(u32),
     UserNs(u64),
@@ -266,6 +267,8 @@ pub enum ProcKind {
     PidDir(u32),
     /// `/proc/<pid>/exe`.
     PidExe(u32),
+    PidCwd(u32),
+    PidRoot(u32),
     /// `/proc/<pid>/maps`.
     PidMaps(u32),
     /// `/proc/<pid>/status`.
@@ -278,6 +281,7 @@ pub enum ProcKind {
     PidFdDir(u32),
     /// `/proc/<pid>/mounts`.
     PidMounts(u32),
+    PidMountinfo(u32),
     /// `/proc/<pid>/uid_map`.
     PidUidMap(u32),
     /// `/proc/<pid>/gid_map`.
@@ -333,12 +337,16 @@ impl ProcKind {
             Self::SelfLink => INO_SELF,
             Self::InitNetNs => INO_INIT_NET_NS,
             Self::InitMntNs => INO_INIT_NET_NS + 1,
+            Self::MntNs(id) => INO_INIT_NET_NS + id,
             Self::PidSetgroups(p) => pid_ino(p, 13),
             Self::UserNs(id) => 0x1_0000_0000 + id,
             Self::PidNsUser(p) => pid_ino(p, 14),
             Self::PidNsMnt(p) => pid_ino(p, 15),
             Self::PidDir(p) => pid_ino(p, TAG_PID_DIR),
             Self::PidExe(p) => pid_ino(p, TAG_PID_EXE),
+            Self::PidCwd(p) => pid_ino(p, 16),
+            Self::PidRoot(p) => pid_ino(p, 17),
+            Self::PidMountinfo(p) => pid_ino(p, 18),
             Self::PidMaps(p) => pid_ino(p, TAG_PID_MAPS),
             Self::PidStatus(p) => pid_ino(p, TAG_PID_STATUS),
             Self::PidComm(p) => pid_ino(p, TAG_PID_COMM),
@@ -368,6 +376,8 @@ impl ProcKind {
             | Self::PidNsDir(_) => InodeType::Dir,
             Self::SelfLink
             | Self::PidExe(_)
+            | Self::PidCwd(_)
+            | Self::PidRoot(_)
             | Self::PidNsNet(_)
             | Self::PidNsUser(_)
             | Self::PidNsMnt(_)
@@ -381,12 +391,14 @@ impl ProcKind {
             | Self::Version
             | Self::InitNetNs
             | Self::InitMntNs
+            | Self::MntNs(_)
             | Self::UserNs(_)
             | Self::PidStatus(_)
             | Self::PidComm(_)
             | Self::PidLimits(_)
             | Self::PidMaps(_)
             | Self::PidMounts(_)
+            | Self::PidMountinfo(_)
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
             | Self::PidSetgroups(_)
@@ -421,15 +433,19 @@ impl ProcKind {
             Self::SelfLink
             | Self::InitNetNs
             | Self::InitMntNs
+            | Self::MntNs(_)
             | Self::UserNs(_)
             | Self::PidDir(_)
             | Self::PidExe(_)
+            | Self::PidCwd(_)
+            | Self::PidRoot(_)
             | Self::PidStatus(_)
             | Self::PidComm(_)
             | Self::PidLimits(_)
             | Self::PidMaps(_)
             | Self::PidFdDir(_)
             | Self::PidMounts(_)
+            | Self::PidMountinfo(_)
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
             | Self::PidSetgroups(_)
@@ -456,7 +472,7 @@ impl ProcKind {
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
             | Self::PidSetgroups(_) => WritePolicy::SkipRoMount,
-            Self::InitNetNs | Self::InitMntNs | Self::UserNs(_) => WritePolicy::Immutable,
+            Self::InitNetNs | Self::InitMntNs | Self::MntNs(_) | Self::UserNs(_) => WritePolicy::Immutable,
             _ => WritePolicy::Normal,
         }
     }
@@ -505,6 +521,9 @@ impl ProcKind {
         match self {
             Self::PidDir(p)
             | Self::PidExe(p)
+            | Self::PidCwd(p)
+            | Self::PidRoot(p)
+            | Self::PidMountinfo(p)
             | Self::PidStatus(p)
             | Self::PidComm(p)
             | Self::PidLimits(p)
@@ -536,6 +555,7 @@ impl ProcKind {
             | Self::SelfLink
             | Self::InitNetNs
             | Self::InitMntNs
+            | Self::MntNs(_)
             | Self::UserNs(_) => true,
         }
     }

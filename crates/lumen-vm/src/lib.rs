@@ -262,6 +262,8 @@ impl fmt::Display for Prot {
 /// File-backed mapping metadata stored in [`Backing::File`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileMapping {
+    /// Opaque open-description identity; distinct opens retain distinct mount references.
+    pub open_id: u64,
     /// Opaque file identifier keyed in `AddressSpace::mapped_files`.
     pub file_id: u64,
     /// Page-aligned file byte offset corresponding to `Vma::start`.
@@ -427,6 +429,7 @@ impl Vma {
             }
             (Backing::File(a), Backing::File(b)) => {
                 a.file_id == b.file_id
+                    && a.open_id == b.open_id
                     && a.shared == b.shared
                     && a.may_write == b.may_write
                     && matches!(a.offset.checked_add(self.end - self.start), Some(off) if off == b.offset)
@@ -1146,7 +1149,10 @@ mod tests {
         assert!(Backing::SharedAnon { object_id: 1, offset: 0 }.is_shared());
         for shared in [false, true] {
             for may_write in [false, true] {
-                assert_eq!(Backing::File(FileMapping { file_id: 1, offset: 0, shared, may_write }).is_shared(), shared);
+                assert_eq!(
+                    Backing::File(FileMapping { open_id: 0, file_id: 1, offset: 0, shared, may_write }).is_shared(),
+                    shared
+                );
             }
         }
     }
@@ -1786,22 +1792,24 @@ mod tests {
     #[test]
     fn file_mapping_validation_and_bounds() {
         let mut map = VmaMap::new();
-        let ro_fm = FileMapping { file_id: 1, offset: 0, shared: true, may_write: false };
-        let rw_fm = FileMapping { file_id: 1, offset: 0, shared: true, may_write: true };
+        let ro_fm = FileMapping { open_id: 0, file_id: 1, offset: 0, shared: true, may_write: false };
+        let rw_fm = FileMapping { open_id: 0, file_id: 1, offset: 0, shared: true, may_write: true };
 
         // Zero length refused.
         assert_eq!(map.map_file(MapPlace::Hint(None), 0, Prot::READ, rw_fm), Err(VmError::InvalidRange));
 
         // Misaligned file offset refused.
-        let mis_fm = FileMapping { file_id: 1, offset: 123, shared: true, may_write: true };
+        let mis_fm = FileMapping { open_id: 0, file_id: 1, offset: 123, shared: true, may_write: true };
         assert_eq!(map.map_file(MapPlace::Hint(None), P, Prot::READ, mis_fm), Err(VmError::Misaligned));
 
         // Overflowing offset + aligned_len refused; max non-overflowing offset succeeds.
-        let ovf_fm = FileMapping { file_id: 1, offset: u64::MAX - P + 1, shared: true, may_write: false };
+        let ovf_fm = FileMapping { open_id: 0, file_id: 1, offset: u64::MAX - P + 1, shared: true, may_write: false };
         assert_eq!(map.map_file(MapPlace::Hint(None), P, Prot::READ, ovf_fm), Err(VmError::InvalidRange));
-        let ovf2_fm = FileMapping { file_id: 1, offset: u64::MAX - 2 * P + 1, shared: true, may_write: false };
+        let ovf2_fm =
+            FileMapping { open_id: 0, file_id: 1, offset: u64::MAX - 2 * P + 1, shared: true, may_write: false };
         assert_eq!(map.map_file(MapPlace::Hint(None), 2 * P, Prot::READ, ovf2_fm), Err(VmError::InvalidRange));
-        let max_valid_fm = FileMapping { file_id: 1, offset: u64::MAX - 2 * P + 1, shared: true, may_write: false };
+        let max_valid_fm =
+            FileMapping { open_id: 0, file_id: 1, offset: u64::MAX - 2 * P + 1, shared: true, may_write: false };
         let ok = map.map_file(MapPlace::FixedNoReplace(0x20_0000), P, Prot::READ, max_valid_fm).unwrap();
         assert_eq!((ok.start, ok.end), (0x20_0000, 0x20_0000 + P));
 
@@ -1821,7 +1829,7 @@ mod tests {
     fn file_mapping_split_offset_and_unmap() {
         let mut map = VmaMap::new();
         let base = 0x30_0000;
-        let fm = FileMapping { file_id: 7, offset: 0x1_0000, shared: true, may_write: true };
+        let fm = FileMapping { open_id: 0, file_id: 7, offset: 0x1_0000, shared: true, may_write: true };
         map.map_file(MapPlace::FixedNoReplace(base), 8 * P, RW, fm).unwrap();
 
         // Unmap middle [base + 3P, base + 5P): left keeps offset, removed & right advance.
@@ -1833,7 +1841,13 @@ mod tests {
                 start: base + 3 * P,
                 end: base + 5 * P,
                 prot: RW,
-                backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_3000, shared: true, may_write: true }),
+                backing: Backing::File(FileMapping {
+                    open_id: 0,
+                    file_id: 7,
+                    offset: 0x1_3000,
+                    shared: true,
+                    may_write: true
+                }),
                 stack: StackRole::None,
             }]
         );
@@ -1853,7 +1867,13 @@ mod tests {
                     start: base + 5 * P,
                     end: base + 8 * P,
                     prot: RW,
-                    backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                    backing: Backing::File(FileMapping {
+                        open_id: 0,
+                        file_id: 7,
+                        offset: 0x1_5000,
+                        shared: true,
+                        may_write: true
+                    }),
                     stack: StackRole::None,
                 },
             ]
@@ -1877,7 +1897,13 @@ mod tests {
                     start: base + 5 * P,
                     end: base + 6 * P,
                     prot: RW,
-                    backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                    backing: Backing::File(FileMapping {
+                        open_id: 0,
+                        file_id: 7,
+                        offset: 0x1_5000,
+                        shared: true,
+                        may_write: true
+                    }),
                     stack: StackRole::None,
                 },
                 Vma {
@@ -1885,7 +1911,13 @@ mod tests {
                     start: base + 6 * P,
                     end: base + 7 * P,
                     prot: Prot::READ,
-                    backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_6000, shared: true, may_write: true }),
+                    backing: Backing::File(FileMapping {
+                        open_id: 0,
+                        file_id: 7,
+                        offset: 0x1_6000,
+                        shared: true,
+                        may_write: true
+                    }),
                     stack: StackRole::None,
                 },
                 Vma {
@@ -1893,7 +1925,13 @@ mod tests {
                     start: base + 7 * P,
                     end: base + 8 * P,
                     prot: RW,
-                    backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_7000, shared: true, may_write: true }),
+                    backing: Backing::File(FileMapping {
+                        open_id: 0,
+                        file_id: 7,
+                        offset: 0x1_7000,
+                        shared: true,
+                        may_write: true
+                    }),
                     stack: StackRole::None,
                 },
             ]
@@ -1909,7 +1947,13 @@ mod tests {
                 start: base + 5 * P,
                 end: base + 8 * P,
                 prot: RW,
-                backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                backing: Backing::File(FileMapping {
+                    open_id: 0,
+                    file_id: 7,
+                    offset: 0x1_5000,
+                    shared: true,
+                    may_write: true
+                }),
                 stack: StackRole::None,
             }
         );
@@ -1923,6 +1967,7 @@ mod tests {
             end: base + 2 * P,
             prot: Prot::READ,
             backing: Backing::File(FileMapping {
+                open_id: 0,
                 file_id: 1,
                 offset: u64::MAX - P + 1,
                 shared: false,
@@ -1937,7 +1982,7 @@ mod tests {
     #[test]
     fn file_mapping_coalescing_rules() {
         let base = 0x40_0000;
-        let fm = |file_id, offset, shared, may_write| FileMapping { file_id, offset, shared, may_write };
+        let fm = |file_id, offset, shared, may_write| FileMapping { open_id: 0, file_id, offset, shared, may_write };
 
         // 1. Contiguous insertion in any order (left-to-right, right-to-left, middle-fill) coalesces.
         let mut map = VmaMap::new();
@@ -2001,8 +2046,8 @@ mod tests {
     fn file_mapping_may_write_protect_enforcement() {
         let mut map = VmaMap::new();
         let base = 0x50_0000;
-        let ro_shared = FileMapping { file_id: 11, offset: 0x2000, shared: true, may_write: false };
-        let rw_priv = FileMapping { file_id: 12, offset: 0x0, shared: false, may_write: true };
+        let ro_shared = FileMapping { open_id: 0, file_id: 11, offset: 0x2000, shared: true, may_write: false };
+        let rw_priv = FileMapping { open_id: 0, file_id: 12, offset: 0x0, shared: false, may_write: true };
 
         map.map_fixed_noreplace(base, 2 * P, RW).unwrap(); // Anonymous
         map.map_file(MapPlace::FixedNoReplace(base + 2 * P), 2 * P, Prot::READ, ro_shared).unwrap();
@@ -2035,7 +2080,7 @@ mod tests {
     fn file_mapping_map_fixed_overwrite() {
         let mut map = VmaMap::new();
         let base = 0x60_0000;
-        let fm = FileMapping { file_id: 21, offset: 0x1_0000, shared: false, may_write: true };
+        let fm = FileMapping { open_id: 0, file_id: 21, offset: 0x1_0000, shared: false, may_write: true };
         map.map_file(MapPlace::FixedNoReplace(base), 6 * P, RW, fm).unwrap();
 
         // Partial MAP_FIXED with anonymous memory splits left & right with exact offsets.
@@ -2047,7 +2092,13 @@ mod tests {
                 start: base + 2 * P,
                 end: base + 4 * P,
                 prot: RW,
-                backing: Backing::File(FileMapping { file_id: 21, offset: 0x1_2000, shared: false, may_write: true }),
+                backing: Backing::File(FileMapping {
+                    open_id: 0,
+                    file_id: 21,
+                    offset: 0x1_2000,
+                    shared: false,
+                    may_write: true
+                }),
                 stack: StackRole::None,
             }]
         );
@@ -2076,6 +2127,7 @@ mod tests {
                     end: base + 6 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping {
+                        open_id: 0,
                         file_id: 21,
                         offset: 0x1_4000,
                         shared: false,
@@ -2087,7 +2139,7 @@ mod tests {
         );
 
         // Overwriting the middle with matching contiguous FileMapping coalesces all 6 pages back.
-        let mid_fm = FileMapping { file_id: 21, offset: 0x1_2000, shared: false, may_write: true };
+        let mid_fm = FileMapping { open_id: 0, file_id: 21, offset: 0x1_2000, shared: false, may_write: true };
         let m2 = map.map_file(MapPlace::Fixed(base + 2 * P), 2 * P, RW, mid_fm).unwrap();
         assert_eq!(
             m2.unmapped,
@@ -2116,11 +2168,33 @@ mod tests {
     }
 
     #[test]
+    fn file_open_identity_survives_split_remap_and_fork() {
+        let mut map = VmaMap::new();
+        let base = USER_MIN;
+        let first = FileMapping { open_id: 1, file_id: 7, offset: 0, shared: true, may_write: true };
+        let second = FileMapping { open_id: 2, offset: 2 * P, ..first };
+        map.map_file(MapPlace::Fixed(base), 2 * P, RW, first).unwrap();
+        map.map_file(MapPlace::Fixed(base + 2 * P), P, RW, second).unwrap();
+        assert_eq!(map.len(), 2, "different descriptions must not coalesce");
+        map.protect(base, P, Prot::READ).unwrap();
+        let dest = base + 8 * P;
+        map.remap_to(base + P, P, dest, 2 * P, StackBounds::EMPTY).unwrap();
+        let child = map.fork_map();
+        assert_eq!(child.find(base).unwrap().backing, Backing::File(first));
+        assert_eq!(child.find(dest).unwrap().backing, Backing::File(FileMapping { offset: P, ..first }));
+        assert_eq!(child.find(base + 2 * P).unwrap().backing, Backing::File(second));
+        map.unmap(base, P).unwrap();
+        map.unmap(dest, 2 * P).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.find(base + 2 * P).unwrap().backing, Backing::File(second));
+    }
+
+    #[test]
     fn random_mixed_anon_and_file_operations_match_page_model() {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         enum PageBacking {
             Anon,
-            File { file_id: u64, offset: u64, shared: bool, may_write: bool },
+            File { open_id: u64, file_id: u64, offset: u64, shared: bool, may_write: bool },
         }
 
         const N: usize = 64;
@@ -2140,8 +2214,8 @@ mod tests {
             let to_vma_backing = |pb: PageBacking| -> Backing {
                 match pb {
                     PageBacking::Anon => ANON,
-                    PageBacking::File { file_id, offset, shared, may_write } => {
-                        Backing::File(FileMapping { file_id, offset, shared, may_write })
+                    PageBacking::File { open_id, file_id, offset, shared, may_write } => {
+                        Backing::File(FileMapping { open_id, file_id, offset, shared, may_write })
                     }
                 }
             };
@@ -2153,9 +2227,9 @@ mod tests {
                 match (a.1, b.1) {
                     (PageBacking::Anon, PageBacking::Anon) => true,
                     (
-                        PageBacking::File { file_id: f1, offset: o1, shared: s1, may_write: w1 },
-                        PageBacking::File { file_id: f2, offset: o2, shared: s2, may_write: w2 },
-                    ) => f1 == f2 && s1 == s2 && w1 == w2 && o1 + P == o2,
+                        PageBacking::File { open_id: d1, file_id: f1, offset: o1, shared: s1, may_write: w1 },
+                        PageBacking::File { open_id: d2, file_id: f2, offset: o2, shared: s2, may_write: w2 },
+                    ) => d1 == d2 && f1 == f2 && s1 == s2 && w1 == w2 && o1 + P == o2,
                     _ => false,
                 }
             };
@@ -2168,6 +2242,7 @@ mod tests {
                         let pb = match v.backing {
                             Backing::Anonymous | Backing::SharedAnon { .. } => PageBacking::Anon,
                             Backing::File(fm) => PageBacking::File {
+                                open_id: fm.open_id,
                                 file_id: fm.file_id,
                                 offset: fm.offset + (addr - v.start),
                                 shared: fm.shared,
@@ -2221,6 +2296,7 @@ mod tests {
 
                 let is_file = rng.below(2) == 0;
                 let fm = FileMapping {
+                    open_id: 1 + rng.below(3),
                     file_id: 1 + rng.below(3),
                     offset: rng.below(8) * P,
                     shared: rng.below(2) == 0,
@@ -2233,6 +2309,7 @@ mod tests {
                         let pb = match backing {
                             Backing::Anonymous | Backing::SharedAnon { .. } => PageBacking::Anon,
                             Backing::File(f) => PageBacking::File {
+                                open_id: f.open_id,
                                 file_id: f.file_id,
                                 offset: f.offset + idx as u64 * P,
                                 shared: f.shared,
@@ -2436,8 +2513,10 @@ mod tests {
 
         // RLIMIT_DATA: counts private writable anon AND file-backed, excludes RO, PROT_NONE, shared, stack.
         let data_limit = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 3 * P, rlimit_data_max: 3 * P };
-        let priv_file = Backing::File(FileMapping { file_id: 1, offset: 0, shared: false, may_write: true });
-        let shared_file = Backing::File(FileMapping { file_id: 2, offset: 0, shared: true, may_write: true });
+        let priv_file =
+            Backing::File(FileMapping { open_id: 0, file_id: 1, offset: 0, shared: false, may_write: true });
+        let shared_file =
+            Backing::File(FileMapping { open_id: 0, file_id: 2, offset: 0, shared: true, may_write: true });
         let shared_anon = Backing::SharedAnon { object_id: 1, offset: 0 };
         // Private writable file mapping counts as data (2P).
         let pf = map.map_with_limits(MapPlace::Hint(None), 2 * P, RW, priv_file, data_limit, stack).unwrap();

@@ -173,6 +173,15 @@ pub trait VfsInode: Send + Sync {
         None
     }
 
+    /// A magic-link target with its original mount identity. Errors are final:
+    /// callers must not fall back to the textual target after access is denied.
+    /// The owner must apply ptrace-style access checks before returning a path.
+    /// An inode-only magic implementation is refused rather than guessing its
+    /// mount from a device number; existing access errors remain unchanged.
+    fn resolve_magic_path(&self) -> Option<Result<crate::Path, VfsError>> {
+        self.resolve_magic_link().map(|target| target.and(Err(VfsError::Inval)))
+    }
+
     /// Write-open and `access(..., W_OK)` policy for this inode (default:
     /// [`WritePolicy::Normal`]). Evaluated by `resolve::check_write_policy`
     /// for both `open_once` and `faccessat`.
@@ -358,9 +367,11 @@ pub fn append_without_end<I: VfsInode + ?Sized>(inode: &I, buf: &[u8]) -> Result
 /// RAII open-reference guard held by `OpenFile`, `cwd`, and `mapped_files`.
 ///
 /// `Drop` decrements the inode open count and releases the mount writer.
-/// It never takes a sleeping lock, but its Arc drops may free heap storage.
+/// Releasing the last mount can tear down its filesystem; drop outside
+/// spinlocks and the mount-tree lock.
 pub struct OpenGuard {
     writer: Option<crate::mount::MountWriter>,
+    mount: Option<Arc<crate::Mount>>,
     inode: Arc<dyn VfsInode>,
     released: AtomicBool,
 }
@@ -399,7 +410,7 @@ impl OpenGuard {
     /// Opens go through [`OpenGuard::try_new`] (or `open_inode_guarded`).
     pub fn new_unchecked(inode: Arc<dyn VfsInode>) -> Self {
         inode.inc_open_count();
-        Self { inode, writer: None, released: AtomicBool::new(false) }
+        Self { inode, writer: None, mount: None, released: AtomicBool::new(false) }
     }
 
     /// Acquire an open reference on `inode`, then check that the inode
@@ -426,7 +437,7 @@ impl OpenGuard {
     pub(crate) fn try_new_or_refused(inode: Arc<dyn VfsInode>) -> Result<Self, Refused> {
         inode.inc_open_count();
         // On an error `guard` drops and gives the reference back.
-        let guard = Self { inode, writer: None, released: AtomicBool::new(false) };
+        let guard = Self { inode, writer: None, mount: None, released: AtomicBool::new(false) };
         let meta = guard.inode.stat().map_err(Refused::Stat)?;
         // `is_detached` after `stat`, never before: a detach sets both under
         // the lock `stat` took, so a zero `nlink` read there comes with its
@@ -438,13 +449,59 @@ impl OpenGuard {
         Ok(guard)
     }
 
-    /// Pin a writable mount through the lifetime of this open reference.
-    pub fn hold_mount_writer(&mut self, env: &dyn crate::mount::VfsCacheOps) -> Result<(), VfsError> {
-        if self.writer.is_none() && self.inode.inode_type() == InodeType::File {
-            self.writer = env.mount_policy(self.inode.dev_id()).map(|p| p.writer()).transpose()?;
+    /// Retain the boot mount for an inode-only open before returning the guard.
+    /// Explicitly resolved mount identities are never replaced by a device probe.
+    pub(crate) fn hold_mount(&mut self, env: &dyn crate::VfsCacheOps) -> Result<(), VfsError> {
+        if self.mount.is_none() {
+            self.mount = env.inode_path(&self.inode)?.map(|path| path.mount().clone());
         }
         Ok(())
     }
+
+    /// Pin a writable mount through the lifetime of this open reference.
+    pub fn hold_mount_writer(&mut self, env: &dyn crate::mount::VfsCacheOps) -> Result<(), VfsError> {
+        if self.writer.is_none() && self.inode.inode_type() == InodeType::File {
+            if self.inode.write_policy() != WritePolicy::SkipRoMount
+                && self.mount.as_ref().is_some_and(|mount| mount.readonly())
+            {
+                return Err(VfsError::RoFs);
+            }
+            let policy =
+                self.mount.as_ref().map(|m| m.policy().clone()).or_else(|| env.mount_policy(self.inode.dev_id()));
+            self.writer = policy.map(|p| p.writer()).transpose()?;
+        }
+        Ok(())
+    }
+    /// Acquire an open reference through a resolved mount, retaining that mount
+    /// even after lazy unmount or a namespace switch.
+    pub fn try_from_path(path: &crate::Path) -> Result<Self, VfsError> {
+        let mut guard = Self::try_new(path.inode().clone())?;
+        guard.mount = Some(path.mount().clone());
+        Ok(guard)
+    }
+
+    /// Retain the mount selected by the pathname walk.
+    pub(crate) fn set_location(&mut self, path: Option<&crate::Path>) {
+        if let Some(path) = path {
+            self.mount = Some(path.mount().clone());
+        }
+    }
+
+    /// The original mount and current inode of this open reference. Anonymous
+    /// descriptions constructed without a filesystem path return None.
+    pub fn path(&self) -> Option<crate::Path> {
+        self.mount.as_ref().map(|mnt| crate::Path { mnt: mnt.clone(), inode: self.inode.clone() })
+    }
+
+    /// Separate the mount and writer references from this counted inode reference.
+    /// The returned Path keeps the mount alive; its writer must remain owned for
+    /// as long as the mapped open description. The inode reference stays here,
+    /// allowing an address space to share one inode guard across mapped opens.
+    pub fn take_mount_refs(&mut self) -> (Option<crate::Path>, Option<crate::mount::MountWriter>) {
+        let path = self.mount.take().map(|mnt| crate::Path { mnt, inode: self.inode.clone() });
+        (path, self.writer.take())
+    }
+
     /// Borrow the guarded inode.
     pub fn inode(&self) -> &Arc<dyn VfsInode> {
         &self.inode
@@ -482,6 +539,7 @@ impl Clone for OpenGuard {
         );
         let mut cloned = Self::new_unchecked(Arc::clone(&self.inode));
         cloned.writer = self.writer.clone();
+        cloned.mount = self.mount.clone();
         cloned
     }
 }

@@ -29,9 +29,31 @@ pub struct ResolveFlags {
     pub require_dir: bool,
 }
 
+/// A pathname's explicit root and starting location. Legacy inode starts are
+/// retained for filesystem fixtures; Linux callers supply both Paths.
+#[derive(Clone, Copy)]
+pub enum LookupStart<'a> {
+    Inode(Option<&'a Arc<dyn VfsInode>>),
+    Path { root: &'a crate::Path, start: &'a crate::Path },
+}
+impl<'a> From<Option<&'a Arc<dyn VfsInode>>> for LookupStart<'a> {
+    fn from(inode: Option<&'a Arc<dyn VfsInode>>) -> Self {
+        Self::Inode(inode)
+    }
+}
+impl<'a> LookupStart<'a> {
+    pub(crate) fn at<'b>(&'b self, inode: &'b Arc<dyn VfsInode>, location: Option<&'b crate::Path>) -> LookupStart<'b> {
+        match (self, location) {
+            (Self::Path { root, .. }, Some(start)) => LookupStart::Path { root, start },
+            _ => LookupStart::Inode(Some(inode)),
+        }
+    }
+}
+
 /// Output of [`resolve_path`].
 #[derive(Clone)]
 pub struct ResolvedPath {
+    pub location: Option<crate::Path>,
     pub inode: Arc<dyn VfsInode>,
     pub has_trailing_slash: bool,
     /// Parent directory and child entry name of the final component on the
@@ -56,6 +78,7 @@ impl fmt::Debug for ResolvedPath {
 /// as a [`Final`] by [`ParentTarget::final_component`] (#309).
 #[derive(Clone)]
 pub struct ParentTarget<'a> {
+    pub location: Option<crate::Path>,
     pub parent: Arc<dyn VfsInode>,
     /// Private, so a `ParentTarget` comes only from [`resolve_parent`],
     /// which classifies the component, and a name's bytes come only out of
@@ -287,7 +310,7 @@ fn removed_dir_parent(env: &dyn VfsCacheOps, dir: &Arc<dyn VfsInode>) -> Result<
 /// A removed directory, which its filesystem no longer gives a `..`
 /// (`ENOENT`), has the parent it was removed from ([`removed_dir_parent`]),
 /// handed back as it is.
-fn lookup_dotdot(env: &dyn VfsCacheOps, cur: &Arc<dyn VfsInode>) -> Result<Arc<dyn VfsInode>, VfsError> {
+pub(crate) fn lookup_dotdot(env: &dyn VfsCacheOps, cur: &Arc<dyn VfsInode>) -> Result<Arc<dyn VfsInode>, VfsError> {
     let mut first_parent: Option<Arc<dyn VfsInode>> = None;
     for attempt in 0..=MAX_INODE_RACE_RETRIES {
         let (_, since_gen) = env.cache_gens();
@@ -325,7 +348,7 @@ fn cross_mounts_up(env: &dyn VfsCacheOps, mut cur: Arc<dyn VfsInode>) -> Arc<dyn
 /// Resolve one normal component using atomic Lock-9 probes (`DentryCache ->
 /// InodeCache`) followed by Lock-4 `VfsInode::lookup` only on cache miss, with
 /// bounded retry and `first_child` fallback on concurrent invalidation races.
-fn lookup_component(
+pub(crate) fn lookup_component(
     env: &dyn VfsCacheOps,
     dir: &Arc<dyn VfsInode>,
     name: &[u8],
@@ -394,9 +417,9 @@ fn lookup_component(
 /// - relative symlinks resolved relative to the symlink's parent directory
 /// - trailing `/` forcing symlink traversal and requiring a directory (`-ENOTDIR`)
 /// - magic symlinks via [`VfsInode::resolve_magic_link`]
-pub fn resolve_path(
+pub fn resolve_path<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: ResolveFlags,
 ) -> Result<ResolvedPath, VfsError> {
@@ -405,9 +428,9 @@ pub fn resolve_path(
 }
 
 /// Resolve using access(2)'s real-id search permissions on every directory.
-pub fn resolve_path_real_access(
+pub fn resolve_path_real_access<'s>(
     env: &dyn VfsCacheOps,
-    start: Option<&Arc<dyn VfsInode>>,
+    start: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: ResolveFlags,
 ) -> Result<ResolvedPath, VfsError> {
@@ -428,12 +451,86 @@ pub struct NamedPath {
 }
 
 /// Resolve the inode first, with best-effort canonical naming kept separate.
-pub fn resolve_named_path(
+pub fn resolve_named_path<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: ResolveFlags,
 ) -> Result<NamedPath, VfsError> {
+    let start_dir = start_dir.into();
+    if let LookupStart::Path { root, start } = start_dir {
+        let lookup = crate::namespace::resolve::CachedLookup { caches: env, real_access: false };
+        let mut depth = 0;
+        let result = crate::namespace::resolve::resolve_with_depth(&lookup, root, start, path, flags, &mut depth)?;
+        let identity = (|| {
+            let mut next = result.clone();
+            loop {
+                if let Some((parent, name)) = &next.named {
+                    return crate::namespace::resolve::compute_cwd_path(&lookup, root, parent).map(|mut path| {
+                        if !path.ends_with(b"/") {
+                            path.push(b'/');
+                        }
+                        path.extend_from_slice(name);
+                        path
+                    });
+                }
+                if let Some((parent, text)) = next.magic.take() {
+                    let text = text?;
+                    next = match crate::namespace::resolve::resolve_with_depth(
+                        &lookup, root, &parent, &text, flags, &mut depth,
+                    ) {
+                        Ok(next) => next,
+                        Err(VfsError::NoEnt)
+                            if result.path.inode().is_detached()
+                                && text.starts_with(b"/")
+                                && text.ends_with(crate::DELETED_SUFFIX) =>
+                        {
+                            let parent = resolve_parent_with_depth(
+                                env,
+                                LookupStart::Path { root, start: &parent },
+                                &text,
+                                &mut depth,
+                            )?;
+                            let location = parent.location.as_ref().ok_or(VfsError::NoEnt)?;
+                            if location.mount().id() != result.path.mount().id() {
+                                return Err(VfsError::NoEnt);
+                            }
+                            let Final::Name(name) = parent.final_component() else {
+                                return Err(VfsError::NoEnt);
+                            };
+                            let mut path = crate::namespace::resolve::compute_cwd_path(&lookup, root, location)?;
+                            if !path.ends_with(b"/") {
+                                path.push(b'/');
+                            }
+                            path.extend_from_slice(name);
+                            return Ok(path);
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if next.path != result.path {
+                        return Err(VfsError::NoEnt);
+                    }
+                } else {
+                    return crate::namespace::resolve::compute_cwd_path(&lookup, root, &next.path);
+                }
+            }
+        })();
+        let identity = identity.or_else(|error| {
+            if result.magic.is_some()
+                && matches!(error, VfsError::NoEnt | VfsError::NotDir)
+                && !result.path.inode().is_detached()
+            {
+                // A proc fd's recorded text can go stale after rename or name
+                // reuse. The retained Path still identifies the executable:
+                // recover its current name, as Linux v6.12 d_path does, without
+                // substituting a different inode or mount from that old text.
+                crate::namespace::resolve::compute_path_name(&lookup, root, &result.path)
+            } else {
+                Err(error)
+            }
+        });
+        return Ok(NamedPath { resolved: from_location(result), identity });
+    }
     let mut depth = 0;
     let mut location = None;
     let first = resolve_path_inner(env, start_dir, path, flags, &mut depth, Some(&mut location), false)?;
@@ -490,9 +587,9 @@ enum PathIdentity {
     Magic { parent: Arc<dyn VfsInode>, path: Result<Vec<u8>, VfsError> },
 }
 
-pub(crate) fn resolve_path_with_depth(
+pub(crate) fn resolve_path_with_depth<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: ResolveFlags,
     symlink_depth: &mut usize,
@@ -501,15 +598,23 @@ pub(crate) fn resolve_path_with_depth(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_path_inner(
+fn resolve_path_inner<'s>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &[u8],
     flags: ResolveFlags,
     symlink_depth: &mut usize,
     mut identity: Option<&mut Option<PathIdentity>>,
     real_access: bool,
 ) -> Result<ResolvedPath, VfsError> {
+    let start_dir = match start_dir.into() {
+        LookupStart::Path { root, start } => {
+            let lookup = crate::namespace::resolve::CachedLookup { caches: env, real_access };
+            return crate::namespace::resolve::resolve_with_depth(&lookup, root, start, path, flags, symlink_depth)
+                .map(from_location);
+        }
+        LookupStart::Inode(start) => start,
+    };
     if path.len() >= PATH_MAX {
         return Err(VfsError::NameTooLong);
     }
@@ -528,7 +633,7 @@ fn resolve_path_inner(
         if flags.require_dir && target.inode_type() != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
-        return Ok(ResolvedPath { inode: target, has_trailing_slash: false, parent: None });
+        return Ok(ResolvedPath { location: None, inode: target, has_trailing_slash: false, parent: None });
     }
 
     let mut has_trailing_slash = path.ends_with(b"/");
@@ -666,7 +771,7 @@ fn resolve_path_inner(
         return Err(VfsError::NotDir);
     }
 
-    Ok(ResolvedPath { inode: cur, has_trailing_slash, parent: parent_entry })
+    Ok(ResolvedPath { location: None, inode: cur, has_trailing_slash, parent: parent_entry })
 }
 
 fn named_child_path(env: &dyn VfsCacheOps, parent: &Arc<dyn VfsInode>, name: &[u8]) -> Result<Vec<u8>, VfsError> {
@@ -687,18 +792,18 @@ fn named_child_path(env: &dyn VfsCacheOps, parent: &Arc<dyn VfsInode>, name: &[u
 /// operations (`open(O_CREAT)`, `mkdir`, `unlink`, `rmdir`, `link`, `symlink`, `rename`).
 /// A [`Final::Name`] borrows its bytes from `path`, UTF-8 or not (#268); a
 /// path of only slashes is [`Final::Root`], with `has_trailing_slash` set.
-pub fn resolve_parent<'a>(
+pub fn resolve_parent<'a, 's>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &'a [u8],
 ) -> Result<ParentTarget<'a>, VfsError> {
     let mut symlink_depth = 0usize;
     resolve_parent_with_depth(env, start_dir, path, &mut symlink_depth)
 }
 
-pub(crate) fn resolve_parent_with_depth<'a>(
+pub(crate) fn resolve_parent_with_depth<'a, 's>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &'a [u8],
     symlink_depth: &mut usize,
 ) -> Result<ParentTarget<'a>, VfsError> {
@@ -706,21 +811,78 @@ pub(crate) fn resolve_parent_with_depth<'a>(
 }
 
 /// Parent lookup with real-id search checks, for access-style callers.
-pub fn resolve_parent_real_access<'a>(
+pub fn resolve_parent_real_access<'a, 's>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &'a [u8],
 ) -> Result<ParentTarget<'a>, VfsError> {
     resolve_parent_checked(env, start_dir, path, &mut 0, true)
 }
 
-fn resolve_parent_checked<'a>(
+fn resolve_parent_checked<'a, 's>(
     env: &dyn VfsCacheOps,
-    start_dir: Option<&Arc<dyn VfsInode>>,
+    start_dir: impl Into<LookupStart<'s>>,
     path: &'a [u8],
     symlink_depth: &mut usize,
     real_access: bool,
 ) -> Result<ParentTarget<'a>, VfsError> {
+    let start_dir = start_dir.into();
+    if let LookupStart::Path { root, start } = start_dir {
+        if path.len() >= PATH_MAX {
+            return Err(VfsError::NameTooLong);
+        }
+        if path.contains(&0) {
+            return Err(VfsError::Inval);
+        }
+        if path.is_empty() {
+            return Err(VfsError::NoEnt);
+        }
+        let end = path.iter().rposition(|b| *b != b'/').map_or(0, |i| i + 1);
+        let trimmed = &path[..end];
+        let (dir, last) = if end == 0 {
+            (b"/".as_slice(), Final::Root)
+        } else {
+            let (dir, name) = match trimmed.iter().rposition(|b| *b == b'/') {
+                Some(0) => (b"/".as_slice(), &trimmed[1..]),
+                Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
+                None => (b"".as_slice(), trimmed),
+            };
+            // Linux resolves the parent before rejecting an overlong final name.
+            (
+                dir,
+                match name {
+                    b"." => Final::Dot,
+                    b".." => Final::DotDot,
+                    name => Final::Name(name),
+                },
+            )
+        };
+        let resolved = resolve_path_inner(
+            env,
+            LookupStart::Path { root, start },
+            dir,
+            ResolveFlags { follow_final: true, empty_path: true, require_dir: true },
+            symlink_depth,
+            None,
+            real_access,
+        )?;
+        if let Final::Name(name) = last
+            && name.len() > NAME_MAX
+        {
+            return Err(VfsError::NameTooLong);
+        }
+        env.permission(
+            &*resolved.inode,
+            if real_access { crate::mount::Permission::AccessReal(1) } else { crate::mount::Permission::Access(1) },
+        )?;
+        return Ok(ParentTarget {
+            parent: resolved.inode,
+            location: resolved.location,
+            last,
+            has_trailing_slash: path.ends_with(b"/"),
+        });
+    }
+    let LookupStart::Inode(start_dir) = start_dir else { unreachable!() };
     let search =
         if real_access { crate::mount::Permission::AccessReal(1) } else { crate::mount::Permission::Access(1) };
     if path.len() >= PATH_MAX {
@@ -741,7 +903,7 @@ fn resolve_parent_checked<'a>(
     if trimmed_end == 0 {
         let root = resolve_global_root(env)?;
         env.permission(&*root, search)?;
-        return Ok(ParentTarget { parent: root, last: Final::Root, has_trailing_slash: true });
+        return Ok(ParentTarget { location: None, parent: root, last: Final::Root, has_trailing_slash: true });
     }
 
     let trimmed = &path[..trimmed_end];
@@ -780,7 +942,7 @@ fn resolve_parent_checked<'a>(
         name => Final::Name(name),
     };
     env.permission(&*parent, search)?;
-    Ok(ParentTarget { parent, last, has_trailing_slash })
+    Ok(ParentTarget { location: None, parent, last, has_trailing_slash })
 }
 
 /// Reconstruct the canonical path of `cwd` by walking `".."` and crossing
@@ -880,7 +1042,7 @@ fn is_unlinked(dir: &Arc<dyn VfsInode>) -> Result<bool, VfsError> {
     Ok(dir.is_detached() || dir.stat()?.nlink == 0)
 }
 
-fn find_child_name_in_dir(parent: &Arc<dyn VfsInode>, target_ino: u64) -> Result<Vec<u8>, VfsError> {
+pub(crate) fn find_child_name_in_dir(parent: &Arc<dyn VfsInode>, target_ino: u64) -> Result<Vec<u8>, VfsError> {
     let mut cursor = 0u64;
     let mut entries = Vec::new();
     loop {
@@ -930,4 +1092,13 @@ pub fn check_write_policy(
         return Err(VfsError::Perm);
     }
     Ok(())
+}
+
+fn from_location(result: crate::namespace::resolve::Resolved) -> ResolvedPath {
+    ResolvedPath {
+        inode: result.path.inode().clone(),
+        location: Some(result.path),
+        has_trailing_slash: result.has_trailing_slash,
+        parent: result.parent.map(|(p, n)| (p.inode().clone(), n)),
+    }
 }
