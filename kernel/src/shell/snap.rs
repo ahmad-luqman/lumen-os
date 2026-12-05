@@ -18,7 +18,7 @@ use lumen_vfs::FileSystem;
 use super::Ctx;
 use crate::blk::SnapDevice;
 use crate::time;
-use crate::vfs::ext4::{CloseWritableError, Ext4FileSystem, LiveUndoError, LiveUndoReport};
+use crate::vfs::ext4::{CloseWritableError, Ext4FileSystem, LiveUndoError, LiveUndoReport, RefuseReason};
 use crate::vfs::snap_gate::GateClosed;
 
 pub(super) const SNAP_USAGE: &str = "usage: snap [label | status | list | commit]";
@@ -133,17 +133,24 @@ pub(crate) fn live_undo_on(
     target: UndoTarget,
 ) -> Result<LiveUndoReport, String> {
     let report = fs.live_undo(snap, target).map_err(|e| match e {
-        LiveUndoError::ReadOnly => String::from("volume is read-only (EROFS)"),
-        LiveUndoError::NoMem => String::from("out of memory (ENOMEM)"),
-        LiveUndoError::Gate(err) => format!("close gate failed: {err:?}"),
-        LiveUndoError::Snap(SnapError::ReadOnly) => String::from("volume is read-only (EROFS)"),
-        LiveUndoError::Snap(other) => format!("{other}"),
-        LiveUndoError::Io(err) => format!("undo I/O failed: {err:?}"),
+        LiveUndoError::Refused(RefuseReason::ReadOnly) => String::from("volume is read-only (EROFS)"),
+        LiveUndoError::Refused(RefuseReason::NoMem) => String::from("out of memory (ENOMEM)"),
+        LiveUndoError::Refused(RefuseReason::Busy) => String::from("volume busy (EBUSY)"),
+        LiveUndoError::Refused(RefuseReason::NoSnapshots) => String::from("no snapshots"),
+        LiveUndoError::Refused(RefuseReason::NotFound) => String::from("snapshot not found"),
+        LiveUndoError::Refused(RefuseReason::Gate(err)) => format!("close gate failed: {err:?}"),
+        LiveUndoError::Frozen { step, cause } => {
+            if snap.undo_pending().is_some() {
+                String::from("undo committed; it completes at the next boot")
+            } else {
+                format!("undo failed at {step} ({cause:?}); volume read-only until reboot")
+            }
+        }
     })?;
     info!(
         target: "snap",
         "undo to snapshot {}: dropped {} layer(s), {} blocks; {} stale inode(s)",
-        report.target_id, report.dropped_layers, report.freed_blocks, report.stale_inodes
+        report.snap.target_id, report.snap.dropped_layers, report.snap.freed_blocks, report.stale_inodes
     );
     Ok(report)
 }
@@ -250,7 +257,7 @@ pub fn undo_command(ctx: &mut Ctx<'_>, args: &[String]) {
             let _ = writeln!(
                 ctx.out,
                 "undo: restored snapshot {} (dropped {} layer(s), {} blocks; {} stale inode(s))",
-                report.target_id, report.dropped_layers, report.freed_blocks, report.stale_inodes
+                report.snap.target_id, report.snap.dropped_layers, report.snap.freed_blocks, report.stale_inodes
             );
         }
         Err(why) => ctx.fail(format_args!("undo: {why}")),
@@ -262,36 +269,10 @@ crate::ktest!(
     fn snap_engine_io_errors_trip_device_latch_and_store_full_allows_undo() {
         use crate::sync::SleepMutex;
         use crate::vfs::ext4::TripCause;
+        use crate::vfs::ext4::ktest_util::{prepare_store_full_fixtures, snap_ext4, trip_store_full};
         use crate::{kassert, kassert_eq};
-        use lumen_bcache::{BlockCache, BlockDevice, BlockError, MemBlockDevice};
+        use lumen_bcache::{BlockCache, BlockDevice, BlockError};
         use lumen_vfs::{DevId, VfsError};
-
-        struct SnapMountPair {
-            fs: Arc<Ext4FileSystem>,
-            snap: Arc<SnapDevice>,
-            base: Arc<MemBlockDevice>,
-            store: Arc<MemBlockDevice>,
-        }
-
-        let mount_pair = |pool_blocks: u64, cache_cap: usize, minor: u32| -> Result<SnapMountPair, &'static str> {
-            let img = crate::vfs::build_minimal_ext4_image_blocks(256);
-            let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
-            base.seed(0, &img);
-            let store_blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + pool_blocks;
-            let store = Arc::new(MemBlockDevice::new(512, store_blocks * lumen_snap::SECTORS_PER_BLOCK));
-            lumen_snap::format_store(&*store, [minor as u8; 16], 0).map_err(|_| "format store")?;
-            let (snap, _) = SnapDevice::open_and_recover(
-                base.clone() as Arc<dyn BlockDevice>,
-                store.clone() as Arc<dyn BlockDevice>,
-            )
-            .map_err(|_| "open snap")?;
-            let bcache = Arc::new(SleepMutex::new(
-                BlockCache::new(snap.clone() as Arc<dyn BlockDevice>, cache_cap).map_err(|_| "bcache")?,
-            ));
-            let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, minor), false, Some(snap.clone()))
-                .map_err(|_| "mount")?;
-            Ok(SnapMountPair { fs, snap, base, store })
-        };
 
         let assert_device_tripped = |fs: &Ext4FileSystem| -> Result<(), &'static str> {
             kassert!(fs.read_only());
@@ -302,60 +283,63 @@ crate::ktest!(
 
         // 1. take_snapshot_on store I/O error trips Device latch.
         {
-            let SnapMountPair { fs, snap, store, .. } = mount_pair(64, 64, 230)?;
-            fs.sync().map_err(|_| "sync 1")?;
-            store.inject_write_error(BlockError::Io);
-            let err = take_snapshot_on(&fs, &snap, "s1").err().ok_or("snap should fail")?;
+            let s = snap_ext4(230, 64, 64, 230, false)?;
+            s.fs.sync().map_err(|_| "sync 1")?;
+            s.store.inject_write_error(BlockError::Io);
+            let err = take_snapshot_on(&s.fs, &s.snap, "s1").err().ok_or("snap should fail")?;
             kassert!(err.contains("block I/O error"));
-            assert_device_tripped(&fs)?;
+            assert_device_tripped(&s.fs)?;
         }
 
         // 2. commit_snapshots_on store I/O error trips Device latch.
         {
-            let SnapMountPair { fs, snap, store, .. } = mount_pair(64, 64, 231)?;
-            take_snapshot_on(&fs, &snap, "s1").map_err(|_| "s1")?;
-            let f = fs.root_inode().create(b"cfile", 0o644).map_err(|_| "create")?;
+            let s = snap_ext4(231, 64, 64, 231, false)?;
+            take_snapshot_on(&s.fs, &s.snap, "s1").map_err(|_| "s1")?;
+            let f = s.root.create(b"cfile", 0o644).map_err(|_| "create")?;
             f.write_at(0, b"commit-io").map_err(|_| "write")?;
-            fs.sync().map_err(|_| "sync 2")?;
-            store.inject_write_error(BlockError::Io);
-            let err = commit_snapshots_on(&fs, &snap).err().ok_or("commit should fail")?;
+            s.fs.sync().map_err(|_| "sync 2")?;
+            s.store.inject_write_error(BlockError::Io);
+            let err = commit_snapshots_on(&s.fs, &s.snap).err().ok_or("commit should fail")?;
             kassert!(err.contains("block I/O error"));
-            assert_device_tripped(&fs)?;
+            assert_device_tripped(&s.fs)?;
         }
 
         // 3. live_undo_on store I/O error trips Device latch, and FROZEN refuses a second undo.
         {
-            let SnapMountPair { fs, snap, store, .. } = mount_pair(64, 64, 232)?;
-            take_snapshot_on(&fs, &snap, "s1").map_err(|_| "s1")?;
-            fs.sync().map_err(|_| "sync 3")?;
-            store.inject_write_error(BlockError::Io);
-            let err = live_undo_on(&fs, &snap, UndoTarget::Latest).err().ok_or("undo should fail")?;
-            kassert!(err.contains("block I/O error"));
-            assert_device_tripped(&fs)?;
-            let frozen_err = live_undo_on(&fs, &snap, UndoTarget::Latest).err().ok_or("FROZEN must refuse undo")?;
+            let s = snap_ext4(232, 64, 64, 232, false)?;
+            take_snapshot_on(&s.fs, &s.snap, "s1").map_err(|_| "s1")?;
+            s.fs.sync().map_err(|_| "sync 3")?;
+            s.store.inject_write_error(BlockError::Io);
+            let err = live_undo_on(&s.fs, &s.snap, UndoTarget::Latest).err().ok_or("undo should fail")?;
+            kassert!(err.contains("Io") || err.contains("read-only"));
+            assert_device_tripped(&s.fs)?;
+            let frozen_err = live_undo_on(&s.fs, &s.snap, UndoTarget::Latest).err().ok_or("FROZEN must refuse undo")?;
             kassert!(frozen_err.contains("EROFS"));
         }
 
         // 4. prepare_clean_shutdown_on (`mark_clean`) store I/O error trips Device latch.
         {
-            let SnapMountPair { fs, snap, store, .. } = mount_pair(64, 64, 233)?;
-            take_snapshot_on(&fs, &snap, "s1").map_err(|_| "s1")?;
-            let f = fs.root_inode().create(b"mfile", 0o644).map_err(|_| "create")?;
+            let s = snap_ext4(233, 64, 64, 233, false)?;
+            take_snapshot_on(&s.fs, &s.snap, "s1").map_err(|_| "s1")?;
+            let f = s.root.create(b"mfile", 0o644).map_err(|_| "create")?;
             f.write_at(0, b"mark-clean-io").map_err(|_| "write")?;
-            fs.sync().map_err(|_| "sync 4")?;
-            store.inject_write_error(BlockError::Io);
-            kassert!(crate::power::prepare_clean_shutdown_on(&fs, &snap).is_none());
-            assert_device_tripped(&fs)?;
+            s.fs.sync().map_err(|_| "sync 4")?;
+            s.store.inject_write_error(BlockError::Io);
+            kassert!(crate::power::prepare_clean_shutdown_on(&s.fs, &s.snap).is_none());
+            assert_device_tripped(&s.fs)?;
         }
 
         // 5. mount_ext4_with_outcome (`clear_clean_if_set`) store I/O error trips Device latch.
         {
-            let SnapMountPair { fs, snap, base, store } = mount_pair(64, 64, 234)?;
-            take_snapshot_on(&fs, &snap, "s1").map_err(|_| "s1")?;
-            fs.sync().map_err(|_| "sync 5")?;
-            snap.mark_clean().map_err(|_| "mark_clean")?;
-            drop(fs);
-            drop(snap);
+            let s = snap_ext4(234, 64, 64, 234, false)?;
+            take_snapshot_on(&s.fs, &s.snap, "s1").map_err(|_| "s1")?;
+            s.fs.sync().map_err(|_| "sync 5")?;
+            s.snap.mark_clean().map_err(|_| "mark_clean")?;
+            let base = s.base;
+            let store = s.store;
+            drop(s.root);
+            drop(s.fs);
+            drop(s.snap);
 
             let (snap2, rep) =
                 SnapDevice::open_and_recover(base as Arc<dyn BlockDevice>, store.clone() as Arc<dyn BlockDevice>)
@@ -372,57 +356,118 @@ crate::ktest!(
         }
 
         // 6. StoreFull latch trip STILL permits `live_undo_on` and resets the latch so
-        //    writes work again afterward. Fill a 12-block pool cleanly via in-place
-        //    fdatasync writes into a pre-snapshot file, then trip StoreFull on a
-        //    metadata-only truncate/chmod eviction (no failed-create orphan rollback
-        //    or page-writeback WARN), undo, and verify create + write + sync works.
+        //    writes work again afterward.
         {
-            let SnapMountPair { fs, snap, .. } = mount_pair(12, 4, 236)?;
-            let root = fs.root_inode();
-            let big = root.create(b"big", 0o644).map_err(|_| "create big")?;
-            big.write_at(0, &alloc::vec![0x11u8; 12 * 4096]).map_err(|_| "write big")?;
-            let mut hi = big.clone();
-            for i in 0..6u32 {
-                let name = alloc::format!("p{i}");
-                hi = root.create(name.as_bytes(), 0o644).map_err(|_| "create p")?;
-            }
-            fs.sync().map_err(|_| "sync pre-snap 6")?;
-            take_snapshot_on(&fs, &snap, "s1").map_err(|_| "s1")?;
+            let s = snap_ext4(236, 12, 4, 236, false)?;
+            let fixtures = prepare_store_full_fixtures(&s.fs, 12)?;
+            take_snapshot_on(&s.fs, &s.snap, "s1").map_err(|_| "s1")?;
 
-            // Fill all 12 store blocks one data block at a time with zero errors.
-            let page = [0x22u8; 4096];
-            for p in 0..12u64 {
-                if snap.status().free_blocks == 0 {
-                    break;
-                }
-                big.write_at(p * 4096, &page).map_err(|_| "fill big")?;
-                big.sync(true).map_err(|_| "fdatasync big")?;
-            }
-            kassert_eq!(snap.status().free_blocks, 0);
+            trip_store_full(&s.fs, &s.snap, &fixtures, 12)?;
 
-            // Trip StoreFull via BlockCache eviction on metadata blocks not in open_map.
-            let _ = big.truncate(0);
-            if !fs.errored() {
-                let _ = hi.set_mode(0o600);
-            }
-            if !fs.errored() {
-                let _ = root.set_mode(0o755);
-            }
-            kassert_eq!(fs.trip_cause(), Some(TripCause::StoreFull));
-            kassert!(fs.read_only());
-
-            let rep = live_undo_on(&fs, &snap, UndoTarget::Latest).map_err(|_| "live undo from StoreFull")?;
-            kassert_eq!(rep.target_id, 1);
-            kassert_eq!(rep.dropped_layers, 0);
-            kassert_eq!(rep.freed_blocks, 12);
-            kassert_eq!(snap.undo_pending(), None);
-            kassert_eq!(fs.trip_cause(), None);
-            kassert!(!fs.read_only());
-            kassert!(!fs.errored());
-            let after = root.create(b"after-reset", 0o644).map_err(|_| "create after reset")?;
+            let rep = live_undo_on(&s.fs, &s.snap, UndoTarget::Latest).map_err(|_| "live undo from StoreFull")?;
+            kassert_eq!(rep.snap.target_id, 1);
+            kassert_eq!(rep.snap.dropped_layers, 0);
+            kassert_eq!(rep.snap.freed_blocks, 12);
+            kassert_eq!(s.snap.undo_pending(), None);
+            kassert_eq!(s.fs.trip_cause(), None);
+            kassert!(!s.fs.read_only());
+            kassert!(!s.fs.errored());
+            let after = s.root.create(b"after-reset", 0o644).map_err(|_| "create after reset")?;
             kassert_eq!(after.write_at(0, b"ok"), Ok(2));
-            fs.sync().map_err(|_| "sync after reset")?;
+            s.fs.sync().map_err(|_| "sync after reset")?;
         }
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+crate::ktest!(
+    fn snap_step5_failure_recovers_via_boot_attach_undone() {
+        use crate::sync::SleepMutex;
+        use crate::vfs::ext4::TripCause;
+        use crate::vfs::ext4::ktest_util::FaultBlockDevice;
+        use crate::{kassert, kassert_eq};
+        use lumen_bcache::{BlockCache, BlockDevice, MemBlockDevice};
+        use lumen_vfs::{DevId, VfsError};
+
+        // Item 6: fail the step-5 final table write AFTER step 4's commit table
+        // is durable -> shell reports "undo committed; it completes at the next boot"
+        // and volume freezes; boot-attach recovery completes the undo, emits the
+        // boot-recovery log line, and restores snapshot 1's bytes.
+        let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+        let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+        base.seed(0, &img);
+        let store_blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 64;
+        let raw_store = Arc::new(MemBlockDevice::new(512, store_blocks * lumen_snap::SECTORS_PER_BLOCK));
+        lumen_snap::format_store(&*raw_store, [0x7b; 16], 0).map_err(|_| "format store")?;
+        let fault_store = Arc::new(FaultBlockDevice::new(raw_store));
+
+        let (snap, _) = SnapDevice::open_and_recover(
+            base.clone() as Arc<dyn BlockDevice>,
+            fault_store.clone() as Arc<dyn BlockDevice>,
+        )
+        .map_err(|_| "open snap")?;
+        let bcache =
+            Arc::new(SleepMutex::new(BlockCache::new(snap.clone() as Arc<dyn BlockDevice>, 64).map_err(|_| "bcache")?));
+        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 486), false, Some(snap.clone()))
+            .map_err(|_| "mount")?;
+        let root = fs.root_inode();
+
+        let keep = root.create(b"keep", 0o644).map_err(|_| "create keep")?;
+        keep.write_at(0, b"before-step5").map_err(|_| "write keep")?;
+        take_snapshot_on(&fs, &snap, "s1").map_err(|_| "snap 1")?;
+
+        keep.write_at(0, b"after-s1").map_err(|_| "mutate keep 1")?;
+        let post = root.create(b"post", 0o644).map_err(|_| "create post")?;
+        post.write_at(0, b"post-bytes").map_err(|_| "write post")?;
+        take_snapshot_on(&fs, &snap, "s2").map_err(|_| "snap 2")?;
+
+        keep.write_at(0, b"after-s2").map_err(|_| "mutate keep 2")?;
+        fs.sync().map_err(|_| "sync")?;
+
+        // Write 1 = step 4 commit table (succeeds & flushes); Write 2 = step 5 final table (fails).
+        fault_store.fail_write_on(2);
+        let err = live_undo_on(&fs, &snap, UndoTarget::Id(1)).err().ok_or("step 5 must fail")?;
+        fault_store.clear();
+
+        kassert_eq!(err, "undo committed; it completes at the next boot");
+        kassert_eq!(snap.undo_pending(), Some(1));
+        kassert!(fs.errored());
+        kassert!(fs.read_only());
+        kassert_eq!(fs.trip_cause(), Some(TripCause::Device));
+
+        drop(post);
+        drop(keep);
+        drop(root);
+        drop(fs);
+        drop(snap);
+
+        // Simulate reboot: reopen through the boot recovery + log path.
+        let (snap2, report) = crate::vfs::open_and_log_snap_recovery_for_ktest(
+            0,
+            base as Arc<dyn BlockDevice>,
+            1,
+            fault_store as Arc<dyn BlockDevice>,
+        )
+        .map_err(|_| "boot recovery")?;
+        kassert_eq!(report, lumen_snap::RecoveryReport::Undone { target_id: 1, dropped_layers: 1 });
+        kassert_eq!(
+            crate::desktop::logged("INFO  snap: boot recovery completed undo to snapshot 1 (dropped 1 layer(s))")?,
+            1
+        );
+
+        let bcache2 = Arc::new(SleepMutex::new(
+            BlockCache::new(snap2.clone() as Arc<dyn BlockDevice>, 64).map_err(|_| "bcache2")?,
+        ));
+        let fs2 = Ext4FileSystem::mount_with_snap(bcache2, DevId::makedev(0, 487), false, Some(snap2))
+            .map_err(|_| "remount")?;
+        kassert!(!fs2.read_only());
+        let root2 = fs2.root_inode();
+        let keep2 = root2.lookup(b"keep").map_err(|_| "lookup keep")?;
+        let mut buf = [0u8; 32];
+        let n = keep2.read_at(0, &mut buf).map_err(|_| "read keep")?;
+        kassert_eq!(&buf[..n], b"before-step5");
+        kassert_eq!(root2.lookup(b"post").err(), Some(VfsError::NoEnt));
         Ok(())
     }
 );

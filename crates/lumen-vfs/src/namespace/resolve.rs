@@ -309,9 +309,6 @@ fn compute_name(
     path: &Path,
     namespace_fallback: bool,
 ) -> Result<Vec<u8>, VfsError> {
-    if path.inode().is_stale() {
-        return Err(VfsError::NoEnt);
-    }
     let directory = path.inode().inode_type() == InodeType::Dir;
     for _ in 0..=64 {
         if directory && (path.inode().is_stale() || path.inode().is_detached() || path.inode().stat()?.nlink == 0) {

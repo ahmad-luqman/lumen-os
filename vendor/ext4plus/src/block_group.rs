@@ -16,7 +16,6 @@ use crate::util::{
     u64_to_hilo, usize_from_u32, write_u16le, write_u32le,
 };
 use crate::{Ext4, Ext4Read};
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -398,21 +397,26 @@ impl BlockGroupDescriptor {
 
     /// Read a block group descriptor.
     #[maybe_async::maybe_async]
-    async fn read(
+    pub(crate) async fn read(
         sb: &Superblock,
         reader: &mut dyn Ext4Read,
         bgd_index: BlockGroupIndex,
     ) -> Result<Self, Ext4Error> {
-        // Allocate a byte vec to read the raw data into.
+        // Lumen (#658): stack-allocate descriptor scratch (32 or 64 bytes) so
+        // in-place reload allocates nothing on the heap.
         let block_group_descriptor_size =
             usize::from(sb.block_group_descriptor_size());
-        let mut data = vec![0; block_group_descriptor_size];
+        if block_group_descriptor_size > Self::SIZE_IN_BYTES_ON_DISK_64 {
+            return Err(CorruptKind::BlockGroupDescriptor(bgd_index).into());
+        }
+        let mut raw = [0u8; Self::SIZE_IN_BYTES_ON_DISK_64];
+        let data = &mut raw[..block_group_descriptor_size];
 
         let start = Self::get_start_byte(sb, bgd_index)
             .ok_or(CorruptKind::BlockGroupDescriptor(bgd_index))?;
-        reader.read(start, &mut data).await.map_err(Ext4Error::Io)?;
+        reader.read(start, data).await.map_err(Ext4Error::Io)?;
 
-        let block_group_descriptor = Self::from_bytes(sb, bgd_index, &data);
+        let block_group_descriptor = Self::from_bytes(sb, bgd_index, data);
 
         let has_metadata_checksums = sb
             .read_only_compatible_features()

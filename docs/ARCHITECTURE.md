@@ -9421,9 +9421,10 @@ together with its credentials and its descriptors:
   - **Waits are killable** (`SIGKILL` only), so an OOM victim stuck at the
     gate can exit; the operation then answers `-EINTR` as the process dies.
 - **What may be held at entry:** Lock 0 (`OpenFile::pos`, a socket or pipe
-  lock). No lock from 1 to 10 may be held, except the ELF loader's read of a
-  fresh unshared `AddressSpace` under Lock 1 (not yet visible to any other
-  thread, so it cannot deadlock with a closer).
+  lock). No lock from 1 to 10 may be held. ELF loading (`linux::exec`) enters
+  the gate once before parsing headers and holds it until the image is loaded,
+  so nested reads under Lock 1 pass without blocking and never mix pre- and
+  post-undo bytes (#658).
 - **The fault path** holds Lock 1 (`AddressSpace::inner`) when it first
   sees an ext4 file page, or a store into a write-protected shared page.
   - It calls `gate.try_enter()` there.
@@ -9504,13 +9505,14 @@ A crash between steps 3 and 5 redoes step 4 at the next boot. The copy is
 idempotent: the store still holds every block. Commit refuses while the
 volume's latch is TRIPPED or FROZEN, and while an undo is pending.
 
-**Undo in N1 takes effect at the next boot.**
-- `undo` and `undo N` record `undo_target: N` in the table, then flush. The
-  volume goes read-only until reboot, logging `INFO  snap: undo to snapshot
-  N takes effect at the next boot`. While an undo is pending, `snap`, `snap
-  commit` and `undo` answer `EROFS`.
-- Boot recovery then drops the layers above N and reopens layer N empty.
-- N2 replaces this with a live undo.
+**Interrupted undo recovery (formerly N1 next-boot undo).**
+- In N1, `undo` recorded `undo_target: N` and took effect at the next boot;
+  N2 (#658) replaced that with live `undo` below.
+- Boot recovery still finishes any undo interrupted after step 4's commit
+  point (when `undo_target` or any `Dropping` layer is present on disk): it
+  drops the layers above `N` and reopens layer `N` empty. While an undo is
+  pending (after a step-5 failure), `snap`, `snap commit` and `undo` answer
+  `EROFS`.
 
 **Boot recovery.** The kernel opens the store before mounting the root.
 - **Pairing is checked whenever the table isn't empty,** before anything
@@ -9522,8 +9524,8 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
 - **`Committing`:** the commit is redone.
 - **`undo_target`, or any `Dropping` layer:** the undo is finished: the
   layers above the target are dropped and its layer reopened empty. This
-  covers N1's next-boot undo and an N2 live undo interrupted after its
-  commit point.
+  covers an N2 live undo interrupted after its commit point (and N1's
+  historical next-boot undo).
 - **The `clean` mark.** Mounting the volume read-write clears `clean`
   durably (table, flush) before the first store write. `shutdown` and
   `reboot` set it, only when the latch is healthy, and keep writers out
@@ -9598,7 +9600,7 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
 - **Host tests:** `cargo:lumen-snap`.
   - Layer maps, in-place rewrites, the merged index and its rebuild, read
     precedence, the A/B table, checksums, and the free-set rebuild.
-  - **Power loss at every flush boundary** of `snap`, `commit`, the N1 undo,
+  - **Power loss at every flush boundary** of `snap`, `commit`, live `undo`,
     the clean mark, and recovery (`MemBlockDevice::simulate_power_loss`).
     Each is followed by recovery to an exact, known state.
   - The mutant "commit copies the oldest copy last" must fail them.
@@ -9629,64 +9631,79 @@ unique generations.
 **`undo`: what happens to everything stale.** `undo N` returns the volume to
 snapshot N. Layer N is emptied and stays the Open layer, so snapshot N can be
 undone to again. Layers above N are dropped. (`undo` means the latest
-snapshot; `undo all` means the first.) Everything after step 4 that needs
-memory allocates it before step 4; if it can't, `undo` answers `ENOMEM`
-before its commit point. The steps:
-1. Close the gate (N1). Drain only; no sync.
-2. **Unmap first.** For every page-cache page of the volume's inodes, a new
-   undo mode of the file invalidation unmaps it from every address space
-   that maps it, with the TLB shootdown. That way, no writable shared
-   mapping can dirty it again.
+snapshot; `undo all` means the first.) Everything after step 4 that needs memory allocates it before step 4; any
+refusal before step 4 (`ENOMEM`, `EBUSY` on pinned `BlockCache` slots, or
+`EROFS` on a read-only/frozen volume) changes nothing and leaves the volume
+untouched. The steps:
+1. Close the gate (N1). Drain only; no sync. Validate preconditions and
+   pre-allocate all post-commit scratch buffers (`PreparedUndo`, ext4 reload
+   scratch, dentry/inode cache scratch, stale-mount detach scratch) and reject
+   pinned `BlockCache` slots (`EBUSY`) before mutating state.
+2. **Unmap first.** For every page-cache page of the volume's inodes, the
+   leaf-selective file invalidation (`invalidate_file_cache_mappings` /
+   `invalidate_file_cache_leaves`) unmaps it from every address space that
+   maps it, with the TLB shootdown. That way, no writable shared mapping can
+   dirty it again.
    - **It removes only page-cache-backed leaves.** Private pages already
      copied on write are anonymous memory, and stay mapped: a running
-     program keeps its own modified data. Today's `invalidate_file_mappings`
-     (`user_vm.rs:759`) can't be reused as is: `invalidate_file_from` unmaps
-     whole file-backed VMA ranges through `unmap_range_locked`, private
-     copies included. N2 adds the leaf-selective mode beside it, with a
-     ktest that a CoW'd private page survives an undo.
+     program keeps its own modified data. The earlier `invalidate_file_mappings`
+     unmapped whole file-backed VMA ranges through `unmap_range_locked`,
+     private copies included, so N2 added the leaf-selective mode beside it,
+     with a ktest that a CoW'd private page survives an undo.
 3. **Discard; don't write back.** Dirty data written after the snapshot
-   belongs to the layers being dropped. That covers the volume's dirty
-   page-cache pages and its dirty `BlockCache` blocks.
+   belongs to the layers being dropped. Invalidate `BlockCache` first (any
+   remaining pin refuses `EBUSY` before dirty pages are discarded), then
+   discard the volume's dirty page-cache pages.
 4. **Commit point.** In one table write, mark the layers being dropped
    `Dropping` and record `undo_target: N`, then flush. A crash after this
-   point is finished by N1's boot recovery (drop the layers above N, reopen
-   layer N empty), so the volume comes back at snapshot N either way.
+   point is finished by boot recovery (drop the layers above N, reopen layer N
+   empty), so the volume comes back at snapshot N either way.
 5. **Free.** Free their store blocks, clear layer N's map, rewrite the table
-   (clearing `undo_target`), flush, and rebuild the merged index from the
-   remaining maps. A failure from here on trips the latch FROZEN.
-6. **Invalidate,** in lock order:
-   - every `BlockCache` block of the volume (`BlockCache::invalidate_all`, a
-     new call);
-   - the ext4plus instance, replaced by a fresh one mounted over the same
-     cache, which re-reads the superblock, group descriptors and bitmaps;
+   (clearing `undo_target`), flush, and install the pre-built merged index.
+   Any failure from here on trips the latch FROZEN, fails closed on
+   unconfirmed inodes (keeping the volume root if its generation still
+   matches), and does not allocate.
+6. **Invalidate,** in lock order (all allocation-free):
+   - every `BlockCache` block of the volume (`BlockCache::invalidate_all`);
+   - the `ext4plus` instance reloaded in place (`Ext4::reload_in_place`) over
+     the same cache using pre-allocated scratch, re-reading the superblock and
+     group descriptors while preserving the per-volume generation counter;
    - every page-cache page of the volume's inodes;
-   - dentry-cache entries for the volume's device.
+   - dentry-cache and inode-cache entries for the volume's device.
 7. **Revalidate live inodes.** Each in-memory inode still referenced is
-   re-read by inode number. References include open files, cwds, roots,
+   re-read by inode number into pre-allocated scratch (`Inode::read_into`)
+   after checking the on-disk inode bitmap. Unreferenced inodes are marked
+   stale and removed from the registry immediately so a concurrent reclaim
+   snapshot cannot resurrect them. References include open files, cwds, roots,
    mapped files, running executables and mountpoints.
-   - **Unchanged:** the same ext4 `i_generation` and file type. The inode
-     refreshes its size, mode, times and extents, and keeps working.
+   - **Unchanged:** allocated in the bitmap, `links_count > 0`, and the same
+     ext4 `i_generation` and file type. The inode refreshes its size, mode,
+     owner, times and blocks, and keeps working.
    - **Otherwise** (freed, reused, or type changed), it becomes **stale**:
-     - it leaves the inode registry, so a reused number can't find it;
-     - every operation on it answers `-ESTALE`;
+     - it leaves the inode registry, so a reused number can't find it (and
+       every disk-inode re-read also checks `i_generation` and file type);
+     - every operation on it answers `-ESTALE` (including advisory locks);
      - a mapping of it faults `SIGBUS`;
      - a stale cwd resolves nothing (`-ENOENT`), though `chdir` away still
        works;
-     - a mount whose mountpoint or bind root is stale is detached, in every
-       namespace (S2's `MNT_NAMESPACES`), as `MNT_DETACH` would. What it
-       covered becomes visible again; that is a named limit.
+     - a non-root mount whose mountpoint or bind root is stale is detached, in
+       every namespace (S2's `MNT_NAMESPACES`), as `MNT_DETACH` would. What it
+       covered becomes visible again; that is a named limit. A stale namespace
+       root is not detached (as on Linux) and stays mounted, answering
+       `-ESTALE`.
    - **Detached inodes,** open but unlinked, exist only in memory under
      their own numbers. Steps 3, 6 and 7 skip them.
-8. Reset a `StoreFull` latch, if set, and drop the `GateClosed` token.
+8. Reset a `StoreFull` latch, if set (freezing the volume if any dirty
+   `BlockCache` block is unexpectedly still resident), and drop the
+   `GateClosed` token.
 
 **Generations have to be unique.**
-- ext4plus writes `i_generation` 0 for every new inode
-  (`vendor/ext4plus/src/inode.rs:266`). With that, a number reused after the
-  snapshot would pass step 7 and expose another file.
+- Upstream `ext4plus` wrote `i_generation` 0 for every new inode. With that, a
+  number reused after the snapshot would pass step 7 and expose another file.
 - N2 gives each new inode a fresh generation from a 32-bit per-volume
-  counter, seeded from the RNG at mount. An undo that rolls it back is
-  harmless: inodes created after the snapshot are stale anyway.
-- It is a vendor change, marked `Lumen (#n)`.
+  counter, seeded from the RNG at mount (with a `WARN` and clock fallback if
+  the RNG is unavailable) and preserved across in-place reload on `undo`.
+- It is a vendor change, marked `Lumen (#658)`.
 
 **What processes see.**
 - Processes keep running.
@@ -9702,9 +9719,10 @@ before its commit point. The steps:
   resets it.
 
 **Locks.** `undo` takes the gate, then Lock 1 per address space (step 2),
-then locks 3 to 9, one step at a time. Step 2 never holds a page-table lock
-while it calls into the VFS. It goes through the inode's mappers list, as
-`invalidate_file_mappings` does today.
+then Locks 4 through 9 one step at a time (plus the 10c `MNT_NAMESPACES` leaf,
+cloned out before taking each namespace's Lock 9 tree). Step 2 never holds a
+page-table lock while it calls into the VFS. It goes through the inode's
+mappers list, like `invalidate_file_mappings`.
 
 **Log line:** `INFO  snap: undo to snapshot N: dropped M layer(s), K blocks;
 S stale inode(s)`.
@@ -9924,8 +9942,8 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
   - a ktest that appends across a reboot of the store;
   - `scenario:test_agent::test_audit_survives_undo_and_detects_tamper`,
     non-heavy. Its records come from a refused `sandbox --net` connect (C1
-    hooks S3's denials into its queue). They survive N1's next-boot `undo`
-    (undo, reboot, check), and a byte flipped in the region by the harness
+    hooks S3's denials into its queue). They survive a live `undo` (undo,
+    check, reboot, check), and a byte flipped in the region by the harness
     (between boots) makes `audit verify` name that seq.
 
 ##### C2: Claude in userspace
@@ -10108,7 +10126,10 @@ M11 changes:
 - the take-out-then-drop rule, which extends to `Arc<Creds>`,
   `Arc<MntNamespace>`, `Arc<Mount>` and `Arc<NetNs>` (S1, S2, S3).
 
-M11 notes the snap gate and its closer lock as outside the order (N1).
+M11 notes the snap gate and its closer lock as outside the order (N1), and
+documents N2 live `undo`'s acquisition order (gate -> Lock 1 per address
+space -> Locks 4–9 one step at a time, plus cloning out the 10c
+`MNT_NAMESPACES` leaf before taking each namespace's Lock 9 tree).
 
 Each lane keeps its own lines in section 9 current.
 
@@ -14464,16 +14485,17 @@ charges with atomics and drops retired snapshots after both guards.
     writes; taken under BlockCache, takes the base's and the store's Lock 8
     one at a time, never both. The per-volume snap gate (`vfs::snap_gate::SnapGate`,
     N1, #655) and its closer lock (sleeping `AtomicBool` + `WaitQueue`) are
-    outside this order: entered at an ext4 operation's top with at most a Lock
-    0 held, never with a lock 1–10 (exception: `mm/user_vm.rs`'s ELF loader
-    reads the executable under Lock 1 into a fresh space that joins no
-    `Mappers` list, so the write-protect pass never takes its Lock 1; the fault
-    path try-enters under Lock 1, and on a closed gate drops it, waits and
-    returns `FaultResult::Retry`; dirty reclaim try-enters and skips dirty
-    pages while closed), and its closer waits with no lock held; live `undo`
-    (N2, #658) closes the gate, unmaps page-cache leaves via Lock 1 per address
-    space without holding Lock 1 into VFS, then takes Locks 3–9 one step at a
-    time (including detaching stale mounts across `MNT_NAMESPACES`)
+    outside this order: entered at an ext4 operation's top and before ELF
+    header parsing (`linux::exec::Image::parse`, #658) with at most a Lock 0
+    held, never with a lock 1–10 (the fault path try-enters under Lock 1, and
+    on a closed gate drops it, waits and returns `FaultResult::Retry`; dirty
+    reclaim try-enters and skips dirty pages while closed), and its closer
+    waits with no lock held.
+    - Live `undo` (M11, N2, #658) closes the gate, unmaps page-cache leaves
+      via Lock 1 per address space without holding Lock 1 into VFS, then takes
+      Locks 4–9 one step at a time (cloning the 10c `MNT_NAMESPACES` leaf out
+      before taking each namespace's Lock 9 tree to detach stale non-root
+      mounts)
  8. BlockDevice request lock (SleepMutex)
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
     MntNamespace::tree -> DentryCache -> InodeCache (M11 S2, #656;
@@ -17176,8 +17198,10 @@ kernel. The kernel is the trusted computing base.
   supplies the external block-level redirect-on-write snapshot store (`lumen-snap`,
   `SnapDevice`, base superblock marker, `blk write` isolation), the per-volume
   snap gate with shared-mapping write-protection and `FaultResult::Retry`,
-  crash/commit/next-boot-undo recovery, clean shutdown marking, and `snap` /
-  `undo` commands (live undo remains N2). App actions
+  crash/commit/interrupted-undo recovery, clean shutdown marking, and `snap`;
+  N2 (#658) adds live `undo` (leaf-selective page-cache unmap, zero-alloc
+  in-place ext4 reload and revalidation, unique `i_generation`, `ESTALE` stale
+  inodes, stale-mount detach, and `StoreFull` reset). App actions
   declare whether they are reversible, and irreversible ones (sending email,
   network POSTs) require confirmation by default.
 - **Provenance:** the UI marks content and actions coming from agents, and

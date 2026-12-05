@@ -794,13 +794,16 @@ fn invalidate_all_discards_dirty_and_clean_blocks_without_writeback() {
     cache.device().seed(0, &[0xcc; 8]);
     cache.device().seed(BLOCK_SIZE, &[0xdd; 8]);
 
-    // Pinned slot refuses invalidate_all without losing anything.
+    // Pinned slot reports has_pinned_slots and refuses invalidate_all without losing anything.
+    assert!(!cache.has_pinned_slots());
     {
         let _pin = cache.pin(0).unwrap();
+        assert!(cache.has_pinned_slots());
         assert_eq!(cache.invalidate_all(), Err(BlockError::CacheFull));
         assert_eq!(cache.stats().cached, 3);
         assert_eq!(cache.stats().dirty, 2);
     }
+    assert!(!cache.has_pinned_slots());
 
     // With nothing pinned, invalidate_all discards all slots without writing back.
     cache.invalidate_all().unwrap();
@@ -835,19 +838,30 @@ fn invalidate_all_discards_dirty_and_clean_blocks_without_writeback() {
     assert_eq!(cache.stats().cached, 1);
     assert_eq!(cache.stats().dirty, 0);
 
-    cache.resume_writeback();
+    assert_eq!(cache.resume_writeback(), Ok(()));
     assert!(!cache.is_frozen());
     assert!(!cache.writeback_stopped());
     assert_eq!(cache.first_failure(), None);
+    assert!(!cache.needs_device_flush());
     assert_eq!(cache.stats().cached, 1);
     cache.write_at(0, &[0x55; 8]).unwrap();
     cache.sync().unwrap();
     assert_eq!(&cache.device().durable_snapshot()[..8], &[0x55; 8]);
+
+    // A failed flush leaves needs_device_flush = true with 0 dirty blocks;
+    // resume_writeback clears needs_device_flush too (kills mutant B1).
+    cache.write_at(0, &[0x66; 8]).unwrap();
+    cache.device().inject_flush_error(BlockError::Io);
+    assert_eq!(cache.sync(), Err(BlockError::Io));
+    assert_eq!(cache.stats().dirty, 0);
+    assert!(cache.needs_device_flush());
+    cache.freeze();
+    assert_eq!(cache.resume_writeback(), Ok(()));
+    assert!(!cache.needs_device_flush());
 }
 
 #[test]
-#[should_panic(expected = "resume_writeback called with dirty blocks still resident")]
-fn resume_writeback_panics_when_dirty_block_is_resident() {
+fn resume_writeback_refuses_when_dirty_block_is_resident() {
     let dev = MemBlockDevice::new(512, 64);
     let cache = BlockCache::new(dev, 4).unwrap();
     cache.stop_writeback_on_failure();
@@ -856,5 +870,7 @@ fn resume_writeback_panics_when_dirty_block_is_resident() {
     assert_eq!(cache.sync(), Err(BlockError::Io));
     cache.freeze();
     assert_eq!(cache.stats().dirty, 1);
-    cache.resume_writeback();
+    assert_eq!(cache.resume_writeback(), Err(BlockError::Io));
+    assert!(cache.is_frozen());
+    assert_eq!(cache.first_failure(), Some(BlockError::Io));
 }

@@ -95,53 +95,72 @@ pub(super) fn filesystems() -> Vec<Arc<dyn FileSystem>> {
     filesystems.into_values().collect()
 }
 
-/// Pre-allocate scratch capacity for detaching stale mounts across every
-/// registered mount namespace before a live `undo` commit point (M11 N2, #658).
-pub(crate) fn prepare_stale_detach() -> Result<(Vec<Arc<MntNamespace>>, lumen_vfs::StaleDetachScratch), VfsError> {
-    let (first, additional) = {
-        let registry = MNT_NAMESPACES.lock();
-        (registry.first.clone(), registry.additional.clone())
-    };
-    let count = usize::from(first.is_some()) + additional.as_deref().map_or(0, <[Weak<MntNamespace>]>::len);
-    let mut namespaces = Vec::new();
-    namespaces.try_reserve_exact(count.saturating_add(8)).map_err(|_| VfsError::NoMem)?;
-    let mut max_mounts = 0usize;
-    for entry in first.iter().chain(additional.as_deref().unwrap_or_default()) {
-        if let Some(ns) = entry.upgrade() {
-            max_mounts = max_mounts.max(ns.mount_count());
-            namespaces.push(ns);
-        }
-    }
-    let scratch = lumen_vfs::StaleDetachScratch::try_with_capacity(max_mounts.saturating_add(8))?;
-    Ok((namespaces, scratch))
+/// Pre-allocated buffers for detaching stale mounts across every registered
+/// mount namespace after a live `undo` commit point (M11 N2, #658).
+pub(crate) struct StaleDetachPlan {
+    namespaces: Vec<Arc<MntNamespace>>,
+    scratch: lumen_vfs::StaleDetachScratch,
 }
 
-/// Detach every mount whose mountpoint or bind root is stale across every
-/// registered mount namespace, using pre-allocated buffers from
-/// [`prepare_stale_detach`] (M11 N2, #658).
-///
-/// Drops retired namespace and mount references strictly outside every spinlock
-/// and Lock 9 guard.
-pub(crate) fn detach_stale_mounts_with(
-    namespaces: &mut Vec<Arc<MntNamespace>>,
-    scratch: &mut lumen_vfs::StaleDetachScratch,
-) -> usize {
-    let (first, additional) = {
-        let registry = MNT_NAMESPACES.lock();
-        (registry.first.clone(), registry.additional.clone())
-    };
-    namespaces.clear();
-    for entry in first.iter().chain(additional.as_deref().unwrap_or_default()) {
-        if let Some(ns) = entry.upgrade() {
-            namespaces.push(ns);
+/// Clone live namespaces from `MNT_NAMESPACES` into `out` bounded strictly by
+/// `out.capacity()` with zero heap allocations after a live `undo` commit point
+/// (#658). Never drops an `Arc<MntNamespace>` under the registry spinlock.
+/// Returns the number of live namespaces skipped due to capacity overflow.
+fn live_namespaces_into(out: &mut Vec<Arc<MntNamespace>>) -> usize {
+    out.clear();
+    let mut overflow = 0usize;
+    let registry = MNT_NAMESPACES.lock();
+    for entry in registry.first.iter().chain(registry.additional.as_deref().unwrap_or_default()) {
+        if out.len() < out.capacity() {
+            if let Some(ns) = entry.upgrade() {
+                out.push(ns);
+            }
+        } else if entry.strong_count() > 0 {
+            overflow += 1;
         }
     }
-    let mut detached = 0usize;
-    for ns in namespaces.iter() {
-        detached += ns.detach_stale_mounts_with(scratch);
-    }
+    overflow
+}
+
+/// Pre-allocate scratch capacity for detaching stale mounts across every
+/// registered mount namespace before a live `undo` commit point (M11 N2, #658).
+pub(crate) fn prepare_stale_detach() -> Result<StaleDetachPlan, VfsError> {
+    let count = {
+        let registry = MNT_NAMESPACES.lock();
+        registry
+            .first
+            .iter()
+            .chain(registry.additional.as_deref().unwrap_or_default())
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    };
+    let mut namespaces = Vec::new();
+    namespaces.try_reserve_exact(count.saturating_add(8)).map_err(|_| VfsError::NoMem)?;
+    let _ = live_namespaces_into(&mut namespaces);
+    let max_mounts = namespaces.iter().map(|ns| ns.mount_count()).max().unwrap_or(0);
     namespaces.clear();
-    detached
+    let scratch = lumen_vfs::StaleDetachScratch::try_with_capacity(max_mounts.saturating_add(8))?;
+    Ok(StaleDetachPlan { namespaces, scratch })
+}
+
+/// Detach every non-root mount whose mountpoint or bind root is stale across
+/// every registered mount namespace, using pre-allocated buffers from
+/// [`prepare_stale_detach`] (M11 N2, #658).
+///
+/// Never reallocates after the commit point; returns `(detached, overflow)`
+/// where `overflow` counts stale mounts/namespaces skipped due to capacity
+/// exhaustion (their inodes still answer `ESTALE`). Drops retired namespace
+/// and mount references strictly outside every spinlock and Lock 9 guard.
+pub(crate) fn detach_stale_mounts_with(plan: &mut StaleDetachPlan) -> (usize, usize) {
+    let mut overflow = live_namespaces_into(&mut plan.namespaces);
+    let mut detached = 0usize;
+    for ns in plan.namespaces.iter() {
+        let (ns_detached, ns_overflow) = ns.detach_stale_mounts_with(&mut plan.scratch);
+        detached += ns_detached;
+        overflow += ns_overflow;
+    }
+    plan.namespaces.clear();
+    (detached, overflow)
 }
 
 pub(super) struct BootMounts;

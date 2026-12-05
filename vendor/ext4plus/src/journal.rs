@@ -33,6 +33,11 @@ impl Journal {
         }
     }
 
+    /// Lumen (#658): drop any cached journal block mappings without allocating.
+    pub(crate) fn clear(&mut self) {
+        self.block_map.clear();
+    }
+
     /// Load a journal from the filesystem.
     ///
     /// If the filesystem has no journal, an empty journal is returned.

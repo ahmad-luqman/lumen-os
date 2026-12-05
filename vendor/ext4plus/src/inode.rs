@@ -186,22 +186,20 @@ impl Inode {
     const L_I_CHECKSUM_LO_OFFSET: usize = 0x74 + 0x8;
     const I_CHECKSUM_HI_OFFSET: usize = 0x82;
 
-    /// Load an inode from `bytes`.
-    ///
-    /// If successful, returns a tuple containing the inode and its
-    /// checksum field.
-    fn from_bytes(
+    /// Lumen (#658): load an inode reusing caller-owned `data` without
+    /// allocating. On error, returns `data` to the caller for reuse.
+    fn from_vec(
         ext4: &Ext4,
         index: InodeIndex,
-        data: &[u8],
-    ) -> Result<(Self, u32), Ext4Error> {
+        data: Vec<u8>,
+    ) -> Result<(Self, u32), (Ext4Error, Vec<u8>)> {
         // Inodes must be at least 128 bytes.
         if data.len() < 128 {
-            return Err(CorruptKind::InodeTruncated {
-                inode: index,
-                size: data.len(),
-            }
-            .into());
+            let size = data.len();
+            return Err((
+                CorruptKind::InodeTruncated { inode: index, size }.into(),
+                data,
+            ));
         }
 
         // If metadata checksums are enabled, the inode must be big
@@ -209,20 +207,20 @@ impl Inode {
         if ext4.has_metadata_checksums()
             && data.len() < (Self::I_CHECKSUM_HI_OFFSET + 2)
         {
-            return Err(CorruptKind::InodeTruncated {
-                inode: index,
-                size: data.len(),
-            }
-            .into());
+            let size = data.len();
+            return Err((
+                CorruptKind::InodeTruncated { inode: index, size }.into(),
+                data,
+            ));
         }
 
-        let i_mode = read_u16le(data, 0x0);
-        let i_generation = read_u32le(data, 0x64);
+        let i_mode = read_u16le(&data, 0x0);
+        let i_generation = read_u32le(&data, 0x64);
         let (l_i_checksum_lo, i_checksum_hi) = if ext4.has_metadata_checksums()
         {
             (
-                read_u16le(data, Self::L_I_CHECKSUM_LO_OFFSET),
-                read_u16le(data, Self::I_CHECKSUM_HI_OFFSET),
+                read_u16le(&data, Self::L_I_CHECKSUM_LO_OFFSET),
+                read_u16le(&data, Self::I_CHECKSUM_HI_OFFSET),
             )
         } else {
             // If metadata checksums aren't enabled then these values
@@ -238,13 +236,21 @@ impl Inode {
         checksum_base.update_u32_le(index.get());
         checksum_base.update_u32_le(i_generation);
 
+        let file_type = match FileType::try_from(mode) {
+            Ok(ft) => ft,
+            Err(_) => {
+                return Err((
+                    CorruptKind::InodeFileType { inode: index, mode }.into(),
+                    data,
+                ));
+            }
+        };
+
         Ok((
             Self {
                 index,
-                file_type: FileType::try_from(mode).map_err(|_| {
-                    CorruptKind::InodeFileType { inode: index, mode }
-                })?,
-                inode_data: data.to_vec(),
+                file_type,
+                inode_data: data,
                 checksum_base,
             },
             checksum,
@@ -315,18 +321,52 @@ impl Inode {
         ext4: &Ext4,
         inode: InodeIndex,
     ) -> Result<Self, Ext4Error> {
+        let buf = vec![0; usize::from(ext4.0.superblock.inode_size())];
+        Self::read_into(ext4, inode, buf)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// Lumen (#658): read an inode into caller-owned `buf` without heap
+    /// allocation when `buf.len() >= inode_size`. On error, returns `buf` so
+    /// the caller can reuse it across subsequent inodes.
+    #[maybe_async::maybe_async]
+    pub async fn read_into(
+        ext4: &Ext4,
+        inode: InodeIndex,
+        mut buf: Vec<u8>,
+    ) -> Result<Self, (Ext4Error, Vec<u8>)> {
         let (block_index, offset_within_block) =
-            get_inode_location(ext4, inode)?;
+            match get_inode_location(ext4, inode) {
+                Ok(loc) => loc,
+                Err(err) => return Err((err, buf)),
+            };
 
-        let mut data = vec![0; usize::from(ext4.0.superblock.inode_size())];
-        ext4.read_from_block(block_index, offset_within_block, &mut data)
-            .await?;
+        let inode_size = usize::from(ext4.0.superblock.inode_size());
+        if buf.len() < inode_size {
+            return Err((
+                CorruptKind::InodeTruncated {
+                    inode,
+                    size: buf.len(),
+                }
+                .into(),
+                buf,
+            ));
+        }
+        buf.truncate(inode_size);
+        if let Err(err) = ext4
+            .read_from_block(block_index, offset_within_block, &mut buf)
+            .await
+        {
+            return Err((err, buf));
+        }
 
-        let (inode, expected_checksum) = Self::from_bytes(ext4, inode, &data)?;
+        let (inode, expected_checksum) = Self::from_vec(ext4, inode, buf)?;
 
         // Verify the inode checksum.
         if ext4.has_metadata_checksums() {
             let mut checksum = inode.checksum_base.clone();
+            let data = &inode.inode_data;
 
             // Hash all the inode data, but treat the two checksum
             // fields as zeroes.
@@ -351,11 +391,19 @@ impl Inode {
 
             let actual_checksum = checksum.finalize();
             if actual_checksum != expected_checksum {
-                return Err(CorruptKind::InodeChecksum(inode.index).into());
+                let err = CorruptKind::InodeChecksum(inode.index).into();
+                return Err((err, inode.inode_data));
             }
         }
 
         Ok(inode)
+    }
+
+    /// Lumen (#658): reclaim the raw inode byte buffer for zero-allocation
+    /// reuse in subsequent [`Self::read_into`] calls.
+    #[must_use]
+    pub fn into_raw_buf(self) -> Vec<u8> {
+        self.inode_data
     }
 
     pub(crate) fn update_inode_data(&mut self, ext4: &Ext4) {

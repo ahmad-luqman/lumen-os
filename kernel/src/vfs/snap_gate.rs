@@ -1,10 +1,10 @@
 //! Per-volume snapshot admission gate (`ARCHITECTURE.md` section 8, N1; #655).
 //!
 //! Outside section 9's lock order: entered at the top of ext4 VFS entry points
-//! with at most Lock 0 held (never Locks 1–10, except the ELF loader's
-//! documented Lock-1 read of a fresh unshared space); the fault path calls
-//! [`SnapGate::try_enter`] under Lock 1 and, when closed, drops Lock 1, calls
-//! [`SnapGate::wait_open`] with no lock held, and returns `FaultResult::Retry`.
+//! and before ELF header parsing (`linux::exec::Image::parse`) with at most
+//! Lock 0 held (never Locks 1–10); the fault path calls [`SnapGate::try_enter`]
+//! under Lock 1 and, when closed, drops Lock 1, calls [`SnapGate::wait_open`]
+//! with no lock held, and returns `FaultResult::Retry`.
 //!
 //! Closer threads take turns through a per-volume sleeping closer lock
 //! (`AtomicBool` + `WaitQueue`), wait killably with no lock held for active

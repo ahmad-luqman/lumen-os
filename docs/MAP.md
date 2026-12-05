@@ -292,6 +292,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `FaultResult::Retry` and `handle_page_fault_retrying` for closed snap gates #655),
   `write_protect_file_mappings` / `write_protect_shared_file` (cross-space
   shared-leaf write-protection before snap sync, #655),
+  `invalidate_file_cache_mappings` / `invalidate_file_cache_leaves` (leaf-selective
+  page-cache unmap preserving CoW private pages for live `undo`, #658),
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
   (`linux::futex::KeyResolution`, #383), teardown (every counted frame released);
@@ -513,7 +515,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sound.rs`: the virtio-sound driver (its `sound` thread owns the device,
   playing `lumen-synth` sources paced by the device), `beep`, `play`,
   `volume` and `sound`.
-  `vfs/` (M7, #253; M11 N1, #655; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
+  `vfs/` (M7, #253; M11 N1, #655; M11 N2, #658; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
   tables (`KernelVfsTables`: lumen-vfs's `VfsTables` on `SleepMutex`;
   `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (recognises snapshot stores by
   `lumen-snap` magic without formatting, pairs and runs boot recovery via `SnapDevice::open_and_recover`
@@ -522,8 +524,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `/dev/pts` (#388), `/dev/shm` (a 1777 tmpfs on `DevId::DEV_SHM`, #433),
   `/proc` over it), `vfs/snap_gate.rs` (per-volume `SnapGate`, `GateGuard`, non-`Clone` `GateClosed`,
   closer serialization, 10 s `EBUSY` drain timeout, per-thread depth slots on `sched::Thread`,
-  entered by ext4 VFS ops and `try_enter`ed by `user_vm`'s fault path with `FaultResult::Retry` and
-  `write_protect_file_mappings` plus `ext4::reclaim_dirty_pages`; `ext4::TripCause::{Device,StoreFull,Corrupt}`), `sync_all` (each distinct filesystem across registered mount namespaces
+  entered by ext4 VFS ops and `linux::exec::Image::parse` and `try_enter`ed by `user_vm`'s fault path with `FaultResult::Retry` and
+  `write_protect_file_mappings` plus `ext4::reclaim_dirty_pages`; `ext4::TripCause::{Device,StoreFull,Corrupt}` with escalation from `StoreFull` and reset on live `undo`),
+  `ext4::Ext4FileSystem::live_undo` (pre-commit scratch/pin checks, `PageCache::discard_all`, `BlockCache::invalidate_all`, zero-alloc `Ext4::reload_in_place` and `Inode::read_into`, single atomic `Ext4Inode` Live/Detached/Stale lifecycle, `i_generation` + type checks on revalidation and disk re-reads, `FsInvalidationScratch`, and `StaleDetachPlan` across `MNT_NAMESPACES`), `sync_all` (each distinct filesystem across registered mount namespaces
   flushing its own inodes once),
   and the `mount`, `sync` and `vfstest` commands (`mount`'s `used`/`limit`:
   a tmpfs mount's quota, through `mounts_with_fs` and `tmpfs::quota_use`,

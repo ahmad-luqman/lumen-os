@@ -1390,9 +1390,7 @@ impl PageCache {
         self.pages.clear();
         self.clean_cursor = 0;
         self.dirty_cursor = 0;
-        if count > 0 {
-            self.release_accounting(count);
-        }
+        self.release_accounting(count);
     }
 
     /// Punch page indices `[start, end)` from a shmem file without changing its size.

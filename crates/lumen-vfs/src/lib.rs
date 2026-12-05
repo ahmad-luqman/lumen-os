@@ -47,7 +47,7 @@ pub use locks::{
     AdvisoryLocks, Deadlock, FlockKind, FlockOp, FlockOutcome, FlockSpec, LockContext, PosixLockType, PosixWaitGraph,
     RecordLockOutcome, WaitSearch, Waiter,
 };
-pub use mount::{MountInfo, MountTable, VfsCacheOps, VfsTables};
+pub use mount::{FsInvalidationScratch, MountInfo, MountTable, VfsCacheOps, VfsTables};
 pub use namespace::{
     MntNamespace, Mount, MountId, MountTree, MountUse, MountWriteGuard, NamespaceCopy, Path, StaleDetachScratch,
 };

@@ -456,19 +456,24 @@ impl InodeCache {
     /// bump `fs_evict_gen`, and drop its removed directories' records (#318),
     /// pushing their parents into `evicted` so nothing drops under Lock 9.
     ///
-    /// Allocates nothing when `evicted` has enough spare capacity and
-    /// [`Self::ensure_dev_evict_slot`] was called beforehand.
-    pub fn evict_fs_into(&mut self, dev: DevId, evicted: &mut Vec<Arc<dyn VfsInode>>) {
+    /// Never reallocates `evicted`: pushes are bounded by `evicted.capacity()`.
+    /// Any entry for `dev` beyond `evicted.capacity()` stays in the map with a
+    /// generation strictly below the new `fs_evict_gen[dev]`, so subsequent
+    /// probes treat it as stale and drop it outside Lock 9. Returns the number
+    /// of entries deferred due to capacity overflow (0 in the common case).
+    pub fn evict_fs_into(&mut self, dev: DevId, evicted: &mut Vec<Arc<dyn VfsInode>>) -> usize {
         self.removal_gen = self.removal_gen.wrapping_add(1);
-        if let Some(slot) = self.fs_evict_gen.get_mut(&dev) {
-            *slot = self.removal_gen;
-        } else {
-            self.fs_evict_gen.insert(dev, self.removal_gen);
-        }
+        *self.fs_evict_gen.entry(dev).or_insert(0) = self.removal_gen;
+        let mut overflow = 0usize;
         self.inodes.retain(|&(d, _), c| {
             if d == dev {
-                evicted.push(Arc::clone(&c.inode));
-                false
+                if evicted.len() < evicted.capacity() {
+                    evicted.push(Arc::clone(&c.inode));
+                    false
+                } else {
+                    overflow += 1;
+                    true
+                }
             } else {
                 true
             }
@@ -477,12 +482,18 @@ impl InodeCache {
         // and `rename` never cross one), so the parent's device is both's.
         self.removed_dirs.retain(|r| {
             if r.parent.dev_id() == dev {
-                evicted.push(Arc::clone(&r.parent));
-                false
+                if evicted.len() < evicted.capacity() {
+                    evicted.push(Arc::clone(&r.parent));
+                    false
+                } else {
+                    overflow += 1;
+                    true
+                }
             } else {
                 true
             }
         });
+        overflow
     }
 
     /// Evict all cached inodes belonging to filesystem `dev` and bump

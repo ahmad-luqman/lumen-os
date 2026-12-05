@@ -728,7 +728,7 @@ fn power_loss_at_every_flush_boundary_of_commit_and_newest_copy_wins() {
 }
 
 #[test]
-fn power_loss_at_every_flush_boundary_of_n1_undo_and_clean_mark() {
+fn power_loss_at_every_flush_boundary_of_live_undo_and_clean_mark() {
     let base = make_base(16, false);
     let store = make_store(256, 16, STORE_ID);
     let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
@@ -800,6 +800,7 @@ fn power_loss_at_every_flush_boundary_of_n1_undo_and_clean_mark() {
     //    cut 1 = after step 4 flush, before step 5 flush (post-commit: boot recovery sees
     //            Dropping + undo_target and finishes undo to s1);
     //    cut 2 = after step 5 flush (live undo finished; s1 is already durable & Open empty).
+    let mut commit_seq = None;
     for cut in 0..=2 {
         let b = clone_mem_durable(&base);
         let s = clone_mem_durable(&store);
@@ -840,6 +841,20 @@ fn power_loss_at_every_flush_boundary_of_n1_undo_and_clean_mark() {
         drop(e);
         b.simulate_power_loss();
         s.simulate_power_loss();
+
+        // Pin the on-disk commit and final tables (kills S1 Dropping-mark and S3 seq+2 mutants).
+        let hdr = probe_header(&s).expect("probe hdr").expect("hdr");
+        let (durable_table, _) = crate::store::read_newest_valid_table(&s, &hdr).expect("durable table");
+        if cut == 1 {
+            assert_eq!(durable_table.undo_target, Some(1));
+            assert_eq!(durable_table.layers.len(), 2);
+            assert_eq!(durable_table.layers[0].state, LayerState::Sealed);
+            assert!(durable_table.layers[1..].iter().all(|l| l.state == LayerState::Dropping));
+            commit_seq = Some(durable_table.seq);
+        } else if cut == 2 {
+            assert_eq!(durable_table.undo_target, None);
+            assert_eq!(durable_table.seq, commit_seq.expect("cut 1 ran") + 1);
+        }
 
         let (rec, rep) = SnapEngine::open_and_recover(b, s).expect("recover");
         let got = read_volume_blocks(&rec, 16);
@@ -1393,12 +1408,15 @@ fn undo_latest_and_middle_snapshot_preserve_lower_layers() {
         let b = clone_mem_durable(&base);
         let s = clone_mem_durable(&store);
         let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
+        assert_eq!(e.sealed_map_count(), 2);
         let rep = e.live_undo(UndoTarget::Id(2)).expect("live undo mid");
         assert_eq!(rep.target_id, 2);
         assert_eq!(rep.dropped_layers, 1);
         assert!(rep.freed_blocks >= 2);
         assert_eq!(read_volume_blocks(&e, 16), expected_s2);
         assert_eq!(e.list_layers().len(), 2);
+        // Sealed map for layer 2 (now Open) was pruned, keeping only layer 1 (kills S6).
+        assert_eq!(e.sealed_map_count(), 1);
         drop(e);
         // Reopening after live undo must NOT report Undone (table already finalized).
         let (rec2, rep2) = SnapEngine::open_and_recover(b, s).expect("reopen after undo");
@@ -1413,6 +1431,37 @@ fn undo_latest_and_middle_snapshot_preserve_lower_layers() {
         let (mut e, _) = SnapEngine::open_and_recover(b, s).expect("open");
         assert_eq!(e.live_undo(UndoTarget::Id(99)), Err(SnapError::NotFound));
         assert_eq!(e.list_layers().len(), 3);
+    }
+
+    // 4. Read-only base refuses prepare_live_undo with SnapError::ReadOnly (kills S2).
+    {
+        let ro_base = Arc::new(MemBlockDevice::with_options(512, base.info().sector_count, true, true));
+        ro_base.seed(0, &base.durable_snapshot());
+        let s = clone_mem_durable(&store);
+        let (e, _) = SnapEngine::open_and_recover(ro_base, s).expect("open ro");
+        assert!(matches!(e.prepare_live_undo(UndoTarget::Latest), Err(SnapError::ReadOnly)));
+    }
+
+    // 5. PreparedUndo bound to (store_id, base_seq, active_slot): refuses if table
+    //    moved or belongs to another store, before writing a single sector.
+    {
+        let b = clone_mem_durable(&base);
+        let s = clone_mem_durable(&store);
+        let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
+        let stale_prep = e.prepare_live_undo(UndoTarget::Latest).expect("prep");
+        e.clear_clean_if_set().expect("advance seq");
+        s.clear_logs();
+        assert_eq!(e.execute_live_undo(stale_prep), Err(SnapError::ReadOnly));
+        assert!(s.write_log().is_empty());
+
+        let other_base = make_base(16, false);
+        let other_store = make_store(256, 16, [0x99; 16]);
+        let (mut other_eng, _) = SnapEngine::open_and_recover(other_base, other_store.clone()).expect("open other");
+        other_eng.take_snapshot_with_base_marker("o1", 10).expect("o1");
+        let foreign_prep = e.prepare_live_undo(UndoTarget::Latest).expect("prep foreign");
+        other_store.clear_logs();
+        assert_eq!(other_eng.execute_live_undo(foreign_prep), Err(SnapError::ReadOnly));
+        assert!(other_store.write_log().is_empty());
     }
 }
 

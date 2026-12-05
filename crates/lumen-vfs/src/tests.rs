@@ -11054,23 +11054,55 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
         }
     }
 
-    // 1. Dentry/inode cache invalidation for one device leaves other devices alone.
-    let (env, _root_fs) = setup_vfs();
+    // 1. Dentry/inode cache invalidation for one device evicts that device's
+    //    inodes and dentries (including cross-dev dentries targeting it) while
+    //    leaving other devices alone, and `entry_stale` evicts stale inodes.
+    let (env, root_fs_env) = setup_vfs();
     let other_mp = mkdir_at(&env, None, b"/other", 0o755, 0).unwrap();
     let other_fs = MemFs::new(DevId::TMPFS, "tmpfs", false);
-    env.mount(other_mp, "/other", other_fs).unwrap();
-    let _ = open_inode(&env, None, b"/a", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).unwrap();
+    env.mount(other_mp, "/other", other_fs.clone()).unwrap();
+    let (root_a, _) = open_inode(&env, None, b"/a", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).unwrap();
     let (other_file, _) = open_inode(&env, None, b"/other/keep", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).unwrap();
+    // Insert a synthetic cross-device dentry under TMPFS pointing at a ROOT inode
+    // to pin DentryCache::invalidate_fs's target-dev check.
+    env.dentry_insert(
+        DevId::TMPFS,
+        other_fs.root_inode().ino(),
+        b"to_root",
+        crate::cache::DentryTarget { dev: DevId::ROOT, ino: root_a.ino() },
+    );
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_some());
+    assert!(env.dentry_lookup_inode(DevId::ROOT, root_fs_env.root_inode().ino(), b"a").0.is_some());
+    assert!(env.dentry_lookup_inode(DevId::TMPFS, other_fs.root_inode().ino(), b"to_root").0.is_some());
+    let dentries_before = env.dentry_count();
+    assert!(dentries_before >= 3);
 
-    let mut evicted = env.prepare_fs_invalidation(DevId::ROOT).unwrap();
-    env.invalidate_fs_caches_with(DevId::ROOT, &mut evicted);
+    let mut scratch_inv = env.prepare_fs_invalidation(DevId::ROOT).unwrap();
+    assert_eq!(env.invalidate_fs_caches_with(DevId::ROOT, &mut scratch_inv), 0);
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_none());
+    assert!(env.dentry_lookup_inode(DevId::ROOT, root_fs_env.root_inode().ino(), b"a").0.is_none());
+    assert!(env.dentry_lookup_inode(DevId::TMPFS, other_fs.root_inode().ino(), b"to_root").0.is_none());
+    // Only TMPFS->TMPFS (`keep`) remains in DentryCache: both ROOT->ROOT (`a`, `other`)
+    // and TMPFS->ROOT (`to_root`) were evicted.
+    assert_eq!(env.dentry_count(), 1);
     assert!(env.inode_get(DevId::TMPFS, other_file.ino()).is_some());
+    assert!(env.dentry_lookup_inode(DevId::TMPFS, other_fs.root_inode().ino(), b"keep").0.is_some());
 
-    // 2. Stale mountpoint + stale bind root + descendant mounts are detached across namespaces,
-    //    while healthy mounts stay attached; stale cwd yields ENOENT.
+    // `entry_stale` treats `is_stale() == true` as absent even without `evict_fs`.
+    let toggle_flag = Arc::new(AtomicBool::new(false));
+    let toggle_inode: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: root_a.clone(), stale: Arc::clone(&toggle_flag) });
+    let _ = env.inode_get_or_insert(toggle_inode.clone());
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_some());
+    toggle_flag.store(true, Ordering::Release);
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_none());
+
+    // 2. Stale mountpoint + stale bind root + descendant mounts are detached across
+    //    two namespaces, uncovering the parent filesystem's directories and bumping
+    //    topology generation; healthy mounts and a stale namespace root stay attached;
+    //    stale dir cwd and stale non-dir path both yield ENOENT.
     let root_fs = MemFs::new(DevId::makedev(0, 70), "root", false);
     let sub_fs1 = MemFs::new(DevId::makedev(0, 71), "sub1", false);
-    let sub_fs2 = MemFs::new(DevId::makedev(0, 72), "sub2", false);
     let child_fs = MemFs::new(DevId::makedev(0, 73), "child", false);
     let keep_fs = MemFs::new(DevId::makedev(0, 74), "keep", false);
 
@@ -11078,17 +11110,19 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
     let bind_src_raw = root_fs.root_inode().mkdir(b"stale_bind", 0o755).unwrap();
     let bind_dst_raw = root_fs.root_inode().mkdir(b"bind_dst", 0o755).unwrap();
     let keep_mp_raw = root_fs.root_inode().mkdir(b"keep_mp", 0o755).unwrap();
-    let sub_child_mp = sub_fs1.root_inode().mkdir(b"nested", 0o755).unwrap();
-    let _ = sub_child_mp;
+    let stale_file_raw = root_fs.root_inode().create(b"stale_file", 0o644).unwrap();
+    let _ = sub_fs1.root_inode().mkdir(b"nested", 0o755).unwrap();
 
     let stale_mp_flag = Arc::new(AtomicBool::new(false));
     let stale_bind_flag = Arc::new(AtomicBool::new(false));
+    let stale_file_flag = Arc::new(AtomicBool::new(false));
 
-    // Swap directory entries in MemFs? Simpler: wrap in ToggleStaleInode and construct Paths.
     let stale_mp_node: Arc<dyn VfsInode> =
-        Arc::new(ToggleStaleInode { inner: mp_raw, stale: Arc::clone(&stale_mp_flag) });
+        Arc::new(ToggleStaleInode { inner: mp_raw.clone(), stale: Arc::clone(&stale_mp_flag) });
     let stale_bind_node: Arc<dyn VfsInode> =
         Arc::new(ToggleStaleInode { inner: bind_src_raw, stale: Arc::clone(&stale_bind_flag) });
+    let stale_file_node: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: stale_file_raw, stale: Arc::clone(&stale_file_flag) });
 
     let ns = MntNamespace::<TestLocks>::new(root_fs.clone(), 0).unwrap();
     let ns_root = ns.root().unwrap();
@@ -11097,8 +11131,9 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
 
     let mp_path = ns_root.mount().filesystem_path(stale_mp_node.clone()).unwrap();
     let bind_src_path = ns_root.mount().filesystem_path(stale_bind_node.clone()).unwrap();
-    let bind_dst_path = ns_root.mount().filesystem_path(bind_dst_raw).unwrap();
+    let bind_dst_path = ns_root.mount().filesystem_path(bind_dst_raw.clone()).unwrap();
     let keep_mp_path = ns_root.mount().filesystem_path(keep_mp_raw).unwrap();
+    let stale_file_path = ns_root.mount().filesystem_path(stale_file_node).unwrap();
 
     // Mount sub_fs1 at stale_mp, child_fs under sub_fs1/nested, bind stale_bind onto bind_dst, and keep_fs at keep_mp.
     let m1 = ns.mount(&mp_path, sub_fs1, 0).unwrap();
@@ -11106,21 +11141,90 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
     let m_child = ns.mount(&nested, child_fs, 0).unwrap();
     let m_bind = ns.bind(&bind_src_path, &bind_dst_path, false, &lookup).unwrap();
     let m_keep = ns.mount(&keep_mp_path, keep_fs, 0).unwrap();
-    let _ = sub_fs2;
     assert_eq!(ns.mount_count(), 5);
 
-    // Mark stale_mp and stale_bind stale -> detaches m1, m_child (descendant of m1), and m_bind; keeps root & m_keep.
+    // Clone into a second namespace so both hold the stale mounts.
+    let copy = ns.copy_mnt_ns(&ns_root, &ns_root).unwrap();
+    let ns2 = copy.namespace;
+    let ns2_root = copy.root;
+    assert_eq!(ns2.mount_count(), 5);
+
+    // Mark stale_mp, stale_bind, and stale_file stale.
     stale_mp_flag.store(true, Ordering::Release);
     stale_bind_flag.store(true, Ordering::Release);
+    stale_file_flag.store(true, Ordering::Release);
     assert_eq!(ns_cwd(&lookup, &ns_root, &mp_path), Err(VfsError::NoEnt));
+    // Stale non-directory naming also returns ENOENT (kills V6/V7).
+    assert_eq!(crate::namespace::resolve::compute_path_name(&lookup, &ns_root, &stale_file_path), Err(VfsError::NoEnt));
 
+    // Bounded capacity-0 scratch must not allocate or panic; reports overflow.
+    let mut zero_scratch = StaleDetachScratch::try_with_capacity(0).unwrap();
+    let (det0, ov0) = ns.detach_stale_mounts_with(&mut zero_scratch);
+    assert_eq!(det0, 0);
+    assert!(ov0 >= 2);
+    assert_eq!(ns.mount_count(), 5);
+
+    let gen1_before = ns.generation();
+    let gen2_before = ns2.generation();
     let mut scratch = StaleDetachScratch::try_with_capacity(ns.mount_count()).unwrap();
-    let detached = ns.detach_stale_mounts_with(&mut scratch);
-    assert_eq!(detached, 3);
+    assert_eq!(ns.detach_stale_mounts_with(&mut scratch), (3, 0));
+    assert_eq!(ns2.detach_stale_mounts_with(&mut scratch), (3, 0));
     assert_eq!(ns.mount_count(), 2);
+    assert_eq!(ns2.mount_count(), 2);
+    assert!(ns.generation() > gen1_before);
+    assert!(ns2.generation() > gen2_before);
     assert!(ns.check_mnt(&ns_root).is_ok());
     assert!(ns.check_mnt(&m_keep).is_ok());
     assert!(ns.check_mnt(&m1).is_err());
     assert!(ns.check_mnt(&m_child).is_err());
     assert!(ns.check_mnt(&m_bind).is_err());
+
+    // What the detached mounts covered becomes visible again (kills V8/V9/V10).
+    let uncovered_mp = resolve_path(&lookup, &ns_root, &ns_root, b"stale_mp", ResolveFlags::default()).unwrap();
+    assert_eq!(uncovered_mp.mount().id(), ns_root.mount().id());
+    assert_eq!(uncovered_mp.inode().ino(), mp_raw.ino());
+    let uncovered_dst = resolve_path(&lookup, &ns_root, &ns_root, b"bind_dst", ResolveFlags::default()).unwrap();
+    assert_eq!(uncovered_dst.mount().id(), ns_root.mount().id());
+    assert_eq!(uncovered_dst.inode().ino(), bind_dst_raw.ino());
+    let uncovered_dst2 = resolve_path(&lookup, &ns2_root, &ns2_root, b"bind_dst", ResolveFlags::default()).unwrap();
+    assert_eq!(uncovered_dst2.mount().id(), ns2_root.mount().id());
+    assert_eq!(uncovered_dst2.inode().ino(), bind_dst_raw.ino());
+    // Mounting again on the uncovered mountpoint proves `tree.children` was cleaned (kills V10).
+    let remount_fs = MemFs::new(DevId::makedev(0, 74), "remount", false);
+    let remounted = ns.mount(&uncovered_dst, remount_fs, 0).unwrap();
+    assert_eq!(ns.mount_count(), 3);
+    ns.umount(&remounted, 0).unwrap();
+    assert_eq!(ns.mount_count(), 2);
+
+    // 3. A stale namespace root is NOT detached (Linux refuses to detach a root).
+    struct StaleRootFs {
+        inner: Arc<MemFs>,
+        root: Arc<dyn VfsInode>,
+    }
+    impl FileSystem for StaleRootFs {
+        fn dev_id(&self) -> DevId {
+            self.inner.dev_id()
+        }
+        fn name(&self) -> &'static str {
+            "stale-root"
+        }
+        fn root_inode(&self) -> Arc<dyn VfsInode> {
+            self.root.clone()
+        }
+        fn sync(&self) -> Result<(), VfsError> {
+            Ok(())
+        }
+        fn read_only(&self) -> bool {
+            false
+        }
+    }
+    let sr_fs_inner = MemFs::new(DevId::makedev(0, 75), "sr", false);
+    let sr_flag = Arc::new(AtomicBool::new(false));
+    let sr_root: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: sr_fs_inner.root_inode(), stale: Arc::clone(&sr_flag) });
+    let sr_ns = MntNamespace::<TestLocks>::new(Arc::new(StaleRootFs { inner: sr_fs_inner, root: sr_root }), 0).unwrap();
+    sr_flag.store(true, Ordering::Release);
+    assert_eq!(sr_ns.detach_stale_mounts_with(&mut scratch), (0, 0));
+    assert_eq!(sr_ns.mount_count(), 1);
+    assert!(sr_ns.root().is_ok());
 }

@@ -801,7 +801,7 @@ impl Mappers {
         loop {
             let need = self.spaces.lock().len();
             if weaks.capacity() < need {
-                weaks.try_reserve_exact(need - weaks.len()).map_err(|_| VfsError::NoMem)?;
+                weaks.try_reserve_exact(need).map_err(|_| VfsError::NoMem)?;
             }
             let list = self.spaces.lock();
             if list.len() <= weaks.capacity() {
@@ -2332,20 +2332,11 @@ impl AddressSpace {
         if inner.torn_down {
             return Ok(0);
         }
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for vma in inner.vmas.iter() {
-            if let Backing::File(fm) = vma.backing
-                && fm.file_id == file_id
-            {
-                ranges.try_reserve(1).map_err(|_| VfsError::NoMem)?;
-                ranges.push((vma.start, vma.end));
-            }
-        }
-        if ranges.is_empty() {
-            return Ok(0);
-        }
         let mut vas: Vec<u64> = Vec::new();
-        for &(start, end) in &ranges {
+        for (start, end) in inner.vmas.iter().filter_map(|vma| match vma.backing {
+            Backing::File(fm) if fm.file_id == file_id => Some((vma.start, vma.end)),
+            _ => None,
+        }) {
             for (&va, _) in inner.pinned_pages.range(start..end) {
                 vas.try_reserve(1).map_err(|_| VfsError::NoMem)?;
                 vas.push(va);

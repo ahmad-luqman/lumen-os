@@ -149,6 +149,9 @@ struct Image {
     source: ImageSource<'static>,
     plan: LoadedElf,
     file: Option<ImageFile>,
+    /// Per-volume snapshot admission gate held continuously from before ELF
+    /// header parsing until image loading finishes (M11 N2, #658).
+    gate: crate::sync::SpinLock<Option<crate::vfs::snap_gate::GateGuard>>,
 }
 
 impl Image {
@@ -158,6 +161,11 @@ impl Image {
 
     fn path(&self) -> Option<&[u8]> {
         self.file.as_ref().map(|f| &*f.path)
+    }
+
+    fn release_gate(&self) {
+        let guard = self.gate.lock().take();
+        drop(guard);
     }
 
     fn parse(source: ImageSource<'static>, file: Option<ImageFile>, role: Role) -> Result<Self, ExecError> {
@@ -175,6 +183,15 @@ impl Image {
             } else {
                 ExecError::Load(UserVmError::from(err))
             }
+        };
+        // Enter the per-volume snap gate once with no VFS/VM lock held before
+        // reading headers so parsing and loading see one consistent snapshot
+        // and nested reads under Lock 1 never block (M11 N2, #658).
+        let gate = match &source {
+            ImageSource::File(f) => {
+                crate::vfs::ext4::snap_gate_of(&**f.inode()).map(|g| g.enter()).transpose().map_err(read_error)?
+            }
+            ImageSource::Bytes(_) => None,
         };
         let size = source.len().map_err(read_error)?;
         if size < EHDR_SIZE as u64 {
@@ -198,7 +215,7 @@ impl Image {
             LoadedElf::parse_headers_with_pie_base(&header, &phdrs, size, PIE_BASE)
         }
         .map_err(bad)?;
-        Ok(Self { source, plan, file })
+        Ok(Self { source, plan, file, gate: crate::sync::SpinLock::new(gate) })
     }
 }
 
@@ -311,6 +328,16 @@ impl Exec {
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
     pub fn interp_path(&self) -> Option<&[u8]> {
         self.interp.as_ref().and_then(Image::path)
+    }
+
+    /// Release held per-volume [`SnapGate`](crate::vfs::snap_gate::SnapGate)
+    /// guards once image loading is complete so callers that keep `&Exec` live
+    /// across child execution do not block snapshot/undo closers (#658).
+    pub(crate) fn release_snap_gates(&self) {
+        if let Some(interp) = &self.interp {
+            interp.release_gate();
+        }
+        self.main.release_gate();
     }
 
     fn images(&self) -> (ElfImage<'_>, Option<ElfImage<'_>>) {
@@ -955,5 +982,62 @@ crate::ktest!(
             drop((exec, plain, fixture, target));
             Ok(())
         })?
+    }
+);
+
+#[cfg(feature = "ktest")]
+crate::ktest!(
+    fn exec_holds_snap_gate_until_loaded_so_closer_waits() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use lumen_vfs::FileSystem;
+
+        use crate::{kassert, kassert_eq};
+
+        // Item 14: Exec enters the volume's SnapGate once before parsing and
+        // holds it continuously through load so a concurrent closer waits until
+        // the image load finishes (nested Lock-1 reads pass without deadlock).
+        let m = crate::vfs::ext4::ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(256), 488)?;
+        let elf_bytes = crate::mm::user_vm::build_relro_test_elf();
+        let prog = m.root.create(b"prog", 0o755).map_err(|_| "create prog")?;
+        prog.write_at(0, &elf_bytes).map_err(|_| "write prog")?;
+        m.fs.sync().map_err(|_| "sync prog")?;
+
+        let open = lumen_vfs::OpenGuard::try_new(Arc::clone(&prog)).map_err(|_| "open")?;
+        let guard = Arc::new(ExecGuard::new(open, None));
+        let exec = Exec::from_source(ImageSource::File(guard), None, |_| Err(VfsError::NoEnt))
+            .map_err(|_| "Exec::from_source")?;
+        kassert_eq!(m.fs.gate().active_count(), 1);
+
+        let closed_done = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(m.fs.gate());
+        let done_bg = Arc::clone(&closed_done);
+        let closer = crate::sched::spawn("exec-closer", move || {
+            if let Ok(closed) = gate_bg.close() {
+                done_bg.store(true, Ordering::Release);
+                drop(closed);
+            }
+        })
+        .map_err(|_| "spawn closer")?;
+
+        // Wait on the observable effect (closer blocked in drain), never a fixed sleep.
+        kassert!(crate::smp::spin_until(crate::time::now_ns() + crate::vfs::snap_gate::KTEST_SAFETY_CAP_NS, || m
+            .fs
+            .gate()
+            .drain_waiters()
+            == 1));
+        kassert!(!closed_done.load(Ordering::Acquire));
+
+        // Loading while the closer is draining succeeds via nested re-entry.
+        let (space, _) = exec.load(&[b"prog"], &[], b"prog").map_err(|_| "exec.load under waiting closer")?;
+        space.teardown();
+        kassert!(!closed_done.load(Ordering::Acquire));
+
+        exec.release_snap_gates();
+        closer.join();
+        kassert!(closed_done.load(Ordering::Acquire));
+        kassert_eq!(m.fs.gate().active_count(), 0);
+        drop(exec);
+        Ok(())
     }
 );

@@ -81,7 +81,8 @@ impl SnapDevice {
         self.state.lock().is_committing()
     }
 
-    /// Pending N1 next-boot undo target, if any.
+    /// Pending undo committed (step 4) but not finished (step 5), which boot
+    /// recovery completes.
     pub fn undo_pending(&self) -> Option<u32> {
         self.state.lock().undo_pending()
     }

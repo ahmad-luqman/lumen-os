@@ -964,12 +964,14 @@ def test_snapshot_restore_exact_on_rootfs(boot, tmp_path):
     assert re.search(SNAP_TAKEN_INFO, m.output[snap_start:], re.MULTILINE), m.output[snap_start:]
     base_hash = hashlib.sha256(disk.read_bytes()).hexdigest()
 
-    # Step 3: create, modify in place, rename, delete, and write a 512 KiB file,
-    # then sync so post-snapshot blocks actually land in Open layer 1 on disk.
+    # Step 3: create, modify in place, rename, delete, make a post-snapshot
+    # directory for stale cwd/dirfd checks, and write a 512 KiB file, then
+    # sync so post-snapshot blocks actually land in Open layer 1 on disk.
     for cmd in (
         "sh -c 'echo post-snapshot-a-modified-longer > /undo_test/a.txt'",
         "sh -c 'echo post-snapshot-b-contents > /undo_test/b.txt'",
         "sh -c 'echo post-snapshot-extra > /undo_test/extra.txt'",
+        "mkdir /undo_test/sd",
         "mv /undo_test/rename_src.txt /undo_test/rename_dst.txt",
         "rm /undo_test/delete_me.txt",
         "dd if=/dev/zero of=/undo_test/large.bin bs=4096 count=128",
@@ -978,11 +980,12 @@ def test_snapshot_restore_exact_on_rootfs(boot, tmp_path):
         assert res.status == 0, (cmd, res.raw)
     assert run(m, "sync", 60) == "sync: ok\n"
 
-    # Step 4: start parked `m11_undo` holding `a` and `b` open and mapped.
+    # Step 4: start parked `m11_undo` holding `a` and `b` open and mapped, with
+    # cwd inside `/undo_test/sd` and an open dirfd to it (line < 160 cols).
     park_out = run(
         m,
-        "linux /usr/local/bin/m11_undo /tmp/m11_undo.ctrl /tmp/m11_undo.res "
-        "/undo_test/a.txt /undo_test/b.txt",
+        "linux /usr/local/bin/m11_undo /tmp/u.c /tmp/u.r "
+        "/undo_test/a.txt /undo_test/b.txt /undo_test/sd",
         60,
     )
     assert re.search(r"^ready \d+$", park_out, re.MULTILINE), park_out
@@ -997,12 +1000,13 @@ def test_snapshot_restore_exact_on_rootfs(boot, tmp_path):
     assert undo_match["id"] == "1"
     assert int(undo_match["layers"]) == 0
     assert int(undo_match["blocks"]) > 0
-    assert int(undo_match["stale"]) >= 1
+    assert int(undo_match["stale"]) >= 2
 
-    # Step 6: release `m11_undo` and check `a` (refreshed) and `b` (ESTALE + SIGBUS).
+    # Step 6: release `m11_undo` and check `a` (refreshed), `b` (ESTALE + SIGBUS),
+    # and stale cwd/dirfd (`open`/`getcwd` -> ENOENT, `fchdir` -> ESTALE, `chdir("/")` -> 0).
     rel_out = run(
         m,
-        "linux /usr/local/bin/m11_undo --release /tmp/m11_undo.ctrl /tmp/m11_undo.res",
+        "linux /usr/local/bin/m11_undo --release /tmp/u.c /tmp/u.r",
         60,
     )
     assert "exit=0" in rel_out, rel_out
@@ -1012,30 +1016,32 @@ def test_snapshot_restore_exact_on_rootfs(boot, tmp_path):
         if "=" in line and not line.startswith("linux:")
     )
     assert kv.get("a_fstat_errno") == "0", rel_out
+    assert kv.get("a_size") == str(len(b"pre-snapshot-a-contents\n")), rel_out
     assert kv.get("a_mmap") == "pre-snapshot-a-contents", rel_out
     assert kv.get("a_read_errno") == "0", rel_out
     assert kv.get("a_read") == "pre-snapshot-a-contents", rel_out
     assert kv.get("b_read_errno") == "116", rel_out
     assert kv.get("b_fstat_errno") == "116", rel_out
     assert kv.get("b_mmap") == "SIGBUS", rel_out
+    assert kv.get("cwd_open_errno") == "2", rel_out
+    assert kv.get("cwd_getcwd_errno") == "2", rel_out
+    assert kv.get("cwd_fchdir_errno") == "116", rel_out
+    assert kv.get("cwd_chdir_root_rc") == "0", rel_out
     assert not unexpected_warnings(m.output[undo_start:]), m.output[undo_start:]
 
-    # Step 7: confirm every file's sha256 matches step 1, post-snapshot files
-    # are gone, and the base image hash still equals step 2.
+    # Step 7: confirm every file's sha256 matches step 1 (which also proves all
+    # post-snapshot files and `/undo_test/sd` are gone) and the frozen base
+    # image hash still equals step 2. Then write and sync a post-undo file so
+    # `e2fsck -fn` validates post-undo allocation and group counts (K2).
     sha_after_run = run_busybox(m, "sh -c 'sha256sum /undo_test/*'")
     assert sha_after_run.status == 0, sha_after_run.raw
     sha_after = _parse_sha256sum(sha_after_run.output)
     assert sha_after == sha_before, (sha_after, sha_before)
-
-    for removed in (
-        "/undo_test/b.txt",
-        "/undo_test/extra.txt",
-        "/undo_test/rename_dst.txt",
-        "/undo_test/large.bin",
-    ):
-        gone = run_busybox(m, f"sh -c 'test ! -e {removed}'")
-        assert gone.status == 0, (removed, gone.raw)
     assert hashlib.sha256(disk.read_bytes()).hexdigest() == base_hash
+
+    post_write = run_busybox(m, "dd if=/dev/zero of=/undo_test/post.bin bs=4096 count=16")
+    assert post_write.status == 0, post_write.raw
+    assert run(m, "sync", 60) == "sync: ok\n"
 
     # Step 8: commit snapshot, shut down cleanly, and check e2fsck -fn.
     commit_start = len(m.output)
