@@ -690,3 +690,22 @@ tests = [
 name = "Wave B integration (#649): failed dentry eviction-queue growth skips caching without eviction or aborting exec"
 milestone = "post-M10"
 tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::linux::exec::streaming_exec_keeps_sources_and_uses_sized_stack"]
+
+[[feature]]
+name = "M11 N1 block-level CoW snapshot store (#655): lumen-snap redirect-on-write layers, A/B crc32c layer table, merged read index, free-set rebuild, 16 MiB audit region, commit redo, N1 next-boot undo, clean shutdown mark, ext4 superblock base marker, SnapDevice request splitting and blk write isolation, per-volume snap gate with nested entry, EBUSY drain timeout, closer serialization, FaultResult::Retry across all callers, shared-mapping write-protect pass, reclaim skipping dirty pages while closed, StoreFull latch cause, mksnapstore.py, and crash/commit recovery on the root ext4 volume"
+milestone = "M11"
+tests = [
+    "cargo:lumen-snap",
+    "harness:test_mksnapstore::*",
+    "harness:test_devices::test_one_device_attaches_exactly_its_own[snapstore]",
+    "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_nested_entry_passes_while_closed",
+    "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_two_closers_take_turns",
+    "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_closer_ebusy_timeout_reopens_gate",
+    "ktest:lumen_kernel::vfs::ext4::ext4_reclaim_skips_dirty_pages_while_snap_gate_closed",
+    "ktest:lumen_kernel::vfs::ext4::ext4_store_full_trips_latch_with_store_full_cause",
+    "ktest:lumen_kernel::mm::user_vm::snap_gate_fault_retry_and_every_caller_reruns",
+    "ktest:lumen_kernel::mm::user_vm::snap_write_protect_shared_mapping_faults_into_new_layer",
+    "ktest:lumen_kernel::blk::snap_device_splits_multi_and_partial_block_requests",
+    "ktest:lumen_kernel::blk::blk_write_refuses_protected_store_and_base",
+    "scenario:test_fs::test_snapshot_survives_crash_and_commit",
+]

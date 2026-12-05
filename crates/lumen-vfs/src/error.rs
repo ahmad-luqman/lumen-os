@@ -11,6 +11,8 @@ pub enum VfsError {
     NoEnt,
     /// No such process (`ESRCH` = 3).
     Srch,
+    /// Interrupted system call (`EINTR` = 4).
+    Intr,
     /// I/O error (`EIO` = 5).
     Io,
     /// Bad file descriptor (`EBADF` = 9).
@@ -76,6 +78,7 @@ impl VfsError {
             Self::Perm => 1,
             Self::NoEnt => 2,
             Self::Srch => 3,
+            Self::Intr => 4,
             Self::Io => 5,
             Self::BadF => 9,
             Self::Again => 11,
@@ -114,6 +117,7 @@ impl fmt::Display for VfsError {
             Self::Perm => "EPERM",
             Self::NoEnt => "ENOENT",
             Self::Srch => "ESRCH",
+            Self::Intr => "EINTR",
             Self::Io => "EIO",
             Self::BadF => "EBADF",
             Self::Again => "EAGAIN",

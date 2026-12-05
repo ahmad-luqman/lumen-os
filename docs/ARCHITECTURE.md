@@ -14456,14 +14456,15 @@ charges with atomics and drops retired snapshots after both guards.
     allocator only sets the atomic LOW_MEM flag
  6. Ext4 / Tmpfs filesystem lock (SleepMutex)
  7. BlockCache lock (SleepMutex)
- 7a. SnapDevice::state (SleepMutex; M11, N1): the snapshot layer table,
+ 7a. SnapDevice::state (SleepMutex; M11, N1, #655): the snapshot layer table,
     block maps, merged index and store allocator, and C1's audit region
     writes; taken under BlockCache, takes the base's and the store's Lock 8
-    one at a time, never both. The per-volume snap gate (N1) is outside
-    this order: entered at an ext4 operation's top with at most a Lock 0
-    held, never with a lock 1–10 (the fault path try-enters under Lock 1,
-    and on a closed gate drops it, waits and retries the fault), and its
-    closer waits with no lock held
+    one at a time, never both. The per-volume snap gate (`vfs::snap_gate::SnapGate`,
+    N1, #655) and its closer lock are outside this order: entered at an ext4
+    operation's top with at most a Lock 0 held, never with a lock 1–10 (the
+    fault path try-enters under Lock 1, and on a closed gate drops it, waits
+    and returns `FaultResult::Retry`; dirty reclaim try-enters and skips dirty
+    pages while closed), and its closer waits with no lock held
  8. BlockDevice request lock (SleepMutex)
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
     MntNamespace::tree -> DentryCache -> InodeCache (M11 S2, #656;
@@ -17162,7 +17163,12 @@ kernel. The kernel is the trusted computing base.
   appended to a hash-chained log (each entry contains the hash of the previous
   one). The log lives on a volume the agent has no write capability for, and
   its chain head is periodically shown in the UI and included in snapshots.
-- **Undo:** filesystem effects can be reverted through snapshots. App actions
+- **Undo:** filesystem effects can be reverted through snapshots. N1 (#655)
+  supplies the external block-level CoW snapshot store (`lumen-snap`,
+  `SnapDevice`, base superblock marker, `blk write` isolation), the per-volume
+  snap gate with shared-mapping write-protection and `FaultResult::Retry`,
+  crash/commit/next-boot-undo recovery, clean shutdown marking, and `snap` /
+  `undo` commands (live undo remains N2). App actions
   declare whether they are reversible, and irreversible ones (sending email,
   network POSTs) require confirmation by default.
 - **Provenance:** the UI marks content and actions coming from agents, and

@@ -1,6 +1,7 @@
 //! Block device subsystem: `virtio-blk` driver, [`lumen_bcache`] cache registry,
 //! and the `blk` shell command.
 
+pub mod snap;
 mod virtio_blk;
 
 use alloc::format;
@@ -8,15 +9,40 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use lumen_bcache::{BlockDevice, SECTOR_SIZE};
 use lumen_shell::pipe::{self, Align, Column, Kind, Value};
 
 use crate::shell::{Ctx, sysinfo, write_in_chunks};
 
+pub use snap::SnapDevice;
 #[allow(unused_imports, reason = "public block subsystem API for VFS (#253)")]
 pub use virtio_blk::{BlkEntry, MAX_BLK_DEVICES, VirtioBlkDevice};
-pub use virtio_blk::{DRIVER, device, devices};
+pub use virtio_blk::{DRIVER, device, devices, replace_cache};
+
+/// Devices isolated from raw `blk write`: snapshot stores and any snapshotted
+/// volume's base device (#655).
+static WRITE_PROTECTED: [AtomicBool; MAX_BLK_DEVICES] = [const { AtomicBool::new(false) }; MAX_BLK_DEVICES];
+
+/// Mark logical device `id` as isolated from `blk write`.
+pub fn mark_write_protected(id: usize) {
+    if let Some(slot) = WRITE_PROTECTED.get(id) {
+        slot.store(true, Ordering::Release);
+    }
+}
+
+/// Whether `blk write` must refuse logical device `id`.
+pub fn is_write_protected(id: usize) -> bool {
+    WRITE_PROTECTED.get(id).is_some_and(|slot| slot.load(Ordering::Acquire))
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn set_write_protected_for_test(id: usize, protected: bool) {
+    if let Some(slot) = WRITE_PROTECTED.get(id) {
+        slot.store(protected, Ordering::Release);
+    }
+}
 
 /// Usage string for the `blk` shell command (matching `Command::usage`).
 const USAGE: &str = "usage: blk [read <id> <lba> [sectors] | write <id> <lba> <hex> [sectors] | flush <id>]";
@@ -169,6 +195,9 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let Some(dev) = device(id) else {
                 return ctx.fail(format_args!("blk write: no device {id}"));
             };
+            if is_write_protected(id) {
+                return ctx.fail(format_args!("blk write: blk{id} is protected by the snapshot store"));
+            }
             let total = sectors * SECTOR_SIZE;
             let mut buf = vec![0u8; total];
             for (i, dst) in buf.iter_mut().enumerate() {
@@ -272,6 +301,82 @@ crate::ktest!(
         kassert!(devices().iter().any(|e| e.id == 0 && e.stats().capacity > 0));
 
         kassert_eq!(crate::virtio::outstanding_runs(), before_runs);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn snap_device_splits_multi_and_partial_block_requests() {
+        use crate::{kassert, kassert_eq};
+        use alloc::sync::Arc;
+        use lumen_bcache::MemBlockDevice;
+
+        let base_blocks = 16u64;
+        let base = Arc::new(MemBlockDevice::new(512, base_blocks * lumen_snap::SECTORS_PER_BLOCK));
+        let mut model = vec![0u8; base_blocks as usize * lumen_snap::BLOCK_SIZE];
+        for (i, b) in model.iter_mut().enumerate() {
+            *b = ((i * 7 + 3) & 0xff) as u8;
+        }
+        // Plant an ext4 magic at superblock offset so base marker writes succeed.
+        model[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xef53u16.to_le_bytes());
+        base.seed(0, &model);
+
+        let store = Arc::new(MemBlockDevice::new(512, 128 * lumen_snap::SECTORS_PER_BLOCK));
+        lumen_snap::format_store(&*store, [0x7au8; 16], 16).map_err(|_| "format store")?;
+
+        let (snap_dev, _) = SnapDevice::open_and_recover(
+            0,
+            base.clone() as Arc<dyn BlockDevice>,
+            1,
+            store.clone() as Arc<dyn BlockDevice>,
+        )
+        .map_err(|_| "open snap")?;
+        lumen_snap::write_base_marker(&*base, Some(snap_dev.store_id())).map_err(|_| "mark base")?;
+        model[..4096].copy_from_slice(&base.durable_snapshot()[..4096]);
+        snap_dev.take_snapshot("split-ktest", 1).map_err(|_| "snap 1")?;
+        base.clear_logs();
+
+        // Cross-block unaligned write (LBA 11, 13 sectors spanning blocks 1, 2, and 3).
+        let mut w1 = vec![0u8; 13 * SECTOR_SIZE];
+        for (i, b) in w1.iter_mut().enumerate() {
+            *b = ((i * 29) ^ 0xa5) as u8;
+        }
+        snap_dev.write_sectors(11, &w1).map_err(|_| "split write 1")?;
+        model[11 * SECTOR_SIZE..24 * SECTOR_SIZE].copy_from_slice(&w1);
+
+        // Single-sector write inside an already-mapped block (LBA 18).
+        let w2 = [0x5cu8; SECTOR_SIZE];
+        snap_dev.write_sectors(18, &w2).map_err(|_| "single sector write")?;
+        model[18 * SECTOR_SIZE..19 * SECTOR_SIZE].copy_from_slice(&w2);
+
+        // Multi-block unaligned read spanning blocks 1..4 (LBA 9, 20 sectors).
+        let mut got = vec![0u8; 20 * SECTOR_SIZE];
+        snap_dev.read_sectors(9, &mut got).map_err(|_| "split read")?;
+        kassert_eq!(got.as_slice(), &model[9 * SECTOR_SIZE..29 * SECTOR_SIZE]);
+        // Base stayed frozen throughout.
+        kassert!(base.write_log().is_empty());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn blk_write_refuses_protected_store_and_base() {
+        use crate::shell::Captured;
+        use crate::{kassert, kassert_eq};
+
+        let dev = device(0).ok_or("no bound virtio-blk device 0")?;
+        let was_protected = is_write_protected(0);
+        let writes_before = dev.io_counts().1;
+
+        set_write_protected_for_test(0, true);
+        let mut console = Captured::default();
+        let history = lumen_shell::History::new(0);
+        let args = vec![String::from("write"), String::from("0"), String::from("0"), String::from("aa")];
+        command(&mut Ctx::new(&mut console, false, &history), &args);
+        set_write_protected_for_test(0, was_protected);
+
+        kassert!(console.text.contains("protected by the snapshot store"));
+        kassert_eq!(dev.io_counts().1, writes_before);
         Ok(())
     }
 );

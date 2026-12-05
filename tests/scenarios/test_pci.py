@@ -100,6 +100,7 @@ VIRTIO_NAMES = {
     "rng": "virtio rng",
     "sound": "virtio sound",
     "blk": "virtio block",
+    "snapstore": "virtio block",
     "net": "virtio network",
     "share": "virtio 9p",
 }
@@ -213,12 +214,12 @@ def test_lspci_driver_column(boot):
         "virtio network": "virtio-net: bound",
     }, rows
     assert re.search(
-        r"INFO  drivers: 5 bound, 0 failed, 0 declined, 0 not probed \(\d+ driver rows?\)\n",
+        r"INFO  drivers: 6 bound, 0 failed, 0 declined, 0 not probed \(\d+ driver rows?\)\n",
         m.output,
     )
     assert "WARN  drivers" not in m.output
     # The column filters like the others.
-    assert run(m, "lspci | where driver = 'no driver' | count") == f"{len(rows) - 5}\n"
+    assert run(m, "lspci | where driver = 'no driver' | count") == f"{len(rows) - 6}\n"
 
 
 def test_lspci_records_filter(boot):

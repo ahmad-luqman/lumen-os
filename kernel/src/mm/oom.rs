@@ -161,11 +161,18 @@ fn dying(space: &AddressSpace) -> bool {
 }
 
 fn retry(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGrowth) -> Option<Recovered> {
-    match space.handle_page_fault_with(addr, error_code, growth) {
-        FaultResult::Resolved(_) => Some(Recovered::Resolved),
-        FaultResult::Invalid => Some(Recovered::Failed(FaultFailure::Invalid)),
-        FaultResult::BusError => Some(Recovered::Failed(FaultFailure::Bus)),
-        FaultResult::OutOfMemory => None,
+    loop {
+        match space.handle_page_fault_with(addr, error_code, growth) {
+            FaultResult::Resolved(_) => return Some(Recovered::Resolved),
+            FaultResult::Retry => {
+                if dying(space) {
+                    return Some(Recovered::Dying);
+                }
+            }
+            FaultResult::Invalid => return Some(Recovered::Failed(FaultFailure::Invalid)),
+            FaultResult::BusError => return Some(Recovered::Failed(FaultFailure::Bus)),
+            FaultResult::OutOfMemory => return None,
+        }
     }
 }
 

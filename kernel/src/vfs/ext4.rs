@@ -36,11 +36,13 @@ use lumen_vfs::{
 
 use log::{debug, error, warn};
 
+use crate::blk::SnapDevice;
 use crate::mm::user_vm::Mappers;
 use crate::sync::{SleepMutex, SleepMutexGuard};
 use crate::time;
 
 use super::page_cache::{self, CachePage, DetachedQuotaGuard, PAGE_SIZE, PageCache};
+use super::snap_gate::{GateClosed, SnapGate};
 
 /// A volume's block cache as the filesystem reads and writes it: over
 /// `virtio-blk` devices and the ktests' in-memory ones.
@@ -142,14 +144,29 @@ fn thread_id() -> u64 {
 /// when none runs (a read's), it settles ([`Self::settle`]): it refuses
 /// every write ([`FROZEN`]: `ReadOnly`, so `EROFS`), freezes the cache below
 /// and logs the one line, naming the operation that met the failure.
+/// Why the volume's `errors=remount-ro` latch tripped (#349, #350, #655).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TripCause {
+    /// A device write or flush failed.
+    Device,
+    /// The snapshot store had no free block for a CoW write (known state; N2's
+    /// `undo` and boot recovery may reset it).
+    StoreFull,
+    /// An ext4 allocator detected bitmap/count corruption (#350).
+    Corrupt(Corrupt),
+}
+
 struct LatchedCache {
     inner: Arc<dyn LatchableCache>,
     dev: DevId,
+    /// Optional snapshot device backing `inner`, inspected to classify a failed
+    /// write as [`TripCause::StoreFull`] vs [`TripCause::Device`] (#655).
+    snap: Option<Arc<SnapDevice>>,
     state: AtomicU8,
-    /// The winning trip's corruption, or None for a device failure. The
-    /// lock serializes cause publication with the state transition; the slot
-    /// is read only together with the state (#350).
-    allocation_corrupt: crate::sync::SpinLock<Option<Corrupt>>,
+    /// The winning trip's cause (`Device`, `StoreFull`, or allocator `Corrupt`).
+    /// The lock serializes cause publication with the state transition; the slot
+    /// is read only together with the state (#350, #655).
+    trip_cause: crate::sync::SpinLock<Option<TripCause>>,
     /// Write-type operations running ([`WriteOp`]s alive).
     ops: AtomicUsize,
     /// The thread whose call met the failure ([`NO_THREAD`] before).
@@ -162,13 +179,14 @@ struct LatchedCache {
 impl LatchedCache {
     /// Over `inner`, which from now on stops writing back at its first
     /// failed device write or flush.
-    fn new(inner: Arc<dyn LatchableCache>, dev: DevId) -> Self {
+    fn new(inner: Arc<dyn LatchableCache>, dev: DevId, snap: Option<Arc<SnapDevice>>) -> Self {
         inner.stop_writeback_on_failure();
         Self {
             inner,
             dev,
+            snap,
             state: AtomicU8::new(HEALTHY),
-            allocation_corrupt: crate::sync::SpinLock::new(None),
+            trip_cause: crate::sync::SpinLock::new(None),
             ops: AtomicUsize::new(0),
             tripper: AtomicU64::new(NO_THREAD),
             failed_op: crate::sync::SpinLock::new(None),
@@ -184,19 +202,31 @@ impl LatchedCache {
         self.state.load(Ordering::SeqCst) == FROZEN
     }
 
-    /// Trip for a device failure or allocator corruption, publishing its
-    /// cause and thread together. Only the first cause wins (#350).
-    fn trip(&self, corruption: Option<&Corrupt>) {
-        let mut cause = self.allocation_corrupt.lock();
+    /// Winning trip cause, if the latch has tripped.
+    fn cause(&self) -> Option<TripCause> {
+        if self.healthy() {
+            return None;
+        }
+        self.trip_cause.lock().clone()
+    }
+
+    /// Trip for a device failure, full snapshot store, or allocator corruption,
+    /// publishing its cause and thread together. Only the first cause wins (#350, #655).
+    fn trip(&self, new_cause: TripCause) {
+        let mut cause = self.trip_cause.lock();
         if self.state.compare_exchange(HEALTHY, TRIPPED, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             drop(cause);
-            if let Some(corruption) = corruption {
+            if let TripCause::Corrupt(corruption) = new_cause {
                 debug!(target: "vfs", "ext4 {:?}: also found {corruption}; keeping the first failure cause", self.dev);
             }
             return;
         }
-        *cause = corruption.cloned();
+        *cause = Some(new_cause);
         self.tripper.store(thread_id(), Ordering::SeqCst);
+    }
+
+    fn device_or_store_full(&self) -> TripCause {
+        if self.snap.as_ref().is_some_and(|s| s.is_store_full()) { TripCause::StoreFull } else { TripCause::Device }
     }
 
     /// Stop writeback on a bitmap mismatch, leaving cache writes available
@@ -205,10 +235,10 @@ impl LatchedCache {
     fn trip_corrupt(&self, corruption: &Corrupt) {
         self.inner.stop_writeback();
         if self.inner.first_failure().is_some() {
-            self.trip(None);
+            self.trip(self.device_or_store_full());
             debug!(target: "vfs", "ext4 {:?}: also found {corruption}; keeping the first failure cause", self.dev);
         } else {
-            self.trip(Some(corruption));
+            self.trip(TripCause::Corrupt(corruption.clone()));
         }
     }
 
@@ -219,8 +249,8 @@ impl LatchedCache {
     }
 
     /// No write-type operation runs any more (or a read met the failure
-    /// outside one): if a device failure or allocator corruption tripped
-    /// the latch (and nobody settled it yet),
+    /// outside one): if a device failure, full snapshot store, or allocator
+    /// corruption tripped the latch (and nobody settled it yet),
     /// refuse every write from now on, freeze the cache below and log it,
     /// once, naming the operation that met the failure.
     fn settle(&self) {
@@ -229,22 +259,32 @@ impl LatchedCache {
         }
         self.inner.freeze();
         let op = self.failed_op.lock().unwrap_or("a read's eviction");
-        let corruption = self.allocation_corrupt.lock().clone();
-        if let Some(cause) = corruption {
-            error!(
-                target: "vfs",
-                "ext4 {:?}: {op} found {cause}; the volume is read-only until reboot \
-                 (errors=remount-ro); run e2fsck -f",
-                self.dev
-            );
-        } else {
-            let cause = self.inner.first_failure().unwrap_or(BlockError::Io);
-            error!(
-                target: "vfs",
-                "ext4 {:?}: {op} failed writing to the device ({cause}); the volume is read-only until reboot \
-                 (errors=remount-ro); run e2fsck -f",
-                self.dev
-            );
+        let cause = self.trip_cause.lock().clone().unwrap_or(TripCause::Device);
+        match cause {
+            TripCause::Corrupt(corruption) => {
+                error!(
+                    target: "vfs",
+                    "ext4 {:?}: {op} found {corruption}; the volume is read-only until reboot \
+                     (errors=remount-ro); run e2fsck -f",
+                    self.dev
+                );
+            }
+            TripCause::StoreFull => {
+                error!(
+                    target: "snap",
+                    "ext4 {:?}: {op} failed: snapshot store is full; the volume is read-only until undo or reboot",
+                    self.dev
+                );
+            }
+            TripCause::Device => {
+                let err = self.inner.first_failure().unwrap_or(BlockError::Io);
+                error!(
+                    target: "vfs",
+                    "ext4 {:?}: {op} failed writing to the device ({err}); the volume is read-only until reboot \
+                     (errors=remount-ro); run e2fsck -f",
+                    self.dev
+                );
+            }
         }
     }
 
@@ -255,7 +295,7 @@ impl LatchedCache {
     fn watched(&self, call: impl FnOnce() -> Result<(), BlockError>) -> Result<(), BlockError> {
         let res = call();
         if self.healthy() && self.inner.first_failure().is_some() {
-            self.trip(None);
+            self.trip(self.device_or_store_full());
         }
         res
     }
@@ -1370,6 +1410,12 @@ struct Ext4Shared {
     dev: DevId,
     /// Mounted read-only (the device, or a feature the adapter can't write).
     mounted_ro: bool,
+    /// N1 next-boot undo recorded: volume stays read-only until reboot (#655).
+    undo_ro: AtomicBool,
+    /// Per-volume snapshot admission gate (outside §9 lock order; #655).
+    gate: Arc<SnapGate>,
+    /// Optional snapshot device wrapping the volume's base block device (#655).
+    snap: Option<Arc<SnapDevice>>,
     /// The seam every write goes through, and its `errors=remount-ro`
     /// state (#349).
     cache: Arc<LatchedCache>,
@@ -1464,11 +1510,11 @@ impl Drop for WriteOp<'_> {
 }
 
 impl Ext4Shared {
-    /// Read-only: mounted so, or errored since (`errors=remount-ro`, #349),
-    /// from a failed write or detected allocation corruption (#350), before
-    /// the operation that hit it ends.
+    /// Read-only: mounted so, errored since (`errors=remount-ro`, #349),
+    /// from a failed write or detected allocation corruption (#350), or
+    /// waiting for an N1 next-boot undo (#655).
     fn read_only(&self) -> bool {
-        self.mounted_ro || self.errored()
+        self.mounted_ro || self.errored() || self.undo_ro.load(Ordering::Acquire)
     }
 
     /// Gone read-only after a failed write (`errors=remount-ro`, #349)
@@ -1544,7 +1590,19 @@ pub struct Ext4FileSystem {
 
 impl Ext4FileSystem {
     /// Probe and mount an `ext4` filesystem on `bcache` as `dev`.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
     pub fn mount(bcache: Arc<dyn LatchableCache>, dev: DevId, hw_read_only: bool) -> Result<Arc<Self>, VfsError> {
+        Self::mount_with_snap(bcache, dev, hw_read_only, None)
+    }
+
+    /// Probe and mount an `ext4` filesystem on `bcache` as `dev`, optionally
+    /// paired with a [`SnapDevice`] (#655).
+    pub fn mount_with_snap(
+        bcache: Arc<dyn LatchableCache>,
+        dev: DevId,
+        hw_read_only: bool,
+        snap: Option<Arc<SnapDevice>>,
+    ) -> Result<Arc<Self>, VfsError> {
         let mut raw_sb = [0u8; 1024];
         bcache.read_at(1024, &mut raw_sb).map_err(|e| map_block_error(&e))?;
         let magic = u16::from_le_bytes(raw_sb[0x38..0x3a].try_into().unwrap());
@@ -1558,7 +1616,7 @@ impl Ext4FileSystem {
         debug!(target: "vfs", "ext4 on {dev:?}: htree directories hash names {hash:?} (s_flags {s_flags:#x})");
 
         // Every write from here on goes through the latch (#349).
-        let cache = Arc::new(LatchedCache::new(bcache, dev));
+        let cache = Arc::new(LatchedCache::new(bcache, dev, snap.clone()));
         let bcache: SharedBlockCache = Arc::clone(&cache);
         let io = BcacheIo(Arc::clone(&bcache));
         // Probe read-only first to inspect superblock feature flags safely.
@@ -1625,6 +1683,9 @@ impl Ext4FileSystem {
         let shared = Arc::new(Ext4Shared {
             dev,
             mounted_ro: read_only,
+            undo_ro: AtomicBool::new(false),
+            gate: SnapGate::new(),
+            snap,
             cache,
             dir_hash: hash,
             max_file_size: max_file_size(layout.block_size(), extents),
@@ -1657,51 +1718,65 @@ impl Ext4FileSystem {
         self.shared.state.lock().snapshot_live()
     }
 
-    /// The live inode whose `lock_id` is `lock_id`, for the ktests: a scan
-    /// of every live inode.
-    #[cfg(feature = "ktest")]
-    pub fn lookup_live_by_lock_id(&self, lock_id: u64) -> Option<Arc<Ext4Inode>> {
-        let inner = self.shared.state.lock();
-        inner.live_inodes.values().filter_map(Weak::upgrade).find(|n| n.lock_id == lock_id)
-    }
-}
-
-impl FileSystem for Ext4FileSystem {
-    fn statfs(&self) -> Result<lumen_vfs::fs::StatFs, VfsError> {
-        let state = self.shared.state.lock();
-        let sb = state.ext4.superblock();
-        let units = |blocks: u64| blocks.saturating_mul(state.layout.block_size()) / 4096;
-        let free = sb.free_blocks_count();
-        Ok(lumen_vfs::fs::StatFs {
-            magic: lumen_vfs::fs::StatFs::EXT4,
-            blocks: units(sb.blocks_count()),
-            free_blocks: units(free),
-            available_blocks: units(free.saturating_sub(state.layout.reserved_blocks)),
-            files: state.layout.inode_count,
-            free_files: u64::from(sb.free_inodes_count()),
-        })
+    /// Per-volume snap gate (#655).
+    pub(crate) fn gate(&self) -> &Arc<SnapGate> {
+        &self.shared.gate
     }
 
-    fn dev_id(&self) -> DevId {
-        self.shared.dev
+    /// Attached snapshot device, if this volume is paired with a snapshot store (#655).
+    pub fn snap_device(&self) -> Option<&Arc<SnapDevice>> {
+        self.shared.snap.as_ref()
     }
 
-    fn name(&self) -> &'static str {
-        "ext4"
+    /// Whether the volume's `errors=remount-ro` latch is healthy (neither
+    /// TRIPPED nor FROZEN) and not mounted read-only or pending undo.
+    pub fn is_latch_healthy(&self) -> bool {
+        !self.shared.mounted_ro && self.shared.cache.healthy() && !self.shared.undo_ro.load(Ordering::Acquire)
     }
 
-    fn root_inode(&self) -> Arc<dyn VfsInode> {
-        Arc::clone(&self.root) as Arc<dyn VfsInode>
+    /// Winning trip cause if the latch has tripped (#655).
+    #[allow(dead_code)]
+    pub fn trip_cause(&self) -> Option<TripCause> {
+        self.shared.cache.cause()
     }
 
-    /// Flush every live inode, then the block cache, going on past an
-    /// inode whose failure isn't a device write's (`ENOSPC` with nothing
-    /// written, a read): one inode that can't be written mustn't keep the
-    /// others (and the metadata in the block cache) off the disk. Each
-    /// failure is logged; the first is returned. A failed device write
-    /// stops it there (#349): nothing more is written, into the cache
-    /// either (the cache below can evict only clean blocks from then on).
-    fn sync(&self) -> Result<(), VfsError> {
+    /// Put the volume read-only until reboot after recording an N1 next-boot undo.
+    pub fn set_undo_readonly(&self) {
+        self.shared.undo_ro.store(true, Ordering::Release);
+    }
+
+    /// Write-protect every shared writable PTE of this volume's live inodes
+    /// across all address spaces, shooting down TLBs and releasing `WritableMap`
+    /// guards (marking modified pages dirty before `sync`; #655).
+    ///
+    /// Called by the gate closer after draining, with no VFS or VM lock held.
+    pub fn write_protect_shared_mappings(&self) -> Result<usize, VfsError> {
+        let live = self.snapshot_live()?;
+        let mut count = 0usize;
+        for inode in live {
+            if !inode.is_detached() && inode.inode_type == InodeType::File {
+                count += crate::mm::user_vm::write_protect_file_mappings(&*inode);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Close this volume's snap gate (drain, write-protect shared mappings,
+    /// then sync this volume's ext4 dirty pages, inode metadata, block cache,
+    /// and underlying device; #655).
+    pub fn close_gate_and_sync(&self) -> Result<GateClosed, VfsError> {
+        let closed = self.shared.gate.close()?;
+        self.write_protect_shared_mappings()?;
+        // We hold `closed` (the exclusive closer): sync without re-entering
+        // the gate, which would deadlock against our own close.
+        self.sync_inner()?;
+        Ok(closed)
+    }
+
+    /// Sync every dirty ext4 page, inode, and block cache entry to the backing
+    /// device. Callers either hold a `GateGuard` (`FileSystem::sync`) or hold
+    /// `GateClosed` (`close_gate_and_sync`).
+    fn sync_inner(&self) -> Result<(), VfsError> {
         if self.shared.mounted_ro {
             return Ok(());
         }
@@ -1745,6 +1820,79 @@ impl FileSystem for Ext4FileSystem {
         first_err.map_or(Ok(()), Err)
     }
 
+    /// Update or clear the 32-byte snapshot base marker in the ext4 superblock
+    /// through both `ext4plus::Superblock` and `BlockCache`, then flush (#655).
+    ///
+    /// Caller must hold `GateClosed` while the store has no layers (passthrough
+    /// mode: before the first snapshot freezes the base, or at commit step 5b
+    /// after clearing the store table).
+    pub fn update_base_marker(&self, store_id: Option<[u8; 16]>) -> Result<(), VfsError> {
+        let marker = store_id.map_or([0u8; lumen_snap::BASE_MARKER_LEN], lumen_snap::encode_base_marker);
+        {
+            let inner = self.shared.state.lock();
+            inner.ext4.superblock().set_lumen_snap_marker(marker);
+            let mut sb = [0u8; lumen_snap::EXT4_SB_SIZE];
+            inner.bcache.read_at(lumen_snap::EXT4_SB_OFFSET, &mut sb).map_err(|e| map_block_error(&e))?;
+            lumen_snap::apply_base_marker_to_sb(&mut sb, store_id).map_err(|_| VfsError::Io)?;
+            inner.bcache.write_at(lumen_snap::EXT4_SB_OFFSET, &sb).map_err(|e| map_block_error(&e))?;
+        }
+        self.shared.sync_bcache().map_err(|(e, _)| e)?;
+        if let Some(snap) = &self.shared.snap {
+            snap.set_base_marked(store_id.is_some());
+        }
+        Ok(())
+    }
+
+    /// The live inode whose `lock_id` is `lock_id`, for the ktests: a scan
+    /// of every live inode.
+    #[cfg(feature = "ktest")]
+    pub fn lookup_live_by_lock_id(&self, lock_id: u64) -> Option<Arc<Ext4Inode>> {
+        let inner = self.shared.state.lock();
+        inner.live_inodes.values().filter_map(Weak::upgrade).find(|n| n.lock_id == lock_id)
+    }
+}
+
+impl FileSystem for Ext4FileSystem {
+    fn statfs(&self) -> Result<lumen_vfs::fs::StatFs, VfsError> {
+        let _gate = self.shared.gate.enter()?;
+        let state = self.shared.state.lock();
+        let sb = state.ext4.superblock();
+        let units = |blocks: u64| blocks.saturating_mul(state.layout.block_size()) / 4096;
+        let free = sb.free_blocks_count();
+        Ok(lumen_vfs::fs::StatFs {
+            magic: lumen_vfs::fs::StatFs::EXT4,
+            blocks: units(sb.blocks_count()),
+            free_blocks: units(free),
+            available_blocks: units(free.saturating_sub(state.layout.reserved_blocks)),
+            files: state.layout.inode_count,
+            free_files: u64::from(sb.free_inodes_count()),
+        })
+    }
+
+    fn dev_id(&self) -> DevId {
+        self.shared.dev
+    }
+
+    fn name(&self) -> &'static str {
+        "ext4"
+    }
+
+    fn root_inode(&self) -> Arc<dyn VfsInode> {
+        Arc::clone(&self.root) as Arc<dyn VfsInode>
+    }
+
+    /// Flush every live inode, then the block cache, going on past an
+    /// inode whose failure isn't a device write's (`ENOSPC` with nothing
+    /// written, a read): one inode that can't be written mustn't keep the
+    /// others (and the metadata in the block cache) off the disk. Each
+    /// failure is logged; the first is returned. A failed device write
+    /// stops it there (#349): nothing more is written, into the cache
+    /// either (the cache below can evict only clean blocks from then on).
+    fn sync(&self) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
+        self.sync_inner()
+    }
+
     fn read_only(&self) -> bool {
         self.shared.read_only()
     }
@@ -1754,6 +1902,7 @@ impl FileSystem for Ext4FileSystem {
     }
 
     fn with_rename_lock(&self, f: &mut dyn FnMut() -> Result<(), VfsError>) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let _guard = self.rename_lock.lock();
         f()
     }
@@ -1883,6 +2032,7 @@ impl Ext4Inode {
     /// Extend selects max(EOF, start) and clips to end under the same lock.
     /// Returns where the write began and how much was written.
     fn write_locked(&self, position: super::WritePos, buf: &[u8]) -> Result<(u64, usize), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
@@ -2120,6 +2270,11 @@ impl Ext4Inode {
         &self.mappers
     }
 
+    /// Per-volume snap gate owning this inode (#655).
+    pub(crate) fn snap_gate(&self) -> &Arc<SnapGate> {
+        &self.shared.gate
+    }
+
     /// This file's cached page `index`, filled when missing, and its size
     /// read with it: `ext4`'s side of [`page_cache::mmap_page`] (its
     /// contract), through `PageCache::map_page`. A missing page of a linked
@@ -2226,6 +2381,12 @@ impl Ext4Inode {
         if self.is_detached() || self.inode_type != InodeType::File || self.shared.mounted_ro {
             return 0;
         }
+        // While the snap gate is closed, skip dirty ext4 pages and evict only
+        // clean ones (ARCHITECTURE section 8, N1; #655).
+        let Some(_gate) = self.shared.gate.try_enter() else {
+            let _meta = self.meta.lock();
+            return self.pages.lock().evict_clean_oldest(max_evict);
+        };
         if self.shared.errored() {
             // Nothing is written back (#349): only clean pages go.
             let _meta = self.meta.lock();
@@ -4477,6 +4638,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+        let _gate = self.shared.gate.enter()?;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -4509,6 +4671,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let op = self.shared.writable_op("create")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -4553,6 +4716,7 @@ impl VfsInode for Ext4Inode {
         mode: u16,
         _rdev: DevId,
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let (file_type, mode_type) = match inode_type {
             InodeType::File => (FileType::Regular, InodeMode::S_IFREG),
             InodeType::Fifo => (FileType::Fifo, InodeMode::S_IFIFO),
@@ -4629,6 +4793,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let op = self.shared.writable_op("mkdir")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -4694,6 +4859,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let op = self.shared.writable_op("unlink")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -4766,6 +4932,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn rmdir(&self, name: &[u8]) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let op = self.shared.writable_op("rmdir")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -4868,6 +5035,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let op = self.shared.writable_op("link")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -4945,6 +5113,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let op = self.shared.writable_op("symlink")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -5005,6 +5174,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
+        let _gate = self.shared.gate.enter()?;
         if self.inode_type != InodeType::Symlink {
             return Err(VfsError::Inval);
         }
@@ -5031,6 +5201,7 @@ impl VfsInode for Ext4Inode {
         new_name: &[u8],
         flags: RenameFlags,
     ) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let _rename = lumen_vfs::namespace::RenameGuard::begin();
         let flags = flags.validate()?;
         let op = self.shared.writable_op("rename")?;
@@ -5230,6 +5401,7 @@ impl VfsInode for Ext4Inode {
     /// end together: a disagreement or a malformed record is `EIO`, logged
     /// once per directory.
     fn readdir(&self, cursor: u64, out: &mut Vec<DirEntry>, max_entries: usize) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -5295,6 +5467,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn truncate(&self, new_size: u64) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
@@ -5376,12 +5549,14 @@ impl VfsInode for Ext4Inode {
     }
 
     fn set_mode(&self, mode: u16) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let op = self.writable_op("chmod")?;
         let result = self.set_mode_locked(&mut self.meta.lock(), mode);
         op.end(result)
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let creds = crate::vfs::cred::current();
         let op = self.writable_op("chown")?;
         op.end((|| -> Result<_, VfsError> {
@@ -5422,6 +5597,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn set_times(&self, atime: SetTime, mtime: SetTime) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         let op = self.writable_op("utimensat")?;
         op.end((|| -> Result<_, VfsError> {
             let mut meta = self.meta.lock();
@@ -5448,6 +5624,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let _gate = self.shared.gate.enter()?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
@@ -5495,6 +5672,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn sync(&self, data_only: bool) -> Result<(), VfsError> {
+        let _gate = self.shared.gate.enter()?;
         if self.is_detached() || self.shared.mounted_ro {
             return Ok(());
         }
@@ -5545,6 +5723,11 @@ impl VfsInode for Ext4Inode {
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
+}
+
+/// If `inode` belongs to an `ext4` volume, return its per-volume [`SnapGate`].
+pub(crate) fn snap_gate_of(inode: &dyn VfsInode) -> Option<Arc<SnapGate>> {
+    inode.as_any().and_then(|a| a.downcast_ref::<Ext4Inode>()).map(|e| Arc::clone(e.snap_gate()))
 }
 
 /// Test seams for the ktests below: a block cache that counts and injects
@@ -10680,7 +10863,8 @@ crate::ktest!(
                 m.cache.fail_syncs.store(true, Ordering::Release);
                 kassert_eq!(m.fs.shared.cache.sync(), Err(BlockError::Io));
             }
-            kassert_eq!(m.fs.shared.cache.allocation_corrupt.lock().is_none(), device_first);
+            kassert_eq!(matches!(m.fs.shared.cache.cause(), Some(TripCause::Device)), device_first);
+            kassert_eq!(matches!(m.fs.shared.cache.cause(), Some(TripCause::Corrupt(_))), !device_first);
             kassert!(m.fs.errored());
             kassert!(!m.cache.frozen()); // running operations may still undo
             kassert_eq!(m.cache.range_skip_left(), 0);
@@ -11227,6 +11411,112 @@ crate::ktest!(
         kassert_eq!(read_all(&f)?, data);
         drop(writable);
         drop(maps);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_reclaim_skips_dirty_pages_while_snap_gate_closed() {
+        use self::ktest_util::*;
+        use crate::{kassert, kassert_eq};
+
+        let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 223)?;
+        let f = m.root.create(b"gate-reclaim", 0o644).map_err(|_| "create")?;
+        let p0 = pattern(PAGE_SIZE, 11);
+        let p1 = pattern(PAGE_SIZE, 22);
+        // Write page 0 and flush it to disk so it is cached & clean; then dirty page 1.
+        f.write_at(0, &p0).map_err(|_| "write p0")?;
+        f.sync(false).map_err(|_| "sync p0")?;
+        f.write_at(PAGE_SIZE as u64, &p1).map_err(|_| "write p1")?;
+
+        let f4 = m.fs.lookup_live_by_lock_id(f.lock_id()).ok_or("live")?;
+        kassert_eq!(f4.pages.lock().len(), 2);
+
+        // Close the gate on a background thread so this thread is at depth 0 (like kreclaimd).
+        let gate = Arc::clone(m.fs.gate());
+        let closed_ready = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let g = Arc::clone(&gate);
+        let cr = Arc::clone(&closed_ready);
+        let rel = Arc::clone(&release);
+        let closer = crate::sched::spawn("reclaim-closer", move || {
+            let _tok = g.close_with_timeout(2_000_000_000).expect("close gate");
+            cr.store(true, Ordering::Release);
+            while !rel.load(Ordering::Acquire) {
+                crate::sched::yield_now();
+            }
+        })
+        .map_err(|_| "spawn closer")?;
+
+        let deadline = time::now_ns() + 2_000_000_000;
+        while !closed_ready.load(Ordering::Acquire) && time::now_ns() < deadline {
+            crate::sched::yield_now();
+        }
+        kassert!(closed_ready.load(Ordering::Acquire));
+
+        // While gate is closed: reclaim evicts only the clean page (page 0), skipping dirty page 1.
+        kassert_eq!(f4.reclaim_dirty_pages(16), 1);
+        kassert_eq!(f4.pages.lock().len(), 1);
+        kassert!(f4.pages.lock().get(1).ok_or("dirty page 1 kept")?.is_dirty());
+
+        // Reopen the gate: reclaim now flushes and evicts dirty page 1.
+        release.store(true, Ordering::Release);
+        closer.join();
+        kassert_eq!(f4.reclaim_dirty_pages(16), 1);
+        kassert_eq!(f4.pages.lock().len(), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_store_full_trips_latch_with_store_full_cause() {
+        use crate::{kassert, kassert_eq};
+        use lumen_bcache::{BlockCache, BlockDevice, MemBlockDevice};
+
+        let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+        let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+        base.seed(0, &img);
+        // Tiny store: 33 header/table blocks + only 2 data pool blocks + 0 audit blocks.
+        let store_blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 2;
+        let store = Arc::new(MemBlockDevice::new(512, store_blocks * lumen_snap::SECTORS_PER_BLOCK));
+        lumen_snap::format_store(&*store, [0x42; 16], 0).map_err(|_| "format store")?;
+
+        let (snap_dev, _) = crate::blk::SnapDevice::open_and_recover(
+            0,
+            base.clone() as Arc<dyn BlockDevice>,
+            1,
+            store.clone() as Arc<dyn BlockDevice>,
+        )
+        .map_err(|_| "open snap")?;
+        // Small block cache (4 blocks) so evictions push writes straight to SnapDevice.
+        let bcache = Arc::new(SleepMutex::new(
+            BlockCache::new(snap_dev.clone() as Arc<dyn BlockDevice>, 4).map_err(|_| "bcache")?,
+        ));
+        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 224), false, Some(snap_dev.clone()))
+            .map_err(|_| "mount_with_snap")?;
+        fs.update_base_marker(Some(snap_dev.store_id())).map_err(|_| "mark base")?;
+        snap_dev.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
+
+        // Creating enough files to dirty >2 blocks forces an eviction/write that fills the 2-block pool.
+        let root = fs.root_inode();
+        let mut hit_err = false;
+        for i in 0..32u32 {
+            let name = alloc::format!("f{i}");
+            match root.create(name.as_bytes(), 0o644) {
+                Ok(_) => {}
+                Err(_) => {
+                    hit_err = true;
+                    break;
+                }
+            }
+        }
+        if !hit_err {
+            let _ = fs.shared.sync_bcache();
+        }
+        kassert!(fs.errored());
+        kassert_eq!(fs.trip_cause(), Some(TripCause::StoreFull));
+        kassert!(fs.read_only());
+        kassert_eq!(root.create(b"after-full", 0o644).err(), Some(VfsError::RoFs));
         Ok(())
     }
 );

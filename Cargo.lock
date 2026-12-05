@@ -537,6 +537,7 @@ dependencies = [
  "lumen-rand",
  "lumen-shell",
  "lumen-signal",
+ "lumen-snap",
  "lumen-sockabi",
  "lumen-synth",
  "lumen-term",
@@ -636,6 +637,13 @@ version = "0.0.1"
 dependencies = [
  "lumen-app-api",
  "lumen-font",
+]
+
+[[package]]
+name = "lumen-snap"
+version = "0.0.1"
+dependencies = [
+ "lumen-bcache",
 ]
 
 [[package]]

@@ -20,8 +20,52 @@ use crate::acpi::{self, PowerOff};
 use crate::arch::{irq, reset};
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use log::{info, warn};
 use lumen_acpi::{AcpiMode, Fadt};
+
+/// Holds the root volume's snap gate closed across shutdown/reboot after
+/// durably writing the Open layer map and `clean` mark (M11 N1, #655).
+///
+/// If power-off returns, dropping this guard clears `clean` durably before
+/// dropping `_closed` (which reopens the gate).
+struct CleanShutdownGuard {
+    snap: Arc<crate::blk::SnapDevice>,
+    _closed: crate::vfs::snap_gate::GateClosed,
+}
+
+impl Drop for CleanShutdownGuard {
+    fn drop(&mut self) {
+        if let Err(err) = self.snap.clear_clean_if_set() {
+            warn!(target: "snap", "failed to clear clean mark after power-off returned: {err}");
+        }
+    }
+}
+
+/// Close the root volume's snap gate, sync ext4, persist the Open map, and
+/// durably set `clean = true` when a healthy snapshotted root is mounted.
+fn prepare_clean_shutdown() -> Option<CleanShutdownGuard> {
+    let fs = crate::vfs::root_ext4()?;
+    let snap = fs.snap_device()?.clone();
+    if !fs.is_latch_healthy() || !snap.has_layers() || snap.undo_pending().is_some() {
+        return None;
+    }
+    let closed = match fs.close_gate_and_sync() {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(target: "snap", "clean shutdown: close gate/sync failed: {err:?}");
+            return None;
+        }
+    };
+    if !fs.is_latch_healthy() {
+        return None;
+    }
+    if let Err(err) = snap.mark_clean() {
+        warn!(target: "snap", "clean shutdown: failed to persist clean mark: {err}");
+        return None;
+    }
+    Some(CleanShutdownGuard { snap, _closed: closed })
+}
 
 /// How long to wait for a reset method, or S5, to take effect.
 const SETTLE_NS: u64 = 500_000_000;
@@ -53,6 +97,8 @@ fn first_method() -> Method {
 /// Reset the machine.
 pub fn reboot() -> ! {
     let first = first_method();
+    // Hold `GateClosed` across reset so no write follows the clean mark (#655).
+    let _clean = prepare_clean_shutdown();
     // For good: nothing below may be interrupted by a thread switch, and
     // nothing runs after a reset.
     irq::disable_for_good();
@@ -87,6 +133,11 @@ pub fn power_off_plan() -> Result<&'static PowerOff, String> {
 /// logged as a warning).
 pub fn power_off(plan: &PowerOff) -> String {
     let (fadt, s5) = (plan.fadt(), plan.s5());
+    // Close the gate, sync, and set `clean` durably before disabling IRQs;
+    // keep `_clean` alive across S5 so no write follows the mark. If S5
+    // returns, `_off` drops first (re-enabling IRQs) and then `_clean`'s Drop
+    // clears `clean` durably before reopening the gate (#655).
+    let _clean = prepare_clean_shutdown();
     info!(
         target: "power",
         "powering off: ACPI S5, SLP_TYP {}/{} into PM1a control {:#x}{}",
@@ -95,18 +146,21 @@ pub fn power_off(plan: &PowerOff) -> String {
         fadt.pm1a_control.port(),
         if fadt.pm1b_control.is_some() { " and PM1b" } else { "" }
     );
-    let _off = irq::push_off();
-    if !reset::acpi_mode(fadt.pm1a_control) {
-        switch_to_acpi_mode(fadt);
-    }
-    reset::enter_sleep(fadt.pm1a_control, fadt.pm1b_control, s5);
-    crate::time::spin(SETTLE_NS);
+    let sci_en = {
+        let _off = irq::push_off();
+        if !reset::acpi_mode(fadt.pm1a_control) {
+            switch_to_acpi_mode(fadt);
+        }
+        reset::enter_sleep(fadt.pm1a_control, fadt.pm1b_control, s5);
+        crate::time::spin(SETTLE_NS);
+        reset::acpi_mode(fadt.pm1a_control)
+    };
     let why = format!(
         "still on after ACPI S5 (SLP_TYP {}/{} into PM1a control {:#x}, SCI_EN {})",
         s5.a,
         s5.b,
         fadt.pm1a_control.port(),
-        if reset::acpi_mode(fadt.pm1a_control) { "set" } else { "clear" }
+        if sci_en { "set" } else { "clear" }
     );
     warn!(target: "power", "{why}");
     why

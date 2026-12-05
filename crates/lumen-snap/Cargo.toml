@@ -1,0 +1,12 @@
+[package]
+name = "lumen-snap"
+description = "Block-level copy-on-write snapshot store format, recovery, and redirect-on-write engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumen-bcache.workspace = true
+
+[lints]
+workspace = true

@@ -76,8 +76,10 @@ pub struct BlkEntry {
     pub dev: Arc<VirtioBlkDevice>,
     /// Reached only through [`Self::stats`] and [`Self::into_cache`]: a
     /// volume mounted on it reaches it through its own seam (`ext4`'s
-    /// `LatchedCache`, #349), never through the registry.
-    cache: Arc<SleepMutex<BlockCache<Arc<VirtioBlkDevice>>>>,
+    /// `LatchedCache`, #349), never through the registry. Uses trait-object
+    /// backing (`Arc<dyn BlockDevice>`) so `SnapDevice` can wrap the root
+    /// device between `BlockCache` and `VirtioBlkDevice` (#655).
+    cache: Arc<SleepMutex<BlockCache<Arc<dyn BlockDevice>>>>,
 }
 
 impl BlkEntry {
@@ -88,7 +90,7 @@ impl BlkEntry {
 
     /// Its block cache, for `vfs::init` alone, which mounts it behind the
     /// volume's seam.
-    pub fn into_cache(self) -> Arc<SleepMutex<BlockCache<Arc<VirtioBlkDevice>>>> {
+    pub fn into_cache(self) -> Arc<SleepMutex<BlockCache<Arc<dyn BlockDevice>>>> {
         self.cache
     }
 }
@@ -141,6 +143,15 @@ pub fn device(id: usize) -> Option<Arc<VirtioBlkDevice>> {
     match slots.get(id) {
         Some(SlotState::Bound(entry)) => Some(entry.dev.clone()),
         _ => None,
+    }
+}
+
+/// Replace the registered [`BlockCache`] for bound device `id` (used by
+/// `vfs::init` when wrapping the root volume in [`crate::blk::SnapDevice`]).
+pub fn replace_cache(id: usize, cache: Arc<SleepMutex<BlockCache<Arc<dyn BlockDevice>>>>) {
+    let mut slots = SLOTS.lock();
+    if let Some(SlotState::Bound(entry)) = slots.get_mut(id) {
+        entry.cache = cache;
     }
 }
 
@@ -249,7 +260,8 @@ fn bring_up(slot: usize, res: DeviceResources) -> Result<BlkEntry, ProbeError> {
         flushes: AtomicU64::new(0),
         state: SleepMutex::new(Some(inner)),
     });
-    let cache = BlockCache::new(dev.clone(), DEFAULT_CAPACITY)
+    let blk_dyn: Arc<dyn BlockDevice> = dev.clone();
+    let cache = BlockCache::new(blk_dyn, DEFAULT_CAPACITY)
         .map_err(|e| ProbeError::Unusable(format!("block cache init: {e}")))?;
     let cache = Arc::new(SleepMutex::new(cache));
 

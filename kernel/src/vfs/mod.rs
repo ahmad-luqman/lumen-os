@@ -18,6 +18,7 @@ pub mod inotify;
 pub mod namespace;
 pub mod page_cache;
 pub mod procfs;
+pub(crate) mod snap_gate;
 #[cfg(feature = "ktest")]
 mod tests;
 pub mod tmpfs;
@@ -172,6 +173,9 @@ static TABLES: KernelVfsTables = KernelVfsTables::from_namespace_backend(
 /// Mounted ext4 filesystems (including ktest/procfs volumes) for the
 /// page-cache reclaimer (#579). (`sync_all` uses `snapshot_filesystems`.)
 static EXT4_FILESYSTEMS: SleepMutex<Vec<Arc<ext4::Ext4FileSystem>>> = SleepMutex::new(Vec::new());
+/// The boot-mounted root `ext4` filesystem, if any (for `snap`, `undo`, and
+/// `power.rs`'s clean shutdown mark; #655).
+static ROOT_EXT4: SleepMutex<Option<Arc<ext4::Ext4FileSystem>>> = SleepMutex::new(None);
 /// Whether an ext4 volume was mounted as `/` at boot (used by the desktop
 /// launcher to decide whether to show "Linux terminal").
 static HAS_EXT4_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -179,6 +183,11 @@ static HAS_EXT4_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 /// True if an ext4 filesystem was mounted as `/` at boot.
 pub fn has_ext4_root() -> bool {
     HAS_EXT4_ROOT.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The boot-mounted root `ext4` filesystem, if `/` is ext4.
+pub fn root_ext4() -> Option<Arc<ext4::Ext4FileSystem>> {
+    ROOT_EXT4.lock().clone()
 }
 
 /// Global kernel VFS tables (`VfsCacheOps`).
@@ -316,15 +325,40 @@ pub fn init() {
     let mut devs = crate::blk::devices();
     devs.sort_by_key(|e| e.dev.addr());
 
-    let mut mounted_ext4: Option<(usize, Arc<ext4::Ext4FileSystem>)> = None;
-    for entry in devs {
+    // Pass 1: recognise snapshot store disks by magic without ever formatting
+    // or mounting them (M11 N1, #655).
+    let mut snap_stores: Vec<(usize, Arc<crate::blk::VirtioBlkDevice>, lumen_snap::StoreHeader)> = Vec::new();
+    let mut store_ids: Vec<usize> = Vec::new();
+    for entry in &devs {
         if entry.dev.is_failed() {
+            continue;
+        }
+        match lumen_snap::probe_header(&*entry.dev) {
+            Ok(Some(hdr)) => {
+                crate::blk::mark_write_protected(entry.id);
+                store_ids.push(entry.id);
+                snap_stores.push((entry.id, entry.dev.clone(), hdr));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(target: "snap", "blk{}: corrupt snapshot store header ({err:?}); ignored", entry.id);
+                crate::blk::mark_write_protected(entry.id);
+                store_ids.push(entry.id);
+            }
+        }
+    }
+
+    let mut mounted_ext4: Option<(usize, Arc<ext4::Ext4FileSystem>)> = None;
+    let mut reported_stores: Vec<usize> = Vec::new();
+    for entry in devs {
+        if entry.dev.is_failed() || store_ids.contains(&entry.id) {
             continue;
         }
         let hw_ro = entry.dev.info().read_only;
         let id = entry.id;
-        let cache: Arc<dyn ext4::LatchableCache> = entry.into_cache();
-        match has_ext4_magic(&*cache) {
+        let base_dev = entry.dev.clone();
+        let cache_raw = entry.into_cache();
+        match has_ext4_magic(&*cache_raw) {
             Ok(true) => {}
             Ok(false) => {
                 debug!(target: "vfs", "blk{}: no ext4 superblock", id);
@@ -335,15 +369,139 @@ pub fn init() {
                 continue;
             }
         }
-        match ext4::Ext4FileSystem::mount(cache, DevId::ROOT, hw_ro) {
+
+        // Open and recover a paired snapshot store before mounting the root (#655).
+        let base_marker = match lumen_snap::read_base_marker(&*base_dev) {
+            Ok(m) => m,
+            Err(err) => {
+                warn!(target: "snap", "blk{id}: can't read snapshot base marker: {err}");
+                None
+            }
+        };
+        let mut paired_snap: Option<Arc<crate::blk::SnapDevice>> = None;
+        let mut force_ro = hw_ro;
+        let mut commit_unreadable = false;
+
+        // Prefer an exact store_id match when the base is marked; otherwise try
+        // stores in PCI order.
+        let mut candidates: Vec<usize> = (0..snap_stores.len()).collect();
+        if let Some(want_id) = base_marker {
+            candidates.sort_by_key(|&idx| usize::from(snap_stores[idx].2.store_id != want_id));
+        }
+
+        for idx in candidates {
+            let (s_blk_id, ref s_dev, _) = snap_stores[idx];
+            let base_dyn: Arc<dyn BlockDevice> = base_dev.clone();
+            let store_dyn: Arc<dyn BlockDevice> = s_dev.clone();
+            match crate::blk::SnapDevice::open_and_recover(id, base_dyn, s_blk_id, store_dyn) {
+                Ok((snap_dev, report)) => {
+                    crate::blk::mark_write_protected(id);
+                    match report {
+                        lumen_snap::RecoveryReport::Empty { base_marked_matching } => {
+                            info!(
+                                target: "snap",
+                                "attached snapshot store blk{s_blk_id} to blk{id}{}",
+                                if base_marked_matching { " (base marker kept)" } else { "" }
+                            );
+                        }
+                        lumen_snap::RecoveryReport::Clean => {
+                            info!(target: "snap", "attached clean snapshot store blk{s_blk_id} to blk{id}");
+                        }
+                        lumen_snap::RecoveryReport::CrashEmptiedOpen { snapshot_id, dropped_blocks } => {
+                            warn!(
+                                target: "snap",
+                                "crash recovery emptied the open layer {snapshot_id} ({dropped_blocks} blocks); \
+                                 the volume is at snapshot {snapshot_id}"
+                            );
+                        }
+                        lumen_snap::RecoveryReport::Undone { target_id, dropped_layers } => {
+                            info!(
+                                target: "snap",
+                                "boot recovery completed undo to snapshot {target_id} (dropped {dropped_layers} layer(s))"
+                            );
+                        }
+                        lumen_snap::RecoveryReport::Committed { layers, blocks } => {
+                            info!(target: "snap", "committed {layers} layer(s), {blocks} blocks");
+                        }
+                        lumen_snap::RecoveryReport::CorruptMapDropped { snapshot_id, dropped_layers } => {
+                            error!(
+                                target: "snap",
+                                "corrupt layer map dropped {dropped_layers} layer(s); \
+                                 the volume is at snapshot {snapshot_id}"
+                            );
+                        }
+                    }
+                    paired_snap = Some(snap_dev);
+                    reported_stores.push(s_blk_id);
+                    break;
+                }
+                Err(lumen_snap::OpenError::ForeignStore) => {
+                    error!(target: "snap", "store on blk{s_blk_id} belongs to another volume; ignored");
+                    reported_stores.push(s_blk_id);
+                }
+                Err(lumen_snap::OpenError::CommitMapUnreadable { layer_id }) => {
+                    error!(
+                        target: "snap",
+                        "commit recovery can't read layer {layer_id}'s map; volume mounted read-only"
+                    );
+                    reported_stores.push(s_blk_id);
+                    force_ro = true;
+                    commit_unreadable = true;
+                    break;
+                }
+                Err(err) => {
+                    error!(target: "snap", "store on blk{s_blk_id} failed recovery ({err:?}); ignored");
+                    reported_stores.push(s_blk_id);
+                }
+            }
+        }
+
+        if paired_snap.is_none() && base_marker.is_some() && !commit_unreadable {
+            error!(target: "snap", "blk{id} was snapshotted but its store is missing; mounted read-only");
+            force_ro = true;
+        }
+
+        let mount_cache: Arc<dyn ext4::LatchableCache> = if let Some(ref snap_dev) = paired_snap {
+            let dyn_dev: Arc<dyn BlockDevice> = snap_dev.clone();
+            match lumen_bcache::BlockCache::new(dyn_dev, lumen_bcache::DEFAULT_CAPACITY) {
+                Ok(bc) => {
+                    let wrapped = Arc::new(SleepMutex::new(bc));
+                    crate::blk::replace_cache(id, wrapped.clone());
+                    wrapped
+                }
+                Err(err) => {
+                    warn!(target: "snap", "blk{id}: snap block cache init failed: {err}");
+                    continue;
+                }
+            }
+        } else {
+            cache_raw
+        };
+
+        match ext4::Ext4FileSystem::mount_with_snap(mount_cache, DevId::ROOT, force_ro, paired_snap.clone()) {
             Ok(fs) => {
+                // Mounting read-write clears `clean` durably before the first store write (#655).
+                if !fs.read_only()
+                    && let Some(ref snap_dev) = paired_snap
+                    && let Err(err) = snap_dev.clear_clean_if_set()
+                {
+                    warn!(target: "snap", "blk{id}: failed to clear clean mark on rw mount: {err}");
+                }
                 EXT4_FILESYSTEMS.lock().push(Arc::clone(&fs));
+                *ROOT_EXT4.lock() = Some(Arc::clone(&fs));
                 mounted_ext4 = Some((id, fs));
                 break;
             }
             Err(err) => {
                 warn!(target: "vfs", "blk{}: has an ext4 superblock but won't mount: {err:?}", id);
             }
+        }
+    }
+
+    for &(s_blk_id, _, ref hdr) in &snap_stores {
+        if !reported_stores.contains(&s_blk_id) {
+            let total_mib = (hdr.total_blocks * lumen_snap::BLOCK_SIZE as u64) / (1024 * 1024);
+            info!(target: "snap", "found snapshot store on blk{s_blk_id} ({total_mib} MiB); no volume attached");
         }
     }
 
@@ -1167,8 +1325,20 @@ pub fn vfstest_command(ctx: &mut Ctx<'_>, args: &[String]) {
         [sub, path] if sub == "rmdir" => vfstest_unlink(ctx, path, true),
         [sub, old, new] if sub == "rename" => vfstest_rename(ctx, old, new),
         [sub, path] if sub == "ls" => vfstest_ls(ctx, path),
+        [sub, path] if sub == "fsync" => vfstest_fsync(ctx, path),
         [sub] if sub == "dev-tmp-proc" => vfstest_dev_tmp_proc(ctx),
-        _ => ctx.fail("usage: vfstest <stat|cat|read|write|write-pattern|verify-pattern|mkdir|symlink|readlink|chmod|truncate|unlink|rmdir|rename|ls|dev-tmp-proc> ..."),
+        _ => ctx.fail("usage: vfstest <stat|cat|read|write|write-pattern|verify-pattern|mkdir|symlink|readlink|chmod|truncate|unlink|rmdir|rename|ls|fsync|dev-tmp-proc> ..."),
+    }
+}
+
+/// `vfstest fsync <path>`: flush a single file's dirty pages, metadata, and
+/// block cache to durable storage (`VfsInode::sync(false)`).
+fn vfstest_fsync(ctx: &mut Ctx<'_>, path: &str) {
+    match resolve_path_from_root(path).and_then(|inode| inode.sync(false)) {
+        Ok(()) => {
+            let _ = writeln!(ctx.out, "fsync: ok");
+        }
+        Err(err) => ctx.fail(format_args!("vfstest fsync: {err:?}")),
     }
 }
 
@@ -1449,7 +1619,7 @@ fn write_u32le(buf: &mut [u8], off: usize, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
-fn build_minimal_ext4_image_blocks(total_blocks: usize) -> Vec<u8> {
+pub(crate) fn build_minimal_ext4_image_blocks(total_blocks: usize) -> Vec<u8> {
     let mut img = vec![0u8; total_blocks * BLOCK_SIZE];
     let free_blocks = (total_blocks as u32) - USED_BLOCKS;
 
@@ -1876,6 +2046,61 @@ impl lumen_bcache::BlockDevice for MemBlkDev {
         Ok(())
     }
 }
+
+#[cfg(feature = "ktest")]
+crate::ktest!(
+    fn snap_unpaired_store_probed_without_writing_base_or_store() {
+        use crate::{kassert, kassert_eq};
+        use lumen_bcache::{BlockDevice, MemBlockDevice};
+
+        // 1. A blank base disk alongside a formatted snapshot store: probing
+        //    the store finds its header, probing the blank disk sees no ext4
+        //    magic, and neither disk is written.
+        let blank_base = Arc::new(MemBlockDevice::new(512, 16 * lumen_snap::SECTORS_PER_BLOCK));
+        let store = Arc::new(MemBlockDevice::new(512, 64 * lumen_snap::SECTORS_PER_BLOCK));
+        let store_id = [0x42u8; 16];
+        lumen_snap::format_store(&*store, store_id, 4).map_err(|_| "format_store")?;
+        store.clear_logs();
+        blank_base.clear_logs();
+        let store_before = store.volatile_snapshot();
+        let blank_before = blank_base.volatile_snapshot();
+
+        let hdr = lumen_snap::probe_header(&*store).map_err(|_| "probe store")?.ok_or("missing header")?;
+        kassert_eq!(hdr.store_id, store_id);
+        kassert_eq!(lumen_snap::probe_header(&*blank_base).map_err(|_| "probe blank")?, None);
+        let blank_cache = SleepMutex::new(
+            lumen_bcache::BlockCache::new(blank_base.clone() as Arc<dyn BlockDevice>, 16).map_err(|_| "bcache")?,
+        );
+        kassert!(!has_ext4_magic(&blank_cache).map_err(|_| "ext4 magic")?);
+        kassert!(store.write_log().is_empty());
+        kassert!(blank_base.write_log().is_empty());
+        kassert_eq!(store.volatile_snapshot(), store_before);
+        kassert_eq!(blank_base.volatile_snapshot(), blank_before);
+
+        // 2. An unmarked ext4 volume paired with an empty store attaches in
+        //    passthrough mode (RecoveryReport::Empty) with zero writes to base
+        //    or store.
+        let ext4_img = build_minimal_ext4_image_blocks(128);
+        let ext4_base = Arc::new(MemBlockDevice::new(512, (ext4_img.len() / 512) as u64));
+        ext4_base.seed(0, &ext4_img);
+        ext4_base.clear_logs();
+        let ext4_before = ext4_base.volatile_snapshot();
+        let (snap_dev, report) = crate::blk::SnapDevice::open_and_recover(
+            0,
+            ext4_base.clone() as Arc<dyn BlockDevice>,
+            1,
+            store.clone() as Arc<dyn BlockDevice>,
+        )
+        .map_err(|_| "open_and_recover")?;
+        kassert_eq!(report, lumen_snap::RecoveryReport::Empty { base_marked_matching: false });
+        kassert!(!snap_dev.has_layers());
+        kassert!(ext4_base.write_log().is_empty());
+        kassert!(store.write_log().is_empty());
+        kassert_eq!(ext4_base.volatile_snapshot(), ext4_before);
+        kassert_eq!(store.volatile_snapshot(), store_before);
+        Ok(())
+    }
+);
 
 /// Position selection under an inode's metadata lock.
 pub(crate) enum WritePos {

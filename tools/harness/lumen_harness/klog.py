@@ -121,6 +121,24 @@ TERMWIN_PTY_EXITED_INFO = (
 TRACE_LINUX_ON_INFO = r"INFO  trace: linux tracing on \((?:all|pid (?P<pid>\d+))\)$"
 TRACE_LINUX_OFF_INFO = r"INFO  trace: linux tracing off$"
 
+# M11 N1 (#655): snapshot store lifecycle, recovery, and pairing lines.
+SNAP_TAKEN_INFO = r"INFO  snap: snapshot (?P<id>\d+) taken \(label (?P<label>[^\n]*)\)$"
+SNAP_COMMITTED_INFO = r"INFO  snap: committed (?P<layers>\d+) layer\(s\), (?P<blocks>\d+) blocks$"
+SNAP_UNDO_PENDING_INFO = r"INFO  snap: undo to snapshot (?P<id>\d+) takes effect at the next boot$"
+SNAP_CRASH_RECOVERY_WARN = (
+    r"WARN  snap: crash recovery emptied the open layer (?P<id>\d+) "
+    r"\((?P<blocks>\d+) blocks\); the volume is at snapshot (?P=id)$"
+)
+SNAP_FOREIGN_STORE_ERROR = (
+    r"ERROR snap: store on blk(?P<blk>\d+) belongs to another volume; ignored$"
+)
+SNAP_MISSING_STORE_ERROR = (
+    r"ERROR snap: blk(?P<blk>\d+) was snapshotted but its store is missing; mounted read-only$"
+)
+SNAP_COMMIT_UNREADABLE_ERROR = (
+    r"ERROR snap: commit recovery can't read layer (?P<layer>\d+)'s map; volume mounted read-only$"
+)
+
 
 @dataclass(frozen=True)
 class HostTimed:
