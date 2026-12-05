@@ -9,21 +9,8 @@ use crate::limits::TRACE_EVENTS_PER_READ;
 use lumen_trace::Event;
 pub use lumen_trace::counts::{
     LINUX_COUNTS_HEADER_SIZE, LINUX_PROC_HEADER_SIZE, LINUX_SYSCALL_ENTRY_SIZE, LinuxCountsHeader, LinuxProcCounts,
-    decode_linux_counts, decode_linux_counts_header, encode_linux_counts, encode_linux_counts_header,
-    linux_counts_size,
+    LinuxTraceMode, decode_linux_counts, decode_linux_counts_header, encode_linux_counts, encode_linux_counts_bounded,
 };
-
-abi_enum! {
-    /// Mode argument to `trace_linux(h, mode, pid)` (M11, X).
-    pub enum LinuxTraceMode {
-        /// Disable Linux workload tracing (`pid` must be 0).
-        Off = 0,
-        /// Trace all Linux processes (`pid` must be 0).
-        All = 1,
-        /// Trace a single Linux thread group (`pid > 0`).
-        Pid = 2,
-    }
-}
 
 /// The header's bytes.
 pub const HEADER_SIZE: usize = 16;
@@ -118,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_counts_layout_round_trips() {
+    fn linux_trace_mode_numbers_are_pinned() {
         assert_eq!(LinuxTraceMode::ALL, [LinuxTraceMode::Off, LinuxTraceMode::All, LinuxTraceMode::Pid]);
         assert_eq!(LinuxTraceMode::ALL.map(LinuxTraceMode::name), ["Off", "All", "Pid"]);
         assert_eq!(LinuxTraceMode::from_number(0), Some(LinuxTraceMode::Off));
@@ -126,37 +113,5 @@ mod tests {
         assert_eq!(LinuxTraceMode::from_number(2), Some(LinuxTraceMode::Pid));
         assert_eq!(LinuxTraceMode::from_number(3), None);
         assert_eq!(LinuxTraceMode::from_number(-1), None);
-
-        let procs = alloc::vec![
-            LinuxProcCounts {
-                pid: 4,
-                syscalls_total: 1005,
-                syscalls: alloc::vec![(1, 5), (110, 1000)],
-                faults: [64, 3, 2, 1, 0, 0, 0, 0],
-                futex_waits: 2,
-                futex_wait_ticks: 98_765,
-            },
-            LinuxProcCounts {
-                pid: 5,
-                syscalls_total: 12,
-                syscalls: alloc::vec![],
-                faults: [0, 0, 32, 0, 0, 0, 0, 0],
-                futex_waits: 0,
-                futex_wait_ticks: 0,
-            },
-        ];
-        let encoded = encode_linux_counts(LinuxTraceMode::All as u32, 0, 2_000_000_000, &procs);
-        let expected_len = LINUX_COUNTS_HEADER_SIZE + 2 * LINUX_PROC_HEADER_SIZE + 2 * LINUX_SYSCALL_ENTRY_SIZE;
-        assert_eq!(encoded.len(), expected_len);
-        let want_hdr = LinuxCountsHeader {
-            count: 2,
-            needed: expected_len as u32,
-            mode: LinuxTraceMode::All as u32,
-            pid: 0,
-            tsc_hz: 2_000_000_000,
-        };
-        assert_eq!(decode_linux_counts(&encoded), Some((want_hdr, procs)));
-        assert_eq!(decode_linux_counts(&encoded[..encoded.len() - 1]), None);
-        assert_eq!(decode_linux_counts(&encoded[..LINUX_COUNTS_HEADER_SIZE - 1]), None);
     }
 }

@@ -246,7 +246,7 @@ pub struct Syscall {
     pub nr: u64,
     /// Syscall return value (negative for `-errno`).
     pub ret: i64,
-    /// Duration in TSC ticks.
+    /// Duration in TSC ticks, measured from the first entry across restarts.
     pub ticks: u64,
     /// Calling Linux thread id (tid).
     pub tid: u32,
@@ -342,6 +342,44 @@ impl TryFrom<u64> for FaultOutcome {
     }
 }
 
+/// How a handled user-space `#PF` was resolved (the non-failure subset of
+/// [`FaultOutcome`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// Fresh zero-filled or shared anonymous page.
+    Anon,
+    /// File-backed page fault (or shared file dirty promotion).
+    File,
+    /// Copy-on-write split (or sole-owner private promotion).
+    Cow,
+    /// Demand stack growth below `stack_committed`.
+    Stack,
+    /// PTE already allowed the access (stale TLB refresh).
+    Spurious,
+}
+
+impl Resolution {
+    pub const ALL: [Resolution; 5] =
+        [Resolution::Anon, Resolution::File, Resolution::Cow, Resolution::Stack, Resolution::Spurious];
+
+    /// Map this resolution to its trace [`FaultOutcome`].
+    pub const fn outcome(self) -> FaultOutcome {
+        match self {
+            Resolution::Anon => FaultOutcome::Anon,
+            Resolution::File => FaultOutcome::File,
+            Resolution::Cow => FaultOutcome::Cow,
+            Resolution::Stack => FaultOutcome::Stack,
+            Resolution::Spurious => FaultOutcome::Spurious,
+        }
+    }
+}
+
+impl From<Resolution> for FaultOutcome {
+    fn from(res: Resolution) -> Self {
+        res.outcome()
+    }
+}
+
 /// [`PAGE_FAULT`]: a ring-3 `#PF` handled in process `e.pid`, recorded in
 /// this CPU's Linux ring. `args`: `[cr2, err | outcome << 32, rip, ticks]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,7 +419,8 @@ impl PageFault {
 /// `args`: `[uaddr, ticks, result as u64, op]`.
 ///
 /// `result` is `0` when woken, `-ETIMEDOUT` on timeout, `-EAGAIN` on value
-/// mismatch after a spurious wake, or `-EINTR` when interrupted by a signal
+/// mismatch after a spurious wake, `-EFAULT` if re-reading the user futex word
+/// after a spurious wake faults, or `-EINTR` when interrupted by a signal
 /// (never `-ERESTARTSYS`; a restarted wait records one interrupted wait
 /// followed by the resumed wait).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,7 +429,7 @@ pub struct FutexWait {
     pub uaddr: u64,
     /// Time spent waiting in TSC ticks.
     pub ticks: u64,
-    /// Result (`0` when woken, or negative `-errno`: `-ETIMEDOUT`, `-EAGAIN`, `-EINTR`).
+    /// Result (`0` when woken, or negative `-errno`: `-ETIMEDOUT`, `-EAGAIN`, `-EFAULT`, `-EINTR`).
     pub result: i64,
     /// Raw Linux `futex(2)` operation word.
     pub op: u32,
@@ -529,6 +568,14 @@ mod tests {
         let full_err = PageFault { cr2: 0x1000, err: u32::MAX, outcome: FaultOutcome::Oom, rip: 0x2000, ticks: 7 };
         assert_eq!(PageFault::decode(&event(PAGE_FAULT, full_err.args())), Some(full_err));
         assert_eq!(PageFault::decode(&event(SYSCALL, [0, 0x7 | (1 << 32), 0, 0])), None);
+    }
+
+    #[test]
+    fn resolution_maps_to_fault_outcome() {
+        assert_eq!(
+            Resolution::ALL.map(FaultOutcome::from),
+            [FaultOutcome::Anon, FaultOutcome::File, FaultOutcome::Cow, FaultOutcome::Stack, FaultOutcome::Spurious,]
+        );
     }
 
     #[test]

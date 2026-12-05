@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use lumen_trace::Event;
-use lumen_trace::counts::{LinuxCountsHeader, LinuxProcCounts};
+use lumen_trace::counts::{LinuxCountsHeader, LinuxProcCounts, LinuxTraceMode};
 use lumen_trace::kind::{self, FaultOutcome, FutexWait, PageFault, Stream, Syscall};
 use lumen_trace::syscall_name;
 
@@ -167,7 +167,7 @@ pub struct LinuxView {
     prev_syscalls: BTreeMap<u32, u64>,
     prev_ns: Option<u64>,
     tsc_hz: u64,
-    filter_mode: u32,
+    filter_mode: LinuxTraceMode,
     filter_pid: u32,
 }
 
@@ -184,7 +184,7 @@ impl LinuxView {
             prev_syscalls: BTreeMap::new(),
             prev_ns: None,
             tsc_hz: 0,
-            filter_mode: 0,
+            filter_mode: LinuxTraceMode::Off,
             filter_pid: 0,
         }
     }
@@ -235,21 +235,16 @@ impl LinuxView {
 
     /// Apply a live per-process exact counter snapshot at timestamp `now_ns`.
     ///
-    /// Processes whose counters are all zero are omitted. Remaining processes
-    /// are sorted by `syscalls_per_sec` descending, breaking ties by `pid`
-    /// ascending. Pids absent from `snapshots` are pruned from `events_read` so
-    /// a later reused pid does not under-count [`Self::lost`].
+    /// Idle processes are already omitted by the kernel (`process::linux_trace_counts`).
+    /// Processes are sorted by `syscalls_per_sec` descending, breaking ties by
+    /// `pid` ascending. Pids absent from `snapshots` are pruned from
+    /// `events_read` so a later reused pid does not under-count [`Self::lost`].
     pub fn update_counts(&mut self, now_ns: u64, header: &LinuxCountsHeader, snapshots: &[LinuxProcCounts]) {
-        self.tsc_hz = header.tsc_hz;
-        self.filter_mode = header.mode;
-        self.filter_pid = header.pid;
+        self.update_header(header);
         let dt_ns = self.prev_ns.and_then(|prev| now_ns.checked_sub(prev)).filter(|&d| d > 0);
         let mut next_prev = BTreeMap::new();
         let mut procs = Vec::with_capacity(snapshots.len());
         for s in snapshots {
-            if s.is_zero() {
-                continue;
-            }
             let prev = self.prev_syscalls.get(&s.pid).copied().unwrap_or(0);
             let syscalls_per_sec = match dt_ns {
                 Some(dt) => {
@@ -280,30 +275,31 @@ impl LinuxView {
         self.procs = procs;
     }
 
-    /// Update the tracked kernel filter state from a header-only reply (e.g.
-    /// after `BufferTooSmall` wrote only the 24-byte header).
+    /// Update the tracked kernel filter state from a decoded header's `(mode, pid)`.
+    pub fn set_filter(&mut self, mode: LinuxTraceMode, pid: u32) {
+        self.filter_mode = mode;
+        self.filter_pid = pid;
+    }
+
+    /// Update the tracked kernel filter state and TSC frequency from a
+    /// header-only reply (e.g. after `BufferTooSmall` wrote only the 24-byte
+    /// header).
     pub fn update_header(&mut self, header: &LinuxCountsHeader) {
         self.tsc_hz = header.tsc_hz;
-        self.filter_mode = header.mode;
-        self.filter_pid = header.pid;
+        self.set_filter(header.trace_mode().unwrap_or(LinuxTraceMode::Off), header.pid);
     }
 
-    /// Kernel filter mode (`0` = Off, `1` = All, `2` = Pid).
-    pub fn filter_mode(&self) -> u32 {
-        self.filter_mode
-    }
-
-    /// Kernel filter target PID (`0` unless mode is `Pid`).
-    pub fn filter_pid(&self) -> u32 {
-        self.filter_pid
+    /// Whether the kernel's global Linux trace filter is currently enabled.
+    pub fn is_tracing(&self) -> bool {
+        self.filter_mode != LinuxTraceMode::Off
     }
 
     /// Display string for the `LinuxTrace` label from the kernel's filter.
     pub fn filter_label(&self) -> String {
         match self.filter_mode {
-            1 => String::from("all"),
-            2 => format!("pid {}", self.filter_pid),
-            _ => String::from("off"),
+            LinuxTraceMode::Off => String::from("off"),
+            LinuxTraceMode::All => String::from("all"),
+            LinuxTraceMode::Pid => format!("pid {}", self.filter_pid),
         }
     }
 
@@ -345,16 +341,7 @@ impl LinuxView {
     /// `faults`, `futex`), capped to [`TABLE_TEXT_BYTES`]. When processes do
     /// not all fit, emits a final `+N more\t\t\t\t` row.
     pub fn table_text(&self) -> String {
-        self.table_text_capped(TABLE_TEXT_BYTES)
-    }
-
-    /// Same as [`Self::table_text`], capped at `max_bytes`.
-    pub fn table_text_capped(&self, max_bytes: usize) -> String {
         let mut out = String::from("pid\tsyscalls/s\ttop\tfaults\tfutex");
-        if out.len() > max_bytes {
-            out.truncate(max_bytes);
-            return out;
-        }
         let total = self.procs.len();
         let mut row = String::new();
         for (i, p) in self.procs.iter().enumerate() {
@@ -369,18 +356,14 @@ impl LinuxView {
                 p.format_futex(self.tsc_hz)
             );
             let remaining_after = total - i - 1;
-            let reserve = if remaining_after == 0 {
-                0
-            } else {
-                // Worst-case `+N more\t\t\t\t` footer if the remaining rows won't fit.
-                format!("\n+{remaining_after} more\t\t\t\t").len()
-            };
-            if out.len() + row.len() + reserve <= max_bytes {
+            let reserve = if remaining_after == 0 { 0 } else { more_row_len(remaining_after) };
+            if out.len() + row.len() + reserve <= TABLE_TEXT_BYTES {
                 out.push_str(&row);
             } else {
                 let omitted = total - i;
                 let footer = format!("\n+{omitted} more\t\t\t\t");
-                if out.len() + footer.len() <= max_bytes {
+                debug_assert_eq!(footer.len(), more_row_len(omitted));
+                if out.len() + footer.len() <= TABLE_TEXT_BYTES {
                     out.push_str(&footer);
                 }
                 break;
@@ -388,6 +371,18 @@ impl LinuxView {
         }
         out
     }
+}
+
+/// Byte length of `"\n+{n} more\t\t\t\t"` without allocating.
+fn more_row_len(n: usize) -> usize {
+    let mut digits = 1usize;
+    let mut x = n / 10;
+    while x > 0 {
+        digits += 1;
+        x /= 10;
+    }
+    // "\n+" (2) + digits + " more\t\t\t\t" (9)
+    11 + digits
 }
 
 #[cfg(test)]
@@ -431,18 +426,25 @@ mod tests {
         let snap1 = LinuxProcCounts {
             pid: 10,
             syscalls_total: 100,
-            // Include a zero-count entry: must be left out of top_syscalls.
+            // 6 non-zero + 1 zero entry: tests top-5 truncation and tie-breaking.
             syscalls: vec![(0, 10), (1, 20), (3, 0), (9, 5), (110, 50), (202, 5), (257, 10)],
             faults: [64, 3, 0, 2, 1, 0, 0, 0],
             futex_waits: 1,
             futex_wait_ticks: 2_000_000, // 1 ms at 2 GHz
         };
-        // All-zero idle process must be omitted from procs.
-        let idle = LinuxProcCounts { pid: 11, ..Default::default() };
+        // <= 5 entries including a 0-count entry: the zero entry would remain
+        // visible after truncate(5) if zero-filtering were removed.
+        let snap_few = LinuxProcCounts {
+            pid: 12,
+            syscalls_total: 30,
+            syscalls: vec![(1, 20), (3, 0), (0, 10)],
+            ..Default::default()
+        };
         // First snapshot establishes baseline (dt = None -> rate 0).
-        v.update_counts(1_000_000_000, &hdr(2_000_000_000), &[snap1.clone(), idle]);
-        assert_eq!(v.procs().len(), 1);
+        v.update_counts(1_000_000_000, &hdr(2_000_000_000), &[snap1.clone(), snap_few]);
+        assert_eq!(v.procs().len(), 2);
         let p = &v.procs()[0];
+        assert_eq!(p.pid, 10);
         assert_eq!(p.syscalls_per_sec, 0);
         // Top 5 sorted by count desc, then nr asc: 110(50), 1(20), 0(10), 257(10), 9(5).
         assert_eq!(p.top_syscalls, vec![(110, 50), (1, 20), (0, 10), (257, 10), (9, 5)]);
@@ -451,6 +453,9 @@ mod tests {
         assert_eq!(p.format_top_syscalls(0), "-");
         assert_eq!(p.format_faults(), "Anon=64,File=3,Stack=2,Spurious=1");
         assert_eq!(p.format_futex(2_000_000_000), "1 (1ms)");
+        // Zero-count entry was dropped even with fewer than TOP_SYSCALLS entries.
+        assert_eq!(v.procs()[1].pid, 12);
+        assert_eq!(v.procs()[1].top_syscalls, vec![(1, 20), (0, 10)]);
 
         // Same timestamp twice (dt == 0) must not divide by zero and yields rate 0.
         v.update_counts(1_000_000_000, &hdr(2_000_000_000), core::slice::from_ref(&snap1));
@@ -465,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn lost_is_exact_counters_minus_events_read_per_live_process() {
+    fn lost_is_upper_bound_counters_minus_events_read_per_live_process() {
         let mut v = LinuxView::new(1);
         // Read 3 valid events + 1 malformed Stream::Linux event for pid 4,
         // and 2 events for pid 99 (which will exit and later be reused).
@@ -584,6 +589,7 @@ mod tests {
         assert_eq!(v.procs()[1].syscalls_per_sec, 5000);
         assert_eq!(v.procs()[2].pid, 108);
 
+        assert_eq!(TABLE_TEXT_BYTES, 4096);
         let text = v.table_text();
         assert!(text.len() <= TABLE_TEXT_BYTES, "len {} > {}", text.len(), TABLE_TEXT_BYTES);
         let lines: Vec<&str> = text.split('\n').collect();
@@ -600,6 +606,99 @@ mod tests {
         assert!(shown_procs > 0 && shown_procs < 100);
         let expected_more = format!("+{} more\t\t\t\t", 100 - shown_procs);
         assert_eq!(*lines.last().unwrap(), expected_more);
+        // One more row plus the updated footer would exceed TABLE_TEXT_BYTES.
+        let next_p = &v.procs()[shown_procs];
+        let next_row = format!(
+            "\n{}\t{}/s\t{}\t{}\t{}",
+            next_p.pid,
+            next_p.syscalls_per_sec,
+            next_p.format_top_syscalls(TOP_SYSCALLS),
+            next_p.format_faults(),
+            next_p.format_futex(v.tsc_hz())
+        );
+        let without_footer = text.len() - (expected_more.len() + 1);
+        let next_footer_len = more_row_len(100 - shown_procs - 1);
+        assert!(without_footer + next_row.len() + next_footer_len > TABLE_TEXT_BYTES);
+    }
+
+    #[test]
+    fn table_text_reserves_room_for_more_footer() {
+        // Construct a table whose penultimate row fits alone inside TABLE_TEXT_BYTES
+        // with fewer bytes remaining than `"\n+1 more\t\t\t\t"` needs (12 bytes),
+        // followed by one final row. The penultimate row must be omitted so
+        // `+2 more\t\t\t\t` fits cleanly within TABLE_TEXT_BYTES.
+        let mut v = LinuxView::new(1);
+        let h = hdr(1_000_000_000);
+        // Header is 31 bytes ("pid\tsyscalls/s\ttop\tfaults\tfutex").
+        // Each row with 4-digit pid, "0/s", 5 syscalls, faults, "0": measure exact length.
+        let make_proc = |pid: u32, extra_fault: u64| LinuxProcCounts {
+            pid,
+            syscalls_total: 100,
+            syscalls: vec![(110, 50), (257, 20), (9, 10), (1, 10), (0, 10)],
+            faults: [64, 8, 32, extra_fault, 0, 0, 0, 0],
+            futex_waits: 0,
+            futex_wait_ticks: 0,
+        };
+        let mut snaps = Vec::new();
+        let mut cur_len = "pid\tsyscalls/s\ttop\tfaults\tfutex".len();
+        let mut pid = 1000u32;
+        // Pack rows until adding one more standard row leaves < 12 bytes (and >= 0 bytes).
+        let sample_row_len = {
+            let mut tmp = LinuxView::new(1);
+            tmp.update_counts(1_000_000_000, &h, &[make_proc(1000, 0)]);
+            tmp.table_text().len() - cur_len
+        };
+        while cur_len + sample_row_len <= TABLE_TEXT_BYTES - sample_row_len {
+            snaps.push(make_proc(pid, 0));
+            cur_len += sample_row_len;
+            pid += 1;
+        }
+        // Now `rem = TABLE_TEXT_BYTES - cur_len` is in `[sample_row_len, 2 * sample_row_len)`.
+        // Craft a single penultimate row whose length leaves 1..=11 bytes (< 12 = more_row_len(1)).
+        let rem = TABLE_TEXT_BYTES - cur_len;
+        let target_penult_len = rem - 5; // leaves exactly 5 bytes (< 12)
+        // Build a proc whose formatted row length matches `target_penult_len` by adjusting
+        // fault count digits / syscall count digits.
+        let mut penult = LinuxProcCounts {
+            pid,
+            syscalls_total: 100,
+            syscalls: vec![(110, 50), (257, 20), (9, 10), (1, 10), (0, 10)],
+            faults: [1, 1, 1, 1, 1, 1, 1, 1],
+            futex_waits: 0,
+            futex_wait_ticks: 0,
+        };
+        // Trim non-zero faults or add digits until exact length matches.
+        let row_len_of = |p: &LinuxProcCounts| {
+            let mut tmp = LinuxView::new(1);
+            tmp.update_counts(1_000_000_000, &h, core::slice::from_ref(p));
+            tmp.table_text().len() - "pid\tsyscalls/s\ttop\tfaults\tfutex".len()
+        };
+        let mut f_idx = FaultOutcome::COUNT;
+        while row_len_of(&penult) > target_penult_len && f_idx > 0 {
+            f_idx -= 1;
+            penult.faults[f_idx] = 0;
+        }
+        // Pad digits in faults[0] (each *10 adds 1 byte) until within target_penult_len.
+        while row_len_of(&penult) < target_penult_len {
+            penult.faults[0] = penult.faults[0].saturating_mul(10).max(1);
+        }
+        let penult_len = row_len_of(&penult);
+        assert!(cur_len + penult_len <= TABLE_TEXT_BYTES, "penultimate row must fit alone");
+        assert!(
+            cur_len + penult_len + more_row_len(1) > TABLE_TEXT_BYTES,
+            "penultimate row must leave less than footer room"
+        );
+        let shown_before = snaps.len();
+        snaps.push(penult);
+        snaps.push(make_proc(pid + 1, 0));
+
+        v.update_counts(1_000_000_000, &h, &snaps);
+        let text = v.table_text();
+        assert!(text.len() <= TABLE_TEXT_BYTES);
+        let lines: Vec<&str> = text.split('\n').collect();
+        // Header + `shown_before` rows + `+2 more` (penultimate omitted to keep footer room).
+        assert_eq!(lines.len(), 1 + shown_before + 1);
+        assert_eq!(*lines.last().unwrap(), "+2 more\t\t\t\t");
     }
 
     #[test]
@@ -620,10 +719,13 @@ mod tests {
         assert_eq!(rows[0], "pid\tsyscalls/s\ttop\tfaults\tfutex");
         let cols: Vec<&str> = rows[1].split('\t').collect();
         assert_eq!(cols, vec!["4", "0/s", "getppid=1000", "Anon=64,Cow=32", "1 (420us)"]);
+        assert!(v.is_tracing());
         assert_eq!(v.filter_label(), "all");
         v.update_header(&LinuxCountsHeader { mode: 2, pid: 42, ..hdr(1_000_000_000) });
+        assert!(v.is_tracing());
         assert_eq!(v.filter_label(), "pid 42");
         v.update_header(&LinuxCountsHeader { mode: 0, pid: 0, ..hdr(1_000_000_000) });
+        assert!(!v.is_tracing());
         assert_eq!(v.filter_label(), "off");
     }
 

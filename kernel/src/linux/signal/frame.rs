@@ -69,7 +69,7 @@ pub fn deliver(
     frame: &mut SyscallFrame,
     delivery: process::HandlerDelivery,
     syscall: Option<lumen_signal::restart::SyscallExit>,
-) -> Result<(), FrameFailure> {
+) -> Result<lumen_signal::restart::RestartDecision, FrameFailure> {
     let process::HandlerDelivery { info, action, blocked, saved_mask, stack, fault } = delivery;
     let sig = info.signal();
     let pid = process::current_process().pid();
@@ -118,7 +118,7 @@ pub fn deliver(
     sched::restore_signal_fpu(None);
     install(frame, image.entry());
     let _ = sched::take_restart_block();
-    Ok(())
+    Ok(image.restart_decision())
 }
 
 fn word(bytes: &[u8], offset: usize) -> u64 {

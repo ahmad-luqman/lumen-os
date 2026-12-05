@@ -199,7 +199,12 @@ impl ProcTable {
                 out.push((pid, Arc::clone(proc)));
             }
         }
-        if live_count > out.capacity() { Some(live_count) } else { None }
+        if live_count > out.capacity() {
+            Some(live_count)
+        } else {
+            debug_assert!(out.capacity() >= live_count);
+            None
+        }
     }
     pub(super) fn has_extra_threads(&self, pid: u32) -> bool {
         !self.tree.threads(pid).is_empty()

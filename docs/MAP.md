@@ -366,11 +366,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   changes, handled device interrupts and `SpinLock`s that waited; `read`: any ring
   of an online CPU, events since a sequence number with the gap counted; `cpus`),
   and M11 X's Linux workload rings (#654: `Stream::Linux = 2`, per-CPU 4096-event
-  rings, off-by-default `LINUX` atomic filter `Off`/`All`/`Pid(tgid)`,
-  `record_linux_syscall`/`record_linux_page_fault`/`record_linux_futex_wait`
-  fed from `user::dispatch_syscall`, `idt.rs` ring-3 `#PF`, and `linux::futex::wait`;
+  rings, private off-by-default atomic filter `Off`/`All`/`Pid(tgid)` + generation
+  + `LINUX_CONTROL` `SleepMutex<u64>` with app-end reset via `release_linux_filter`,
+  `syscall_entry`/`syscall_exit`/`finish_pending_trace_syscall_eintr` fed from
+  `user::dispatch_syscall` and `linux::signal::resolve_restart`, `user_fault`
+  from `idt.rs` ring-3 `#PF`, and `record_linux_futex_wait` from `linux::futex::wait`;
   per-process atomic `TraceCounters` on `Process` with a lazily heap-allocated
-  512-entry syscall array; `FaultResult::Resolved(FaultOutcome)` in `mm/user_vm.rs`;
+  512-entry syscall array; `FaultResult::Resolved(Resolution)` in `mm/user_vm.rs`;
   `trace linux on [pid] | off` in `shell/xray.rs`). `acpi.rs`: ACPI
   discovery (CPUs, LAPIC, I/O APICs, HPET, the MCFG's ECAM regions, the S5
   power-off registers) and the firmware-table reader. `pci/mod.rs`: PCI
@@ -1734,7 +1736,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   number copied or counted missed once), `kind` (every kind's number, `Stream`
   incl. `Stream::Linux = 2` (#654) and `stream_of`: which ring each goes to, and
   typed layouts: `Switch`/`ThreadState`, `RunQueue`, `Irq`, `LockWait`,
-  `Syscall`, `PageFault`/`FaultOutcome`, `FutexWait`), `syscall` (#654:
+  `Syscall`, `PageFault`/`FaultOutcome`/`Resolution`, `FutexWait`), `counts`
+  (#654: `LinuxTraceMode`, `LinuxCountsHeader`, `LinuxProcCounts`, bounded
+  counts encoder/decoder), `syscall` (#654:
   `MAX_SYSCALL_NR = 512`, Linux x86-64 `syscall_name` table), `TextRing`, the byte ring of log lines `dmesg` reads (not lock-free), `repeats` (`klog::hold_repeats`' table; `Seen::is_held`, the logger's print-or-hold),
   and `ThreadName` (#276: a thread's name, 16 bytes inline like Linux's `comm`: at most 15 bytes cut
   at a character boundary, control characters (C0, DEL, C1) and U+2028/U+2029 as `?`; `from_path`,
@@ -1883,10 +1887,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   only the newest queue and thread) and the lanes'
   columns (`Column`, `Span`: empty, counted, a backlog's gap, offline;
   `COLUMNS`); `linux` (#654: `LinuxView`, `LinuxProc`, `LinuxEvent` aggregating
-  `Stream::Linux` events and exact `trace_linux_counts` into syscalls/s, top-5
-  named syscalls, faults by outcome, futex waits/duration, `lost` count, and
-  tab/newline `table_text`); `replay`, the fixed traces for CPU and Linux
-  frozen views (host-tested).
+  `Stream::Linux` events and exact `trace_linux_counts` into syscalls/s (sorted
+  descending, ties by `pid`), top-5 named syscalls, faults by outcome, futex
+  waits/duration, `lost` upper bound, and whole-row capped tab/newline
+  `table_text` with a `+N more` row); `replay`, the fixed traces for CPU and
+  Linux frozen views (host-tested).
 - `vendor/ext4plus`: ext4plus 0.1.0-rc.2's crate file with Lumen's fixes
   on top, each its own commit, its code marked `Lumen (#n)`
   (`[patch.crates-io]`, out of the workspace; #313: the htree hash's
@@ -2390,13 +2395,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
-- `tools/linux-m11/` (#652, #654): M11 test probes built with `$(MUSL_EXE)` into
-  `build/linux/` and staged in `alpine-rootfs.ext4` and `alpine-dev.ext4`:
-  `m11_winch` (foreground `SIGWINCH` + `TIOCGWINSZ` probe printing
-  `W <n> <rows> <cols>` for PTY resize scenarios), `m11_cred` (S1 credential
-  and capability probe), and `m11_xray` (built with `$(MUSL_EXE) -pthread`
-  for static pthreads; exercises 1000 `getppid`, 64 anon faults, 32 child CoW
-  faults, and a futex wait/wake handshake for X-ray's Linux workload scenario).
+- `tools/linux-m11/` (#652, #654): M11 test probes staged in `alpine-rootfs.ext4`
+  and `alpine-dev.ext4`: `m11_winch` (Rust, built with `$(MUSL_EXE)`; foreground
+  `SIGWINCH` + `TIOCGWINSZ` probe printing `W <n> <rows> <cols>` for PTY resize
+  scenarios), and the two static musl C probes built with `zig cc`: `m11_cred`
+  (S1 credential and capability probe) and `m11_xray` (`-pthread`; exercises
+  1000 `getppid`, 64 anon faults, 32 child CoW faults, and a futex wait/wake
+  handshake for X-ray's Linux workload scenario).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

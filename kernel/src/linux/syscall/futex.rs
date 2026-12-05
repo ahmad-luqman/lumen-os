@@ -177,8 +177,10 @@ pub(super) fn sys_clock_nanosleep(clockid: i32, flags: u32, req: UserPtr, rem: U
 crate::ktest!(
     fn sleep_and_futex_restart_preserve_deadlines() {
         use crate::linux::process::{KTEST_USER_VA as A, in_test_process};
+        use crate::trace::{LinuxFilter, LinuxFilterGuard};
         use crate::{kassert, kassert_eq};
-        in_test_process(|_| {
+        use lumen_trace::kind::FutexWait;
+        in_test_process(|pid| {
             let me = sched::current().ok_or("scheduler thread")?;
             let until = time::now_ns().saturating_add(60 * NS_PER_SEC);
             signal::raise_for_test(&me, lumen_signal::Signal::USR1);
@@ -209,7 +211,18 @@ crate::ktest!(
             kassert_eq!(block.deadline, Some(until));
             kassert_eq!(block.args, [A, u64::from(op), 0, 7]);
             let expired = signal::RestartBlock { deadline: Some(0), ..block };
-            kassert_eq!((expired.resume)(&expired), finish(Err(errno::ETIMEDOUT)));
+            {
+                let _guard = LinuxFilterGuard::set(LinuxFilter::Pid(pid));
+                let since = crate::trace::linux_heads();
+                kassert_eq!((expired.resume)(&expired), finish(Err(errno::ETIMEDOUT)));
+                let evs: alloc::vec::Vec<FutexWait> = crate::trace::linux_events_since(&since, pid)
+                    .map_err(|_| "linux_events_since")?
+                    .iter()
+                    .filter_map(FutexWait::decode)
+                    .collect();
+                kassert_eq!(evs.len(), 1);
+                kassert_eq!((evs[0].uaddr, evs[0].result, evs[0].op), (A, -(errno::ETIMEDOUT as i64), op));
+            }
             kassert!(sched::restart_block().is_none());
             kassert_eq!(wait(A, op, 0, bits, None), Err(signal::ERESTARTSYS));
             kassert!(sched::restart_block().is_none());

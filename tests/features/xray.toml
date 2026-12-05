@@ -4,7 +4,10 @@
 [[feature]]
 name = "Linux workload trace kinds, Stream::Linux routing, and x86-64 syscall name table"
 milestone = "M11"
-tests = ["cargo:lumen-trace"]
+tests = [
+    "cargo:lumen-trace",
+    "harness:test_syscalls::test_lumen_trace_syscall_table_matches_x86_64",
+]
 
 [[feature]]
 name = "X-ray LinuxView aggregation, lost-event accounting, and replay fixture"
@@ -26,7 +29,10 @@ tests = [
     "ktest:lumen_kernel::trace::user_fault_trace_helper_respects_filter_and_maps_none_to_segv",
     "ktest:lumen_kernel::trace::linux_syscall_table_matches_milestone_names",
     "ktest:lumen_kernel::user::linux_trace_restarted_syscall_records_once",
+    "ktest:lumen_kernel::user::linux_trace_signal_handler_eintr_and_sa_restart",
     "ktest:lumen_kernel::linux::futex::futex_wait_trace_point_respects_filter_and_records_args",
+    "ktest:lumen_kernel::linux::process::linux_trace_counts_collect_live_grows_on_retry",
+    "ktest:lumen_kernel::linux::process::linux_trace_counts_skips_idle_and_zombie_processes",
     "ktest:lumen_kernel::mm::user_vm::page_fault_outcomes_are_classified",
     "ktest:lumen_kernel::app::tests::trace_linux_host_calls_validate_and_round_trip",
 ]

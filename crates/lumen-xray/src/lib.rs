@@ -1,7 +1,8 @@
 //! X-ray's logic (#208; `apps/xray` is its window): the trace events an app
-//! reads from each CPU's two rings (`trace_read`, ARCHITECTURE section 8,
-//! "The `Trace` capability") turned into what X-ray shows. Host-tested,
-//! `no_std` with `alloc`.
+//! reads from each CPU's three rings (`Stream::Main`, `Stream::Xray`,
+//! `Stream::Linux`; `trace_read`, ARCHITECTURE section 8, "The `Trace`
+//! capability") turned into what X-ray shows. Host-tested, `no_std` with
+//! `alloc`.
 //!
 //! - **Per CPU** ([`Cpu`]): the run queue's length as its newest `runq`
 //!   event says it, the thread running as its newest `switch` says, and
@@ -259,7 +260,8 @@ impl View {
 
     /// Where the next read of CPU `cpu`'s ring `stream` starts (0 for one
     /// never read: the oldest event the ring holds). `Stream::Linux` is owned
-    /// by [`LinuxView`] and ignored here (returns 0).
+    /// by [`LinuxView`]: passing it trips a `debug_assert!` (and returns 0 in
+    /// release builds).
     pub fn since(&self, cpu: usize, stream: Stream) -> u64 {
         debug_assert!(stream != Stream::Linux, "Stream::Linux belongs to LinuxView");
         match stream {
@@ -270,14 +272,14 @@ impl View {
 
     /// A read of CPU `cpu`'s ring `stream` taken: its header's `next` and
     /// `missed`, and the events it copied, oldest first. `Stream::Linux` is
-    /// owned by [`LinuxView`] and ignored here.
+    /// owned by [`LinuxView`]: passing it trips a `debug_assert!` (and is a
+    /// no-op in release builds).
     pub fn read(&mut self, cpu: usize, stream: Stream, next: u64, missed: u64, events: &[Event]) {
         debug_assert!(stream != Stream::Linux, "Stream::Linux belongs to LinuxView");
-        let is_main = match stream {
-            Stream::Main => true,
-            Stream::Xray => false,
+        match stream {
+            Stream::Main | Stream::Xray => {}
             Stream::Linux => return,
-        };
+        }
         let c = &mut self.cpus[cpu];
         c.presence = Presence::Online;
         let ring = &mut c.rings[stream as usize];
@@ -289,7 +291,7 @@ impl View {
         let missed = if counted { missed } else { 0 };
         c.missed = Some(c.missed.unwrap_or(0).saturating_add(missed));
         // Known from its ring's first read on, at 0 if nothing came.
-        if is_main {
+        if stream == Stream::Main {
             c.switches = Some(c.switches.unwrap_or(0));
         } else {
             c.irqs = Some(c.irqs.unwrap_or(0));

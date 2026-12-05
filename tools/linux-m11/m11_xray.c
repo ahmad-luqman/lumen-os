@@ -1,3 +1,25 @@
+/*
+ * M11 X (#654) Linux workload probe for X-ray's live scenario.
+ *
+ * Protocol:
+ *   1. `m11_xray <fifo_path>` (launcher): creates `<fifo_path>` and forks a
+ *      session-leader daemon connected via `ready_pipe`, waits for the daemon
+ *      to send `"<daemon_pid> <child_pid>\n"`, prints `"ready <p> <c>\n"` to
+ *      stdout, and exits 0 so the shell command completes while the daemon and
+ *      child remain alive for X-ray to inspect.
+ *   2. Daemon:
+ *      - runs 1000 `getppid` syscalls,
+ *      - faults 64 fresh anonymous pages,
+ *      - faults 32 anonymous pages and forks a child that writes them (32 CoW
+ *        faults), signals `child_done`, and parks on `release_pipe`,
+ *      - spawns a waiter thread that sleeps on `FUTEX_WAIT` and wakes it from
+ *        the daemon thread (`FUTEX_WAKE`),
+ *      - writes `"<daemon_pid> <child_pid>\n"` to `ready_pipe`, then blocks in
+ *        `open(fifo_path, O_RDONLY)` until released.
+ *   3. `m11_xray --release <fifo_path>`: opens `<fifo_path>` for writing,
+ *      writes one byte, and closes it; the daemon wakes, closes `release_pipe`
+ *      so the child exits, reaps the child, unlinks `<fifo_path>`, and exits.
+ */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -19,7 +41,7 @@
 static _Atomic uint32_t futex_word = 0;
 static _Atomic pid_t waiter_tid = 0;
 
-static void fail_exit(const char *step, int err) {
+_Noreturn static void fail_exit(const char *step, int err) {
     fprintf(stderr, "FAIL %s errno=%d\n", step, err);
     fflush(stderr);
     _exit(2);
@@ -41,6 +63,14 @@ static ssize_t write_all(int fd, const void *buf, size_t len) {
     return (ssize_t)done;
 }
 
+static ssize_t read_eintr(int fd, void *buf, size_t len) {
+    ssize_t n;
+    do {
+        n = read(fd, buf, len);
+    } while (n < 0 && errno == EINTR);
+    return n;
+}
+
 static void *futex_waiter(void *arg) {
     (void)arg;
     pid_t tid = (pid_t)syscall(SYS_gettid);
@@ -52,13 +82,17 @@ static void *futex_waiter(void *arg) {
 }
 
 /* Return 1 if /proc/self/task/<tid>/stat reports state 'S', 0 if another state,
- * or -1 if /proc/self/task/<tid>/stat is unavailable (ENOENT). */
+ * or -1 if /proc/self/task/<tid>/stat is unavailable (ENOENT). Any other
+ * fopen error is fatal. */
 static int task_is_sleeping(pid_t tid) {
     char path[64];
     snprintf(path, sizeof(path), "/proc/self/task/%d/stat", (int)tid);
     FILE *f = fopen(path, "r");
     if (!f) {
-        return errno == ENOENT ? -1 : 0;
+        if (errno == ENOENT) {
+            return -1;
+        }
+        fail_exit("task_stat", errno);
     }
     char buf[256];
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
@@ -118,13 +152,12 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--release") == 0) {
         int fd = open(argv[2], O_WRONLY);
         if (fd < 0) {
-            fprintf(stderr, "FAIL open_fifo errno=%d\n", errno);
-            return 2;
+            fail_exit("open_fifo", errno);
         }
         if (write_all(fd, "x", 1) != 1) {
-            fprintf(stderr, "FAIL write_fifo errno=%d\n", errno);
+            int err = errno;
             close(fd);
-            return 2;
+            fail_exit("write_fifo", err);
         }
         close(fd);
         return 0;
@@ -136,33 +169,27 @@ int main(int argc, char **argv) {
     const char *fifo_path = argv[1];
     unlink(fifo_path);
     if (mkfifo(fifo_path, 0666) < 0) {
-        fprintf(stderr, "FAIL mkfifo errno=%d\n", errno);
-        return 2;
+        fail_exit("mkfifo", errno);
     }
 
     int ready_pipe[2];
     if (pipe(ready_pipe) < 0) {
-        fprintf(stderr, "FAIL ready_pipe errno=%d\n", errno);
-        return 2;
+        fail_exit("ready_pipe", errno);
     }
     pid_t daemon = fork();
     if (daemon < 0) {
-        fprintf(stderr, "FAIL fork_daemon errno=%d\n", errno);
-        return 2;
+        fail_exit("fork_daemon", errno);
     }
     if (daemon > 0) {
         close(ready_pipe[1]);
         char buf[64];
         size_t len = 0;
         while (len + 1 < sizeof(buf)) {
-            ssize_t n = read(ready_pipe[0], buf + len, sizeof(buf) - 1 - len);
+            ssize_t n = read_eintr(ready_pipe[0], buf + len, sizeof(buf) - 1 - len);
             if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                fprintf(stderr, "FAIL read_ready errno=%d\n", errno);
+                int err = errno;
                 close(ready_pipe[0]);
-                return 2;
+                fail_exit("read_ready", err);
             }
             if (n == 0) {
                 break;
@@ -182,10 +209,13 @@ int main(int argc, char **argv) {
             do {
                 waited = waitpid(daemon, &status, 0);
             } while (waited < 0 && errno == EINTR);
-            printf("FAIL daemon exited before ready status=0x%x\n", status);
-            return 2;
+            fprintf(stderr, "FAIL daemon exited before ready status=0x%x\n", status);
+            fflush(stderr);
+            _exit(2);
         }
-        printf("ready %d %d\n", parent_pid, child_pid);
+        if (printf("ready %d %d\n", parent_pid, child_pid) < 0) {
+            fail_exit("printf_ready", errno);
+        }
         return 0;
     }
     close(ready_pipe[0]);
@@ -245,24 +275,20 @@ int main(int argc, char **argv) {
         }
         close(child_done[1]);
         char b;
-        while (read(release_pipe[0], &b, 1) < 0 && errno == EINTR) {
-        }
+        (void)read_eintr(release_pipe[0], &b, 1);
         close(release_pipe[0]);
         _exit(0);
     }
     close(child_done[1]);
     close(release_pipe[0]);
     char ack;
-    ssize_t ack_n;
-    do {
-        ack_n = read(child_done[0], &ack, 1);
-    } while (ack_n < 0 && errno == EINTR);
+    ssize_t ack_n = read_eintr(child_done[0], &ack, 1);
     if (ack_n != 1) {
         fail_exit("read_child_done", ack_n < 0 ? errno : EPIPE);
     }
     close(child_done[0]);
 
-    /* 5. Wait on a futex woken by another thread. */
+    /* 5. Spawn a waiter thread that sleeps on FUTEX_WAIT and wake it from this thread. */
     if (run_futex_handshake() != 0) {
         fail_exit("futex_handshake", errno);
     }
@@ -276,19 +302,16 @@ int main(int argc, char **argv) {
     close(ready_pipe[1]);
 
     int ffd = open(fifo_path, O_RDONLY);
-    if (ffd >= 0) {
-        char buf[16];
-        for (;;) {
-            ssize_t n = read(ffd, buf, sizeof(buf));
-            if (n > 0 || (n < 0 && errno == EINTR)) {
-                continue;
-            }
-            break;
-        }
-        close(ffd);
+    if (ffd < 0) {
+        fail_exit("fifo-open", errno);
     }
+    char buf[16];
+    while (read_eintr(ffd, buf, sizeof(buf)) > 0) {
+    }
+    close(ffd);
 
     close(release_pipe[1]);
     (void)waitpid(child, NULL, 0);
+    (void)unlink(fifo_path);
     return 0;
 }

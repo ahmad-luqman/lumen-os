@@ -19,6 +19,7 @@ use lumen_elf::stack::{AuxvInfo, InitialStack, StackBuildError, build_initial_st
 use lumen_mm::paging::{Attrs, MapError, WalkEnd};
 use lumen_mm::{FRAME_SIZE, PhysFrame, VirtAddr};
 use lumen_trace::kind::FaultOutcome;
+pub use lumen_trace::kind::Resolution;
 use lumen_vfs::{AccessMode, DevId, Ino, OpenFile, OpenGuard, VfsError, VfsInode, VfsLock};
 use lumen_vm::maps::ImageRange;
 use lumen_vm::{
@@ -195,34 +196,6 @@ pub enum StackGrowth {
     /// Disallow stack growth (Linux GUP paths: `fault_in_writable`,
     /// `MADV_POPULATE_*`).
     Deny,
-}
-
-/// How a resolved user page fault was satisfied (M11, X).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Resolution {
-    Anon,
-    File,
-    Cow,
-    Stack,
-    Spurious,
-}
-
-impl Resolution {
-    const fn outcome(self) -> FaultOutcome {
-        match self {
-            Self::Anon => FaultOutcome::Anon,
-            Self::File => FaultOutcome::File,
-            Self::Cow => FaultOutcome::Cow,
-            Self::Stack => FaultOutcome::Stack,
-            Self::Spurious => FaultOutcome::Spurious,
-        }
-    }
-}
-
-impl From<Resolution> for FaultOutcome {
-    fn from(r: Resolution) -> Self {
-        r.outcome()
-    }
 }
 
 /// Outcome of [`AddressSpace::handle_page_fault_with`].

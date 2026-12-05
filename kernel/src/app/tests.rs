@@ -203,9 +203,12 @@ fn func_import(module: &str, field: &str, ty: u8) -> Vec<u8> {
     [name(module), name(field), vec![0x00, ty]].concat()
 }
 
-/// A test app's state (not in the table).
+/// A test app's state (not in the table; non-zero id so it never collides with
+/// the shell/kernel owner id `0`).
 fn test_state() -> Arc<AppState> {
-    Arc::new(AppState::new(0, "test"))
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+    Arc::new(AppState::new(NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed), "test"))
 }
 
 /// `bytes` loaded on this thread for `state`, holding `grants`.
@@ -650,9 +653,10 @@ crate::ktest!(
         }
         // Still loading, stopped by `q`: the kill hint.
         let launched = runtime::Launched { state: test_state() };
+        let id = launched.state.id;
         crate::kassert_eq!(
             runtime::stopped_by(&launched, "hello", lumen_shell::Key::Char('q')),
-            Some(String::from("run: hello: still loading (kill 0 ends it)"))
+            Some(alloc::format!("run: hello: still loading (kill {id} ends it)"))
         );
         Ok(())
     }
@@ -952,24 +956,24 @@ crate::ktest!(
         crate::kassert_eq!(crate::trace::linux_filter(), LinuxFilter::Off);
 
         // Below header size is refused without writing a header.
-        crate::kassert!(matches!(
-            host::read_linux_counts(LINUX_COUNTS_HEADER_SIZE - 1),
-            host::LinuxCountsReply::TooSmall(None)
-        ));
+        crate::kassert_eq!(host::read_linux_counts(LINUX_COUNTS_HEADER_SIZE - 1), Err(Vec::new()));
 
-        // Under All: run N getppid syscalls in a live test process, check its
-        // exact counts, check BufferTooSmall + needed header, then confirm the
-        // process disappears once it exits.
+        // Under All: an idle process (zero counters) is omitted; after N
+        // getppid syscalls it appears with exact counts; BufferTooSmall returns
+        // the 24-byte header with `needed`; once it exits its pid disappears.
         crate::kassert_eq!(host::set_trace_linux(LinuxTraceMode::All as i32, 0), Ok(()));
         const N: u32 = 7;
         let child_pid = in_test_process(|pid| -> Result<u32, &'static str> {
+            // Before any traced event, this live process is idle and excluded.
+            let idle_bytes = host::read_linux_counts(64 * 1024).map_err(|_| "expected Ok counts reply (idle)")?;
+            let (_, idle_procs) = decode_linux_counts(&idle_bytes).ok_or("decode_linux_counts idle failed")?;
+            crate::kassert!(!idle_procs.iter().any(|p| p.pid == pid));
+
             for _ in 0..N {
                 let mut frame = SyscallFrame { rax: 110, ..Default::default() }; // getppid
                 let _ = crate::user::dispatch_syscall(&mut frame);
             }
-            let host::LinuxCountsReply::Full(bytes) = host::read_linux_counts(64 * 1024) else {
-                return Err("expected Full counts reply");
-            };
+            let bytes = host::read_linux_counts(64 * 1024).map_err(|_| "expected Ok counts reply")?;
             let (hdr, procs) = decode_linux_counts(&bytes).ok_or("decode_linux_counts failed")?;
             crate::kassert_eq!(hdr.mode, LinuxTraceMode::All as u32);
             crate::kassert_eq!(hdr.pid, 0);
@@ -978,26 +982,23 @@ crate::ktest!(
             crate::kassert_eq!(row.syscalls_total, u64::from(N));
             crate::kassert_eq!(row.syscalls.as_slice(), &[(110, N)]);
 
-            // Buffer with room only for the header returns TooSmall(Some(hdr))
+            // Buffer with room only for the header returns Err(hdr_bytes)
             // with `needed` set; retrying with `needed` bytes succeeds.
-            let host::LinuxCountsReply::TooSmall(Some(hdr_bytes)) = host::read_linux_counts(LINUX_COUNTS_HEADER_SIZE)
-            else {
-                return Err("expected TooSmall(Some(header)) for header-sized buffer");
+            let Err(hdr_bytes) = host::read_linux_counts(LINUX_COUNTS_HEADER_SIZE) else {
+                return Err("expected Err(header) for header-sized buffer");
             };
+            crate::kassert_eq!(hdr_bytes.len(), LINUX_COUNTS_HEADER_SIZE);
             let small_hdr = decode_linux_counts_header(&hdr_bytes).ok_or("decode header")?;
             crate::kassert_eq!(small_hdr.mode, LinuxTraceMode::All as u32);
             crate::kassert!(small_hdr.needed as usize > LINUX_COUNTS_HEADER_SIZE);
-            let host::LinuxCountsReply::Full(exact) = host::read_linux_counts(small_hdr.needed as usize) else {
-                return Err("retry at needed size should succeed");
-            };
+            let exact = host::read_linux_counts(small_hdr.needed as usize)
+                .map_err(|_| "retry at needed size should succeed")?;
             crate::kassert_eq!(exact.len(), small_hdr.needed as usize);
             Ok(pid)
         })??;
 
         // After the test process ends, its pid is gone from trace_linux_counts.
-        let host::LinuxCountsReply::Full(after) = host::read_linux_counts(64 * 1024) else {
-            return Err("expected Full counts after child exit");
-        };
+        let after = host::read_linux_counts(64 * 1024).map_err(|_| "expected Ok counts after child exit")?;
         let (_, procs) = decode_linux_counts(&after).ok_or("decode after exit")?;
         crate::kassert!(!procs.iter().any(|p| p.pid == child_pid));
         Ok(())

@@ -17,7 +17,7 @@ use lumen_shell::{Command, Table, words};
 
 pub type Run = fn(&mut Ctx<'_>, &[String]);
 
-const TRACE_USAGE: &str =
+pub(super) const TRACE_USAGE: &str =
     "usage: trace [n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since] | linux <on [pid] | off>]";
 
 pub static COMMANDS: Table<Run> = Table(&[

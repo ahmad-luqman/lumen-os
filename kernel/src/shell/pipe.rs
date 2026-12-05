@@ -352,13 +352,11 @@ crate::ktest!(
 crate::ktest!(
     fn a_command_s_usage_and_errors_reach_the_console_not_the_pipeline() {
         use crate::kassert_eq;
+        let trace_usage = alloc::format!("{}\n", super::commands::TRACE_USAGE);
         let cases = [
             ("seq x | count", "usage: seq <n> (up to 10000)\n"),
             ("seq x | grep 1", "usage: seq <n> (up to 10000)\n"),
-            (
-                "trace x | count",
-                "usage: trace [n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since] | linux <on [pid] | off>]\n",
-            ),
+            ("trace x | count", trace_usage.as_str()),
             ("sleep x | count", "usage: sleep <ms> (up to 60000)\n"),
             ("top 0 | count", "usage: top [frames] (q or Ctrl-C quits)\n"),
             ("cpus x | where busy > 5", "usage: cpus\n"),

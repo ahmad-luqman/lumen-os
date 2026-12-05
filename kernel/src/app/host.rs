@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use lumen_app_api::end::EndReason;
 use lumen_app_api::limits::{BYTE_FUEL, CALL_FUEL, EVENT_FUEL, LOG_FUEL, TEXT_BYTES, TRACE_EVENTS_PER_READ};
 use lumen_app_api::text::{self, LogText};
-use lumen_app_api::trace::{EVENT_SIZE, HEADER_SIZE, LinuxTraceMode, encode_linux_counts, events_that_fit, header};
+use lumen_app_api::trace::{EVENT_SIZE, HEADER_SIZE, encode_linux_counts_bounded, events_that_fit, header};
 use lumen_app_api::{Error, Grant, Kind, LogLevel, range, returned, returned64};
 use lumen_trace::{Event, Stream};
 use wasmi::{Caller, Linker};
@@ -257,58 +257,42 @@ pub(super) fn set_trace_linux(mode: i32, pid: i32) -> Result<(), Error> {
 }
 
 fn set_trace_linux_by(mode: i32, pid: i32, owner: u64) -> Result<(), Error> {
-    let filter = match LinuxTraceMode::from_number(mode).ok_or(Error::BadArgument)? {
-        LinuxTraceMode::Off if pid == 0 => trace::LinuxFilter::Off,
-        LinuxTraceMode::All if pid == 0 => trace::LinuxFilter::All,
-        LinuxTraceMode::Pid if pid > 0 => trace::LinuxFilter::Pid(pid as u32),
-        _ => return Err(Error::BadArgument),
-    };
+    let filter = trace::LinuxFilter::from_wire(mode, pid).ok_or(Error::BadArgument)?;
     trace::set_linux_filter_by(filter, owner);
     Ok(())
-}
-
-/// Result of [`read_linux_counts`].
-pub(super) enum LinuxCountsReply {
-    /// Complete encoded reply (header + all live non-zero process records).
-    Full(Vec<u8>),
-    /// Buffer was too small: `Some(header)` when `len >= LINUX_COUNTS_HEADER_SIZE`
-    /// (the caller writes the 24-byte header with `needed` set and returns
-    /// `BufferTooSmall`), or `None` when `len < LINUX_COUNTS_HEADER_SIZE`
-    /// (guest buffer untouched).
-    TooSmall(Option<[u8; lumen_app_api::trace::LINUX_COUNTS_HEADER_SIZE]>),
 }
 
 fn trace_linux_counts(c: &mut C<'_>, h: i32, buf: i32, len: i32) -> Result<i32, Error> {
     c.data().grant_of(h, Kind::Trace)?;
     let out = range::range(buf, len, memory_len(c))?;
     match read_linux_counts(out.len()) {
-        LinuxCountsReply::Full(bytes) => {
+        Ok(bytes) => {
             runtime::charge(&mut *c, BYTE_FUEL * bytes.len() as u64);
             write_out(c, out.start, &bytes);
             Ok(bytes.len() as i32)
         }
-        LinuxCountsReply::TooSmall(Some(hdr)) => {
-            runtime::charge(&mut *c, BYTE_FUEL * hdr.len() as u64);
-            write_out(c, out.start, &hdr);
+        Err(hdr) => {
+            if !hdr.is_empty() {
+                debug_assert!(hdr.len() <= out.len());
+                runtime::charge(&mut *c, BYTE_FUEL * hdr.len() as u64);
+                write_out(c, out.start, &hdr);
+            }
             Err(Error::BufferTooSmall)
         }
-        LinuxCountsReply::TooSmall(None) => Err(Error::BufferTooSmall),
     }
 }
 
 /// `trace_linux_counts`'s encoding and buffer check (shared with ktests).
-pub(super) fn read_linux_counts(len: usize) -> LinuxCountsReply {
+///
+/// Returns `Ok(bytes)` with the full encoded reply, or `Err(hdr)` when `len`
+/// is too small (`hdr` is the 24-byte header with `needed` set when
+/// `len >= LINUX_COUNTS_HEADER_SIZE`, or empty when `len` is smaller).
+pub(super) fn read_linux_counts(len: usize) -> Result<Vec<u8>, Vec<u8>> {
     if len < lumen_app_api::trace::LINUX_COUNTS_HEADER_SIZE {
-        return LinuxCountsReply::TooSmall(None);
+        return Err(Vec::new());
     }
     let tsc_hz = time::tsc().map_or(0, |c| c.hz());
     let (mode, pid) = trace::linux_filter().wire();
     let procs = crate::linux::process::linux_trace_counts();
-    let bytes = encode_linux_counts(mode, pid, tsc_hz, &procs);
-    if bytes.len() > len {
-        let hdr: [u8; lumen_app_api::trace::LINUX_COUNTS_HEADER_SIZE] =
-            bytes[..lumen_app_api::trace::LINUX_COUNTS_HEADER_SIZE].try_into().expect("header bytes");
-        return LinuxCountsReply::TooSmall(Some(hdr));
-    }
-    LinuxCountsReply::Full(bytes)
+    encode_linux_counts_bounded(mode, pid, tsc_hz, &procs, len).map_err(|hdr| hdr.to_vec())
 }

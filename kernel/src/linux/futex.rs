@@ -658,7 +658,6 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_futex::FUTEX_BITSET_MATCH_ANY as ANY;
         use lumen_trace::kind::FutexWait;
-        use lumen_trace::{Event, Stream};
 
         in_test_process(|pid| {
             let proc = current_process();
@@ -667,51 +666,40 @@ crate::ktest!(
             let op_bitset = general::FUTEX_WAIT_BITSET | general::FUTEX_PRIVATE_FLAG;
             let _guard = LinuxFilterGuard::set(LinuxFilter::Off);
 
-            let read_all_futex = |since: &[u64; crate::arch::MAX_CPUS]| -> alloc::vec::Vec<FutexWait> {
-                let mut found = alloc::vec::Vec::new();
-                let mut out = [Event::default(); 32];
-                for (c, &start) in since.iter().enumerate().take(crate::trace::cpus()) {
-                    let mut s = start;
-                    while let Ok(r) = crate::trace::read(Stream::Linux, c, s, &mut out) {
-                        for e in &out[..r.copied] {
-                            if e.pid == pid
-                                && let Some(fw) = FutexWait::decode(e)
-                            {
-                                found.push(fw);
-                            }
-                        }
-                        s = r.next;
-                        if r.copied == 0 {
-                            break;
-                        }
-                    }
-                }
-                found
-            };
-            let snapshot_heads =
-                || -> [u64; crate::arch::MAX_CPUS] { core::array::from_fn(|c| crate::trace::head(Stream::Linux, c)) };
+            let read_all_futex =
+                |since: &[u64; crate::arch::MAX_CPUS]| -> Result<alloc::vec::Vec<FutexWait>, &'static str> {
+                    let events = crate::trace::linux_events_since(since, pid).map_err(|_| "linux_events_since")?;
+                    Ok(events.iter().filter_map(FutexWait::decode).collect())
+                };
 
             // 1. Off: timed-out wait records nothing and keeps counters at 0.
-            let since = snapshot_heads();
+            let since = crate::trace::linux_heads();
             let d = time::now_ns().saturating_add(2_000_000);
             kassert_eq!(wait(A, op_priv, 0, ANY, Some(d)), Err(errno::ETIMEDOUT));
-            kassert!(read_all_futex(&since).is_empty());
+            kassert!(read_all_futex(&since)?.is_empty());
             kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 0);
 
             // 2. Pid(other): timed-out wait for `pid` is filtered out.
             crate::trace::set_linux_filter(LinuxFilter::Pid(other));
-            let since = snapshot_heads();
+            let since = crate::trace::linux_heads();
             let d = time::now_ns().saturating_add(2_000_000);
             kassert_eq!(wait(A, op_priv, 0, ANY, Some(d)), Err(errno::ETIMEDOUT));
-            kassert!(read_all_futex(&since).is_empty());
+            kassert!(read_all_futex(&since)?.is_empty());
             kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 0);
 
-            // 3. Pid(me): timed out -> -ETIMEDOUT, woken -> 0, interrupted -> -EINTR.
+            // 3. Pid(me): first-try EAGAIN (value mismatch before enqueue)
+            // records nothing and leaves `futex_waits` unchanged.
             crate::trace::set_linux_filter(LinuxFilter::Pid(pid));
-            let since = snapshot_heads();
+            let since = crate::trace::linux_heads();
+            kassert_eq!(wait(A, op_priv, 1, ANY, None), Err(errno::EAGAIN));
+            kassert!(read_all_futex(&since)?.is_empty());
+            kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 0);
+
+            // Timed out -> -ETIMEDOUT, woken -> 0, interrupted -> -EINTR.
+            let since = crate::trace::linux_heads();
             let d = time::now_ns().saturating_add(5_000_000);
             kassert_eq!(wait(A, op_priv, 0, ANY, Some(d)), Err(errno::ETIMEDOUT));
-            let evs = read_all_futex(&since);
+            let evs = read_all_futex(&since)?;
             kassert_eq!(evs.len(), 1);
             kassert_eq!((evs[0].uaddr, evs[0].result, evs[0].op), (A, -(errno::ETIMEDOUT as i64), op_priv));
             kassert!(evs[0].ticks > 0);
@@ -720,19 +708,19 @@ crate::ktest!(
             kassert!(snap.futex_wait_ticks >= evs[0].ticks);
 
             // Woken wait on A + 4 with FUTEX_WAIT_BITSET | PRIVATE.
-            let since = snapshot_heads();
+            let since = crate::trace::linux_heads();
             let child = spawn_test_thread(move |_| wait(A + 4, op_bitset, 0, ANY, None))?;
             kassert!(child.settle());
             kassert_eq!(wake(A + 4, true, 1, ANY), Ok(1));
             kassert_eq!(child.join()?, Ok(0));
-            let evs = read_all_futex(&since);
+            let evs = read_all_futex(&since)?;
             kassert_eq!(evs.len(), 1);
             kassert_eq!((evs[0].uaddr, evs[0].result, evs[0].op), (A + 4, 0, op_bitset));
             kassert!(evs[0].ticks > 0);
             kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 2);
 
             // Interrupted wait on A + 8 returns ERESTARTSYS to caller, but records -EINTR.
-            let since = snapshot_heads();
+            let since = crate::trace::linux_heads();
             let child = spawn_test_thread(move |_| {
                 let r = wait(A + 8, op_priv, 0, ANY, None);
                 sched::clear_current_sigpending();
@@ -741,7 +729,7 @@ crate::ktest!(
             kassert!(child.settle());
             super::signal::raise_for_test(child.thread(), lumen_signal::Signal::USR1);
             kassert_eq!(child.join()?, Err(super::signal::ERESTARTSYS));
-            let evs = read_all_futex(&since);
+            let evs = read_all_futex(&since)?;
             kassert_eq!(evs.len(), 1);
             kassert_eq!((evs[0].uaddr, evs[0].result, evs[0].op), (A + 8, -(errno::EINTR as i64), op_priv));
             kassert!(evs[0].ticks > 0);

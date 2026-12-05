@@ -585,6 +585,17 @@ def test_xray_traces_linux_syscalls_and_faults(boot, tmp_path):
             wid,
             60,
         )
+        # With traced Linux processes live, force a header-only BufferTooSmall
+        # reply at 24 and 64 bytes and verify bytes 24.. remain untouched.
+        abuse_id, abuse_mark = start(m, "abuse counts-small")
+        abuse_found = wait_for_output(
+            m,
+            abuse_mark,
+            r"INFO  app: abuse: abuse: counts-small: (\d+) checks, (\d+) failed\n",
+            30,
+        )
+        end_line(m, abuse_mark, "abuse", abuse_id, "exited with 0")
+        assert int(abuse_found[1]) >= 8 and abuse_found[2] == "0", m.output[abuse_mark:]
     finally:
         run(m, f"linux {XRAY_PROBE} --release {fifo}", 60)
 
@@ -599,19 +610,17 @@ def test_xray_traces_linux_syscalls_and_faults(boot, tmp_path):
     assert child_faults.get("Cow", 0) >= 32, tbl
 
     # Prove X-ray actually read Stream::Linux events from the rings: even if
-    # the ring wrapped, lost (= counters - events_read) must be strictly below
-    # the exact counters visible in the table.
+    # the ring wrapped, lost (= counters - events_read across live rows) must
+    # be strictly below the exact counters summed over the same table rows.
     lost_label = label(rows, "Lost")
     lost_m = re.match(r"^(\d+) lost$", lost_label)
     assert lost_m is not None, lost_label
     lost = int(lost_m[1])
-    total_counted = (
-        sum(parent_top.values())
-        + sum(parent_faults.values())
-        + parent_futex
-        + sum(parse_kv(tbl[child_pid]["top"]).values())
-        + sum(child_faults.values())
-        + parse_futex_count(tbl[child_pid]["futex"])
+    total_counted = sum(
+        sum(parse_kv(row["top"]).values())
+        + sum(parse_kv(row["faults"]).values())
+        + parse_futex_count(row["futex"])
+        for row in tbl.values()
     )
     assert lost < total_counted, (
         f"no Stream::Linux events read: lost={lost}, counted>={total_counted}, tbl={tbl}"
@@ -629,15 +638,46 @@ def test_xray_traces_linux_syscalls_and_faults(boot, tmp_path):
     )
     wait_for_output(m, off_mark, rf"(?m){klog.TRACE_LINUX_OFF_INFO}", 30)
 
-    # Shell toggle also emits the documented log lines.
+    # Shell toggle updates the kernel filter; X-ray reflects it from the
+    # counts header without any button press.
     shell_mark = len(m.output)
     assert run(m, "trace linux on 1") == "trace linux: on (pid 1)\n"
     wait_for_output(m, shell_mark, rf"(?m){klog.TRACE_LINUX_ON_INFO}", 10)
+    rows = gui.wait_ui(
+        m,
+        "LinuxTrace shows pid 1 from shell",
+        lambda r: label(r, "LinuxTrace") == "pid 1",
+        wid,
+        30,
+    )
     shell_off_mark = len(m.output)
     assert run(m, "trace linux off") == "trace linux: off\n"
     wait_for_output(m, shell_off_mark, rf"(?m){klog.TRACE_LINUX_OFF_INFO}", 10)
+    rows = gui.wait_ui(
+        m,
+        "LinuxTrace shows off from shell",
+        lambda r: label(r, "LinuxTrace") == "off",
+        wid,
+        30,
+    )
 
+    # Re-enable tracing via X-ray, then close X-ray WITH tracing still on:
+    # the kernel must reset the filter to off and emit TRACE_LINUX_OFF_INFO.
+    re_on_mark = len(m.output)
+    gui.press_animated(
+        m,
+        below_root(rows),
+        "Trace all",
+        "Linux tracing re-enabled",
+        lambda r: label(r, "LinuxTrace") == "all",
+        wid,
+        60,
+    )
+    wait_for_output(m, re_on_mark, rf"(?m){klog.TRACE_LINUX_ON_INFO}", 30)
+
+    close_mark = len(m.output)
     close_xray(m, mark, app_id, record)
+    wait_for_output(m, close_mark, rf"(?m){klog.TRACE_LINUX_OFF_INFO}", 30)
 
 
 def test_xray_linux_golden(boot, artifacts, golden_dir):

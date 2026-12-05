@@ -243,12 +243,83 @@ fn calls(c: &mut Checks) {
         Err(Error::BufferTooSmall),
     );
     c.holds("refused trace_linux_counts wrote nothing", counts.iter().all(|&b| b == 0xa5));
-    let n = read_counts(trace, cp, counts.len() as i32);
+
+    // Exact 24-byte header buffer: either Ok(24) with needed == 24, or
+    // BufferTooSmall with needed > 24; in both cases mode <= 2 and bytes 24..
+    // remain untouched.
+    let n24 = read_counts(trace, cp, LINUX_COUNTS_HEADER_SIZE as i32);
+    let hdr24 = decode_linux_counts_header(&counts);
+    c.holds("trace_linux_counts(24) wrote a decodable header", hdr24.is_some());
+    if let Some(h) = hdr24 {
+        c.holds("trace_linux_counts(24) mode <= 2", h.mode <= 2);
+        c.holds(
+            "trace_linux_counts(24) result matches needed",
+            (n24 == LINUX_COUNTS_HEADER_SIZE as i32 && h.needed as usize == LINUX_COUNTS_HEADER_SIZE)
+                || (n24 == Error::BufferTooSmall.returned() && h.needed as usize > LINUX_COUNTS_HEADER_SIZE),
+        );
+    }
     c.holds(
-        "trace_linux_counts succeeds or writes header on BufferTooSmall",
-        n >= LINUX_COUNTS_HEADER_SIZE as i32 || n == -(Error::BufferTooSmall as i32),
+        "trace_linux_counts(24) left bytes 24.. untouched",
+        counts[LINUX_COUNTS_HEADER_SIZE..].iter().all(|&b| b == 0xa5),
     );
-    c.holds("trace_linux_counts wrote a decodable header", decode_linux_counts_header(&counts).is_some());
+
+    // 64-byte buffer: on BufferTooSmall, only the 24-byte header is written
+    // and bytes 24.. must remain 0xa5 (no partial payload).
+    counts.fill(0xa5);
+    let n64 = read_counts(trace, cp, counts.len() as i32);
+    let hdr64 = decode_linux_counts_header(&counts);
+    c.holds("trace_linux_counts(64) wrote a decodable header", hdr64.is_some());
+    if let Some(h) = hdr64 {
+        c.holds("trace_linux_counts(64) mode <= 2", h.mode <= 2);
+        if n64 == Error::BufferTooSmall.returned() {
+            c.holds("trace_linux_counts(64) BufferTooSmall needed > 64", h.needed as usize > counts.len());
+            c.holds(
+                "trace_linux_counts(64) BufferTooSmall left bytes 24.. untouched",
+                counts[LINUX_COUNTS_HEADER_SIZE..].iter().all(|&b| b == 0xa5),
+            );
+        } else {
+            c.holds(
+                "trace_linux_counts(64) Ok length matches needed",
+                n64 >= LINUX_COUNTS_HEADER_SIZE as i32 && h.needed as usize == n64 as usize,
+            );
+            c.holds(
+                "trace_linux_counts(64) left trailing bytes untouched",
+                counts[(n64.max(0) as usize)..].iter().all(|&b| b == 0xa5),
+            );
+        }
+    }
+}
+
+/// Run while at least one traced Linux process is live: forces header-only
+/// `BufferTooSmall` replies at 24 and 64 bytes and proves the 24-byte header
+/// is written with `needed > len` while bytes `24..` remain untouched.
+fn counts_small(c: &mut Checks) {
+    let trace = find(Grant::Trace);
+    c.holds("a trace handle", trace > 0);
+    let mut counts = [0xa5u8; 64];
+    let cp = ptr(counts.as_mut_ptr());
+    // SAFETY: `counts` is 64 bytes inside our linear memory.
+    let read_counts = |len: i32| unsafe { host::trace_linux_counts(trace, cp, len) };
+
+    for &len in &[LINUX_COUNTS_HEADER_SIZE, counts.len()] {
+        counts.fill(0xa5);
+        c.check(
+            "trace_linux_counts BufferTooSmall while process live",
+            read_counts(len as i32),
+            Err(Error::BufferTooSmall),
+        );
+        let hdr = decode_linux_counts_header(&counts);
+        c.holds("header decoded on BufferTooSmall", hdr.is_some());
+        if let Some(h) = hdr {
+            c.holds("header mode <= 2", h.mode <= 2);
+            c.holds("header count >= 1", h.count >= 1);
+            c.holds("header needed > buf len", h.needed as usize > len);
+        }
+        c.holds(
+            "bytes 24.. untouched on BufferTooSmall",
+            counts[LINUX_COUNTS_HEADER_SIZE..].iter().all(|&b| b == 0xa5),
+        );
+    }
 }
 
 fn handles(c: &mut Checks) {
@@ -609,10 +680,11 @@ pub extern "C" fn lumen_main() -> i32 {
     let mut c = Checks { run: 0, failed: 0 };
     match mode.as_str() {
         "calls" => calls(&mut c),
+        "counts-small" => counts_small(&mut c),
         "handles" => handles(&mut c),
         "window" => window(&mut c),
         _ => {
-            info("abuse: calls, handles or window?");
+            info("abuse: calls, counts-small, handles or window?");
             return 100;
         }
     }

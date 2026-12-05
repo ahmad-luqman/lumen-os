@@ -9677,13 +9677,15 @@ id (tgid) for `Stream::Linux` events.
 
 | Kind | Num | args |
 |---|---|---|
-| `SYSCALL` | 9 | `[nr, ret as u64, duration ticks, tid]`, one event per user-visible syscall exit (a blocking or restarted call is one event with its original `nr` and full duration; calls returning `-ERESTART*` defer until `exit_to_user` converts to `-EINTR` or the restarted dispatch finishes, including via `restart_syscall` 219; `exit`, `exit_group` and a successful `execve` make no event; `rt_sigreturn`'s `ret` is the restored `rax`) |
+| `SYSCALL` | 9 | `[nr, ret as u64, duration ticks, tid]`, one event per user-visible syscall exit (a blocking or restarted call is one event with its original `nr` and full duration from first entry across restarts; calls returning `-ERESTART*` defer into a per-thread slot holding `(nr, start, rip, rsp, generation)` where `generation` bumps on every filter change—an entry from an earlier generation is dropped and never credited—until `exit_to_user` resolves it to `-EINTR` or the resumed dispatch matches the same `(rip, rsp)` with `nr` equal to the original or `restart_syscall` 219; any other syscall leaves the slot alone, `execve`/`execveat` clears it, and because there is one slot per thread, a signal handler's own interrupted call replaces it so the outer call's re-run starts a new clock; `exit` and `exit_group` never return to record; `rt_sigreturn` records `ret = 0` on `Iret`) |
 | `PAGE_FAULT` | 10 | `[cr2, err \| outcome << 32, rip, ticks]`; outcome `Anon=1, File=2, Cow=3, Stack=4, Spurious=5, Segv=6, Bus=7, Oom=8` (`Oom` means the fault hit out-of-memory, recorded before `oom::recover`, which may resolve or end the fault differently) |
-| `FUTEX_WAIT` | 11 | `[uaddr, waited ticks, result errno as u64, op]`, at the wait's end (`result` is `0` when woken, `-ETIMEDOUT`, `-EAGAIN` after a spurious wake, or `-EINTR` when interrupted—never `-ERESTARTSYS`; a restarted wait records one interrupted wait followed by the resumed wait; `op` travels through `RestartBlock`) |
+| `FUTEX_WAIT` | 11 | `[uaddr, waited ticks, result errno as u64, op]`, at the wait's end (`result` is `0` when woken, `-ETIMEDOUT`, `-EAGAIN` on value mismatch after a spurious wake, `-EFAULT` if re-reading the user futex word after a spurious wake faults, or `-EINTR` when interrupted—never `-ERESTARTSYS`; a restarted wait records one interrupted wait followed by the resumed wait; `op` travels through `RestartBlock`) |
 
 **Trace points.**
-- **`SYSCALL`:** in `user::dispatch_syscall` (and `linux::signal::exit_to_user`
-  when a deferred restart code resolves to `-EINTR`).
+- **`SYSCALL`:** `trace::syscall_entry` / `trace::syscall_exit` called from
+  `user::dispatch_syscall` (and `trace::finish_pending_trace_syscall_eintr`
+  inside `linux::signal::resolve_restart` when a deferred restart code resolves
+  to `-EINTR`).
 - **`PAGE_FAULT`:** at the end of the ring-3 #PF arm (`idt.rs`, vector 14,
   via `trace::user_fault`), from `handle_page_fault_with`'s result.
   - `FaultResult::Resolved` carries `Resolution { Anon, File, Cow, Stack, Spurious }`
@@ -9746,8 +9748,11 @@ CPU view, refreshed every 0.5 s as today.
   events and counters.
 - `--replay` covers the new kinds for the golden.
 
-**Locks:** none new. The ring stays lock-free; the counters and the filter
-are atomics.
+**Locks:** one control-path leaf lock, `trace::LINUX_CONTROL`
+(`SleepMutex<u64>`, section 9), serializing global filter updates, the filter
+generation, the owning app id, and the `trace:` interface log lines so log
+lines appear in filter-change order. Never taken on the hot trace path: the
+ring stays lock-free, and the per-process counters and filter word are atomics.
 
 **Log lines:**
 - `INFO  trace: linux tracing on (pid P | all)`
@@ -11617,7 +11622,7 @@ decoded by `lumen-app-api`, their bytes pinned by host tests):
 | `TextDraw` | 32 | `x: i32`, `y: i32` (the line box's top left), `px: u32`, `rgb: u32` (its top byte ignored), `clip: Rect` |
 | trace header | 16 | `next: u64`, `missed: u64` |
 | trace event | 56 | `seq: u64`, `tsc: u64`, `cpu: u16`, `kind: u16`, `pid: u32`, `args: [u64; 4]` (`lumen_trace::Event`) |
-| Linux counts header | 24 | `count: u32`, `needed: u32`, `mode: u32`, `pid: u32`, `tsc_hz: u64` (`lumen_trace::counts::LinuxCountsHeader`) |
+| Linux counts header | 24 | `count: u32`, `needed: u32`, `mode: u32` (`0` = Off, `1` = All, `2` = Pid; `LinuxTraceMode`), `pid: u32`, `tsc_hz: u64` (`lumen_trace::counts::LinuxCountsHeader`) |
 | Linux counts record | 96 + 8 × `n_syscalls` | `pid: u32`, `n_syscalls: u32` (`<= 512`), `syscalls_total: u64`, `faults: [u64; 8]`, `futex_waits: u64`, `futex_wait_ticks: u64`, followed by `n_syscalls` `(nr: u32, count: u32)` pairs (`lumen_trace::counts::LinuxProcCounts`) |
 
 **Text** is the kernel's, so the UI font and its parsing stay shared
@@ -11646,7 +11651,7 @@ stable, never reused, pinned by a host test):
 | 3 | `NotGranted` | `handle_find` for a grant the app doesn't hold |
 | 4 | `BadPointer` | a range outside the app's memory, an overflow, or an unaligned canvas |
 | 5 | `BadArgument` | bad UTF-8, a value out of range, text past its cap, an encoding that doesn't decode or breaks its rules |
-| 6 | `BufferTooSmall` | the output didn't fit: nothing written |
+| 6 | `BufferTooSmall` | the output didn't fit: nothing written (`trace_linux_counts` writes its 24-byte header when `len` ≥ 24) |
 | 7 | `Limit` | a count reached: windows, handles |
 | 8 | `Unavailable` | the object can't answer now: no desktop, no window, the RTC failed |
 | 9 | `OutOfMemory` | the heap refused although the worst case fits (a bug) |
@@ -12080,8 +12085,8 @@ kernel (no SSE); #197 checks the results' bits.
 
 - **Streams:** `stream` 0 is a CPU's main trace ring, `stream` 1 its
   X-ray ring (#198; `lumen_trace::Stream`), and `stream` 2 its Linux
-  workload ring (M11 X, #654: `Stream::Linux`, off by default via
-  `trace::LINUX`). Section 14 says which kinds go to which ring
+  workload ring (M11 X, #654: `Stream::Linux`, off by default behind the
+  global Linux trace filter). Section 14 says which kinds go to which ring
   (`lumen_trace::kind::stream_of`).
 - **`trace_read`** reads with `lumen_trace::TraceRing::read_since(since,
   out) -> Since { copied, missed, next }`, which never blocks a writer:
@@ -12488,7 +12493,8 @@ kernel (no SSE); #197 checks the results' bits.
     backlog.
   - **`--replay`:** `lumen_xray::replay`'s fixed trace (three CPUs, the
     middle one read for ten columns and then refused), read once through
-    the same `View`: frozen, its buttons disabled, for `test_xray_golden`.
+    the same `View`: frozen, its live controls disabled (`CPU`/`Linux` tabs
+    stay enabled), for `test_xray_golden` and `test_xray_linux_golden`.
     It is generated by the crate, not recorded from a run, so the golden
     can't drift with the kernel's timing.
   - **Without `trace`** (`run --without trace xray`): live X-ray starts,
@@ -12501,20 +12507,22 @@ kernel (no SSE); #197 checks the results' bits.
     0, and the label and the scheduler's count are polled until both say
     `n - 1`.
   - **What #654 adds (Linux page, M11 X):** `CPU` and `Linux` tab buttons
-    in `Controls`, raising `MIN_HEIGHT` to `280` (default `WIDTH = 636`
-    unchanged, CPU page layout unchanged). The Linux tab has `Trace all` /
-    `Trace off` buttons, `LinuxTrace` (reflecting the kernel's global
-    filter from `trace_linux_counts`'s header) and `Lost` labels, a
-    `Role::Table` automation node (`"Linux"`), and a scrolling list of the
-    latest 32 `Stream::Linux` events merged across CPUs by `tsc`. Live
-    X-ray reads `Stream::Linux` and `trace_linux_counts` only while on the
-    Linux tab or while the global filter is active, growing its counts
-    buffer up to 1 MiB on `BufferTooSmall`. Process rows omit all-zero
-    processes and sort by `syscalls/s` descending (ties by `pid`); the
-    painted table shows the top 3 syscalls and a `+N more` row when
-    processes exceed its height, while the automation value caps whole
-    5-cell rows (with top 5 syscalls) to `TABLE_TEXT_BYTES` (4 KiB) with a
-    `+N more` row.
+    in `Controls`, a new `MIN_HEIGHT = 280` (default `WIDTH = 636`
+    unchanged, CPU page layout unchanged), `Toolkit::new` with replay
+    support (`replay::linux_view()`, `app-xray-linux.png`). The Linux tab
+    has `Trace all` / `Trace off` buttons, `LinuxTrace` (reflecting the
+    kernel's global filter from `trace_linux_counts`'s header) and `Lost`
+    labels, a `Role::Table` automation node (`"Linux"`), and a scrolling
+    list of the latest 32 `Stream::Linux` events merged across CPUs by
+    `tsc`. Live X-ray reads `trace_linux_counts` on every tick (both pages,
+    so `LinuxTrace` always tracks the kernel's filter, growing its counts
+    buffer up to 1 MiB on `BufferTooSmall` and retrying once in the same
+    tick), and reads `Stream::Linux` rings while the Linux page is shown or
+    the kernel's filter is on. Process rows omit all-zero processes and
+    sort by `syscalls/s` descending (ties by `pid`); the painted table
+    shows the top 3 syscalls and a `+N more` row when processes exceed its
+    height, while the automation value caps whole 5-cell rows (with top 5
+    syscalls) to `TABLE_TEXT_BYTES` (4 KiB) with a `+N more` row.
 - **The launcher** (#157's taskbar) lists the bundled apps whose
   manifest lists `desktop`, never the test apps, after its four demo
   items, by name, and starts one through `run`'s path without waiting
@@ -14441,6 +14449,10 @@ charges with atomics and drops retired snapshots after both guards.
     watch, and read's single-event pop into a kernel buffer; never across a
     user copy (read copies out after releasing it); its PollHead (10e) is
     woken after it is released
+ 9e. trace::LINUX_CONTROL (SleepMutex<u64>; M11, X): control-path leaf lock
+    serializing global Linux trace filter updates, its generation counter,
+    the owning app id, and the `trace:` interface log lines; taken with no
+    other `SleepMutex` or `SpinLock` held (never on the hot trace path)
 10. IRQ-off SpinLocks, in this sub-order:
     a. PROCS (the process table: lumen-proc's ProcTree, processes and
        threads; not a leaf: Process::signal and the locks below nest

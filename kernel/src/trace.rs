@@ -22,6 +22,7 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use lumen_trace::counts::LinuxTraceMode;
 use lumen_trace::kind::{self, FutexWait, Irq, LockWait, PageFault, RunQueue, RunQueueOp, Switch, Syscall};
 use lumen_trace::{Event, Missing, Since, Stream, TraceRing};
 
@@ -60,11 +61,16 @@ const LINUX_PID_TAG: u64 = 1 << 32;
 /// When off, each trace point pays one relaxed load and a branch.
 static LINUX: AtomicU64 = AtomicU64::new(LINUX_OFF);
 
-/// App instance id (`AppState::id`, >= 1) that last changed [`LINUX`], or `0`
-/// if the shell / kernel set it or tracing is off. Serialized with [`LINUX`]
-/// updates by [`LINUX_CONTROL`] (never taken on the hot trace path).
-static LINUX_OWNER: AtomicU64 = AtomicU64::new(0);
-static LINUX_CONTROL: crate::sync::SpinLock<()> = crate::sync::SpinLock::new(());
+/// Monotonic generation bumped on every [`LINUX`] filter change so a deferred
+/// syscall restart entry captured under an earlier filter is dropped rather
+/// than credited after an Off→On or target change.
+static LINUX_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Control-path leaf lock serializing [`LINUX`] filter updates, [`LINUX_GEN`]
+/// bumps, the owner app instance id (`AppState::id`, >= 1, or `0` for
+/// shell/kernel/off), and the `trace:` interface log lines so log lines always
+/// appear in filter-change order. Never taken on the hot trace path.
+static LINUX_CONTROL: crate::sync::SleepMutex<u64> = crate::sync::SleepMutex::new(0);
 
 /// Decoded state of [`LINUX`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,11 +100,21 @@ impl LinuxFilter {
     }
 
     /// Encode as `(mode, pid)` for `trace_linux_counts`'s 24-byte header.
-    pub const fn wire(self) -> (u32, u32) {
+    pub const fn wire(self) -> (LinuxTraceMode, u32) {
         match self {
-            LinuxFilter::Off => (0, 0),
-            LinuxFilter::All => (1, 0),
-            LinuxFilter::Pid(pid) => (2, pid),
+            LinuxFilter::Off => (LinuxTraceMode::Off, 0),
+            LinuxFilter::All => (LinuxTraceMode::All, 0),
+            LinuxFilter::Pid(pid) => (LinuxTraceMode::Pid, pid),
+        }
+    }
+
+    /// Decode `(mode, pid)` from the `trace_linux` host call.
+    pub fn from_wire(mode: i32, pid: i32) -> Option<Self> {
+        match LinuxTraceMode::from_number(mode)? {
+            LinuxTraceMode::Off if pid == 0 => Some(LinuxFilter::Off),
+            LinuxTraceMode::All if pid == 0 => Some(LinuxFilter::All),
+            LinuxTraceMode::Pid if pid > 0 => Some(LinuxFilter::Pid(pid as u32)),
+            _ => None,
         }
     }
 }
@@ -148,13 +164,12 @@ pub fn set_linux_filter(filter: LinuxFilter) {
 
 /// Set the global Linux workload trace filter on behalf of `owner` (`0` for
 /// shell/kernel, or `AppState::id` for an app instance) and emit the interface
-/// log line.
+/// log line under [`LINUX_CONTROL`] so log lines stay in filter-change order.
 pub fn set_linux_filter_by(filter: LinuxFilter, owner: u64) {
-    {
-        let _guard = LINUX_CONTROL.lock();
-        LINUX.store(filter.encode(), Ordering::Relaxed);
-        LINUX_OWNER.store(if filter == LinuxFilter::Off { 0 } else { owner }, Ordering::Relaxed);
-    }
+    let mut locked_owner = LINUX_CONTROL.lock();
+    LINUX_GEN.fetch_add(1, Ordering::Relaxed);
+    LINUX.store(filter.encode(), Ordering::Relaxed);
+    *locked_owner = if filter == LinuxFilter::Off { 0 } else { owner };
     match filter {
         LinuxFilter::All => log::info!(target: "trace", "linux tracing on (all)"),
         LinuxFilter::Pid(pid) => log::info!(target: "trace", "linux tracing on (pid {pid})"),
@@ -163,22 +178,19 @@ pub fn set_linux_filter_by(filter: LinuxFilter, owner: u64) {
 }
 
 /// Called when app instance `app_id` ends: reset the global filter to `Off`
-/// (logging the off line) if `app_id` was the last caller to enable it.
+/// (logging the off line under [`LINUX_CONTROL`]) if `app_id` was the last
+/// caller to enable it.
 pub fn release_linux_filter(app_id: u64) {
     if app_id == 0 {
         return;
     }
-    let turned_off = {
-        let _guard = LINUX_CONTROL.lock();
-        if LINUX_OWNER.load(Ordering::Relaxed) == app_id {
-            LINUX_OWNER.store(0, Ordering::Relaxed);
-            LINUX.swap(LINUX_OFF, Ordering::Relaxed) != LINUX_OFF
-        } else {
-            false
+    let mut locked_owner = LINUX_CONTROL.lock();
+    if *locked_owner == app_id {
+        *locked_owner = 0;
+        LINUX_GEN.fetch_add(1, Ordering::Relaxed);
+        if LINUX.swap(LINUX_OFF, Ordering::Relaxed) != LINUX_OFF {
+            log::info!(target: "trace", "linux tracing off");
         }
-    };
-    if turned_off {
-        log::info!(target: "trace", "linux tracing off");
     }
 }
 
@@ -400,18 +412,103 @@ pub fn record_linux_futex_wait(process: &crate::linux::process::Process, fw: Fut
     record_linux(process.pid(), Kind::FutexWait, fw.args());
 }
 
+/// Per-syscall trace state carried from [`syscall_entry`] to [`syscall_exit`].
+pub struct SyscallTrace {
+    raw_nr: u64,
+    nr: u64,
+    start: u64,
+    rip: u64,
+    rsp: u64,
+    generation: u64,
+}
+
+/// Entry half of the `SYSCALL` trace point.
+///
+/// When Linux tracing is off, returns `None` after one relaxed atomic load and
+/// a branch (no `try_current_thread()` / `Arc` traffic). When on, resumes a
+/// restart-deferred syscall's `(nr, start)` if `(rip, rsp, generation)` and
+/// `raw_nr` (original or `restart_syscall`) match.
+#[inline]
+pub fn syscall_entry(raw_nr: u64, rip: u64, rsp: u64) -> Option<SyscallTrace> {
+    let now = linux_start()?;
+    Some(syscall_entry_slow(raw_nr, rip, rsp, now))
+}
+
+#[cold]
+#[inline(never)]
+fn syscall_entry_slow(raw_nr: u64, rip: u64, rsp: u64, now: u64) -> SyscallTrace {
+    let generation = LINUX_GEN.load(Ordering::Relaxed);
+    let (nr, start) = if let Some(thread) = crate::linux::process::try_current_thread()
+        && let Some((orig_nr, orig_start)) = thread.take_pending_trace_syscall_for(raw_nr, rip, rsp, generation)
+    {
+        (orig_nr, orig_start)
+    } else {
+        (raw_nr, now)
+    };
+    SyscallTrace { raw_nr, nr, start, rip, rsp, generation }
+}
+
+/// Exit half of the `SYSCALL` trace point.
+///
+/// Defers recording when `rax` is a kernel-internal restart code (`-ERESTART*`),
+/// saving `(nr, start, rip, rsp, generation)` on the thread so `exit_to_user`
+/// or the resumed syscall records one user-visible event with the full
+/// duration. `rt_sigreturn` (whose `Iret` frame holds the restored user `rax`)
+/// and `execve`/`execveat` are never treated as restart codes.
+pub fn syscall_exit(ctx: SyscallTrace, rax: u64, mode: crate::arch::syscall::SyscallReturn) {
+    use crate::arch::syscall::SyscallReturn;
+    use crate::linux::general::{__NR_execve, __NR_execveat, __NR_rt_sigreturn};
+
+    let is_sigreturn = ctx.raw_nr == u64::from(__NR_rt_sigreturn);
+    let is_exec = ctx.raw_nr == u64::from(__NR_execve) || ctx.raw_nr == u64::from(__NR_execveat);
+    if !is_sigreturn && !is_exec && lumen_signal::restart::RestartCode::from_kernel_result(rax as i64).is_some() {
+        if let Some(thread) = crate::linux::process::try_current_thread()
+            && linux_accepts(thread.process().pid())
+            && LINUX_GEN.load(Ordering::Relaxed) == ctx.generation
+        {
+            thread.set_pending_trace_syscall(crate::linux::process::PendingTraceSyscall {
+                nr: ctx.nr,
+                start: ctx.start,
+                rip: ctx.rip,
+                rsp: ctx.rsp,
+                generation: ctx.generation,
+            });
+        }
+        return;
+    }
+    if let Some((thread, ticks)) = linux_accepted(Some(ctx.start)) {
+        let ret = if is_sigreturn && mode == SyscallReturn::Iret { 0 } else { rax as i64 };
+        record_linux_syscall(thread.process(), Syscall { nr: ctx.nr, ret, ticks, tid: thread.tid() });
+    }
+}
+
 /// Record a deferred syscall that `exit_to_user` resolved to `-EINTR`.
 pub fn finish_pending_trace_syscall_eintr() {
-    if let Some(thread) = crate::linux::process::try_current_thread()
-        && let Some((nr, start)) = thread.take_pending_trace_syscall()
-        && linux_accepts(thread.process().pid())
-    {
-        let ticks = arch::rdtsc().saturating_sub(start);
+    if !linux_enabled() {
+        return;
+    }
+    let generation = LINUX_GEN.load(Ordering::Relaxed);
+    let Some(thread) = crate::linux::process::try_current_thread() else {
+        return;
+    };
+    let Some(pending) = thread.take_pending_trace_syscall() else {
+        return;
+    };
+    if pending.generation != generation {
+        return;
+    }
+    if let Some((thread, ticks)) = linux_accepted(Some(pending.start)) {
         record_linux_syscall(
             thread.process(),
-            Syscall { nr, ret: -(crate::linux::errno::EINTR as i64), ticks, tid: thread.tid() },
+            Syscall { nr: pending.nr, ret: -(crate::linux::errno::EINTR as i64), ticks, tid: thread.tid() },
         );
     }
+}
+
+/// Current Linux filter generation (ktest helper).
+#[cfg(feature = "ktest")]
+pub(crate) fn linux_generation() -> u64 {
+    LINUX_GEN.load(Ordering::Relaxed)
 }
 
 /// Ring-3 `#PF` trace point: called from `arch::x86_64::idt` (and ktests)
@@ -515,16 +612,38 @@ pub fn read(stream: Stream, cpu: usize, since: u64, out: &mut [Event]) -> Result
     Ok(ring.read_since(since, out))
 }
 
-/// Current write head (`written()`) of CPU `cpu`'s ring for `stream`, or `0`
-/// if `cpu >= MAX_CPUS` (ktest helper for snapshotting a ring before reading).
+/// Snapshot the current write head (`written()`) of every CPU's Linux trace
+/// ring (ktest helper paired with [`linux_events_since`]).
 #[cfg(feature = "ktest")]
-pub(crate) fn head(stream: Stream, cpu: usize) -> u64 {
-    let rings = match stream {
-        Stream::Main => &RINGS,
-        Stream::Xray => &XRAY_RINGS,
-        Stream::Linux => &LINUX_RINGS,
-    };
-    rings.get(cpu).map_or(0, TraceRing::written)
+pub(crate) fn linux_heads() -> [u64; arch::MAX_CPUS] {
+    core::array::from_fn(|c| LINUX_RINGS[c].written())
+}
+
+/// Drain every online CPU's Linux trace ring from `heads` onward and return
+/// all events matching `pid`.
+#[cfg(feature = "ktest")]
+pub(crate) fn linux_events_since(heads: &[u64; arch::MAX_CPUS], pid: u32) -> Result<alloc::vec::Vec<Event>, ReadError> {
+    let mut events = alloc::vec::Vec::new();
+    let mut batch = [Event::default(); 32];
+    for (c, &head) in heads.iter().enumerate().take(cpus()) {
+        if crate::smp::online_lapic_id(c).is_none() {
+            continue;
+        }
+        let mut since = head;
+        loop {
+            let r = read(Stream::Linux, c, since, &mut batch)?;
+            for &e in &batch[..r.copied] {
+                if e.pid == pid {
+                    events.push(e);
+                }
+            }
+            since = r.next;
+            if r.copied == 0 {
+                break;
+            }
+        }
+    }
+    Ok(events)
 }
 
 /// The newest readable run-queue event in CPU `cpu`'s X-ray ring, and its
@@ -1619,8 +1738,10 @@ crate::ktest!(
             let _guard = LinuxFilterGuard::set(LinuxFilter::Off);
             let proc = current_process();
             let pid = proc.pid();
-            let before_heads: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
-            // Burst of real syscalls through dispatch_syscall and a fresh anon fault.
+            let before_heads = linux_heads();
+            // Burst of real syscalls through dispatch_syscall, plus a direct
+            // anon fault via AddressSpace::handle_page_fault (the IDT #PF trace
+            // point is tested in user_fault_trace_helper_respects_filter_and_maps_none_to_segv).
             for _ in 0..64 {
                 let mut frame = SyscallFrame { rax: 110, ..Default::default() }; // getppid
                 let _ = crate::user::dispatch_syscall(&mut frame);
@@ -1649,7 +1770,7 @@ crate::ktest!(
 
             // Turn filter All on: 10 getppid calls count exactly 10 and land in Stream::Linux.
             set_linux_filter(LinuxFilter::All);
-            let after_on_heads: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            let after_on_heads = linux_heads();
             for _ in 0..10 {
                 let mut frame = SyscallFrame { rax: 110, ..Default::default() };
                 let _ = crate::user::dispatch_syscall(&mut frame);
@@ -1657,8 +1778,8 @@ crate::ktest!(
             let snap = proc.trace_counters().snapshot(pid);
             kassert_eq!(snap.syscalls_total, 10);
             kassert_eq!(snap.syscalls.as_slice(), &[(110, 10)]);
-            let added: u64 = (0..arch::MAX_CPUS).map(|c| LINUX_RINGS[c].written() - after_on_heads[c]).sum();
-            kassert_eq!(added, 10);
+            let events = linux_events_since(&after_on_heads, pid).map_err(|_| "linux_events_since")?;
+            kassert_eq!(events.len(), 10);
             Ok(())
         })?
     }
@@ -1674,19 +1795,17 @@ crate::ktest!(
             let pid = proc.pid();
             let other_pid = pid.wrapping_add(1000).max(2);
             let _guard = LinuxFilterGuard::set(LinuxFilter::Pid(other_pid));
-            let before_heads: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            let before_heads = linux_heads();
             for _ in 0..16 {
                 let mut frame = SyscallFrame { rax: 110, ..Default::default() }; // getppid
                 let _ = crate::user::dispatch_syscall(&mut frame);
             }
-            for (c, &before) in before_heads.iter().enumerate() {
-                kassert_eq!(LINUX_RINGS[c].written(), before);
-            }
+            kassert!(linux_events_since(&before_heads, pid).map_err(|_| "linux_events_since")?.is_empty());
             kassert_eq!(proc.trace_counters().snapshot(pid).syscalls_total, 0);
 
             // Switch filter to this exact pid: events now record with e.pid == pid.
             set_linux_filter(LinuxFilter::Pid(pid));
-            let since: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            let since = linux_heads();
             for _ in 0..5 {
                 let mut frame = SyscallFrame { rax: 110, ..Default::default() };
                 let _ = crate::user::dispatch_syscall(&mut frame);
@@ -1694,18 +1813,9 @@ crate::ktest!(
             let snap = proc.trace_counters().snapshot(pid);
             kassert_eq!(snap.syscalls_total, 5);
             kassert_eq!(snap.syscalls.as_slice(), &[(110, 5)]);
-            let mut out = [Event::default(); 16];
-            let mut matched = 0usize;
-            for (c, &s) in since.iter().enumerate().take(cpus()) {
-                if let Ok(r) = read(Stream::Linux, c, s, &mut out) {
-                    for e in &out[..r.copied] {
-                        if e.pid == pid && Syscall::decode(e).is_some_and(|sc| sc.nr == 110) {
-                            matched += 1;
-                        }
-                    }
-                }
-            }
-            kassert!(matched == 5);
+            let events = linux_events_since(&since, pid).map_err(|_| "linux_events_since")?;
+            let matched = events.iter().filter(|e| Syscall::decode(e).is_some_and(|sc| sc.nr == 110)).count();
+            kassert_eq!(matched, 5);
             Ok(())
         })?
     }
@@ -1721,7 +1831,7 @@ crate::ktest!(
             let me = arch::cpu_index();
             let main_before = RINGS[me].written();
             let xray_before = XRAY_RINGS[me].written();
-            let linux_since = LINUX_RINGS[me].written();
+            let linux_since = linux_heads();
 
             let sc = Syscall { nr: 110, ret: -11, ticks: 4321, tid: 88 };
             let pf = PageFault { cr2: 0x7f00_1234, err: 0x7, outcome: FaultOutcome::Cow, rip: 0x40_1000, ticks: 999 };
@@ -1730,15 +1840,11 @@ crate::ktest!(
             record_linux_page_fault(&proc, pf);
             record_linux_futex_wait(&proc, fw);
 
-            let mut out = [Event::default(); 16];
-            let r = read(Stream::Linux, me, linux_since, &mut out).map_err(|_| "linux read failed")?;
-            kassert!(r.copied >= 3);
-            let events = &out[..r.copied];
-            let e_sc = events.iter().find(|e| e.pid == pid && e.kind == kind::SYSCALL).ok_or("missing SYSCALL")?;
-            let e_pf =
-                events.iter().find(|e| e.pid == pid && e.kind == kind::PAGE_FAULT).ok_or("missing PAGE_FAULT")?;
-            let e_fw =
-                events.iter().find(|e| e.pid == pid && e.kind == kind::FUTEX_WAIT).ok_or("missing FUTEX_WAIT")?;
+            let events = linux_events_since(&linux_since, pid).map_err(|_| "linux_events_since")?;
+            kassert_eq!(events.len(), 3);
+            let e_sc = events.iter().find(|e| e.kind == kind::SYSCALL).ok_or("missing SYSCALL")?;
+            let e_pf = events.iter().find(|e| e.kind == kind::PAGE_FAULT).ok_or("missing PAGE_FAULT")?;
+            let e_fw = events.iter().find(|e| e.kind == kind::FUTEX_WAIT).ok_or("missing FUTEX_WAIT")?;
 
             kassert_eq!(e_sc.args, [110, (-11i64) as u64, 4321, 88]);
             kassert_eq!(Syscall::decode(e_sc), Some(sc));
@@ -1783,30 +1889,25 @@ crate::ktest!(
             let _guard = LinuxFilterGuard::set(LinuxFilter::Off);
 
             // Off: linux_start() is None and user_fault records nothing.
-            let before: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            let before = linux_heads();
             let start = linux_start();
             kassert!(start.is_none());
             user_fault(start, 0x1000, 0x7, 0x40_1000, Some(FaultResult::Resolved(Resolution::Cow)));
-            for (c, &b) in before.iter().enumerate() {
-                kassert_eq!(LINUX_RINGS[c].written(), b);
-            }
+            kassert!(linux_events_since(&before, pid).map_err(|_| "linux_events_since")?.is_empty());
             kassert_eq!(proc.trace_counters().snapshot(pid).faults, [0; FaultOutcome::COUNT]);
 
             // Pid(other): linux_start() is Some, but user_fault filters out `pid`.
             set_linux_filter(LinuxFilter::Pid(other));
-            let before: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            let before = linux_heads();
             let start = linux_start();
             kassert!(start.is_some());
             user_fault(start, 0x2000, 0x6, 0x40_2000, Some(FaultResult::Resolved(Resolution::Anon)));
-            for (c, &b) in before.iter().enumerate() {
-                kassert_eq!(LINUX_RINGS[c].written(), b);
-            }
+            kassert!(linux_events_since(&before, pid).map_err(|_| "linux_events_since")?.is_empty());
             kassert_eq!(proc.trace_counters().snapshot(pid).faults, [0; FaultOutcome::COUNT]);
 
             // Pid(me): records real FaultResult AND maps None (outside user range) to Segv.
             set_linux_filter(LinuxFilter::Pid(pid));
-            let me = arch::cpu_index();
-            let since = LINUX_RINGS[me].written();
+            let since = linux_heads();
             let s1 = linux_start();
             user_fault(s1, 0x7f00_1000, 0x7, 0x40_3000, Some(FaultResult::Resolved(Resolution::Cow)));
             let s2 = linux_start();
@@ -1819,10 +1920,8 @@ crate::ktest!(
             kassert_eq!(snap.faults[FaultOutcome::Segv.index()], 1);
             kassert_eq!(snap.faults[FaultOutcome::Bus.index()], 1);
 
-            let mut out = [Event::default(); 16];
-            let r = read(Stream::Linux, me, since, &mut out).map_err(|_| "linux read")?;
-            let pfs: alloc::vec::Vec<PageFault> =
-                out[..r.copied].iter().filter(|e| e.pid == pid).filter_map(PageFault::decode).collect();
+            let events = linux_events_since(&since, pid).map_err(|_| "linux_events_since")?;
+            let pfs: alloc::vec::Vec<PageFault> = events.iter().filter_map(PageFault::decode).collect();
             kassert_eq!(pfs.len(), 3);
             kassert_eq!(
                 (pfs[0].cr2, pfs[0].err, pfs[0].outcome, pfs[0].rip),
