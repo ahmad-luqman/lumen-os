@@ -65,9 +65,23 @@ impl SnapDevice {
     }
 
     /// Audit region `(start_block, block_count)` in 4 KiB store blocks.
-    #[expect(dead_code, reason = "used by C1 audit log")]
     pub fn audit_region(&self) -> (u64, u64) {
         self.state.lock().audit_region()
+    }
+
+    /// Read one audit slot under Lock 7a, directly from the store's Lock 8 device.
+    pub fn read_audit_sector(&self, slot: u64, bytes: &mut [u8; 512]) -> Result<(), BlockError> {
+        self.state.lock().read_audit_sector(slot, bytes)
+    }
+
+    /// Read a bounded audit range under Lock 7a for streaming recovery/verification.
+    pub fn read_audit_sectors(&self, slot: u64, bytes: &mut [u8]) -> Result<(), BlockError> {
+        self.state.lock().read_audit_sectors(slot, bytes)
+    }
+
+    /// Flush one sector-sized append before releasing Lock 7a; no 4 KiB RMW.
+    pub fn write_audit_sector(&self, slot: u64, bytes: &[u8; 512]) -> Result<(), BlockError> {
+        self.state.lock().write_audit_sector(slot, bytes)
     }
 
     /// Whether any snapshot layer exists (base is frozen).

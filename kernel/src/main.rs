@@ -265,6 +265,9 @@ extern "C" fn kmain_on_kernel_stack() -> ! {
         warn!(target: "boot", "timeline: {timeline}");
     }
     log_before_kmain();
+    // Full audit-region recovery performs enough I/O to wrap the trace ring.
+    // Preserve boot diagnostics first; recover before any shell/agent producer.
+    audit::init();
     after_boot()
 }
 

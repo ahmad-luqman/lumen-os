@@ -353,3 +353,6 @@ SANDBOX_OOM_KILL = (
     r"killed pid (?P<victim>\d+) \((?P<comm>[^\n]*)\) rss (?P<kb>\d+) kB, "
     r"faulting pid (?P<faulter>\d+)$"
 )
+
+# M11 C1 (#660): a record's flushed append, never a trusted external anchor.
+AUDIT_RECORD_INFO = r"INFO  audit: record (?P<seq>\d+) head (?P<head>[0-9a-f]{64})$"

@@ -461,6 +461,43 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         (self.header.audit_start_block, self.header.audit_block_count)
     }
 
+    /// Read exactly one audit sector, bypassing volume CoW and the block cache.
+    pub fn read_audit_sector(&self, slot: u64, bytes: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockError> {
+        self.read_audit_sectors(slot, bytes)
+    }
+
+    /// Read a bounded, sector-aligned audit range for boot recovery and inspection.
+    /// The caller supplies storage; no volume cache or CoW mapping is consulted.
+    pub fn read_audit_sectors(&self, slot: u64, bytes: &mut [u8]) -> Result<(), BlockError> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(BlockError::Unaligned);
+        }
+        let count = (bytes.len() / SECTOR_SIZE) as u64;
+        let end = slot.checked_add(count).ok_or(BlockError::OutOfRange)?;
+        if end > self.header.audit_block_count * SECTORS_PER_BLOCK {
+            return Err(BlockError::OutOfRange);
+        }
+        self.store.read_sectors(self.audit_lba(slot)?, bytes)
+    }
+
+    /// Write exactly one audit sector and flush the store before returning.
+    /// Audit writes remain available while an undo is pending on the volume.
+    pub fn write_audit_sector(&self, slot: u64, bytes: &[u8; SECTOR_SIZE]) -> Result<(), BlockError> {
+        let lba = self.audit_lba(slot)?;
+        if !self.store.info().flush_supported {
+            return Err(BlockError::Io);
+        }
+        self.store.write_sectors(lba, bytes)?;
+        self.store.flush()
+    }
+
+    fn audit_lba(&self, slot: u64) -> Result<u64, BlockError> {
+        if slot >= self.header.audit_block_count * SECTORS_PER_BLOCK {
+            return Err(BlockError::OutOfRange);
+        }
+        Ok(self.header.audit_start_block * SECTORS_PER_BLOCK + slot)
+    }
+
     /// Whether any snapshot layer currently exists (base is frozen).
     pub fn has_layers(&self) -> bool {
         !self.table.layers.is_empty()

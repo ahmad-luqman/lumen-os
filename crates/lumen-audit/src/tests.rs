@@ -80,3 +80,153 @@ fn sha256_cavp_short_messages() {
         check(&hex(message), expected);
     }
 }
+
+use super::{CAPACITY, Error, Head, Kind, Record, Scan, parse_hash, verify};
+
+fn chain(n: usize) -> Vec<[u8; 512]> {
+    let mut head = Head::default();
+    (0..n)
+        .map(|i| {
+            let record = head.build(100 + i as u64, 7, Kind::ALL[i % 8], b"action").unwrap();
+            head.accept(&record).unwrap();
+            record.encode()
+        })
+        .collect()
+}
+
+#[test]
+fn chain_building_and_all_kinds() {
+    let sectors = chain(8);
+    let mut prev = [0; 32];
+    for (i, sector) in sectors.iter().enumerate() {
+        let record = Record::decode(sector).unwrap().unwrap();
+        assert_eq!(
+            (record.seq, record.time, record.agent, record.kind),
+            (i as u64 + 1, 100 + i as u64, 7, Kind::ALL[i])
+        );
+        assert_eq!(record.prev, prev);
+        assert_eq!(record.payload(), b"action");
+        prev = record.hash;
+    }
+    assert_eq!(verify(sectors, Some(prev)), Ok(Head { seq: 8, hash: prev }));
+}
+
+#[test]
+fn framing_zero_400_and_401_bytes() {
+    for len in [0, 400] {
+        let record = Record::new(1, 2, 3, Kind::Step, &vec![0xab; len], [0x7a; 32]).unwrap();
+        assert_eq!(Record::decode(&record.encode()), Ok(Some(record)));
+        let bytes = record.encode();
+        assert_eq!(
+            &bytes[..24],
+            &[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 2, 0, len as u8, (len >> 8) as u8]
+        );
+        // Independent layout of the hash input, including len, not Record::digest.
+        let mut input = vec![0x7a; 32];
+        input.extend_from_slice(&bytes[..24 + len]);
+        assert_eq!(record.hash, sha256(&input));
+        assert!(bytes[88 + len..].iter().all(|b| *b == 0));
+    }
+    assert_eq!(Head::default().build(0, 0, Kind::Step, &[0; 401]), Err(Error::PayloadTooLong));
+    let mut malformed = chain(1)[0];
+    malformed[22..24].copy_from_slice(&401u16.to_le_bytes());
+    assert_eq!(Record::decode(&malformed), Err(Error::InvalidRecord));
+}
+
+#[test]
+fn framing_binds_every_field_and_rejects_padding_and_unknown_kind() {
+    let sector = chain(1)[0];
+    for offset in [0, 8, 16, 20, 22, 24, 30, 62, 511] {
+        let mut corrupt = sector;
+        corrupt[offset] ^= 1;
+        assert_eq!(verify([corrupt], None), Err(Error::Corrupt { seq: 1 }), "offset {offset}");
+    }
+    let a = Record::new(1, 2, 3, Kind::Step, b"ab", [0; 32]).unwrap();
+    let b = Record::new(1, 2, 3, Kind::Step, b"ab\0", [0; 32]).unwrap();
+    assert_ne!(a.hash, b.hash);
+}
+
+#[test]
+fn flipped_byte_names_first_bad_sequence() {
+    let mut sectors = chain(3);
+    sectors[1][24] ^= 1;
+    assert_eq!(verify(sectors, None), Err(Error::Corrupt { seq: 2 }));
+}
+
+#[test]
+fn truncated_tail_requires_anchor() {
+    let mut sectors = chain(3);
+    let head = verify(sectors.clone(), None).unwrap();
+    sectors[2] = [0; 512];
+    assert_eq!(verify(sectors.clone(), None).unwrap().seq, 2);
+    assert_eq!(verify(sectors, Some(head.hash)), Err(Error::AnchorMismatch));
+}
+
+#[test]
+fn rewritten_tail_requires_anchor() {
+    let mut sectors = chain(3);
+    let anchor = verify(sectors.clone(), None).unwrap().hash;
+    let before = verify(sectors[..2].iter().copied(), None).unwrap();
+    sectors[2] = before.build(999, 9, Kind::Deny, b"rewritten").unwrap().encode();
+    assert_eq!(verify(sectors.clone(), None).unwrap().seq, 3);
+    assert_eq!(verify(sectors, Some(anchor)), Err(Error::AnchorMismatch));
+}
+
+#[test]
+fn valid_hash_cannot_hide_wrong_sequence_or_previous_hash() {
+    let first = chain(1)[0];
+    let prev = verify([first], None).unwrap().hash;
+    for record in
+        [Record::new(3, 0, 0, Kind::Step, b"", prev).unwrap(), Record::new(2, 0, 0, Kind::Step, b"", [9; 32]).unwrap()]
+    {
+        assert_eq!(verify([first, record.encode()], None), Err(Error::Corrupt { seq: 2 }));
+    }
+}
+
+#[test]
+fn torn_last_slot_recovers_head_but_verification_reports_it() {
+    let sectors = chain(2);
+    let mut torn = sectors[1];
+    torn[50..].fill(0);
+    let mut scan = Scan::default();
+    for sector in [sectors[0], torn, [0; 512]] {
+        scan.push(&sector);
+    }
+    assert_eq!(scan.recover().unwrap(), verify([sectors[0]], None).unwrap());
+    assert_eq!(scan.damaged_slot(), Some(2));
+    assert_eq!(scan.verify(None), Err(Error::Corrupt { seq: 2 }));
+    scan.push(&chain(3)[2]);
+    assert_eq!(scan.recover(), Err(Error::Corrupt { seq: 2 }));
+}
+
+#[test]
+fn zero_slots_are_empty_but_interior_holes_are_corruption() {
+    assert_eq!(verify([[0; 512]; 3], None), Ok(Head::default()));
+    let mut scan = Scan::default();
+    scan.push(&[0; 512]);
+    scan.push(&chain(2)[1]);
+    assert_eq!(scan.verify(None), Err(Error::Corrupt { seq: 1 }));
+    assert_eq!(scan.recover(), Err(Error::Corrupt { seq: 1 }));
+}
+
+#[test]
+fn region_full_at_32768() {
+    let mut head = Head::default();
+    for seq in 1..=CAPACITY {
+        let record = head.build(seq, 0, Kind::Step, b"").unwrap();
+        head.accept(&record).unwrap();
+    }
+    assert_eq!(head.seq, 32_768);
+    assert_eq!(head.build(0, 0, Kind::Step, b""), Err(Error::Full));
+}
+
+#[test]
+fn hash_anchor_parser_is_exact_and_accepts_both_cases() {
+    let hash = sha256(b"abc");
+    let text = std::format!("{}", super::Hex(hash));
+    assert_eq!(parse_hash(&text), Some(hash));
+    assert_eq!(parse_hash(&text.to_uppercase()), Some(hash));
+    for text in ["a".repeat(63), "a".repeat(65), "z".repeat(64), "é".repeat(32)] {
+        assert_eq!(parse_hash(&text), None);
+    }
+}

@@ -28,6 +28,7 @@
 
 #![cfg_attr(feature = "ktest", allow(dead_code))] // the test kernel runs no shell
 
+mod audit;
 mod commands;
 mod crash;
 mod pipe;
