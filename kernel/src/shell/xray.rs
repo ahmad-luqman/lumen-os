@@ -1,4 +1,8 @@
-//! `trace runq` and `trace xray`: X-ray's rings (#198) from the shell.
+//! `trace runq`, `trace xray` and `trace linux`: X-ray's rings (#198, #654)
+//! from the shell.
+//!
+//! - `trace linux on [pid]` / `trace linux off`: toggle the global Linux
+//!   workload trace filter (`Stream::Linux`, off by default).
 //!
 //! - `trace xray <cpu> [since]`: CPU `cpu`'s X-ray events from sequence
 //!   number `since` on (the newest 16 without it), read as the `Trace`

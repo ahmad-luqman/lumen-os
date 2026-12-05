@@ -23,6 +23,10 @@ tests = [
     "ktest:lumen_kernel::trace::linux_trace_off_records_no_events_and_keeps_counters_zero",
     "ktest:lumen_kernel::trace::linux_trace_pid_filter_excludes_other_pids",
     "ktest:lumen_kernel::trace::linux_trace_event_args_layouts",
+    "ktest:lumen_kernel::trace::user_fault_trace_helper_respects_filter_and_maps_none_to_segv",
+    "ktest:lumen_kernel::trace::linux_syscall_table_matches_milestone_names",
+    "ktest:lumen_kernel::user::linux_trace_restarted_syscall_records_once",
+    "ktest:lumen_kernel::linux::futex::futex_wait_trace_point_respects_filter_and_records_args",
     "ktest:lumen_kernel::mm::user_vm::page_fault_outcomes_are_classified",
     "ktest:lumen_kernel::app::tests::trace_linux_host_calls_validate_and_round_trip",
 ]

@@ -23,39 +23,22 @@ fn deadline(duration: u64, absolute: bool, realtime: bool) -> u64 {
     time::now_ns().saturating_add(duration.saturating_sub(now))
 }
 
-fn default_wait_op(private: bool, bits: NonZeroU32) -> u32 {
-    let base =
-        if bits == lumen_futex::FUTEX_BITSET_MATCH_ANY { general::FUTEX_WAIT } else { general::FUTEX_WAIT_BITSET };
-    if private { base | general::FUTEX_PRIVATE_FLAG } else { base }
-}
-
-fn wait_with_op(
-    addr: u64,
-    private: bool,
-    value: u32,
-    bits: NonZeroU32,
-    deadline: Option<u64>,
-    op: u32,
-) -> Result<u64, u32> {
-    match futex::wait(addr, private, value, bits, deadline, op) {
+fn wait(addr: u64, op: u32, value: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
+    match futex::wait(addr, op, value, bits, deadline) {
         Err(signal::ERESTARTSYS) if deadline.is_some() => Err(signal::interrupted_with(signal::RestartBlock {
             resume: resume_futex,
             deadline,
-            // args: user word, private flag (0/1), expected value, nonzero bitset.
-            args: [addr, u64::from(private), u64::from(value), u64::from(bits.get())],
+            // args: user word, raw futex op (including private/realtime flags), expected value, nonzero bitset.
+            args: [addr, u64::from(op), u64::from(value), u64::from(bits.get())],
         })),
         result => result,
     }
 }
 
-fn wait(addr: u64, private: bool, value: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
-    wait_with_op(addr, private, value, bits, deadline, default_wait_op(private, bits))
-}
-
 fn resume_futex(block: &signal::RestartBlock) -> u64 {
     finish(wait(
         block.args[0],
-        block.args[1] != 0,
+        block.args[1] as u32,
         block.args[2] as u32,
         NonZeroU32::new(block.args[3] as u32).expect("saved nonzero bitset"),
         block.deadline,
@@ -84,7 +67,7 @@ fn do_futex(addr: u64, op: u32, val: u32, timeout: u64, dest: u64, val3: u32) ->
     match command {
         general::FUTEX_WAIT | general::FUTEX_WAIT_BITSET => {
             let bits = if command == general::FUTEX_WAIT { lumen_futex::FUTEX_BITSET_MATCH_ANY.get() } else { val3 };
-            wait_with_op(addr, private, val, NonZeroU32::new(bits).ok_or(errno::EINVAL)?, until, op)
+            wait(addr, op, val, NonZeroU32::new(bits).ok_or(errno::EINVAL)?, until)
         }
         general::FUTEX_WAKE | general::FUTEX_WAKE_BITSET => {
             let bits = if command == general::FUTEX_WAKE { lumen_futex::FUTEX_BITSET_MATCH_ANY.get() } else { val3 };
@@ -220,14 +203,15 @@ crate::ktest!(
             kassert!(sched::restart_block().is_none());
             user::copy_to_user(A, &0u32.to_ne_bytes()).map_err(|_| "word")?;
             let bits = NonZeroU32::new(7).unwrap();
-            kassert_eq!(wait(A, true, 0, bits, Some(until)), Err(RestartCode::RestartBlock as u32));
+            let op = general::FUTEX_WAIT_BITSET | general::FUTEX_PRIVATE_FLAG | general::FUTEX_CLOCK_REALTIME;
+            kassert_eq!(wait(A, op, 0, bits, Some(until)), Err(RestartCode::RestartBlock as u32));
             let block = sched::take_restart_block().ok_or("futex restart block")?;
             kassert_eq!(block.deadline, Some(until));
-            kassert_eq!(block.args, [A, 1, 0, 7]);
+            kassert_eq!(block.args, [A, u64::from(op), 0, 7]);
             let expired = signal::RestartBlock { deadline: Some(0), ..block };
             kassert_eq!((expired.resume)(&expired), finish(Err(errno::ETIMEDOUT)));
             kassert!(sched::restart_block().is_none());
-            kassert_eq!(wait(A, true, 0, bits, None), Err(signal::ERESTARTSYS));
+            kassert_eq!(wait(A, op, 0, bits, None), Err(signal::ERESTARTSYS));
             kassert!(sched::restart_block().is_none());
             sched::clear_current_sigpending();
             Ok(())

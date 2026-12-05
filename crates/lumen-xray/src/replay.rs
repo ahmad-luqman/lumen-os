@@ -21,11 +21,12 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use lumen_trace::Event;
+use lumen_trace::counts::{LinuxCountsHeader, LinuxProcCounts};
 use lumen_trace::kind::{
     self, FaultOutcome, FutexWait, Irq, LockWait, PageFault, RunQueue, RunQueueOp, Stream, Switch, Syscall, ThreadState,
 };
 
-use crate::{COLUMNS, LinuxView, ProcCountsSnapshot, View};
+use crate::{COLUMNS, LinuxView, View};
 
 /// The CPUs the trace has (`trace_cpus` for it).
 pub const CPUS: usize = 3;
@@ -173,9 +174,10 @@ pub fn view() -> View {
 /// `Stack`) and `FUTEX_WAIT`, with ring loss shown beside exact counters.
 pub fn linux_view() -> LinuxView {
     const TSC_HZ: u64 = 2_000_000_000;
+    let header = LinuxCountsHeader { count: 2, needed: 0, mode: 1, pid: 0, tsc_hz: TSC_HZ };
     let mut lv = LinuxView::new(CPUS);
     let baseline = [
-        ProcCountsSnapshot {
+        LinuxProcCounts {
             pid: 4,
             syscalls_total: 400,
             syscalls: vec![(110, 380), (1, 10), (0, 6), (9, 2), (202, 2)],
@@ -183,7 +185,7 @@ pub fn linux_view() -> LinuxView {
             futex_waits: 1,
             futex_wait_ticks: 400_000,
         },
-        ProcCountsSnapshot {
+        LinuxProcCounts {
             pid: 5,
             syscalls_total: 10,
             syscalls: vec![(1, 5), (3, 3), (60, 2)],
@@ -192,7 +194,7 @@ pub fn linux_view() -> LinuxView {
             futex_wait_ticks: 0,
         },
     ];
-    lv.update_counts(1_000_000_000, TSC_HZ, &baseline);
+    lv.update_counts(1_000_000_000, &header, &baseline);
 
     // Recent Stream::Linux events across all three new kinds.
     let events = [
@@ -254,7 +256,7 @@ pub fn linux_view() -> LinuxView {
     lv.read(0, 105, 100, &events);
 
     let current = [
-        ProcCountsSnapshot {
+        LinuxProcCounts {
             pid: 4,
             syscalls_total: 1050,
             syscalls: vec![(110, 1000), (1, 20), (0, 14), (9, 10), (202, 4), (257, 2)],
@@ -262,7 +264,7 @@ pub fn linux_view() -> LinuxView {
             futex_waits: 2,
             futex_wait_ticks: 1_240_000, // 620us at 2 GHz
         },
-        ProcCountsSnapshot {
+        LinuxProcCounts {
             pid: 5,
             syscalls_total: 40,
             syscalls: vec![(1, 18), (3, 12), (9, 6), (257, 4)],
@@ -271,7 +273,7 @@ pub fn linux_view() -> LinuxView {
             futex_wait_ticks: 0,
         },
     ];
-    lv.update_counts(1_500_000_000, TSC_HZ, &current);
+    lv.update_counts(1_500_000_000, &header, &current);
     lv
 }
 
@@ -349,13 +351,13 @@ mod tests {
         let p4 = &lv.procs()[0];
         let p5 = &lv.procs()[1];
         assert_eq!((p4.pid, p4.syscalls_total, p4.syscalls_per_sec), (4, 1050, 1300));
-        assert_eq!(p4.format_top_syscalls(), "getppid=1000,write=20,read=14,mmap=10,futex=4");
-        assert_eq!(p4.format_top_syscalls_n(crate::TABLE_TOP_SYSCALLS), "getppid=1000,write=20,read=14");
+        assert_eq!(p4.format_top_syscalls(crate::TOP_SYSCALLS), "getppid=1000,write=20,read=14,mmap=10,futex=4");
+        assert_eq!(p4.format_top_syscalls(crate::TABLE_TOP_SYSCALLS), "getppid=1000,write=20,read=14");
         assert_eq!(p4.format_faults(), "Anon=64,File=8,Stack=2");
         assert_eq!(p4.format_futex(lv.tsc_hz()), "2 (620us)");
         assert_eq!((p5.pid, p5.syscalls_total, p5.syscalls_per_sec), (5, 40, 60));
-        assert_eq!(p5.format_top_syscalls(), "write=18,close=12,mmap=6,openat=4");
-        assert_eq!(p5.format_top_syscalls_n(crate::TABLE_TOP_SYSCALLS), "write=18,close=12,mmap=6");
+        assert_eq!(p5.format_top_syscalls(crate::TOP_SYSCALLS), "write=18,close=12,mmap=6,openat=4");
+        assert_eq!(p5.format_top_syscalls(crate::TABLE_TOP_SYSCALLS), "write=18,close=12,mmap=6");
         assert_eq!(p5.format_faults(), "File=4,Cow=32");
         assert_eq!(p5.format_futex(lv.tsc_hz()), "0");
         assert_eq!(lv.recent().len(), 5);

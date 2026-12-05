@@ -3,15 +3,23 @@
 //! capability (ARCHITECTURE section 8).
 //!
 //! - **Pages (tabs in `Controls`):**
-//!   - **CPU** (default): Pause and Resume, a `State` label (`live`, `paused`
-//!     or `replay`), per-CPU labels (`cpu <n>`, `runq`, `thread`, `switches`,
-//!     `irqs`, `locks`, `missed`), and per-CPU activity lanes on the right.
+//!   - **CPU** (default): Pause and Resume (what piled up while paused is a
+//!     backlog, not counted), a `State` label (`live`, `paused` or `replay`),
+//!     per-CPU labels (`cpu <n>`, `runq`, `thread`, `switches`, `irqs`,
+//!     `locks`, `missed`), and per-CPU activity lanes on the right (a
+//!     scrolling strip of 50 columns showing each interval's longest run-queue
+//!     bar, handled device interrupts, locks that waited in orange, and
+//!     context switches, with a 1-pixel border line marking the cursor column).
 //!   - **Linux** (M11, X): `Trace all` / `Trace off` controls (`trace_linux`),
-//!     `LinuxTrace` and `Lost` labels (`"N lost"` = exact counters minus events
-//!     read), and a `table` automation node (`Role::Table`, name `"Linux"`)
-//!     showing per-process `syscalls/s`, top five syscalls by count, faults by
-//!     outcome, futex waits and total wait time, plus a scrolling list of the
-//!     latest `Stream::Linux` events below it.
+//!     `LinuxTrace` (reflecting the kernel's global filter: `off`, `all`,
+//!     `pid P`, or `replay`) and `Lost` labels (`"N lost"` = exact counters
+//!     minus events read), and a `table` automation node (`Role::Table`, name
+//!     `"Linux"`) sorted by `syscalls/s` descending (ties by `pid`). The
+//!     painted table shows the top 3 syscalls per process and a `+N more` row
+//!     when processes exceed the table's height; the automation value exposes
+//!     the top 5 syscalls in whole tab-separated rows up to `TABLE_TEXT_BYTES`
+//!     (with `+N more` when capped), and a scrolling list of the latest
+//!     `Stream::Linux` events merged by TSC sits below it.
 //! - **Frozen** (`run xray --replay`): `lumen_xray::replay`'s fixed CPU and
 //!   Linux traces, read once: no period, live controls disabled, for the
 //!   goldens (`app-xray.png` and `app-xray-linux.png`).
@@ -28,28 +36,35 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use lumen_app::api::kind::Stream;
-use lumen_app::api::limits::TRACE_EVENTS_PER_READ;
+use lumen_app::api::limits::{TABLE_TEXT_BYTES as API_TABLE_TEXT_BYTES, TRACE_EVENTS_PER_READ};
 use lumen_app::api::trace::{
-    EVENT_SIZE, HEADER_SIZE, LinuxTraceMode, decode_event, decode_header, decode_linux_counts,
+    EVENT_SIZE, HEADER_SIZE, LinuxCountsHeader, LinuxTraceMode, decode_event, decode_header, decode_linux_counts,
+    decode_linux_counts_header,
 };
 use lumen_app::gfx::Rect as Area;
 use lumen_app::ui::{Flow, Taken, Ticking, Toolkit};
 use lumen_app::{Desktop, Error, Event as WindowEvent, Time, Trace, log};
 use lumen_trace::Event;
 use lumen_ui::{App, Over, Stack, Then, Ui, UiEvent, Widget};
-use lumen_xray::{COLUMNS, Cpu, LinuxView, ProcCountsSnapshot, Span, TABLE_TOP_SYSCALLS, View, replay};
+use lumen_xray::{COLUMNS, Cpu, LinuxView, Span, TABLE_TEXT_BYTES, TABLE_TOP_SYSCALLS, View, replay};
 
 lumen_app::manifest!(time, desktop, trace);
 lumen_app::main!(run);
 
+const _: () = assert!(TABLE_TEXT_BYTES == API_TABLE_TEXT_BYTES);
+
 /// How often live X-ray reads the rings.
 const REFRESH_NS: u64 = 500_000_000;
-/// Reads of one ring a refresh at most: 16 × `TRACE_EVENTS_PER_READ`
-/// (256) = 4096 events, a whole ring (the kernel's `trace::EVENTS`).
+/// Reads of one ring a refresh at most: 16 × `TRACE_EVENTS_PER_READ` (256)
+/// = 4096 events, a whole ring (the kernel's `trace::EVENTS`), so a busy
+/// ring still drains cleanly without starving the UI loop.
 const READS_PER_RING: usize = 16;
 const _: () = assert!(READS_PER_RING * TRACE_EVENTS_PER_READ == 4096);
-/// Buffer for `trace_linux_counts` (holds hundreds of live processes).
-const LINUX_COUNTS_BUF: usize = 64 * 1024;
+/// Initial buffer for `trace_linux_counts`; grows on `BufferTooSmall` up to
+/// [`MAX_COUNTS_BUF`].
+const INITIAL_COUNTS_BUF: usize = 64 * 1024;
+/// Upper bound on `counts_buf` growth (1 MiB).
+const MAX_COUNTS_BUF: usize = 1024 * 1024;
 /// The CPUs shown at most (the kernel's `MAX_CPUS`).
 const MAX_SHOWN: usize = 8;
 
@@ -109,31 +124,6 @@ impl Mode {
     }
 }
 
-/// Active tab page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Page {
-    Cpu,
-    Linux,
-}
-
-/// Linux tracing toggle state displayed on the Linux page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinuxState {
-    Off,
-    All,
-    Replay,
-}
-
-impl LinuxState {
-    fn name(self) -> &'static str {
-        match self {
-            LinuxState::Off => "off",
-            LinuxState::All => "all",
-            LinuxState::Replay => "replay",
-        }
-    }
-}
-
 /// One CPU's labels.
 struct Row {
     cpu: Widget,
@@ -163,7 +153,6 @@ struct Xray {
     tab_linux: Widget,
     page: PageWidgets,
     mode: Mode,
-    linux_state: LinuxState,
     /// The rings (live; `None` for the frozen view).
     trace: Option<Trace>,
     /// One read's bytes, and its events decoded.
@@ -175,6 +164,8 @@ struct Xray {
     failed: bool,
     /// Whether an odd event was logged.
     warned_odd: bool,
+    /// Whether a `trace_linux_counts` cap warning was already logged.
+    warned_counts_cap: bool,
 }
 
 /// CPU `cpu`'s lane.
@@ -204,6 +195,10 @@ fn ring_name(stream: Stream) -> &'static str {
 /// A count or `-` for one not known yet.
 fn shown(v: Option<u64>) -> String {
     v.map_or_else(|| String::from("-"), |v| format!("{v}"))
+}
+
+fn linux_trace_label(mode: Mode, linux: &LinuxView) -> String {
+    if mode == Mode::Replay { String::from("replay") } else { linux.filter_label() }
 }
 
 fn build_cpu_page(ui: &mut Ui, n: usize, mode: Mode) -> PageWidgets {
@@ -238,7 +233,7 @@ fn build_cpu_page(ui: &mut Ui, n: usize, mode: Mode) -> PageWidgets {
     PageWidgets::Cpu { root, state, rows }
 }
 
-fn build_linux_page(ui: &mut Ui, height: u32, mode: Mode, linux_state: LinuxState, linux: &LinuxView) -> PageWidgets {
+fn build_linux_page(ui: &mut Ui, height: u32, mode: Mode, linux: &LinuxView) -> PageWidgets {
     let root = ui.vstack(None, "Linux Page");
     let bar = ui.hstack(Some(root), "Linux Controls");
     let trace_all = ui.button(Some(bar), "Trace all");
@@ -247,7 +242,7 @@ fn build_linux_page(ui: &mut Ui, height: u32, mode: Mode, linux_state: LinuxStat
         ui.set_disabled(trace_all, true);
         ui.set_disabled(trace_off, true);
     }
-    let trace_state = ui.fixed_label(Some(bar), "LinuxTrace", linux_state.name(), 64);
+    let trace_state = ui.fixed_label(Some(bar), "LinuxTrace", &linux_trace_label(mode, linux), 72);
     let lost = ui.fixed_label(Some(bar), "Lost", &format!("{} lost", linux.lost()), 96);
     let table_h = height.saturating_sub(LINUX_HEAD_H).max(80);
     let table = ui.table(Some(root), "Linux", &linux.table_text(), WIDTH - 16, table_h);
@@ -268,7 +263,6 @@ impl Xray {
         }
         let n = view.cpus().len();
         let page = build_cpu_page(&mut ui, n, mode);
-        let linux_state = if mode == Mode::Replay { LinuxState::Replay } else { LinuxState::Off };
         let mut x = Xray {
             ui,
             view,
@@ -280,38 +274,39 @@ impl Xray {
             tab_linux,
             page,
             mode,
-            linux_state,
             trace,
             buf: vec![0; HEADER_SIZE + EVENT_SIZE * TRACE_EVENTS_PER_READ],
-            counts_buf: vec![0; LINUX_COUNTS_BUF],
+            counts_buf: vec![0; INITIAL_COUNTS_BUF],
             events: Vec::with_capacity(TRACE_EVENTS_PER_READ),
             drawn: Vec::new(),
             failed: false,
             warned_odd: false,
+            warned_counts_cap: false,
         };
         x.show();
         x
     }
 
-    fn active_page(&self) -> Page {
-        match self.page {
-            PageWidgets::Cpu { .. } => Page::Cpu,
-            PageWidgets::Linux { .. } => Page::Linux,
-        }
+    fn is_linux_page(&self) -> bool {
+        matches!(self.page, PageWidgets::Linux { .. })
     }
 
-    fn switch_page(&mut self, to: Page) {
-        if self.active_page() == to {
+    fn switch_to_cpu(&mut self) {
+        let PageWidgets::Linux { root, .. } = self.page else {
             return;
-        }
-        let old_root = match self.page {
-            PageWidgets::Cpu { root, .. } | PageWidgets::Linux { root, .. } => root,
         };
-        self.ui.remove(old_root.widget());
-        self.page = match to {
-            Page::Cpu => build_cpu_page(&mut self.ui, self.view.cpus().len(), self.mode),
-            Page::Linux => build_linux_page(&mut self.ui, self.height, self.mode, self.linux_state, &self.linux),
+        self.ui.remove(root.widget());
+        self.page = build_cpu_page(&mut self.ui, self.view.cpus().len(), self.mode);
+        self.ui.invalidate();
+        self.show();
+    }
+
+    fn switch_to_linux(&mut self) {
+        let PageWidgets::Cpu { root, .. } = self.page else {
+            return;
         };
+        self.ui.remove(root.widget());
+        self.page = build_linux_page(&mut self.ui, self.height, self.mode, &self.linux);
         self.ui.invalidate();
         self.show();
     }
@@ -332,7 +327,7 @@ impl Xray {
                 self.ui.set_text(*state, self.mode.name());
             }
             PageWidgets::Linux { trace_state, lost, table, .. } => {
-                self.ui.set_text(*trace_state, self.linux_state.name());
+                self.ui.set_text(*trace_state, &linux_trace_label(self.mode, &self.linux));
                 self.ui.set_text(*lost, &format!("{} lost", self.linux.lost()));
                 let text = self.linux.table_text();
                 self.ui.set_text(*table, &text);
@@ -340,11 +335,21 @@ impl Xray {
         }
     }
 
-    /// Read one ring on `cpu` from `since`, handling offline CPUs cleanly.
+    /// Read one batch from CPU `cpu`'s `stream` ring starting at `since`.
+    ///
+    /// Returns:
+    /// - `Ok(Some((next, missed)))` with decoded events in `self.events`;
+    /// - `Ok(None)` when the CPU is offline (`trace_read` refused both `since`
+    ///   and a retry from `0` with `BadArgument`);
+    /// - `Err(())` after logging an error on any unexpected host failure or
+    ///   when a non-zero `since` was refused while `0` succeeded (a bug).
     fn read_ring(&mut self, trace: Trace, cpu: usize, stream: Stream, since: u64) -> Result<Option<(u64, u64)>, ()> {
         let copied = match trace.read(stream, cpu as u32, since, &mut self.buf) {
             Ok(n) => n as usize,
             Err(Error::BadArgument) => {
+                // `trace_read` answers `BadArgument` for both an offline CPU
+                // and a `since` past the ring's head. Retry from 0 once: if
+                // that also refuses with `BadArgument`, the CPU is offline.
                 let retry =
                     if since == 0 { Err(Error::BadArgument) } else { trace.read(stream, cpu as u32, 0, &mut self.buf) };
                 match retry {
@@ -377,68 +382,103 @@ impl Xray {
         Ok(Some((next, missed)))
     }
 
+    /// Drain up to `READS_PER_RING` batches from CPU `cpu`'s `stream` ring.
+    /// Returns `Ok(false)` if the CPU is offline.
+    fn drain_ring(&mut self, trace: Trace, cpu: usize, stream: Stream) -> Result<bool, ()> {
+        for _ in 0..READS_PER_RING {
+            let since = if stream == Stream::Linux { self.linux.since(cpu) } else { self.view.since(cpu, stream) };
+            let Some((next, missed)) = self.read_ring(trace, cpu, stream, since)? else {
+                return Ok(false);
+            };
+            let copied = self.events.len();
+            if stream == Stream::Linux {
+                self.linux.read(cpu, next, missed, &self.events);
+            } else {
+                self.view.read(cpu, stream, next, missed, &self.events);
+            }
+            if copied < TRACE_EVENTS_PER_READ {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Read live Linux per-process counters, growing `counts_buf` up to
+    /// [`MAX_COUNTS_BUF`] on `BufferTooSmall` (retrying on the next tick).
+    fn read_linux_counts(&mut self, trace: Trace, now_ns: u64) -> Result<(), ()> {
+        match trace.linux_counts(&mut self.counts_buf) {
+            Ok(n) => {
+                if let Some((hdr, procs)) = decode_linux_counts(&self.counts_buf[..n]) {
+                    self.linux.update_counts(now_ns, &hdr, &procs);
+                }
+                Ok(())
+            }
+            Err(Error::BufferTooSmall) => {
+                if let Some(hdr) = decode_linux_counts_header(&self.counts_buf) {
+                    self.linux.update_header(&hdr);
+                    let needed = hdr.needed as usize;
+                    let target = needed.min(MAX_COUNTS_BUF);
+                    if target > self.counts_buf.len() {
+                        self.counts_buf.resize(target, 0);
+                    } else if needed > MAX_COUNTS_BUF && !self.warned_counts_cap {
+                        self.warned_counts_cap = true;
+                        log::warn(&format!("trace_linux_counts: needed {needed} bytes (capped at {MAX_COUNTS_BUF})"));
+                    }
+                } else if !self.warned_counts_cap {
+                    self.warned_counts_cap = true;
+                    log::warn("trace_linux_counts: output exceeded buffer");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                log::error(&format!("trace_linux_counts: {e}"));
+                Err(())
+            }
+        }
+    }
+
     /// Each CPU's Main and Xray rings read on from where the last read stopped,
-    /// plus `Stream::Linux` and live Linux counters when needed.
+    /// plus `Stream::Linux` and live Linux counters only while needed (on the
+    /// Linux tab or while the kernel filter is active).
     fn read_all(&mut self, now_ns: u64) -> Result<(), ()> {
         let Some(trace) = self.trace else { return Ok(()) };
-        let read_linux = self.active_page() == Page::Linux || self.linux_state == LinuxState::All;
+        let read_linux = self.is_linux_page() || self.linux.filter_mode() != 0;
         for cpu in 0..self.view.cpus().len() {
-            'rings: for stream in [Stream::Main, Stream::Xray] {
-                for _ in 0..READS_PER_RING {
-                    let since = self.view.since(cpu, stream);
-                    let Some((next, missed)) = self.read_ring(trace, cpu, stream, since)? else {
-                        self.view.offline(cpu);
-                        break 'rings;
-                    };
-                    let copied = self.events.len();
-                    self.view.read(cpu, stream, next, missed, &self.events);
-                    if copied < TRACE_EVENTS_PER_READ {
-                        break;
-                    }
+            let mut online = true;
+            for stream in [Stream::Main, Stream::Xray] {
+                if !self.drain_ring(trace, cpu, stream)? {
+                    self.view.offline(cpu);
+                    online = false;
+                    break;
                 }
             }
-            if read_linux {
-                for _ in 0..READS_PER_RING {
-                    let since = self.linux.since(cpu);
-                    let Some((next, missed)) = self.read_ring(trace, cpu, Stream::Linux, since)? else {
-                        break;
-                    };
-                    let copied = self.events.len();
-                    self.linux.read(cpu, next, missed, &self.events);
-                    if copied < TRACE_EVENTS_PER_READ {
-                        break;
-                    }
-                }
+            if online && read_linux {
+                let _ = self.drain_ring(trace, cpu, Stream::Linux)?;
             }
         }
         if read_linux {
-            match trace.linux_counts(&mut self.counts_buf) {
-                Ok(n) => {
-                    if let Some((tsc_hz, procs)) = decode_linux_counts(&self.counts_buf[..n]) {
-                        let snaps: Vec<ProcCountsSnapshot> = procs
-                            .into_iter()
-                            .map(|p| ProcCountsSnapshot {
-                                pid: p.pid,
-                                syscalls_total: p.syscalls_total,
-                                syscalls: p.syscalls,
-                                faults: p.faults,
-                                futex_waits: p.futex_waits,
-                                futex_wait_ticks: p.futex_wait_ticks,
-                            })
-                            .collect();
-                        self.linux.update_counts(now_ns, tsc_hz, &snaps);
-                    }
-                }
-                Err(Error::BufferTooSmall) => {
-                    log::warn("trace_linux_counts: output exceeded buffer");
-                }
-                Err(e) => {
-                    log::error(&format!("trace_linux_counts: {e}"));
-                    return Err(());
-                }
-            }
+            self.read_linux_counts(trace, now_ns)?;
         }
         Ok(())
+    }
+}
+
+/// Fill `rect` clipped to each damaged rect in `over.rects`.
+fn fill_clipped(over: &mut Over<'_>, rect: Area, rgb: u32) {
+    for r in over.rects {
+        if let Some(part) = rect.intersect(r) {
+            over.surface.fill_rect(part, rgb);
+        }
+    }
+}
+
+/// Draw `text` at `cell`'s top-left corner, clipped to both `cell` and each
+/// damaged rect in `over.rects`.
+fn draw_cell(over: &mut Over<'_>, cell: Area, text: &str, rgb: u32) {
+    for r in over.rects {
+        if let Some(clip) = cell.intersect(r) {
+            over.text.draw(over.surface, cell.x(), cell.y(), text, rgb, clip);
+        }
     }
 }
 
@@ -451,6 +491,8 @@ fn draw_column(over: &mut Over<'_>, lane: Area, part: Area, cpu: &Cpu, c: usize,
             over.surface.fill_rect(r, rgb);
         }
     };
+    // The cursor column separates the newest sample (to its left) from the
+    // oldest still on screen (to its right).
     if c == cursor {
         fill(Area::new(x, top, 1, LANE_H - LANE_GAP), over.palette.border);
         return;
@@ -477,15 +519,6 @@ fn draw_column(over: &mut Over<'_>, lane: Area, part: Area, cpu: &Cpu, c: usize,
     }
 }
 
-/// Draw `text` clipped to both `cell` and each damaged rect in `over.rects`.
-fn draw_cell(over: &mut Over<'_>, cell: Area, x: i32, y: i32, text: &str, rgb: u32) {
-    for r in over.rects {
-        if let Some(clip) = cell.intersect(r) {
-            over.text.draw(over.surface, x, y, text, rgb, clip);
-        }
-    }
-}
-
 /// Paint the Linux page's process table and recent-events list inside `bounds`.
 fn paint_linux_table(over: &mut Over<'_>, bounds: Area, linux: &LinuxView) {
     let inner = Area::new(bounds.x() + 4, bounds.y() + 4, bounds.w().saturating_sub(8), bounds.h().saturating_sub(8));
@@ -506,52 +539,44 @@ fn paint_linux_table(over: &mut Over<'_>, bounds: Area, linux: &LinuxView) {
     ];
 
     let mut y = inner.y();
-    // Header row.
     for &(dx, cw, title) in &cols {
-        let cell = Area::new(inner.x() + dx, y, cw, line_h as u32);
-        draw_cell(over, cell, cell.x(), cell.y(), title, over.palette.accent);
+        draw_cell(over, Area::new(inner.x() + dx, y, cw, line_h as u32), title, over.palette.accent);
     }
     y += row_h;
-    let sep = Area::new(inner.x(), y - 1, inner.w(), 1);
-    for r in over.rects {
-        if let Some(part) = sep.intersect(r) {
-            over.surface.fill_rect(part, over.palette.border);
-        }
-    }
+    fill_clipped(over, Area::new(inner.x(), y - 1, inner.w(), 1), over.palette.border);
     y += 2;
 
     // Reserve roughly the lower 45% for recent events.
     let events_top = inner.y() + (inner.h() as i32 * 55) / 100;
     let tsc_hz = linux.tsc_hz();
-    for p in linux.procs() {
-        if y + line_h > events_top - 4 {
-            break;
-        }
+    let procs = linux.procs();
+    let max_rows = if events_top - 4 >= y + line_h { 1 + ((events_top - 4 - y - line_h) / row_h) as usize } else { 0 };
+    let overflow = procs.len() > max_rows && max_rows > 0;
+    let show = if overflow { max_rows - 1 } else { procs.len().min(max_rows) };
+
+    for p in &procs[..show] {
         let values = [
             format!("{}", p.pid),
             format!("{}/s", p.syscalls_per_sec),
-            p.format_top_syscalls_n(TABLE_TOP_SYSCALLS),
+            p.format_top_syscalls(TABLE_TOP_SYSCALLS),
             p.format_faults(),
             p.format_futex(tsc_hz),
         ];
         for (&(dx, cw, _), val) in cols.iter().zip(&values) {
-            let cell = Area::new(inner.x() + dx, y, cw, line_h as u32);
-            draw_cell(over, cell, cell.x(), cell.y(), val, over.palette.text);
+            draw_cell(over, Area::new(inner.x() + dx, y, cw, line_h as u32), val, over.palette.text);
         }
         y += row_h;
     }
+    if overflow {
+        let more = format!("+{} more", procs.len() - show);
+        draw_cell(over, Area::new(inner.x(), y, inner.w(), line_h as u32), &more, over.palette.disabled);
+    }
 
     // Divider before recent events.
-    let div = Area::new(inner.x(), events_top, inner.w(), 1);
-    for r in over.rects {
-        if let Some(part) = div.intersect(r) {
-            over.surface.fill_rect(part, over.palette.border);
-        }
-    }
+    fill_clipped(over, Area::new(inner.x(), events_top, inner.w(), 1), over.palette.border);
     let mut ey = events_top + 4;
     if ey + line_h <= inner.bottom() {
-        let hdr = Area::new(inner.x(), ey, inner.w(), line_h as u32);
-        draw_cell(over, hdr, hdr.x(), hdr.y(), "recent events", over.palette.accent);
+        draw_cell(over, Area::new(inner.x(), ey, inner.w(), line_h as u32), "recent events", over.palette.accent);
         ey += row_h;
     }
     let avail = ((inner.bottom() - ey).max(0) / row_h) as usize;
@@ -562,8 +587,7 @@ fn paint_linux_table(over: &mut Over<'_>, bounds: Area, linux: &LinuxView) {
             break;
         }
         let line = ev.format_line(tsc_hz);
-        let cell = Area::new(inner.x(), ey, inner.w(), line_h as u32);
-        draw_cell(over, cell, cell.x(), cell.y(), &line, over.palette.text);
+        draw_cell(over, Area::new(inner.x(), ey, inner.w(), line_h as u32), &line, over.palette.text);
         ey += row_h;
     }
 }
@@ -578,11 +602,11 @@ impl App for Xray {
         for e in events {
             if let UiEvent::Pressed(w) = *e {
                 if w == self.tab_cpu {
-                    self.switch_page(Page::Cpu);
+                    self.switch_to_cpu();
                     continue;
                 }
                 if w == self.tab_linux {
-                    self.switch_page(Page::Linux);
+                    self.switch_to_linux();
                     continue;
                 }
                 if w == self.pause && self.mode == Mode::Live {
@@ -590,6 +614,9 @@ impl App for Xray {
                     continue;
                 }
                 if w == self.resume && self.mode == Mode::Paused {
+                    // What piled up in the rings while paused is a backlog,
+                    // not activity: `View::resume` marks the next read of
+                    // each ring as catching up so its events aren't counted.
                     self.view.resume();
                     self.mode = Mode::Live;
                     continue;
@@ -610,10 +637,14 @@ impl App for Xray {
         {
             match trace.set_linux(mode, 0) {
                 Ok(()) => {
-                    self.linux_state = match mode {
-                        LinuxTraceMode::All => LinuxState::All,
-                        LinuxTraceMode::Off | LinuxTraceMode::Pid => LinuxState::Off,
-                    };
+                    // Reflect the newly applied filter immediately; the next
+                    // `trace_linux_counts` tick keeps it synced with the kernel.
+                    self.linux.update_header(&LinuxCountsHeader {
+                        mode: mode as u32,
+                        pid: 0,
+                        tsc_hz: self.linux.tsc_hz(),
+                        ..Default::default()
+                    });
                 }
                 Err(e) => {
                     log::error(&format!("trace_linux: {e}"));
@@ -624,6 +655,9 @@ impl App for Xray {
         Then::Carry
     }
 
+    /// Paint the app's own foreground over the toolkit's background: CPU lanes
+    /// on the CPU page, or the process table and recent-events list inside the
+    /// `Linux` table widget on the Linux page.
     fn paint_over(&mut self, over: &mut Over<'_>) {
         match self.page {
             PageWidgets::Cpu { .. } => {
@@ -696,8 +730,10 @@ impl Ticking for Xray {
     }
 }
 
-/// The app's exit code: 0 once its window closes; 1 once a failure is logged;
-/// 2 for arguments it doesn't take.
+/// Entry point and exit codes:
+/// - `0`: window closed cleanly;
+/// - `1`: missing grant, desktop/window failure, or ring-read error (logged);
+/// - `2`: unexpected command-line arguments.
 fn run() -> i32 {
     let replay = match lumen_app::args().as_deref() {
         Ok([]) => false,
@@ -714,6 +750,9 @@ fn run() -> i32 {
     }
 }
 
+/// Open the window and run X-ray's toolkit loop (live or frozen `--replay`).
+/// Returns `Ok(true)` on clean close, `Ok(false)` if a trace read failed mid-run,
+/// or `Err` if a required grant or the window could not be acquired.
 fn app(replay: bool) -> Result<bool, (&'static str, Error)> {
     let time = Time::get().map_err(|e| ("no time grant", e))?;
     let (view, linux, mode, trace) = if replay {

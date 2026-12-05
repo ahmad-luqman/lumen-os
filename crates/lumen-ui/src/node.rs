@@ -687,6 +687,7 @@ mod tests {
             (Role::Table, Some(V::Text), &[A::Focus], f.with(h)),
         ];
         assert_eq!(table.map(|row| row.0), Role::ALL);
+        assert_eq!(Role::Table.name(), "table");
         for (role, value, actions, flags) in table {
             assert_eq!(role.value_kind(), value, "{role:?}");
             assert_eq!(role.actions(), actions, "{role:?}");

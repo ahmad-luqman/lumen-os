@@ -54,7 +54,9 @@ use alloc::vec;
 use testkit::api::event::Event;
 use testkit::api::layout::{CANVAS_SIZE, Canvas, RECT_SIZE, Rect, TextDraw};
 use testkit::api::limits::{COMMIT_RECTS, EVENT_BYTES, TEXT_BYTES, TITLE_BYTES, TREE_BYTES};
-use testkit::api::trace::{EVENT_SIZE, HEADER_SIZE, decode_event, decode_header};
+use testkit::api::trace::{
+    EVENT_SIZE, HEADER_SIZE, LINUX_COUNTS_HEADER_SIZE, decode_event, decode_header, decode_linux_counts_header,
+};
 use testkit::{Error, Grant, find, host, info, log_handle, named, ptr};
 
 testkit::manifest!(b"caps=time,desktop,trace");
@@ -213,6 +215,40 @@ fn calls(c: &mut Checks) {
         c.holds("trace_read's events are numbered on from since + missed", e.seq == missed + i as u64);
     }
     c.holds("trace_read wrote nothing past its events", out[HEADER_SIZE + r * EVENT_SIZE..].iter().all(|&b| b == 0xa5));
+
+    // Linux trace control & counts (M11, X): handle, kind, pointer, size, and mode/pid checks.
+    c.check("trace_linux on a made-up handle", host::trace_linux(999, 0, 0), Err(Error::BadHandle));
+    c.check("trace_linux on the time handle", host::trace_linux(time, 0, 0), Err(Error::WrongKind));
+    for (name, mode, pid) in [
+        ("trace_linux mode -1", -1, 0),
+        ("trace_linux mode 3", 3, 0),
+        ("trace_linux Off with pid", 0, 1),
+        ("trace_linux All with pid", 1, 1),
+        ("trace_linux Pid with pid 0", 2, 0),
+        ("trace_linux Pid with negative pid", 2, -5),
+    ] {
+        c.check(name, host::trace_linux(trace, mode, pid), Err(Error::BadArgument));
+    }
+
+    let mut counts = [0xa5u8; 64];
+    let cp = ptr(counts.as_mut_ptr());
+    // SAFETY: every range below is inside `counts`, or refused (wrapping / bad handle).
+    let read_counts = |h: i32, buf: i32, len: i32| unsafe { host::trace_linux_counts(h, buf, len) };
+    c.check("trace_linux_counts on a made-up handle", read_counts(999, cp, 64), Err(Error::BadHandle));
+    c.check("trace_linux_counts on the time handle", read_counts(time, cp, 64), Err(Error::WrongKind));
+    c.check("trace_linux_counts at a wrapping range", read_counts(trace, WRAPPING, 64), Err(Error::BadPointer));
+    c.check(
+        "trace_linux_counts below header size",
+        read_counts(trace, cp, (LINUX_COUNTS_HEADER_SIZE - 1) as i32),
+        Err(Error::BufferTooSmall),
+    );
+    c.holds("refused trace_linux_counts wrote nothing", counts.iter().all(|&b| b == 0xa5));
+    let n = read_counts(trace, cp, counts.len() as i32);
+    c.holds(
+        "trace_linux_counts succeeds or writes header on BufferTooSmall",
+        n >= LINUX_COUNTS_HEADER_SIZE as i32 || n == -(Error::BufferTooSmall as i32),
+    );
+    c.holds("trace_linux_counts wrote a decodable header", decode_linux_counts_header(&counts).is_some());
 }
 
 fn handles(c: &mut Checks) {

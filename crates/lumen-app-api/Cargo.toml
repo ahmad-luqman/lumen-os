@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-lumen-trace.workspace = true
+lumen-trace = { workspace = true, features = ["alloc"] }
 # The kernel's types the wire types convert from and to (ARCHITECTURE
 # section 8, "Wire formats"), so those crates need no serde.
 lumen-gfx.workspace = true

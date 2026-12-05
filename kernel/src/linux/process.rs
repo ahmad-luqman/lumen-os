@@ -888,17 +888,25 @@ pub struct Process {
     trace: TraceCounters,
 }
 
+/// Global one-shot guard so syscall-counter OOM logs at most one warning.
+static SYSCALL_COUNTERS_OOM_WARNED: AtomicBool = AtomicBool::new(false);
+
 /// Per-process exact Linux trace counters (M11, X).
 ///
-/// Fault and futex counters live inline as atomics (zero allocation); the
-/// 512-entry syscall array is allocated on the heap the first time tracing
-/// accepts a syscall for this process, never under a spinlock or
-/// page-table/frame lock.
+/// Inline counters (`syscalls_total`, `syscalls_unlisted`, `faults`,
+/// `futex_waits`, `futex_wait_ticks`) are `AtomicU64` with zero allocation.
+/// The 512-entry `AtomicU32` per-syscall array is lazily heap-allocated on the
+/// first accepted syscall for this process (never under a spinlock or
+/// page-table/frame lock); per-syscall slots saturate at `u32::MAX`.
 pub struct TraceCounters {
     syscalls: AtomicPtr<[AtomicU32; lumen_trace::MAX_SYSCALL_NR]>,
-    syscalls_other: AtomicU64,
-    faults: [AtomicU32; lumen_trace::kind::FaultOutcome::COUNT],
-    futex_waits: AtomicU32,
+    syscalls_failed: AtomicBool,
+    syscalls_total: AtomicU64,
+    /// Counts syscalls with `nr >= MAX_SYSCALL_NR` and syscalls made while the
+    /// per-process 512-entry array was unavailable (allocation failed).
+    syscalls_unlisted: AtomicU64,
+    faults: [AtomicU64; lumen_trace::kind::FaultOutcome::COUNT],
+    futex_waits: AtomicU64,
     futex_wait_ticks: AtomicU64,
 }
 
@@ -906,53 +914,70 @@ impl TraceCounters {
     const fn new() -> Self {
         Self {
             syscalls: AtomicPtr::new(core::ptr::null_mut()),
-            syscalls_other: AtomicU64::new(0),
-            faults: [const { AtomicU32::new(0) }; lumen_trace::kind::FaultOutcome::COUNT],
-            futex_waits: AtomicU32::new(0),
+            syscalls_failed: AtomicBool::new(false),
+            syscalls_total: AtomicU64::new(0),
+            syscalls_unlisted: AtomicU64::new(0),
+            faults: [const { AtomicU64::new(0) }; lumen_trace::kind::FaultOutcome::COUNT],
+            futex_waits: AtomicU64::new(0),
             futex_wait_ticks: AtomicU64::new(0),
         }
     }
 
+    /// Borrow the published per-syscall array, if already allocated.
+    fn syscalls(&self) -> Option<&[AtomicU32; lumen_trace::MAX_SYSCALL_NR]> {
+        let ptr = self.syscalls.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: once published with `Release` in `ensure_syscalls`, the
+        // boxed array lives unchanged until `self` drops (with `&mut self`).
+        Some(unsafe { &*ptr })
+    }
+
     /// Lazily allocate the 512-entry per-syscall array on the heap.
     /// Must only be called with no spinlock, page-table lock, or frame lock held.
+    /// If allocation fails, marks `syscalls_failed` so subsequent syscalls do
+    /// not retry and logs one global warning.
     fn ensure_syscalls(&self) -> Option<&[AtomicU32; lumen_trace::MAX_SYSCALL_NR]> {
-        let ptr = self.syscalls.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            // SAFETY: once published with `Release`, the boxed array lives until `self` drops.
-            return Some(unsafe { &*ptr });
+        if let Some(arr) = self.syscalls() {
+            return Some(arr);
+        }
+        if self.syscalls_failed.load(Ordering::Relaxed) {
+            return None;
         }
         debug_assert_eq!(crate::arch::irq::depth(), 0, "allocating syscall trace counters under a spinlock");
         let mut vec: Vec<AtomicU32> = Vec::new();
         if vec.try_reserve_exact(lumen_trace::MAX_SYSCALL_NR).is_err() {
+            self.syscalls_failed.store(true, Ordering::Relaxed);
+            if !SYSCALL_COUNTERS_OOM_WARNED.swap(true, Ordering::Relaxed) {
+                warn!(
+                    target: "trace",
+                    "out of memory allocating per-process syscall trace counters; counting in totals only"
+                );
+            }
             return None;
         }
         vec.resize_with(lumen_trace::MAX_SYSCALL_NR, || AtomicU32::new(0));
         let boxed: alloc::boxed::Box<[AtomicU32; lumen_trace::MAX_SYSCALL_NR]> =
             vec.into_boxed_slice().try_into().expect("exact MAX_SYSCALL_NR length");
         let raw = alloc::boxed::Box::into_raw(boxed);
-        match self.syscalls.compare_exchange(core::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                // SAFETY: `raw` is now owned by `self` and lives until `self` drops.
-                Some(unsafe { &*raw })
-            }
-            Err(existing) => {
-                // SAFETY: `raw` was never published; reclaim our losing allocation.
-                drop(unsafe { alloc::boxed::Box::from_raw(raw) });
-                // SAFETY: `existing` was published with `Release` and lives until `self` drops.
-                Some(unsafe { &*existing })
-            }
+        if self.syscalls.compare_exchange(core::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            // SAFETY: `raw` was never published; reclaim our losing allocation.
+            drop(unsafe { alloc::boxed::Box::from_raw(raw) });
         }
+        self.syscalls()
     }
 
     /// Count one accepted Linux syscall for this process.
     pub fn record_syscall(&self, nr: u64) {
+        self.syscalls_total.fetch_add(1, Ordering::Relaxed);
         if let Ok(idx) = usize::try_from(nr)
             && idx < lumen_trace::MAX_SYSCALL_NR
             && let Some(arr) = self.ensure_syscalls()
         {
-            arr[idx].fetch_add(1, Ordering::Relaxed);
+            let _ = arr[idx].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
         } else {
-            self.syscalls_other.fetch_add(1, Ordering::Relaxed);
+            self.syscalls_unlisted.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -967,26 +992,22 @@ impl TraceCounters {
         self.futex_wait_ticks.fetch_add(ticks, Ordering::Relaxed);
     }
 
-    /// Snapshot this process's exact counters into the wire struct.
-    pub fn snapshot(&self, pid: u32) -> lumen_app_api::trace::LinuxProcCounts {
+    /// Snapshot this process's exact counters into the shared wire struct.
+    pub fn snapshot(&self, pid: u32) -> lumen_trace::counts::LinuxProcCounts {
         let mut syscalls = Vec::new();
-        let mut syscalls_total = self.syscalls_other.load(Ordering::Relaxed);
-        let ptr = self.syscalls.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            // SAFETY: once published with `Release`, the boxed array lives until `self` drops.
-            let arr = unsafe { &*ptr };
+        if let Some(arr) = self.syscalls() {
             for (nr, slot) in arr.iter().enumerate() {
                 let n = slot.load(Ordering::Relaxed);
                 if n > 0 {
                     syscalls.push((nr as u32, n));
-                    syscalls_total = syscalls_total.saturating_add(u64::from(n));
                 }
             }
         }
+        let syscalls_total = self.syscalls_total.load(Ordering::Relaxed);
         let faults = core::array::from_fn(|i| self.faults[i].load(Ordering::Relaxed));
         let futex_waits = self.futex_waits.load(Ordering::Relaxed);
         let futex_wait_ticks = self.futex_wait_ticks.load(Ordering::Relaxed);
-        lumen_app_api::trace::LinuxProcCounts { pid, syscalls_total, syscalls, faults, futex_waits, futex_wait_ticks }
+        lumen_trace::counts::LinuxProcCounts { pid, syscalls_total, syscalls, faults, futex_waits, futex_wait_ticks }
     }
 }
 
@@ -1911,6 +1932,12 @@ pub struct UserThread {
     pdeath_signal: AtomicU32,
     /// Set at the start of `take_current` (matching Linux's `PF_EXITING`).
     exiting: AtomicBool,
+    /// Deferred syscall trace context (`(nr, start_tsc)`) held across kernel
+    /// restart codes (`-ERESTART*`) until `exit_to_user` resolves `-EINTR` or
+    /// the restarted dispatch completes (M11, X). Touched only by this thread.
+    trace_restart_pending: AtomicBool,
+    trace_restart_nr: AtomicU64,
+    trace_restart_start: AtomicU64,
 }
 
 impl UserThread {
@@ -1928,6 +1955,9 @@ impl UserThread {
             exit: SpinLock::new(None),
             pdeath_signal: AtomicU32::new(0),
             exiting: AtomicBool::new(false),
+            trace_restart_pending: AtomicBool::new(false),
+            trace_restart_nr: AtomicU64::new(0),
+            trace_restart_start: AtomicU64::new(0),
         }
     }
 
@@ -2037,6 +2067,38 @@ impl UserThread {
     /// True once this thread begins exit, including cleanup before any group exit.
     pub(crate) fn is_exiting(&self) -> bool {
         self.exiting.load(Ordering::Acquire)
+    }
+
+    /// Save `(nr, start_tsc)` for a syscall returning a restart code (`-ERESTART*`).
+    pub(crate) fn set_pending_trace_syscall(&self, nr: u64, start: u64) {
+        self.trace_restart_nr.store(nr, Ordering::Relaxed);
+        self.trace_restart_start.store(start, Ordering::Relaxed);
+        self.trace_restart_pending.store(true, Ordering::Relaxed);
+    }
+
+    /// Consume any saved restart-deferred syscall context.
+    pub(crate) fn take_pending_trace_syscall(&self) -> Option<(u64, u64)> {
+        if self.trace_restart_pending.swap(false, Ordering::Relaxed) {
+            Some((self.trace_restart_nr.load(Ordering::Relaxed), self.trace_restart_start.load(Ordering::Relaxed)))
+        } else {
+            None
+        }
+    }
+
+    /// Consume the saved restart-deferred syscall context if `raw_nr` is the
+    /// restarted call itself or `restart_syscall` (219), leaving it intact
+    /// while a signal handler runs unrelated syscalls before `rt_sigreturn`.
+    pub(crate) fn take_pending_trace_syscall_for(&self, raw_nr: u64) -> Option<(u64, u64)> {
+        if !self.trace_restart_pending.load(Ordering::Relaxed) {
+            return None;
+        }
+        let orig_nr = self.trace_restart_nr.load(Ordering::Relaxed);
+        if raw_nr == orig_nr || raw_nr == lumen_signal::restart::RESTART_SYSCALL {
+            self.trace_restart_pending.store(false, Ordering::Relaxed);
+            Some((orig_nr, self.trace_restart_start.load(Ordering::Relaxed)))
+        } else {
+            None
+        }
     }
 }
 
@@ -2149,12 +2211,32 @@ pub fn lookup_thread(tid: u32) -> Option<Arc<UserThread>> {
     PROCS.lock().lookup_thread(tid)
 }
 
-/// Snapshot exact Linux trace counters for every live non-init process (M11, X).
-/// Clones process references under `PROCS`, releases `PROCS`, then reads each
-/// process's atomics and drops the references outside all locks.
-pub fn linux_trace_counts() -> Vec<lumen_app_api::trace::LinuxProcCounts> {
-    let live = PROCS.lock().live_processes();
-    let out = live.iter().map(|(pid, proc)| proc.trace_counters().snapshot(*pid)).collect();
+/// Snapshot exact Linux trace counters for every live non-init, non-zombie
+/// process with at least one non-zero counter (M11, X).
+///
+/// Reserves the snapshot vector's capacity outside `PROCS` (retrying if the
+/// table grows between probes) so nothing allocates while holding `PROCS`, then
+/// reads atomics and drops process references after releasing `PROCS`.
+pub fn linux_trace_counts() -> Vec<lumen_trace::counts::LinuxProcCounts> {
+    let mut cap = PROCS.lock().proc_count().saturating_add(8);
+    let mut live: Vec<(u32, Arc<Process>)> = Vec::with_capacity(cap);
+    loop {
+        live.clear();
+        let needed = {
+            let procs = PROCS.lock();
+            procs.live_processes_into(&mut live)
+        };
+        match needed {
+            None => break,
+            Some(total) => {
+                live.clear();
+                cap = total.saturating_add(8);
+                live.reserve(cap.saturating_sub(live.capacity()));
+            }
+        }
+    }
+    let out =
+        live.iter().map(|(pid, proc)| proc.trace_counters().snapshot(*pid)).filter(|snap| !snap.is_zero()).collect();
     drop(live);
     out
 }

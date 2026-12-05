@@ -286,7 +286,8 @@ pub enum FaultOutcome {
     Segv = 6,
     /// File-backed bus error (`SIGBUS`).
     Bus = 7,
-    /// Physical memory exhausted (OOM).
+    /// The fault hit out-of-memory, recorded before `oom::recover` (which may
+    /// resolve or end the fault differently).
     Oom = 8,
 }
 
@@ -336,17 +337,8 @@ impl TryFrom<u64> for FaultOutcome {
     type Error = u64;
 
     fn try_from(raw: u64) -> Result<Self, u64> {
-        match raw {
-            1 => Ok(FaultOutcome::Anon),
-            2 => Ok(FaultOutcome::File),
-            3 => Ok(FaultOutcome::Cow),
-            4 => Ok(FaultOutcome::Stack),
-            5 => Ok(FaultOutcome::Spurious),
-            6 => Ok(FaultOutcome::Segv),
-            7 => Ok(FaultOutcome::Bus),
-            8 => Ok(FaultOutcome::Oom),
-            other => Err(other),
-        }
+        let idx = usize::try_from(raw).ok().and_then(|n| n.checked_sub(1)).ok_or(raw)?;
+        Self::ALL.get(idx).copied().ok_or(raw)
     }
 }
 
@@ -387,13 +379,18 @@ impl PageFault {
 /// [`FUTEX_WAIT`]: a futex wait returned from its wait queue in process
 /// `e.pid`, recorded in this CPU's Linux ring.
 /// `args`: `[uaddr, ticks, result as u64, op]`.
+///
+/// `result` is `0` when woken, `-ETIMEDOUT` on timeout, `-EAGAIN` on value
+/// mismatch after a spurious wake, or `-EINTR` when interrupted by a signal
+/// (never `-ERESTARTSYS`; a restarted wait records one interrupted wait
+/// followed by the resumed wait).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FutexWait {
     /// User-space futex word address.
     pub uaddr: u64,
     /// Time spent waiting in TSC ticks.
     pub ticks: u64,
-    /// Result (`0` when woken, negative `-errno` on timeout/interruption).
+    /// Result (`0` when woken, or negative `-errno`: `-ETIMEDOUT`, `-EAGAIN`, `-EINTR`).
     pub result: i64,
     /// Raw Linux `futex(2)` operation word.
     pub op: u32,
@@ -523,6 +520,14 @@ mod tests {
         }
         assert_eq!(PageFault::decode(&event(PAGE_FAULT, [0, 0x7, 0, 0])), None, "outcome 0 invalid");
         assert_eq!(PageFault::decode(&event(PAGE_FAULT, [0, 0x7 | (9 << 32), 0, 0])), None, "outcome 9 invalid");
+        // High bits in the outcome half are rejected; full 32-bit error code survives.
+        assert_eq!(
+            PageFault::decode(&event(PAGE_FAULT, [0, 0x7 | (1 << 32) | (1 << 40), 0, 0])),
+            None,
+            "high bits in outcome rejected"
+        );
+        let full_err = PageFault { cr2: 0x1000, err: u32::MAX, outcome: FaultOutcome::Oom, rip: 0x2000, ticks: 7 };
+        assert_eq!(PageFault::decode(&event(PAGE_FAULT, full_err.args())), Some(full_err));
         assert_eq!(PageFault::decode(&event(SYSCALL, [0, 0x7 | (1 << 32), 0, 0])), None);
     }
 

@@ -17,6 +17,9 @@ use lumen_shell::{Command, Table, words};
 
 pub type Run = fn(&mut Ctx<'_>, &[String]);
 
+const TRACE_USAGE: &str =
+    "usage: trace [n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since] | linux <on [pid] | off>]";
+
 pub static COMMANDS: Table<Run> = Table(&[
     Command { name: "help", args: &[], usage: "", about: "this list", run: help },
     Command { name: "echo", args: &[], usage: "<text>", about: "print text", run: echo },
@@ -38,7 +41,7 @@ pub static COMMANDS: Table<Run> = Table(&[
     Command {
         name: "trace",
         args: &[&["runq", "xray", "linux"]],
-        usage: "[n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since] | linux <on [pid] | off>]",
+        usage: TRACE_USAGE.split_at("usage: trace ".len()).1,
         about: "this CPU's last n trace events (default 16), run queues by X-ray, X-ray or Linux workload tracing",
         run: trace,
     },
@@ -541,9 +544,7 @@ fn trace(ctx: &mut Ctx<'_>, args: &[String]) {
     }
     let n = if args.is_empty() { Some(16) } else { number(args) };
     let Some(n) = n else {
-        return ctx.fail(
-            "usage: trace [n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since] | linux <on [pid] | off>]",
-        );
+        return ctx.fail(TRACE_USAGE);
     };
     let out = &mut *ctx.out;
     let ring = crate::trace::ring();

@@ -19,6 +19,28 @@
 static _Atomic uint32_t futex_word = 0;
 static _Atomic pid_t waiter_tid = 0;
 
+static void fail_exit(const char *step, int err) {
+    fprintf(stderr, "FAIL %s errno=%d\n", step, err);
+    fflush(stderr);
+    _exit(2);
+}
+
+static ssize_t write_all(int fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, p + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return (ssize_t)done;
+}
+
 static void *futex_waiter(void *arg) {
     (void)arg;
     pid_t tid = (pid_t)syscall(SYS_gettid);
@@ -54,7 +76,9 @@ static int run_futex_handshake(void) {
     atomic_store_explicit(&waiter_tid, 0, memory_order_relaxed);
 
     pthread_t th;
-    if (pthread_create(&th, NULL, futex_waiter, NULL) != 0) {
+    int rc = pthread_create(&th, NULL, futex_waiter, NULL);
+    if (rc != 0) {
+        errno = rc;
         return -1;
     }
     pid_t tid;
@@ -74,14 +98,16 @@ static int run_futex_handshake(void) {
         /* Fallback when /proc/self/task is absent: keep calling FUTEX_WAKE while
          * futex_word == 0 until it actually wakes the enqueued waiter (return > 0),
          * guaranteeing at least one completed FUTEX_WAIT before flipping the word. */
-        while (syscall(SYS_futex, &futex_word, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0) == 0) {
+        while (syscall(SYS_futex, &futex_word, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0) <= 0) {
             sched_yield();
         }
         atomic_store_explicit(&futex_word, 1, memory_order_release);
         syscall(SYS_futex, &futex_word, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
     }
 
-    if (pthread_join(th, NULL) != 0) {
+    rc = pthread_join(th, NULL);
+    if (rc != 0) {
+        errno = rc;
         return -1;
     }
     return 0;
@@ -92,10 +118,11 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--release") == 0) {
         int fd = open(argv[2], O_WRONLY);
         if (fd < 0) {
-            perror("open fifo");
+            fprintf(stderr, "FAIL open_fifo errno=%d\n", errno);
             return 2;
         }
-        if (write(fd, "x", 1) != 1) {
+        if (write_all(fd, "x", 1) != 1) {
+            fprintf(stderr, "FAIL write_fifo errno=%d\n", errno);
             close(fd);
             return 2;
         }
@@ -109,31 +136,61 @@ int main(int argc, char **argv) {
     const char *fifo_path = argv[1];
     unlink(fifo_path);
     if (mkfifo(fifo_path, 0666) < 0) {
-        perror("mkfifo");
+        fprintf(stderr, "FAIL mkfifo errno=%d\n", errno);
         return 2;
     }
 
     int ready_pipe[2];
     if (pipe(ready_pipe) < 0) {
+        fprintf(stderr, "FAIL ready_pipe errno=%d\n", errno);
         return 2;
     }
     pid_t daemon = fork();
     if (daemon < 0) {
+        fprintf(stderr, "FAIL fork_daemon errno=%d\n", errno);
         return 2;
     }
     if (daemon > 0) {
         close(ready_pipe[1]);
-        char c;
-        if (read(ready_pipe[0], &c, 1) != 1) {
-            close(ready_pipe[0]);
-            return 2;
+        char buf[64];
+        size_t len = 0;
+        while (len + 1 < sizeof(buf)) {
+            ssize_t n = read(ready_pipe[0], buf + len, sizeof(buf) - 1 - len);
+            if (n < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                fprintf(stderr, "FAIL read_ready errno=%d\n", errno);
+                close(ready_pipe[0]);
+                return 2;
+            }
+            if (n == 0) {
+                break;
+            }
+            len += (size_t)n;
+            if (memchr(buf, '\n', len) != NULL) {
+                break;
+            }
         }
         close(ready_pipe[0]);
+        buf[len] = '\0';
+        int parent_pid = 0;
+        int child_pid = 0;
+        if (sscanf(buf, "%d %d", &parent_pid, &child_pid) != 2 || parent_pid <= 0 || child_pid <= 0) {
+            int status = 0;
+            pid_t waited;
+            do {
+                waited = waitpid(daemon, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            printf("FAIL daemon exited before ready status=0x%x\n", status);
+            return 2;
+        }
+        printf("ready %d %d\n", parent_pid, child_pid);
         return 0;
     }
     close(ready_pipe[0]);
     if (setsid() < 0) {
-        _exit(2);
+        fail_exit("setsid", errno);
     }
 
     /* 1. Make exactly 1000 getppid calls. */
@@ -147,7 +204,7 @@ int main(int argc, char **argv) {
     const size_t page = 4096;
     volatile char *anon = mmap(NULL, 64 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (anon == MAP_FAILED) {
-        _exit(2);
+        fail_exit("mmap_anon", errno);
     }
     for (size_t i = 0; i < 64; i++) {
         anon[i * page] = (char)(i + 1);
@@ -156,7 +213,7 @@ int main(int argc, char **argv) {
     /* 3. Touch 32 more anonymous pages, then fork. */
     volatile char *cow = mmap(NULL, 32 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (cow == MAP_FAILED) {
-        _exit(2);
+        fail_exit("mmap_cow", errno);
     }
     for (size_t i = 0; i < 32; i++) {
         cow[i * page] = (char)(i + 1);
@@ -164,12 +221,15 @@ int main(int argc, char **argv) {
 
     int child_done[2];
     int release_pipe[2];
-    if (pipe(child_done) < 0 || pipe(release_pipe) < 0) {
-        _exit(2);
+    if (pipe(child_done) < 0) {
+        fail_exit("pipe_child_done", errno);
+    }
+    if (pipe(release_pipe) < 0) {
+        fail_exit("pipe_release", errno);
     }
     pid_t child = fork();
     if (child < 0) {
-        _exit(2);
+        fail_exit("fork_child", errno);
     }
     if (child == 0) {
         /* 4. In the child, write those 32 pages (32 CoW faults), signal parent,
@@ -180,45 +240,55 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < 32; i++) {
             cow[i * page] = (char)(i + 2);
         }
-        if (write(child_done[1], "c", 1) != 1) {
-            _exit(2);
+        if (write_all(child_done[1], "c", 1) != 1) {
+            fail_exit("child_write_done", errno);
         }
         close(child_done[1]);
         char b;
-        (void)read(release_pipe[0], &b, 1);
+        while (read(release_pipe[0], &b, 1) < 0 && errno == EINTR) {
+        }
         close(release_pipe[0]);
         _exit(0);
     }
     close(child_done[1]);
     close(release_pipe[0]);
     char ack;
-    if (read(child_done[0], &ack, 1) != 1) {
-        _exit(2);
+    ssize_t ack_n;
+    do {
+        ack_n = read(child_done[0], &ack, 1);
+    } while (ack_n < 0 && errno == EINTR);
+    if (ack_n != 1) {
+        fail_exit("read_child_done", ack_n < 0 ? errno : EPIPE);
     }
     close(child_done[0]);
 
     /* 5. Wait on a futex woken by another thread. */
     if (run_futex_handshake() != 0) {
-        _exit(2);
+        fail_exit("futex_handshake", errno);
     }
 
-    /* 6. Announce parent and child pids, release launcher, and park on FIFO. */
-    printf("ready %d %d\n", (int)getpid(), (int)child);
-    if (write(ready_pipe[1], "x", 1) != 1) {
-        _exit(2);
+    /* 6. Send parent and child pids to the launcher, then park on FIFO. */
+    char ready_msg[64];
+    int ready_len = snprintf(ready_msg, sizeof(ready_msg), "%d %d\n", (int)getpid(), (int)child);
+    if (ready_len <= 0 || write_all(ready_pipe[1], ready_msg, (size_t)ready_len) != ready_len) {
+        fail_exit("write_ready", errno);
     }
     close(ready_pipe[1]);
 
     int ffd = open(fifo_path, O_RDONLY);
     if (ffd >= 0) {
         char buf[16];
-        while (read(ffd, buf, sizeof(buf)) > 0) {
+        for (;;) {
+            ssize_t n = read(ffd, buf, sizeof(buf));
+            if (n > 0 || (n < 0 && errno == EINTR)) {
+                continue;
+            }
+            break;
         }
         close(ffd);
     }
 
     close(release_pipe[1]);
     (void)waitpid(child, NULL, 0);
-    unlink(fifo_path);
-    _exit(0);
+    return 0;
 }

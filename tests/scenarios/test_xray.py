@@ -480,7 +480,8 @@ _UI_CTRL = "\ufffd"
 
 def parse_linux_table(rows: list[dict[str, str]]) -> dict[str, dict[str, str]]:
     """Decode X-ray's `table` automation node (`pid`, `syscalls/s`, `top`,
-    `faults`, `futex`) into a map keyed by pid string."""
+    `faults`, `futex`) into a map keyed by pid string, ignoring any trailing
+    `+N more` overflow row."""
     node = next((r for r in rows if r["role"] == "table" and r["name"] == "Linux"), None)
     if node is None:
         return {}
@@ -489,6 +490,8 @@ def parse_linux_table(rows: list[dict[str, str]]) -> dict[str, dict[str, str]]:
         return {}
     out: dict[str, dict[str, str]] = {}
     for i in range(5, len(cells) - (len(cells) % 5), 5):
+        if cells[i].startswith("+") and cells[i].endswith(" more"):
+            continue
         out[cells[i]] = {
             "syscalls/s": cells[i + 1],
             "top": cells[i + 2],
@@ -558,7 +561,7 @@ def test_xray_traces_linux_syscalls_and_faults(boot, tmp_path):
     fifo = "/tmp/m11_xray.fifo"
     probe_out = run(m, f"linux {XRAY_PROBE} {fifo}", 90)
     ready = re.search(r"^ready (\d+) (\d+)$", probe_out, re.MULTILINE)
-    assert ready is not None, probe_out
+    assert ready is not None, f"m11_xray did not emit ready:\n{probe_out}"
     parent_pid, child_pid = ready[1], ready[2]
 
     def probe_counts_visible(r: list[dict[str, str]]) -> bool:
@@ -586,10 +589,33 @@ def test_xray_traces_linux_syscalls_and_faults(boot, tmp_path):
         run(m, f"linux {XRAY_PROBE} --release {fifo}", 60)
 
     tbl = parse_linux_table(rows)
-    assert parse_kv(tbl[parent_pid]["top"]).get("getppid", 0) >= 1000, tbl
-    assert parse_kv(tbl[parent_pid]["faults"]).get("Anon", 0) >= 64, tbl
-    assert parse_futex_count(tbl[parent_pid]["futex"]) >= 1, tbl
-    assert parse_kv(tbl[child_pid]["faults"]).get("Cow", 0) >= 32, tbl
+    parent_top = parse_kv(tbl[parent_pid]["top"])
+    parent_faults = parse_kv(tbl[parent_pid]["faults"])
+    parent_futex = parse_futex_count(tbl[parent_pid]["futex"])
+    child_faults = parse_kv(tbl[child_pid]["faults"])
+    assert parent_top.get("getppid", 0) >= 1000, tbl
+    assert parent_faults.get("Anon", 0) >= 64, tbl
+    assert parent_futex >= 1, tbl
+    assert child_faults.get("Cow", 0) >= 32, tbl
+
+    # Prove X-ray actually read Stream::Linux events from the rings: even if
+    # the ring wrapped, lost (= counters - events_read) must be strictly below
+    # the exact counters visible in the table.
+    lost_label = label(rows, "Lost")
+    lost_m = re.match(r"^(\d+) lost$", lost_label)
+    assert lost_m is not None, lost_label
+    lost = int(lost_m[1])
+    total_counted = (
+        sum(parent_top.values())
+        + sum(parent_faults.values())
+        + parent_futex
+        + sum(parse_kv(tbl[child_pid]["top"]).values())
+        + sum(child_faults.values())
+        + parse_futex_count(tbl[child_pid]["futex"])
+    )
+    assert lost < total_counted, (
+        f"no Stream::Linux events read: lost={lost}, counted>={total_counted}, tbl={tbl}"
+    )
 
     off_mark = len(m.output)
     gui.press_animated(

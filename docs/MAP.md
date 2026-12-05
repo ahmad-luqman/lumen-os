@@ -172,9 +172,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   through `canvas`), their commands (`commands.rs`: each row carries its
   help line; the system ones in `sysinfo.rs`, `ps` among them: the Linux
   processes and their threads, #372, and `mem` showing the frame low-water mark `min_free`, #394), pipelines (`pipe.rs`: `cpus |
-  where busy > 50`), deliberate faults (`crash.rs`) and `trace runq`/`trace xray`
+  where busy > 50`), deliberate faults (`crash.rs`) and `trace runq`/`trace xray`/`trace linux`
   (`xray.rs`: run queues by X-ray and the scheduler, `park` holding the shell's CPU still, `spin` keeping
-  threads spinning on the last CPU until stopped, #208). `fb.rs`:
+  threads spinning on the last CPU until stopped, #208; `trace linux on [pid] | off` toggling the global
+  Linux workload trace filter, #654). `fb.rs`:
   framebuffer pixels, the header (`draw_header`, again when the desktop is left) and the crash screen. `term.rs`: the
   terminals on the framebuffer (four virtual ones, one shown: log lines on the first, the screen shells, scrollback, `view_text`, and
   `Canvas`: the pixels below the header for one command, the terminals paused meanwhile;
@@ -2389,10 +2390,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
-- `tools/linux-m11/` (#652): M11 test probes built with `$(MUSL_EXE)` into
+- `tools/linux-m11/` (#652, #654): M11 test probes built with `$(MUSL_EXE)` into
   `build/linux/` and staged in `alpine-rootfs.ext4` and `alpine-dev.ext4`:
   `m11_winch` (foreground `SIGWINCH` + `TIOCGWINSZ` probe printing
-  `W <n> <rows> <cols>` for PTY resize scenarios).
+  `W <n> <rows> <cols>` for PTY resize scenarios), `m11_cred` (S1 credential
+  and capability probe), and `m11_xray` (built with `$(MUSL_EXE) -pthread`
+  for static pthreads; exercises 1000 `getppid`, 64 anon faults, 32 child CoW
+  faults, and a futex wait/wake handshake for X-ray's Linux workload scenario).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

@@ -1062,4 +1062,32 @@ mod tests {
             assert_eq!(Tree::from_automation(&wrong), Err(TreeError::Shape { row: list_row }), "{what}");
         }
     }
+
+    #[test]
+    fn table_node_keeps_text_over_the_wire_and_cuts_at_table_text_bytes() {
+        use lumen_ui::{FixedText, Ui};
+        let mut ui = Ui::new();
+        let initial = "pid\tsyscalls/s\ttop\tfaults\tfutex\n4\t100/s\tgetppid=100\tAnon=64\t1 (420us)";
+        ui.table(None, "Linux", initial, 200, 80);
+        ui.layout(lumen_gfx::Rect::new(0, 0, 400, 400), &mut FixedText);
+        let rows = ui.nodes();
+        let tree = Tree::from_automation(&rows).unwrap();
+        let back = Tree::decode(&tree.encode().unwrap()).unwrap();
+        let (_, got) = back.rows(|_, _| NodeId::fresh());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.role(), Role::Table);
+        let want_sanitised = initial.replace(['\t', '\n'], "\u{fffd}");
+        assert_eq!(got[0].1.value(), Some(&lumen_ui::Value::Text(want_sanitised)));
+
+        // Past TABLE_TEXT_BYTES (4096): TableText::cut caps at 4096 bytes.
+        let over = "x".repeat(TABLE_TEXT_BYTES + 128);
+        let cut = TableText::cut(&over);
+        assert_eq!(cut.as_str().len(), TABLE_TEXT_BYTES);
+        let node = Node::Table { common: c(1), focused: false, text: cut };
+        let (_, cut_rows) = Tree::new(vec![node]).unwrap().rows(|_, _| NodeId::fresh());
+        let Some(lumen_ui::Value::Text(shown)) = cut_rows[0].1.value() else {
+            panic!("expected table text value");
+        };
+        assert_eq!(shown.len(), TABLE_TEXT_BYTES);
+    }
 }

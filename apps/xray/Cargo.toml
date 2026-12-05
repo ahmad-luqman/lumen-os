@@ -16,7 +16,7 @@ bench = false
 
 [dependencies]
 lumen-app.workspace = true
-lumen-trace.workspace = true
+lumen-trace = { workspace = true, features = ["alloc"] }
 lumen-ui.workspace = true
 lumen-xray.workspace = true
 

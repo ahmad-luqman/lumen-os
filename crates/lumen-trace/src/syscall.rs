@@ -1,7 +1,7 @@
 //! Linux x86-64 syscall names by number (0..[`MAX_SYSCALL_NR`]), shared
 //! between the kernel's `trace::Describe` formatter and X-ray's Linux page.
 //!
-//! Numbers follow Linux v6.12 x86-64 (`linux-raw-sys` `src/x86_64/general.rs`,
+//! Numbers follow `linux-raw-sys` 0.12.1 (`src/x86_64/general.rs`,
 //! matching `tools/harness/lumen_harness/syscalls.py`).
 
 /// Exclusive upper bound on syscall numbers stored in per-process counter
@@ -442,12 +442,22 @@ mod tests {
     }
 
     #[test]
-    fn syscall_names_are_unique_and_non_empty() {
+    fn syscall_names_are_unique_sorted_and_match_every_slot() {
         let mut seen = BTreeSet::new();
+        let mut expected = [None; MAX_SYSCALL_NR];
+        let mut prev_nr: Option<usize> = None;
         for &(nr, name) in ENTRIES {
+            assert!(nr < MAX_SYSCALL_NR, "syscall {nr} out of bounds");
+            if let Some(prev) = prev_nr {
+                assert!(nr > prev, "entries not strictly sorted at {nr} after {prev}");
+            }
+            prev_nr = Some(nr);
             assert!(!name.is_empty(), "empty name for syscall {nr}");
             assert!(seen.insert(name), "duplicate syscall name {name}");
-            assert_eq!(syscall_name(nr as u64), Some(name));
+            expected[nr] = Some(name);
+        }
+        for (nr, want) in expected.iter().enumerate() {
+            assert_eq!(syscall_name(nr as u64), *want, "mismatch at syscall {nr}");
         }
     }
 }

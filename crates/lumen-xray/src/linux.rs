@@ -3,13 +3,14 @@
 //! event rings (`SYSCALL`, `PAGE_FAULT`, `FUTEX_WAIT`). Host-tested, `no_std`
 //! with `alloc`.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
 use lumen_trace::Event;
+use lumen_trace::counts::{LinuxCountsHeader, LinuxProcCounts};
 use lumen_trace::kind::{self, FaultOutcome, FutexWait, PageFault, Stream, Syscall};
 use lumen_trace::syscall_name;
 
@@ -21,17 +22,9 @@ pub const TOP_SYSCALLS: usize = 5;
 pub const TABLE_TOP_SYSCALLS: usize = 3;
 /// Maximum recent Linux events retained for the scrolling list.
 pub const RECENT_EVENTS: usize = 32;
-
-/// One live process's exact counters from `trace_linux_counts` (or replay).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProcCountsSnapshot {
-    pub pid: u32,
-    pub syscalls_total: u64,
-    pub syscalls: Vec<(u32, u32)>,
-    pub faults: [u32; FaultOutcome::COUNT],
-    pub futex_waits: u32,
-    pub futex_wait_ticks: u64,
-}
+/// Maximum byte length of [`LinuxView::table_text`] (matches
+/// `lumen_app_api::limits::TABLE_TEXT_BYTES`).
+pub const TABLE_TEXT_BYTES: usize = 4096;
 
 /// Decoded payload of a `Stream::Linux` event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,12 +34,11 @@ pub enum LinuxEventKind {
     FutexWait(FutexWait),
 }
 
-/// One decoded recent `Stream::Linux` event.
+/// One decoded recent `Stream::Linux` event, ordered by `tsc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinuxEvent {
     pub seq: u64,
     pub tsc: u64,
-    pub cpu: u16,
     pub pid: u32,
     pub kind: LinuxEventKind,
 }
@@ -81,31 +73,25 @@ pub struct LinuxProc {
     pub syscalls_per_sec: u64,
     /// Top [`TOP_SYSCALLS`] syscalls by count descending, ties broken by nr ascending.
     pub top_syscalls: Vec<(u32, u32)>,
-    pub faults: [u32; FaultOutcome::COUNT],
-    pub futex_waits: u32,
+    pub faults: [u64; FaultOutcome::COUNT],
+    pub futex_waits: u64,
     pub futex_wait_ticks: u64,
 }
 
 impl LinuxProc {
     /// Exact total events counted by the kernel for this process.
     pub fn total_events(&self) -> u64 {
-        let faults: u64 = self.faults.iter().map(|&n| u64::from(n)).sum();
-        self.syscalls_total.saturating_add(faults).saturating_add(u64::from(self.futex_waits))
+        let faults: u64 = self.faults.iter().copied().fold(0u64, u64::saturating_add);
+        self.syscalls_total.saturating_add(faults).saturating_add(self.futex_waits)
     }
 
     /// Fault count for `outcome`.
-    pub fn fault_count(&self, outcome: FaultOutcome) -> u32 {
+    pub fn fault_count(&self, outcome: FaultOutcome) -> u64 {
         self.faults[outcome.index()]
     }
 
-    /// Format top syscalls cell (e.g. `getppid=1000,write=4` or `-`), up to
-    /// [`TOP_SYSCALLS`] entries.
-    pub fn format_top_syscalls(&self) -> String {
-        self.format_top_syscalls_n(TOP_SYSCALLS)
-    }
-
     /// Format at most `max` top syscalls (e.g. `getppid=1000,write=4` or `-`).
-    pub fn format_top_syscalls_n(&self, max: usize) -> String {
+    pub fn format_top_syscalls(&self, max: usize) -> String {
         if self.top_syscalls.is_empty() || max == 0 {
             return String::from("-");
         }
@@ -176,11 +162,13 @@ pub struct LinuxView {
     events_read: BTreeMap<u32, u64>,
     ring_missed: u64,
     odd: u64,
-    recent: VecDeque<LinuxEvent>,
+    recent: Vec<LinuxEvent>,
     procs: Vec<LinuxProc>,
     prev_syscalls: BTreeMap<u32, u64>,
     prev_ns: Option<u64>,
     tsc_hz: u64,
+    filter_mode: u32,
+    filter_pid: u32,
 }
 
 impl LinuxView {
@@ -191,11 +179,13 @@ impl LinuxView {
             events_read: BTreeMap::new(),
             ring_missed: 0,
             odd: 0,
-            recent: VecDeque::with_capacity(RECENT_EVENTS),
+            recent: Vec::with_capacity(RECENT_EVENTS),
             procs: Vec::new(),
             prev_syscalls: BTreeMap::new(),
             prev_ns: None,
             tsc_hz: 0,
+            filter_mode: 0,
+            filter_pid: 0,
         }
     }
 
@@ -208,38 +198,58 @@ impl LinuxView {
         self.since[cpu]
     }
 
-    /// Consume one `trace_read` batch from CPU `cpu`'s `Stream::Linux` ring.
+    /// Consume one `trace_read` batch from CPU `cpu`'s `Stream::Linux` ring,
+    /// merging decoded events into the 32-entry recent list in ascending `tsc`
+    /// order. Malformed `Stream::Linux` events are counted both as `odd` and
+    /// as read for `e.pid` so they do not inflate [`Self::lost`].
     pub fn read(&mut self, cpu: usize, next: u64, missed: u64, events: &[Event]) {
         self.since[cpu] = next;
         self.ring_missed = self.ring_missed.saturating_add(missed);
+        let mut added = false;
         for e in events {
             let decoded = match e.kind {
                 kind::SYSCALL => Syscall::decode(e).map(LinuxEventKind::Syscall),
                 kind::PAGE_FAULT => PageFault::decode(e).map(LinuxEventKind::PageFault),
                 kind::FUTEX_WAIT => FutexWait::decode(e).map(LinuxEventKind::FutexWait),
-                k if kind::stream_of(k) != Stream::Linux => None,
                 _ => None,
             };
+            if kind::stream_of(e.kind) == Stream::Linux && e.pid != 0 {
+                let count = self.events_read.entry(e.pid).or_insert(0);
+                *count = count.saturating_add(1);
+            }
             let Some(kind) = decoded else {
                 self.odd = self.odd.saturating_add(1);
                 continue;
             };
-            let count = self.events_read.entry(e.pid).or_insert(0);
-            *count = count.saturating_add(1);
-            if self.recent.len() == RECENT_EVENTS {
-                self.recent.pop_front();
+            self.recent.push(LinuxEvent { seq: e.seq, tsc: e.tsc, pid: e.pid, kind });
+            added = true;
+        }
+        if added {
+            self.recent.sort_by_key(|ev| (ev.tsc, ev.seq, ev.pid));
+            if self.recent.len() > RECENT_EVENTS {
+                let drop_n = self.recent.len() - RECENT_EVENTS;
+                self.recent.drain(..drop_n);
             }
-            self.recent.push_back(LinuxEvent { seq: e.seq, tsc: e.tsc, cpu: e.cpu, pid: e.pid, kind });
         }
     }
 
     /// Apply a live per-process exact counter snapshot at timestamp `now_ns`.
-    pub fn update_counts(&mut self, now_ns: u64, tsc_hz: u64, snapshots: &[ProcCountsSnapshot]) {
-        self.tsc_hz = tsc_hz;
+    ///
+    /// Processes whose counters are all zero are omitted. Remaining processes
+    /// are sorted by `syscalls_per_sec` descending, breaking ties by `pid`
+    /// ascending. Pids absent from `snapshots` are pruned from `events_read` so
+    /// a later reused pid does not under-count [`Self::lost`].
+    pub fn update_counts(&mut self, now_ns: u64, header: &LinuxCountsHeader, snapshots: &[LinuxProcCounts]) {
+        self.tsc_hz = header.tsc_hz;
+        self.filter_mode = header.mode;
+        self.filter_pid = header.pid;
         let dt_ns = self.prev_ns.and_then(|prev| now_ns.checked_sub(prev)).filter(|&d| d > 0);
         let mut next_prev = BTreeMap::new();
         let mut procs = Vec::with_capacity(snapshots.len());
         for s in snapshots {
+            if s.is_zero() {
+                continue;
+            }
             let prev = self.prev_syscalls.get(&s.pid).copied().unwrap_or(0);
             let syscalls_per_sec = match dt_ns {
                 Some(dt) => {
@@ -263,19 +273,45 @@ impl LinuxView {
                 futex_wait_ticks: s.futex_wait_ticks,
             });
         }
-        procs.sort_unstable_by_key(|p| p.pid);
-        // Prune exited processes from `events_read` so dead pids don't accumulate.
+        procs.sort_unstable_by(|a, b| b.syscalls_per_sec.cmp(&a.syscalls_per_sec).then_with(|| a.pid.cmp(&b.pid)));
         self.events_read.retain(|pid, _| next_prev.contains_key(pid));
         self.prev_syscalls = next_prev;
         self.prev_ns = Some(now_ns);
         self.procs = procs;
     }
 
+    /// Update the tracked kernel filter state from a header-only reply (e.g.
+    /// after `BufferTooSmall` wrote only the 24-byte header).
+    pub fn update_header(&mut self, header: &LinuxCountsHeader) {
+        self.tsc_hz = header.tsc_hz;
+        self.filter_mode = header.mode;
+        self.filter_pid = header.pid;
+    }
+
+    /// Kernel filter mode (`0` = Off, `1` = All, `2` = Pid).
+    pub fn filter_mode(&self) -> u32 {
+        self.filter_mode
+    }
+
+    /// Kernel filter target PID (`0` unless mode is `Pid`).
+    pub fn filter_pid(&self) -> u32 {
+        self.filter_pid
+    }
+
+    /// Display string for the `LinuxTrace` label from the kernel's filter.
+    pub fn filter_label(&self) -> String {
+        match self.filter_mode {
+            1 => String::from("all"),
+            2 => format!("pid {}", self.filter_pid),
+            _ => String::from("off"),
+        }
+    }
+
     pub fn procs(&self) -> &[LinuxProc] {
         &self.procs
     }
 
-    pub fn recent(&self) -> &VecDeque<LinuxEvent> {
+    pub fn recent(&self) -> &[LinuxEvent] {
         &self.recent
     }
 
@@ -291,8 +327,9 @@ impl LinuxView {
         self.ring_missed
     }
 
-    /// Exact events lost from the lossy ring across live processes:
-    /// exact counters minus decoded `Stream::Linux` events read.
+    /// Counters minus events read, an upper bound at the snapshot (events
+    /// recorded between the ring read and the counter snapshot may appear as
+    /// lost until the next refresh reads them).
     pub fn lost(&self) -> u64 {
         self.procs
             .iter()
@@ -303,20 +340,51 @@ impl LinuxView {
             .fold(0u64, u64::saturating_add)
     }
 
-    /// Automation `table` value (ARCHITECTURE section 11): rows joined by `\n`,
-    /// 5 tab-separated cells per row (`pid`, `syscalls/s`, `top`, `faults`, `futex`).
+    /// Automation `table` value (ARCHITECTURE section 11): whole rows joined by
+    /// `\n`, 5 tab-separated cells per row (`pid`, `syscalls/s`, `top`,
+    /// `faults`, `futex`), capped to [`TABLE_TEXT_BYTES`]. When processes do
+    /// not all fit, emits a final `+N more\t\t\t\t` row.
     pub fn table_text(&self) -> String {
+        self.table_text_capped(TABLE_TEXT_BYTES)
+    }
+
+    /// Same as [`Self::table_text`], capped at `max_bytes`.
+    pub fn table_text_capped(&self, max_bytes: usize) -> String {
         let mut out = String::from("pid\tsyscalls/s\ttop\tfaults\tfutex");
-        for p in &self.procs {
+        if out.len() > max_bytes {
+            out.truncate(max_bytes);
+            return out;
+        }
+        let total = self.procs.len();
+        let mut row = String::new();
+        for (i, p) in self.procs.iter().enumerate() {
+            row.clear();
             let _ = write!(
-                out,
+                row,
                 "\n{}\t{}/s\t{}\t{}\t{}",
                 p.pid,
                 p.syscalls_per_sec,
-                p.format_top_syscalls(),
+                p.format_top_syscalls(TOP_SYSCALLS),
                 p.format_faults(),
                 p.format_futex(self.tsc_hz)
             );
+            let remaining_after = total - i - 1;
+            let reserve = if remaining_after == 0 {
+                0
+            } else {
+                // Worst-case `+N more\t\t\t\t` footer if the remaining rows won't fit.
+                format!("\n+{remaining_after} more\t\t\t\t").len()
+            };
+            if out.len() + row.len() + reserve <= max_bytes {
+                out.push_str(&row);
+            } else {
+                let omitted = total - i;
+                let footer = format!("\n+{omitted} more\t\t\t\t");
+                if out.len() + footer.len() <= max_bytes {
+                    out.push_str(&footer);
+                }
+                break;
+            }
         }
         out
     }
@@ -327,14 +395,18 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    fn sc_ev(seq: u64, pid: u32, nr: u64, ret: i64, ticks: u64, tid: u32) -> Event {
-        Event { seq, tsc: seq * 100, cpu: 0, kind: kind::SYSCALL, pid, args: Syscall { nr, ret, ticks, tid }.args() }
+    fn hdr(tsc_hz: u64) -> LinuxCountsHeader {
+        LinuxCountsHeader { count: 0, needed: 0, mode: 1, pid: 0, tsc_hz }
     }
 
-    fn pf_ev(seq: u64, pid: u32, cr2: u64, outcome: FaultOutcome) -> Event {
+    fn sc_ev(seq: u64, tsc: u64, pid: u32, nr: u64, ret: i64, ticks: u64, tid: u32) -> Event {
+        Event { seq, tsc, cpu: 0, kind: kind::SYSCALL, pid, args: Syscall { nr, ret, ticks, tid }.args() }
+    }
+
+    fn pf_ev(seq: u64, tsc: u64, pid: u32, cr2: u64, outcome: FaultOutcome) -> Event {
         Event {
             seq,
-            tsc: seq * 100,
+            tsc,
             cpu: 0,
             kind: kind::PAGE_FAULT,
             pid,
@@ -342,10 +414,10 @@ mod tests {
         }
     }
 
-    fn fx_ev(seq: u64, pid: u32, uaddr: u64, ticks: u64, result: i64) -> Event {
+    fn fx_ev(seq: u64, tsc: u64, pid: u32, uaddr: u64, ticks: u64, result: i64) -> Event {
         Event {
             seq,
-            tsc: seq * 100,
+            tsc,
             cpu: 0,
             kind: kind::FUTEX_WAIT,
             pid,
@@ -356,56 +428,67 @@ mod tests {
     #[test]
     fn aggregates_top_five_syscalls_rates_faults_and_futex() {
         let mut v = LinuxView::new(2);
-        let snap1 = ProcCountsSnapshot {
+        let snap1 = LinuxProcCounts {
             pid: 10,
             syscalls_total: 100,
-            syscalls: vec![(0, 10), (1, 20), (9, 5), (110, 50), (202, 5), (257, 10)],
+            // Include a zero-count entry: must be left out of top_syscalls.
+            syscalls: vec![(0, 10), (1, 20), (3, 0), (9, 5), (110, 50), (202, 5), (257, 10)],
             faults: [64, 3, 0, 2, 1, 0, 0, 0],
             futex_waits: 1,
             futex_wait_ticks: 2_000_000, // 1 ms at 2 GHz
         };
+        // All-zero idle process must be omitted from procs.
+        let idle = LinuxProcCounts { pid: 11, ..Default::default() };
         // First snapshot establishes baseline (dt = None -> rate 0).
-        v.update_counts(1_000_000_000, 2_000_000_000, core::slice::from_ref(&snap1));
+        v.update_counts(1_000_000_000, &hdr(2_000_000_000), &[snap1.clone(), idle]);
         assert_eq!(v.procs().len(), 1);
         let p = &v.procs()[0];
         assert_eq!(p.syscalls_per_sec, 0);
         // Top 5 sorted by count desc, then nr asc: 110(50), 1(20), 0(10), 257(10), 9(5).
         assert_eq!(p.top_syscalls, vec![(110, 50), (1, 20), (0, 10), (257, 10), (9, 5)]);
-        assert_eq!(p.format_top_syscalls(), "getppid=50,write=20,read=10,openat=10,mmap=5");
-        assert_eq!(p.format_top_syscalls_n(TABLE_TOP_SYSCALLS), "getppid=50,write=20,read=10");
-        assert_eq!(p.format_top_syscalls_n(0), "-");
+        assert_eq!(p.format_top_syscalls(TOP_SYSCALLS), "getppid=50,write=20,read=10,openat=10,mmap=5");
+        assert_eq!(p.format_top_syscalls(TABLE_TOP_SYSCALLS), "getppid=50,write=20,read=10");
+        assert_eq!(p.format_top_syscalls(0), "-");
         assert_eq!(p.format_faults(), "Anon=64,File=3,Stack=2,Spurious=1");
         assert_eq!(p.format_futex(2_000_000_000), "1 (1ms)");
 
+        // Same timestamp twice (dt == 0) must not divide by zero and yields rate 0.
+        v.update_counts(1_000_000_000, &hdr(2_000_000_000), core::slice::from_ref(&snap1));
+        assert_eq!(v.procs()[0].syscalls_per_sec, 0);
+
         // Half a second later with +500 syscalls -> 1000/s.
-        let mut snap2 = snap1.clone();
+        let mut snap2 = snap1;
         snap2.syscalls_total = 600;
-        snap2.syscalls[3].1 = 550;
-        v.update_counts(1_500_000_000, 2_000_000_000, &[snap2]);
+        snap2.syscalls[4].1 = 550;
+        v.update_counts(1_500_000_000, &hdr(2_000_000_000), &[snap2]);
         assert_eq!(v.procs()[0].syscalls_per_sec, 1000);
     }
 
     #[test]
     fn lost_is_exact_counters_minus_events_read_per_live_process() {
         let mut v = LinuxView::new(1);
-        // Read 3 events for pid 4 and 2 events for pid 99 (which will exit).
+        // Read 3 valid events + 1 malformed Stream::Linux event for pid 4,
+        // and 2 events for pid 99 (which will exit and later be reused).
         v.read(
             0,
-            5,
+            6,
             10,
             &[
-                sc_ev(0, 4, 110, 3, 20, 4),
-                pf_ev(1, 4, 0x1000, FaultOutcome::Anon),
-                fx_ev(2, 4, 0x2000, 500, 0),
-                sc_ev(3, 99, 1, 5, 10, 99),
-                sc_ev(4, 99, 3, 0, 10, 99),
+                sc_ev(0, 100, 4, 110, 3, 20, 4),
+                pf_ev(1, 200, 4, 0x1000, FaultOutcome::Anon),
+                fx_ev(2, 300, 4, 0x2000, 500, 0),
+                Event { seq: 3, tsc: 350, cpu: 0, kind: kind::PAGE_FAULT, pid: 4, args: [0x3000, 0, 0, 0] },
+                sc_ev(4, 400, 99, 1, 5, 10, 99),
+                sc_ev(5, 500, 99, 3, 0, 10, 99),
             ],
         );
-        assert_eq!(v.since(0), 5);
+        assert_eq!(v.since(0), 6);
         assert_eq!(v.ring_missed(), 10);
-        // Exact counters say pid 4 had 10 syscalls + 2 faults + 1 futex = 13 events,
-        // and pid 5 had 32 CoW faults (0 read from ring). pid 99 has exited.
-        let p4 = ProcCountsSnapshot {
+        assert_eq!(v.odd(), 1);
+        // Exact counters say pid 4 had 10 syscalls + 2 faults + 1 futex = 13 events
+        // (4 read including the malformed one -> 9 lost), pid 5 had 32 CoW faults
+        // (0 read -> 32 lost). pid 99 has exited and is pruned from events_read.
+        let p4 = LinuxProcCounts {
             pid: 4,
             syscalls_total: 10,
             syscalls: vec![(110, 10)],
@@ -413,7 +496,7 @@ mod tests {
             futex_waits: 1,
             futex_wait_ticks: 500,
         };
-        let p5 = ProcCountsSnapshot {
+        let p5 = LinuxProcCounts {
             pid: 5,
             syscalls_total: 0,
             syscalls: vec![],
@@ -421,37 +504,108 @@ mod tests {
             futex_waits: 0,
             futex_wait_ticks: 0,
         };
-        v.update_counts(500_000_000, 1_000_000_000, &[p5, p4]);
-        // Sorted by pid.
+        v.update_counts(500_000_000, &hdr(1_000_000_000), &[p5.clone(), p4.clone()]);
         assert_eq!(v.procs().iter().map(|p| p.pid).collect::<Vec<_>>(), vec![4, 5]);
-        // pid 4 lost 13 - 3 = 10; pid 5 lost 32 - 0 = 32; dead pid 99 is pruned -> 42 lost.
-        assert_eq!(v.lost(), 42);
+        assert_eq!(v.lost(), 9 + 32);
+
+        // Pid 99 is reused later with 2 new syscalls and 0 new ring events:
+        // because old pid 99's events_read was pruned, lost includes both (2).
+        let p99 = LinuxProcCounts { pid: 99, syscalls_total: 2, syscalls: vec![(1, 2)], ..Default::default() };
+        v.update_counts(1_000_000_000, &hdr(1_000_000_000), &[p4, p5, p99]);
+        assert_eq!(v.lost(), 9 + 32 + 2);
     }
 
     #[test]
-    fn malformed_and_wrong_stream_events_are_counted_odd_and_recent_is_bounded() {
-        let mut v = LinuxView::new(1);
-        let bad = [
-            Event { seq: 0, kind: kind::IRQ, args: [0x54, 0, 0, 0], ..Event::default() },
-            Event { seq: 1, kind: kind::PAGE_FAULT, args: [0x1000, 0, 0, 0], ..Event::default() }, // outcome 0
-            Event { seq: 2, kind: kind::SYSCALL, args: [0, 0, 0, 1 << 32], ..Event::default() },   // bad tid
-            Event { seq: 3, kind: kind::FUTEX_WAIT, args: [0, 0, 0, 1 << 32], ..Event::default() }, // bad op
-        ];
-        v.read(0, 4, 0, &bad);
-        assert_eq!(v.odd(), 4);
-        assert!(v.recent().is_empty());
+    fn recent_events_are_merged_by_tsc_and_bounded() {
+        let mut v = LinuxView::new(2);
+        // CPU 0 reports tsc 300, 500; CPU 1 reports earlier tsc 200, 400.
+        v.read(0, 2, 0, &[sc_ev(0, 300, 4, 110, 1, 10, 4), sc_ev(1, 500, 4, 1, 2, 10, 4)]);
+        v.read(1, 2, 0, &[sc_ev(0, 200, 5, 0, 3, 10, 5), sc_ev(1, 400, 5, 3, 0, 10, 5)]);
+        let tscs: Vec<u64> = v.recent().iter().map(|e| e.tsc).collect();
+        assert_eq!(tscs, vec![200, 300, 400, 500]);
 
-        let many: Vec<Event> = (0..(RECENT_EVENTS as u64 + 10)).map(|i| sc_ev(4 + i, 7, 110, 1, 10, 7)).collect();
-        v.read(0, 4 + many.len() as u64, 0, &many);
+        // Malformed / wrong-stream events increment odd and don't enter recent.
+        let bad = [
+            Event { seq: 2, tsc: 600, kind: kind::IRQ, args: [0x54, 0, 0, 0], ..Event::default() },
+            Event { seq: 3, tsc: 601, kind: kind::PAGE_FAULT, pid: 4, args: [0x1000, 0, 0, 0], ..Event::default() },
+            Event { seq: 4, tsc: 602, kind: kind::SYSCALL, pid: 4, args: [0, 0, 0, 1 << 32], ..Event::default() },
+            Event { seq: 5, tsc: 603, kind: kind::FUTEX_WAIT, pid: 4, args: [0, 0, 0, 1 << 32], ..Event::default() },
+        ];
+        v.read(0, 6, 0, &bad);
+        assert_eq!(v.odd(), 4);
+        assert_eq!(v.recent().len(), 4);
+
+        // Adding 40 newer events keeps only the latest RECENT_EVENTS (32) by tsc.
+        let many: Vec<Event> = (0..40u64).map(|i| sc_ev(10 + i, 1000 + i * 10, 7, 110, 1, 10, 7)).collect();
+        v.read(0, 50, 0, &many);
         assert_eq!(v.recent().len(), RECENT_EVENTS);
-        assert_eq!(v.recent().front().unwrap().seq, 14);
-        assert_eq!(v.recent().back().unwrap().seq, 4 + many.len() as u64 - 1);
+        assert_eq!(v.recent().first().unwrap().tsc, 1000 + 8 * 10);
+        assert_eq!(v.recent().last().unwrap().tsc, 1000 + 39 * 10);
+    }
+
+    #[test]
+    fn table_text_sorts_by_rate_and_caps_100_processes_with_more_row() {
+        let mut v = LinuxView::new(1);
+        let h = hdr(1_000_000_000);
+        // Baseline at t = 1s with 100 processes (pids 10..110).
+        let base: Vec<LinuxProcCounts> = (10..110u32)
+            .map(|pid| LinuxProcCounts {
+                pid,
+                syscalls_total: 100,
+                syscalls: vec![(110, 50), (1, 30), (0, 20)],
+                faults: [10, 2, 1, 0, 0, 0, 0, 0],
+                futex_waits: 1,
+                futex_wait_ticks: 100_000,
+            })
+            .collect();
+        v.update_counts(1_000_000_000, &h, &base);
+
+        // At t = 2s, give higher pids higher rates, with a tie between pid 109 and pid 50.
+        let next: Vec<LinuxProcCounts> = (10..110u32)
+            .map(|pid| {
+                let delta = if pid == 50 || pid == 109 { 5000 } else { u64::from(pid) * 10 };
+                LinuxProcCounts {
+                    pid,
+                    syscalls_total: 100 + delta,
+                    syscalls: vec![(110, 50 + delta as u32), (1, 30), (0, 20), (9, 5), (257, 3)],
+                    faults: [64, 8, 32, 2, 0, 0, 0, 0],
+                    futex_waits: 2,
+                    futex_wait_ticks: 420_000,
+                }
+            })
+            .collect();
+        v.update_counts(2_000_000_000, &h, &next);
+
+        assert_eq!(v.procs().len(), 100);
+        // Tie at 5000/s broken by pid ascending (50 before 109), then 108, 107, ...
+        assert_eq!(v.procs()[0].pid, 50);
+        assert_eq!(v.procs()[0].syscalls_per_sec, 5000);
+        assert_eq!(v.procs()[1].pid, 109);
+        assert_eq!(v.procs()[1].syscalls_per_sec, 5000);
+        assert_eq!(v.procs()[2].pid, 108);
+
+        let text = v.table_text();
+        assert!(text.len() <= TABLE_TEXT_BYTES, "len {} > {}", text.len(), TABLE_TEXT_BYTES);
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines[0], "pid\tsyscalls/s\ttop\tfaults\tfutex");
+        // Every row has 5 tab-separated cells (never cut mid-row).
+        for line in &lines {
+            assert_eq!(line.split('\t').count(), 5, "row must have 5 cells: {line:?}");
+        }
+        // First two data rows match rate-desc, pid-asc order.
+        assert!(lines[1].starts_with("50\t5000/s\t"));
+        assert!(lines[2].starts_with("109\t5000/s\t"));
+        // Final row is `+N more\t\t\t\t` where shown + N == 100.
+        let shown_procs = lines.len() - 2; // minus header and `+N more`
+        assert!(shown_procs > 0 && shown_procs < 100);
+        let expected_more = format!("+{} more\t\t\t\t", 100 - shown_procs);
+        assert_eq!(*lines.last().unwrap(), expected_more);
     }
 
     #[test]
     fn table_text_uses_tabs_and_newlines_with_five_columns() {
         let mut v = LinuxView::new(1);
-        let snap = ProcCountsSnapshot {
+        let snap = LinuxProcCounts {
             pid: 4,
             syscalls_total: 1000,
             syscalls: vec![(110, 1000)],
@@ -459,20 +613,27 @@ mod tests {
             futex_waits: 1,
             futex_wait_ticks: 420_000,
         };
-        v.update_counts(1_000_000_000, 1_000_000_000, &[snap]);
+        v.update_counts(1_000_000_000, &hdr(1_000_000_000), &[snap]);
         let text = v.table_text();
-        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        let rows: Vec<&str> = text.split('\n').collect();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], vec!["pid", "syscalls/s", "top", "faults", "futex"]);
-        assert_eq!(rows[1], vec!["4", "0/s", "getppid=1000", "Anon=64,Cow=32", "1 (420us)"]);
+        assert_eq!(rows[0], "pid\tsyscalls/s\ttop\tfaults\tfutex");
+        let cols: Vec<&str> = rows[1].split('\t').collect();
+        assert_eq!(cols, vec!["4", "0/s", "getppid=1000", "Anon=64,Cow=32", "1 (420us)"]);
+        assert_eq!(v.filter_label(), "all");
+        v.update_header(&LinuxCountsHeader { mode: 2, pid: 42, ..hdr(1_000_000_000) });
+        assert_eq!(v.filter_label(), "pid 42");
+        v.update_header(&LinuxCountsHeader { mode: 0, pid: 0, ..hdr(1_000_000_000) });
+        assert_eq!(v.filter_label(), "off");
     }
 
     #[test]
     fn format_duration_handles_uncalibrated_and_scales() {
-        assert_eq!(format_duration(77, 0), "77t");
+        assert_eq!(format_duration(123, 0), "123t");
         assert_eq!(format_duration(500, 1_000_000_000), "500ns");
-        assert_eq!(format_duration(42_000, 1_000_000_000), "42us");
-        assert_eq!(format_duration(5_000_000, 1_000_000_000), "5ms");
+        assert_eq!(format_duration(1_000, 1_000_000_000), "1us");
+        assert_eq!(format_duration(420_000, 1_000_000_000), "420us");
+        assert_eq!(format_duration(12_000_000, 1_000_000_000), "12ms");
         assert_eq!(format_duration(1_500_000_000, 1_000_000_000), "1.5s");
     }
 }

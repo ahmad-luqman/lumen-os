@@ -73,7 +73,9 @@ pub fn exit_to_user(frame: &mut SyscallFrame, mut syscall: Option<SyscallExit>) 
         };
         match next {
             process::Delivery::None => {
-                resolve_restart(frame, decide(syscall, frame.rax, Handling::None));
+                if resolve_restart(frame, decide(syscall, frame.rax, Handling::None)) {
+                    crate::trace::finish_pending_trace_syscall_eintr();
+                }
                 if let Some(t) = process::try_current_thread() {
                     t.restore_saved_sigmask_unless(false);
                 }
@@ -88,13 +90,23 @@ pub fn exit_to_user(frame: &mut SyscallFrame, mut syscall: Option<SyscallExit>) 
                 let t = process::current_thread();
                 t.process().park_stopped(t.tid());
             }
-            process::Delivery::Handler(handler) => match self::frame::deliver(frame, handler, syscall) {
-                Ok(()) => {
-                    rewritten = true;
-                    syscall = None;
+            process::Delivery::Handler(handler) => {
+                let decision = decide(
+                    syscall,
+                    frame.rax,
+                    Handling::Handler { sa_restart: handler.action.flags & general::SA_RESTART as u64 != 0 },
+                );
+                match self::frame::deliver(frame, handler, syscall) {
+                    Ok(()) => {
+                        if decision == RestartDecision::ReturnEintr {
+                            crate::trace::finish_pending_trace_syscall_eintr();
+                        }
+                        rewritten = true;
+                        syscall = None;
+                    }
+                    Err(failure) => force_sigsegv(Some(failure.signal), failure.reason),
                 }
-                Err(failure) => force_sigsegv(Some(failure.signal), failure.reason),
-            },
+            }
         }
     }
 }
@@ -268,7 +280,8 @@ fn fpe_code(status: u32) -> Option<i32> {
 /// a corrupt frame: logged and answered with `-EINTR`; `ReturnEintr` also
 /// sets `-EINTR`. A restart-block result drops the thread's stored block
 /// unless it becomes syscall 219 (Linux's `do_no_restart_syscall` reset).
-fn resolve_restart(frame: &mut SyscallFrame, decision: RestartDecision) {
+/// Returns `true` when the restart code was converted into `-EINTR`.
+fn resolve_restart(frame: &mut SyscallFrame, decision: RestartDecision) -> bool {
     let was_restart_block = RestartCode::from_kernel_result(frame.rax as i64) == Some(RestartCode::RestartBlock);
     let mut regs = self::frame::registers(frame);
     let applied = decision.apply(&mut regs).is_ok();
@@ -282,6 +295,7 @@ fn resolve_restart(frame: &mut SyscallFrame, decision: RestartDecision) {
     if was_restart_block && !keep_block {
         let _ = sched::take_restart_block();
     }
+    decision == RestartDecision::ReturnEintr || !applied
 }
 
 /// Store a handler's restart block and return its positive errno:

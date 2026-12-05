@@ -37,30 +37,6 @@
 
 extern crate alloc;
 
-#[macro_use]
-pub mod wire;
-
-pub mod answer;
-pub mod args;
-pub mod end;
-pub mod event;
-pub mod handles;
-pub mod host;
-pub mod layout;
-pub mod limits;
-pub mod manifest;
-pub mod range;
-pub mod request;
-#[cfg(target_arch = "wasm32")]
-pub mod sys;
-pub mod text;
-pub mod trace;
-pub mod tree;
-
-pub use lumen_trace::kind;
-
-use core::fmt;
-
 /// One ABI enum from one list: the enum (`#[repr(i32)]`, each variant
 /// its number), `ALL` in that order, `from_number` and `name`, so a variant
 /// can't be added to one and missed by the others.
@@ -96,6 +72,30 @@ macro_rules! abi_enum {
         }
     };
 }
+
+#[macro_use]
+pub mod wire;
+
+pub mod answer;
+pub mod args;
+pub mod end;
+pub mod event;
+pub mod handles;
+pub mod host;
+pub mod layout;
+pub mod limits;
+pub mod manifest;
+pub mod range;
+pub mod request;
+#[cfg(target_arch = "wasm32")]
+pub mod sys;
+pub mod text;
+pub mod trace;
+pub mod tree;
+
+pub use lumen_trace::kind;
+
+use core::fmt;
 
 abi_enum! {
     /// What a host call returns when it fails, negated: `-1` is

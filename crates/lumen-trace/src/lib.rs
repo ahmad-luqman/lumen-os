@@ -52,8 +52,13 @@
 
 #![no_std]
 
+#[cfg(any(feature = "alloc", test))]
+extern crate alloc;
+
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
+#[cfg(any(feature = "alloc", test))]
+pub mod counts;
 pub mod kind;
 pub mod name;
 pub mod repeats;

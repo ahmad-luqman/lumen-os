@@ -890,6 +890,21 @@ fn setting_a_text_area_s_text_changes_the_tree_but_repaints_nothing() {
 }
 
 #[test]
+fn setting_a_table_s_text_changes_the_tree_but_repaints_nothing() {
+    let mut ui = Ui::new();
+    let table = ui.table(None, "Linux", "pid\trate", 200, 80);
+    ui.layout(AREA, &mut FixedText);
+    let _ = ui.take_changed();
+    let _ = ui.take_damage();
+    ui.set_text(table, "pid\trate\n4\t100/s");
+    assert_eq!(ui.text(table), Some("pid\trate\n4\t100/s"));
+    assert!(ui.take_changed(), "the tree changed: to publish");
+    assert_eq!(ui.take_damage(), crate::ui::Repaint::Nothing, "its app draws the table");
+    ui.set_text(table, "pid\trate\n4\t100/s");
+    assert!(!ui.take_changed());
+}
+
+#[test]
 fn keys_never_edit_a_text_area_and_a_click_only_focuses_it() {
     let (mut ui, area, _) = area_tree("abc");
     let (x, y) = centre(ui.bounds(area));

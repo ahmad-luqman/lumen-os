@@ -202,7 +202,7 @@ run --without time clock    # withhold a grant (time, desktop or trace)
 | `editor` | a text editor (the text lives in memory) | arrows, Home/End, PageUp/PageDown, Ctrl+Z undo, Ctrl+Y redo; `run editor --no-blink` keeps the cursor solid |
 | `life` | Conway's Game of Life with a list of patterns | the Start, Stop and Step buttons |
 | `viewer` | an image viewer for its bundled PNGs | the arrow keys pan a large image |
-| `xray` | a live view of what each CPU and Linux process runs, read from the kernel's trace rings | the Pause, Resume, CPU/Linux tab, and Trace all / Trace off buttons |
+| `xray` | a live view of what each CPU and Linux process runs, read from the kernel's trace rings (Linux tracing is global and off by default, so the Linux page stays empty until `Trace all` is pressed or `trace linux on [pid]` is run) | the Pause, Resume, CPU/Linux tab, and Trace all / Trace off buttons |
 | `template` | the starting point for `make app NAME=<name>` | shows the keys you type |
 
 To write your own app, run `make app NAME=foo`. It copies

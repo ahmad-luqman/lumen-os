@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-lumen-trace.workspace = true
+lumen-trace = { workspace = true, features = ["alloc"] }
 
 [lints]
 workspace = true
