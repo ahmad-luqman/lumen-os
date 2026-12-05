@@ -4,7 +4,8 @@
 //! (Lock 8). Its internal `state` is Lock 7a (`SleepMutex`), which takes Lock 8
 //! of the base device and of the store device one at a time, never both.
 
-use alloc::sync::Arc;
+use crate::vfs::ext4::Ext4FileSystem;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,6 +20,8 @@ use crate::sync::SleepMutex;
 /// snapshot store (`ARCHITECTURE.md` section 8, N1; Lock 7a).
 pub struct SnapDevice {
     base_info: BlockInfo,
+    /// Sleeping leaf: cloned before audit I/O; never held across 7a or the latch.
+    volume: SleepMutex<Weak<Ext4FileSystem>>,
     store_id: [u8; 16],
     /// Set when a CoW write runs out of free store blocks so `ext4`'s
     /// `LatchedCache` classifies the trip as `StoreFull` rather than `Device`.
@@ -43,7 +46,13 @@ impl SnapDevice {
         let base_info = engine.info();
         let store_id = engine.store_id();
         Ok((
-            Arc::new(Self { base_info, store_id, store_full: AtomicBool::new(false), state: SleepMutex::new(engine) }),
+            Arc::new(Self {
+                base_info,
+                volume: SleepMutex::new(Weak::new()),
+                store_id,
+                store_full: AtomicBool::new(false),
+                state: SleepMutex::new(engine),
+            }),
             report,
         ))
     }
@@ -69,9 +78,9 @@ impl SnapDevice {
         self.state.lock().audit_region()
     }
 
-    /// Read one audit slot under Lock 7a, directly from the store's Lock 8 device.
-    pub fn read_audit_sector(&self, slot: u64, bytes: &mut [u8; 512]) -> Result<(), BlockError> {
-        self.state.lock().read_audit_sector(slot, bytes)
+    /// Associate the mounted volume so direct audit failures also stop CoW writeback.
+    pub(crate) fn bind_volume(&self, volume: &Arc<Ext4FileSystem>) {
+        *self.volume.lock() = Arc::downgrade(volume);
     }
 
     /// Read a bounded audit range under Lock 7a for streaming recovery/verification.
@@ -81,7 +90,17 @@ impl SnapDevice {
 
     /// Flush one sector-sized append before releasing Lock 7a; no 4 KiB RMW.
     pub fn write_audit_sector(&self, slot: u64, bytes: &[u8; 512]) -> Result<(), BlockError> {
-        self.state.lock().write_audit_sector(slot, bytes)
+        let volume = self.volume.lock().upgrade();
+        let (result, failed) = {
+            let mut state = self.state.lock();
+            let result = state.write_audit_sector(slot, bytes);
+            (result, state.audit_io_failed())
+        };
+        // Release 7a before stopping/freezing the volume's Lock 7 block cache.
+        if failed && let Some(volume) = volume {
+            volume.trip_device("audit");
+        }
+        result
     }
 
     /// Whether any snapshot layer exists (base is frozen).

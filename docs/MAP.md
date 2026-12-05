@@ -172,8 +172,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   448-bit SHA-256 hashes and links sha2 into the ktest ELF for `make audit`;
   C1 #660 adds `Log` (boot scanning, durable sector appends, error latch),
   `Service`/`Ring` (256 preallocated request/completion slots, one `audit`
-  worker, FIFO ordering, authenticated drop counts), `append`/`queue`,
-  `head`/`records`/`verify`, and five durability/queue/failure ktests.
+  worker, FIFO ordering, authenticated drop counts attached at enqueue),
+  typed `append(SyncKind, …)`/`queue_denied_connect`,
+  `head`/`records_last`/`verify`, sleeping completion/space waits with atomic
+  predicates, set-once SERVICE publication, torn-tail recovery and eight
+  durability/queue/failure ktests (#660 round 1).
+  `SnapDevice::bind_volume` associates the weak mounted volume so audit
+  write/flush failures trip its Device latch after releasing 7a; ext4 mount
+  registers that reference.
   `main.rs` recovers it after boot timeline reporting and before the shells;
   `shell/audit.rs` owns the bounded, escaped `audit`, `audit head`, and `audit verify [HASH]` commands.
   `script.rs`: rhai scripts (the shell's
@@ -1501,10 +1507,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   vectors, plus 55/63/64/65/120-byte padding boundaries;
   `ktest:lumen_kernel::audit::sha256_matches_nist_vectors` links and
   exercises abc and 448-bit hashes for the ktest ELF's codegen audit.
-  #660: `record.rs` owns `Kind`, canonical 512-byte `Record` encoding/decoding,
+  #660: `record.rs` owns explicit `Kind` codes, `SyncKind`, canonical 512-byte `Record` encoding/decoding,
   `Head` chain building, `Scan` recovery/verification (including gaps and torn
   tails), `verify`, `Hex` and strict `parse_hash`. Host tests cover every kind,
-  0/400/401-byte payloads, every field, padding, tampering, truncation/rewrite
+  the 8-byte drop envelope (`dropped`/`body`, `MAX_BODY=392`), private
+  validated records, region capacity bounds, every field, padding, tampering, truncation/rewrite
   with and without anchors, and the 32,768-record limit.
 - `crates/lumen-snap` (M11 N1, #655; ARCHITECTURE section 8): `no_std`
   block-level redirect-on-write snapshot store engine (`crc32c.rs` software
@@ -1515,8 +1522,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with `vendor/ext4plus` superblock marker preservation; `store.rs` `SnapEngine`
   with merged read index, 1-bit-per-block `FreeBitmap` rebuilt at boot, 64-layer
   and 90% caps, request splitting, in-place Open-layer rewrites, `take_snapshot`,
-  #660 `read_audit_sector`/`read_audit_sectors`/`write_audit_sector` (bounded
-  batch reads and direct 512-byte writes, flushed under `SnapDevice` Lock 7a, independent of volume undo),
+  #660 `read_audit_sectors`/`write_audit_sector` (bounded
+  batch reads and direct 512-byte writes, flushed under `SnapDevice` Lock 7a, independent of volume undo;
+  `audit_io_failed` distinguishes actual I/O failures from invalid slots for the volume latch),
   redo-safe `commit_layers`/`commit_with_base_marker`, N1 `schedule_undo`,
   `mark_clean`/`clear_clean_if_set`, and `open_and_recover`, host-tested with
   `MemBlockDevice::simulate_power_loss` at every flush boundary). Host tool
@@ -2236,7 +2244,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and kept, a WARN or ERROR failing it unless allowed or host-timed;
   `PROMPT`, `PROMPT_LINE` for line-anchored table commands; `heap_line`, `mem_frames`, `assert_frame_floor`, `blk_dirty`
   (4 KiB blocks), `parse_kv_lines`, `settle_screen_shells`),
-  `klog.py` (`AUDIT_RECORD_INFO` catalogs #660 flushed audit appends;
+  `klog.py` (`AUDIT_RECORD_INFO`, `AUDIT_TORN_WARN`, `AUDIT_DISABLED_ERROR`, and `AUDIT_VOLUME_DEVICE_ERROR` catalog #660 completion/recovery/refusal;
   `SANDBOX_NET_DENIED`/`SANDBOX_OOM_KILL` match S3 refusals and victims;
   the kernel log line's format, as kernel/src/klog.rs
   prints it; `HOST_TIMED`, the warnings a loaded host can cause on its own,
@@ -2691,5 +2699,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `test_audit_survives_undo_and_detects_tamper` obtains real refused-connect
   records, checks trusted heads across snapshot undo/reboot, flips a payload
   byte in its private store between boots, and checks the first bad sequence.
+  `test_ktest.py::check_audit_log_lines` pins the one-shot recovery/refusal
+  diagnostics; its VFS catalogue includes the audit-induced Device trips, and
+  the expanded combined ktest suite uses a 384 MiB guest (#660).
   `tests/features/agent.toml` owns C1's host, ktest, and scenario gates (C2 adds
   its own rows).

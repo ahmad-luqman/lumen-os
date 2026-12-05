@@ -283,6 +283,8 @@ pub struct SnapEngine<B: BlockDevice, S: BlockDevice> {
     free_blocks: FreeBitmap,
     /// Whether the base superblock currently carries this store's marker.
     base_marked: bool,
+    /// A direct audit write/flush failed (not a caller bounds error).
+    audit_io_failed: bool,
 }
 
 impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
@@ -310,6 +312,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             open_map,
             merged_index: BTreeMap::new(),
             base_marked,
+            audit_io_failed: false,
         };
         engine.rebuild_index_and_free_pool();
         engine
@@ -461,11 +464,6 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         (self.header.audit_start_block, self.header.audit_block_count)
     }
 
-    /// Read exactly one audit sector, bypassing volume CoW and the block cache.
-    pub fn read_audit_sector(&self, slot: u64, bytes: &mut [u8; SECTOR_SIZE]) -> Result<(), BlockError> {
-        self.read_audit_sectors(slot, bytes)
-    }
-
     /// Read a bounded, sector-aligned audit range for boot recovery and inspection.
     /// The caller supplies storage; no volume cache or CoW mapping is consulted.
     pub fn read_audit_sectors(&self, slot: u64, bytes: &mut [u8]) -> Result<(), BlockError> {
@@ -482,13 +480,21 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
 
     /// Write exactly one audit sector and flush the store before returning.
     /// Audit writes remain available while an undo is pending on the volume.
-    pub fn write_audit_sector(&self, slot: u64, bytes: &[u8; SECTOR_SIZE]) -> Result<(), BlockError> {
+    pub fn write_audit_sector(&mut self, slot: u64, bytes: &[u8; SECTOR_SIZE]) -> Result<(), BlockError> {
         let lba = self.audit_lba(slot)?;
         if !self.store.info().flush_supported {
+            self.audit_io_failed = true;
             return Err(BlockError::Io);
         }
-        self.store.write_sectors(lba, bytes)?;
-        self.store.flush()
+        let result = self.store.write_sectors(lba, bytes).and_then(|()| self.store.flush());
+        self.audit_io_failed |= result.is_err();
+        result
+    }
+
+    /// Whether direct audit I/O failed since open, excluding invalid slot arguments.
+    /// Kernel callers use this to trip the volume latch after releasing Lock 7a.
+    pub const fn audit_io_failed(&self) -> bool {
+        self.audit_io_failed
     }
 
     fn audit_lba(&self, slot: u64) -> Result<u64, BlockError> {

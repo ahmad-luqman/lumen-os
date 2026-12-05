@@ -150,7 +150,7 @@ impl NetNs {
             let comm = crate::sched::with_current(|t| t.name()).unwrap_or_else(|| "kernel".into());
             let protocol = proto.as_str();
             crate::audit::denied_connect(
-                self.sandbox as u32,
+                u32::try_from(self.sandbox).unwrap_or(u32::MAX),
                 format_args!(
                     "sandbox {} pid {pid} ({comm}) peer {peer}/{protocol} suppressed {suppressed}",
                     self.sandbox

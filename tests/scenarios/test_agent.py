@@ -3,7 +3,7 @@
 import re
 import struct
 
-from lumen_harness.klog import AUDIT_RECORD_INFO, SANDBOX_NET_DENIED
+from lumen_harness.klog import AUDIT_DISABLED_ERROR, AUDIT_RECORD_INFO, SANDBOX_NET_DENIED
 from lumen_harness.qemu import Devices
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
@@ -56,25 +56,30 @@ def test_audit_survives_undo_and_detects_tamper(boot, tmp_path):
     assert re.findall(AUDIT_RECORD_INFO, m.output, re.MULTILINE)[-1] == (str(seq), anchor)
     listing = run(m, "audit")
     assert listing.count("kind denied_connect") == 2, listing
+    assert listing.count("peer 10.0.2.100:80/tcp") == 2, listing
     assert all(len(line) <= 160 for line in listing.splitlines())
     expected = f"audit: verified {seq} head {anchor}\n"
     assert run(m, f"audit verify {anchor}", 120) == expected
+
+    def assert_intact(machine):
+        assert "NoEnt" in run(machine, "vfstest stat /audit-undo.txt")
+        assert head(machine) == (seq, anchor)
+        assert run(machine, "audit") == listing
+        assert run(machine, f"audit verify {anchor}", 120) == expected
+        wrong = ("0" if anchor[0] != "0" else "1") + anchor[1:]
+        assert run(machine, f"audit verify {wrong}", 120) == "audit verify: head mismatch\n"
+        assert run(machine, "audit verify nope") == "audit verify: expected 64 hexadecimal digits\n"
+
     undo = run(m, "undo", 120)
     assert "undo" in undo and "snapshot 1" in undo and "failed" not in undo, undo
     # N1 defers undo until boot; N2 completes it live. Always check after boot,
     # and also check immediately when the command has completed a live undo.
     if "next boot" not in undo:
-        assert "NoEnt" in run(m, "vfstest stat /audit-undo.txt")
-        assert head(m) == (seq, anchor)
-        assert run(m, "audit") == listing
-        assert run(m, f"audit verify {anchor}", 120) == expected
+        assert_intact(m)
     stop(m)
 
     m = start(reboot=True)
-    assert "NoEnt" in run(m, "vfstest stat /audit-undo.txt")
-    assert head(m) == (seq, anchor)
-    assert run(m, "audit") == listing
-    assert run(m, f"audit verify {anchor}", 120) == expected
+    assert_intact(m)
     stop(m)
 
     # Only the private test store is changed, while QEMU has it closed. N1's
@@ -96,3 +101,12 @@ def test_audit_survives_undo_and_detects_tamper(boot, tmp_path):
     m = start(reboot=True)
     assert run(m, "audit verify", 120) == "audit verify: corrupt seq 1\n"
     assert run(m, f"audit verify {anchor}", 120) == "audit verify: corrupt seq 1\n"
+    assert re.findall(AUDIT_DISABLED_ERROR, m.output, re.MULTILINE) == [("corrupt seq 1", "1")]
+    assert run(m, "audit head") == (f"audit: head 0 {'0' * 64} (appends refused: corrupt seq 1)\n")
+
+
+def test_audit_without_store_has_readable_subcommand_errors(boot):
+    m = boot("qemutest")
+    m.expect(r"lumen> ", 60)
+    for command in ["audit", "audit head", "audit verify"]:
+        assert run(m, command) == f"{command}: no snapshot store attached\n"

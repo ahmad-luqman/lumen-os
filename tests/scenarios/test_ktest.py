@@ -62,6 +62,9 @@ def boot_ktests(boot, cmdline=None):
         extra=extra,
         cmdline=cmdline,
         devices=Devices(blk_mib=1, net=True, share=True, rng=True, keyboard=True),
+        # The combined suite's non-shrinking heap plus kernel image must leave
+        # frames for the 4096-page reclaim test after the audit fixtures (#660).
+        memory="384M",
     )
 
 
@@ -226,6 +229,17 @@ def test_in_kernel_tests_pass(boot):
     # #117: the clock cross-checks report their brackets, retries and
     # placement tries on passing runs too, where nobody reads the TAP.
     check_clock_diags(report, out)
+    check_audit_log_lines(out)
+
+
+def check_audit_log_lines(out):
+    """Each first audit refusal logs once, even when a caller retries (#660)."""
+    assert Counter(re.findall(klog.AUDIT_DISABLED_ERROR, out, re.MULTILINE)) == {
+        ("region full (32768 records)", "9"): 1,
+        ("device error", "2"): 3,  # write, flush, and asynchronous flush failure
+        ("device error", "1"): 1,  # boot read failure
+    }
+    assert re.findall(klog.AUDIT_TORN_WARN, out, re.MULTILINE) == ["8"]
 
 
 # The vfs ktests' deliberate warnings and errors, each made by a ktest that
@@ -479,6 +493,8 @@ VFS_EXACT_LINES = {
         r"\(ro_compat 0x[0-9a-f]+, s_flags 0x0\)"
     ): 1,
     rf"WARN  vfs: ext4 on {_DEV}: mounting read-only: the journal needs recovery \(ro_compat 0x[0-9a-f]+\)": 1,
+    # #660: direct audit write, flush, and bounds-shaped device errors.
+    klog.AUDIT_VOLUME_DEVICE_ERROR: 3,
 }
 
 
