@@ -11,6 +11,7 @@ pub struct MemBudget {
     pub limit_pages: u64,
     charged: AtomicU64,
     pending: AtomicBool,
+    retiring: AtomicU64,
     warnings: RateLimit,
 }
 
@@ -24,12 +25,20 @@ impl MemBudget {
             limit_pages,
             charged: AtomicU64::new(0),
             pending: AtomicBool::new(false),
+            retiring: AtomicU64::new(0),
             warnings: RateLimit::new(),
         }
     }
 
     pub fn pending(&self) -> bool {
-        self.pending.load(Ordering::SeqCst)
+        self.pending.load(Ordering::SeqCst) || self.retiring.load(Ordering::SeqCst) != 0
+    }
+    /// Global victims in this budget remain visible after Process::mm is taken.
+    pub fn begin_retiring(&self) {
+        self.retiring.fetch_add(1, Ordering::SeqCst);
+    }
+    pub fn end_retiring(&self) {
+        assert!(self.retiring.fetch_sub(1, Ordering::SeqCst) > 0);
     }
     pub fn begin_oom(&self) -> bool {
         !self.pending.swap(true, Ordering::SeqCst)
@@ -41,6 +50,11 @@ impl MemBudget {
         self.warnings.admit(now)
     }
 
+    /// Limit in KiB for the x86-64 4 KiB charging unit.
+    pub fn limit_kb(&self) -> u64 {
+        self.limit_pages.saturating_mul(4)
+    }
+
     pub fn charged(&self) -> u64 {
         self.charged.load(Ordering::Acquire)
     }
@@ -48,6 +62,9 @@ impl MemBudget {
     /// Reserve before taking any frame. Refusal changes no state and allocates
     /// nothing. The token returns every unconsumed page on all exit paths.
     pub fn try_charge(&self, pages: u64) -> Result<Reservation<'_>, BudgetFull> {
+        if pages == 0 {
+            return Ok(Reservation { budget: Some(self), remaining: 0, moving: false });
+        }
         self.charged
             .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 old.checked_add(pages).filter(|new| *new <= self.limit_pages)
@@ -107,6 +124,35 @@ impl Drop for Reservation<'_> {
     }
 }
 
+/// A charge-neutral replacement of existing leaves, never a reservation for
+/// additional resident memory. Retire old leaves (or rollback aliases) with
+/// `PageCharges::remove_moved` exactly once per installed replacement.
+#[must_use]
+pub struct MovingReservation<'a>(Reservation<'a>);
+
+mod sealed {
+    pub trait Sealed {}
+}
+/// A leaf-installation token. Fresh anonymous allocation accepts `Reservation`;
+/// replacement paths also accept the distinct `MovingReservation` token.
+pub trait LeafReservation: sealed::Sealed {
+    fn install_into(&mut self, charges: &PageCharges);
+}
+impl sealed::Sealed for Reservation<'_> {}
+impl sealed::Sealed for MovingReservation<'_> {}
+impl LeafReservation for Reservation<'_> {
+    fn install_into(&mut self, charges: &PageCharges) {
+        debug_assert!(self.belongs_to(charges.budget.as_deref()));
+        self.consume();
+        charges.resident.fetch_add(1, Ordering::Relaxed);
+    }
+}
+impl LeafReservation for MovingReservation<'_> {
+    fn install_into(&mut self, charges: &PageCharges) {
+        self.0.install_into(charges);
+    }
+}
+
 /// One address space's resident and table charges. Only installations consume
 /// reservations; removals and table teardown refund the recorded ownership.
 pub struct PageCharges {
@@ -127,17 +173,15 @@ impl PageCharges {
     pub fn tables(&self) -> u64 {
         self.tables.load(Ordering::Relaxed)
     }
-    pub fn install(&self, token: &mut Reservation<'_>) {
-        debug_assert!(token.belongs_to(self.budget.as_deref()));
-        token.consume();
-        self.resident.fetch_add(1, Ordering::Relaxed);
+    pub fn install(&self, token: &mut impl LeafReservation) {
+        token.install_into(self);
     }
-    /// Temporarily alias existing leaves during a move. Both aliases retain
-    /// one charge; remove either the old leaves or the rollback aliases with
-    /// `remove_moved`, never with the ordinary refunding `remove`.
-    pub fn moving(&self, pages: u64) -> Reservation<'_> {
+    /// Temporarily alias or replace existing leaves. The token cannot be used
+    /// by fresh anonymous allocation, which requires an ordinary Reservation.
+    /// Remove old leaves or rollback aliases with `remove_moved`, not `remove`.
+    pub fn moving(&self, pages: u64) -> MovingReservation<'_> {
         assert!(pages <= self.resident());
-        Reservation { budget: self.budget.as_deref(), remaining: pages, moving: true }
+        MovingReservation(Reservation { budget: self.budget.as_deref(), remaining: pages, moving: true })
     }
     pub fn remove_moved(&self) {
         let before = self.resident.fetch_sub(1, Ordering::Relaxed);
@@ -178,7 +222,7 @@ impl RateLimit {
     pub fn admit(&self, now: u64) -> Option<u64> {
         let now = now.saturating_add(1);
         let last = self.last.load(Ordering::Relaxed);
-        if admit(now, (last, self.suppressed.load(Ordering::Relaxed))).is_some()
+        if admission_due(now, last)
             && self.last.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
         {
             Some(self.suppressed.swap(0, Ordering::Relaxed))
@@ -193,10 +237,9 @@ impl Default for RateLimit {
         Self::new()
     }
 }
-/// Pure admission from `(last admitted tick, suppressed count)`, with a
-/// zero tick reserved for "never admitted". Returns the count to report.
-pub fn admit(now: u64, last: (u64, u64)) -> Option<u64> {
-    (last.0 == 0 || now.saturating_sub(last.0) >= 1_000_000_000).then_some(last.1)
+/// Pure admission with a zero last tick reserved for "never admitted".
+pub fn admission_due(now: u64, last_tick: u64) -> bool {
+    last_tick == 0 || now.saturating_sub(last_tick) >= 1_000_000_000
 }
 
 #[cfg(test)]
@@ -204,8 +247,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reservation_identity_and_unbudgeted_consumption() {
+        let a = MemBudget::new(7, 2);
+        let b = MemBudget::new(7, 2);
+        let token = Reservation::new(Some(&a), 2).unwrap();
+        assert!(token.belongs_to(Some(&a)));
+        assert!(!token.belongs_to(Some(&b)));
+        assert!(!token.belongs_to(None));
+        let mut unbudgeted = Reservation::new(None, 2).unwrap();
+        assert!(unbudgeted.belongs_to(None));
+        assert!(!unbudgeted.belongs_to(Some(&a)));
+        let charges = PageCharges::new(None);
+        charges.install(&mut unbudgeted);
+        charges.install(&mut unbudgeted);
+        assert_eq!(charges.resident(), 2);
+        assert_eq!(unbudgeted.remaining, 0);
+        charges.remove();
+        charges.remove();
+    }
+    #[test]
+    fn clearing_tables_twice_refunds_once() {
+        let b = Arc::new(MemBudget::new(7, 2));
+        let a = PageCharges::new(Some(b.clone()));
+        a.table_allocated();
+        a.table_allocated();
+        assert_eq!(b.charged(), 2);
+        a.clear_tables();
+        assert_eq!(b.charged(), 0);
+        assert_eq!(a.tables(), 0);
+        a.clear_tables();
+        assert_eq!(b.charged(), 0);
+    }
+    #[test]
+    #[should_panic]
+    fn moving_cannot_cover_more_than_resident_leaves() {
+        let a = PageCharges::new(None);
+        let _token = a.moving(1);
+    }
+    #[test]
     fn reservation_refunds_unused_and_preserves_consumed_pages() {
         let budget = MemBudget::new(1, 3);
+        assert_eq!(budget.limit_kb(), 12);
         {
             let mut token = budget.try_charge(3).unwrap();
             token.consume();
@@ -222,6 +304,7 @@ mod tests {
     fn table_overage_and_overflow_refuse_without_mutation() {
         let budget = MemBudget::new(2, 1);
         budget.charge_tables(2);
+        drop(budget.try_charge(0).unwrap());
         assert!(budget.try_charge(1).is_err());
         assert_eq!(budget.charged(), 2);
         budget.uncharge(2);
@@ -256,18 +339,13 @@ mod tests {
         assert_eq!(successes, 7);
         assert_eq!(budget.charged(), 0);
     }
-}
-
-#[cfg(test)]
-mod review_tests {
-    use super::*;
     #[test]
     fn rate_limit_admission_boundaries_and_suppressed_count() {
-        assert_eq!(admit(1, (0, 0)), Some(0));
-        assert_eq!(admit(1, (1, 5)), None);
-        assert_eq!(admit(1_000_000_000, (1, 5)), None);
-        assert_eq!(admit(1_000_000_001, (1, 5)), Some(5));
-        assert_eq!(admit(0, (10, 5)), None);
+        assert!(admission_due(1, 0));
+        assert!(!admission_due(1, 1));
+        assert!(!admission_due(1_000_000_000, 1));
+        assert!(admission_due(1_000_000_001, 1));
+        assert!(!admission_due(0, 10));
         let limiter = RateLimit::new();
         assert_eq!(limiter.admit(0), Some(0));
         assert_eq!(limiter.admit(0), None);
@@ -283,18 +361,29 @@ mod review_tests {
         for _ in 0..4 {
             a.install(&mut r);
         }
-        for commit in [false, true] {
+        {
+            let mut moving = a.moving(4);
+            for _ in 0..2 {
+                a.install(&mut moving);
+            }
+            for _ in 0..2 {
+                a.remove_moved();
+            }
+            // Two unconsumed move credits must not refund real source pages.
+        }
+        assert_eq!(a.resident(), 4);
+        assert_eq!(b.charged(), 4);
+        {
             let mut moving = a.moving(4);
             for _ in 0..4 {
                 a.install(&mut moving);
             }
-            assert_eq!(b.charged(), 4);
             for _ in 0..4 {
                 a.remove_moved();
             }
-            assert_eq!(a.resident(), 4);
-            assert_eq!(b.charged(), 4, "commit={commit}");
         }
+        assert_eq!(a.resident(), 4);
+        assert_eq!(b.charged(), 4);
         for _ in 0..4 {
             a.remove();
         }

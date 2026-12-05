@@ -258,14 +258,18 @@ requires an exact host rule, not a containing subnet. Wildcard or non-loopback T
 are refused with an uplink. Bind/send/connect fixes a socket to private
 loopback or the uplink; a later destination requiring the other stack
 returns `ENETUNREACH`. An unconnected UDP wildcard bind with port zero
-can re-home on its first external send, acquiring a new ephemeral port.
+can re-home on its first allowed external send or connect, acquiring a new
+ephemeral port. A successful loopback send or connect fixes it to its own
+stack; a denied destination or failed migration preserves eligibility.
 This supports DNS with `--net allow=10.0.2.3/32:53/udp`; explicit ports,
 connected sockets and TCP cannot re-home. Private explicit non-loopback
-binds return `EADDRNOTAVAIL`. Abstract UNIX socket names are private too.
+binds return `EADDRNOTAVAIL`. The uplink supports IPv4 and IPv4-mapped peers
+from dual-stack IPv6 sockets; native IPv6 peers return `ENETUNREACH` because
+eth0 has no IPv6 address. Abstract UNIX socket names are private too.
 
 `--mem SIZE` limits resident pages plus user page tables for the process
 and its descendants, across fork and exec. Sizes are page-aligned bytes or
-uppercase `K`, `M`, `G` binary units. Page tables may overshoot slightly;
+uppercase `K`, `M`, `G` binary units; repeated `--mem` is refused. Page tables may overshoot slightly;
 the next page reservation sees that charge. On exhaustion the largest
 member is killed; processes outside the budget are not candidates unless
 the whole machine runs out of frames. This does not bound kernel heap,

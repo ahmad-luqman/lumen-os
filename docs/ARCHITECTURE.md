@@ -9133,11 +9133,13 @@ together with its credentials and its descriptors:
 ##### S3: network namespaces, the peer allowlist and the memory budget
 
 **Network namespaces.**
-- **Today:** one `NetStack` (`net/stack.rs:22`, reached through
-  `NetStack::get() -> &'static`) holds `lo` and `eth0`.
-- **The struct.** S3 adds `NetNs { id, stack: NetStack, uplink:
-  SpinLock<Option<Arc<NetPolicy>>> }`.
-  - The boot namespace is today's stack, with `eth0`.
+- **The boot stack:** `NetStack::get()` holds `lo` and `eth0`.
+- **The struct.** `NetNs { id, stack: Option<NetStack>, uplink:
+  SpinLock<Option<Arc<NetPolicy>>>, sandbox, warnings: RateLimit }`.
+  `sandbox == 0` means no sandbox diagnostic identity.
+  - The boot namespace borrows the boot stack (`stack: None`); private
+    stacks are owned. Seeds mix available RNG output with the unique ID,
+    falling back to the ID when entropy is unavailable.
   - Every other namespace gets its own `lumen_net::Stack` of the same type,
     with `eth: None`: only its own loopback (127.0.0.1/8 and ::1), and its
     own port table.
@@ -9157,8 +9159,11 @@ together with its credentials and its descriptors:
   every thread of the process; Linux v6.12's `nsproxy` belongs to each task.
 - **`setns(fd, 0 or CLONE_NEWNET)`** (`netns_install`,
   `net/core/net_namespace.c:1454`) needs `CAP_SYS_ADMIN`.
-- **`/proc/<pid>/ns/net`** becomes one nsfs inode per namespace. Today they
-  all share `DevId::NSFS`.
+- **`/proc/<pid>/ns/net`** has one immutable nsfs inode per namespace on
+  `DevId::NSFS`. Boot net/mount/user inode numbers are respectively
+  4026531840/4026531841/4026531842. All private mount, network and user
+  namespaces share one monotonic 32-bit allocator starting at 4026531843;
+  exhaustion refuses creation (ENOSPC/ENOMEM), never wrapping or reusing IDs.
 - **Abstract `AF_UNIX` names are per namespace.** `unix_find_abstract`
   (`net/unix/af_unix.c:1159`) takes the `net`, and `UNIX_ABSTRACT`'s key
   gains the namespace id. Pathname sockets stay keyed by inode: they are
@@ -9183,15 +9188,23 @@ together with its credentials and its descriptors:
     **Lumen departs:** later destinations on the other stack return
     `ENETUNREACH`, with one UDP exception for musl's DNS resolver: an
     unconnected UDP socket bound only to a wildcard and kernel-chosen port
-    re-homes on its first send to an allowed external peer. It acquires a
+    re-homes on its first send or connect to an allowed external peer.
+    A successful loopback connect or send fixes it to Own. Refused policy
+    checks and failed migration leave re-homing eligibility intact. It acquires a
     fresh ephemeral port on the boot stack, visible through `getsockname`,
     then closes the old slot. Explicit ports, connected sockets and TCP
     never re-home. Open/install, publish/register, then unregister/close
     preserves readiness during migration; poll revalidates stale snapshots.
     Uplink sockets bind only on eth0; boot loopback peers are never allowed.
+    Source address selection follows the canonical destination family. eth0
+    has no IPv6 address: native-IPv6 peers return ENETUNREACH; IPv4 and
+    IPv4-mapped peers work from dual-stack AF_INET6 sockets.
   - **Addresses** are normalised before matching: an IPv4-mapped IPv6
     address matches as its IPv4 address.
-  - **Checks.** These are checked against the policy first:
+  - **Checks.** Established/listening TCP returns EISCONN, and SYN-SENT
+    returns EALREADY before policy. Unspecified destinations and non-ICMP
+    port zero retain the stack's own error (EADDRNOTAVAIL/EINVAL), without
+    a denial WARN. Otherwise policy checks:
     - every `connect`;
     - every `sendto`/`sendmsg` destination;
     - the peer of each datagram received.
@@ -9204,14 +9217,17 @@ together with its credentials and its descriptors:
       unless a rule names them exactly.
   - **Listening.**
     - `listen` on any non-loopback address answers `-EACCES`, the wildcard
-      included: a sandbox can't serve the outside.
+      included, as defence in depth: a listener is never reachable from
+      the uplink (listeners already reside on Own).
     - A wildcard UDP `bind` succeeds on the namespace's own stack (above).
-      To receive from an allowed peer, a UDP socket first sends to it or
-      connects, which fixes it to the uplink.
+      To receive from an allowed peer, an unbound UDP socket or an unused
+      wildcard port-0 socket first sends to it or connects, fixing it to
+      the uplink; explicit ports and previously used sockets stay on Own.
   - **ICMP:** ping sockets and raw ICMP answer `EACCES` in an uplinked
     namespace (raw ones need `CAP_NET_RAW` anyway).
-  - **Ports.** Uplinked sockets share the boot namespace's ephemeral port
-    range.
+  - **Ports.** `/proc/sys/net/ipv4/ip_local_port_range` reads and writes the
+    caller's own namespace stack. Uplinked sockets still use the boot
+    namespace's ephemeral port range.
 - **Only the kernel replaces a policy, and only with a superset.** C2's
   granted connect does this, by swapping the `uplink` `Arc`. A member can't
   widen its policy:
@@ -9229,7 +9245,7 @@ together with its credentials and its descriptors:
 
 **The memory budget.** This is also Lumen's policy, with no Linux API.
 - **The struct:** `MemBudget { id, limit_pages, charged: AtomicU64, pending:
-  AtomicBool }`. The creator's `AddressSpace::budget()` exposes its immutable
+  AtomicBool, retiring: AtomicU64, warnings: RateLimit }`. The creator's `AddressSpace::budget()` exposes its immutable
   `Option<Arc<MemBudget>>`, set only by `sandbox --mem SIZE`; `Process`
   derives it from the address space rather than storing a duplicate.
   `PageCharges` owns the resident/table accounting; `pending` is private.
@@ -9259,19 +9275,22 @@ together with its credentials and its descriptors:
     - `mremap` growth, before any destructive FIXED destination unmap.
     Fault eligibility checks (stack limits, EOF, shared-object bounds and
     read-only volumes) precede reservations, preserving SIGSEGV/SIGBUS.
-  - **Consuming.** `map_leaf` (`user_vm.rs:1151`) takes one page out of the
+  - **Consuming.** `user_vm.rs::map_leaf` takes one page out of the
     token where it increments `rss_pages`.
   - **Returning.** Dropping the token returns what wasn't consumed, so a
     fault that loses its race returns its charge without extra code.
-  - **Uncharging.** `unmap_leaves` (`:1165`) uncharges.
-    `mremap` moves carry their existing charge without a second reservation;
-    retiring source leaves or rollback aliases does not refund that charge.
+  - **Uncharging.** `unmap_leaves` uncharges.
+    CoW replacements and `mremap` moves carry their existing charge through
+    a distinct `MovingReservation`, without a second reservation. Retiring
+    source leaves or rollback aliases does not refund that charge; dropping
+    a partly consumed moving token cannot refund untouched source leaves.
   - **Page tables.** Page-table pages are charged unconditionally where
     they're counted, under 10i, with a plain atomic add. They can push the
     charge past the limit by a few pages; the next `try_charge` sees it.
   - **Fork.** Fork charges the child's copied resident pages up front, and
     answers `-ENOMEM` if they don't fit.
-  - **A refusal** is `VmError::NoMem`, with the budget as its cause.
+  - **A refusal** is `MapError::Budget`, surfaced as
+    `FaultResult::BudgetExceeded` to distinguish a budget limit from frame OOM.
 - **What a refusal does.** It goes to Wave B's `oom::recover` with a
   **scope**: `Scope::Global` (today's) or `Scope::Budget(Arc<MemBudget>)`.
   - **Choosing the victim.** Under one `PROCS` hold, `oom_decide` filters
@@ -9279,8 +9298,10 @@ together with its credentials and its descriptors:
     `choose_victim`'s rule doesn't change: largest rss plus tables, ties to
     the newest. The faulter may be the victim. Processes outside the sandbox
     are never candidates.
-  - **The pending flag.** The budget's own `pending` flag plays the part of
-    `OOM_PENDING`. A kill in one sandbox does not hold up a disjoint sandbox.
+  - **Pending victims.** `OOM_PENDING` counts every global or budget victim.
+    The budget's `pending` flag counts its own selection; `retiring` counts
+    global victims in that budget until `reaped`, even after Process::mm
+    detaches. A kill in one sandbox does not hold up a disjoint sandbox.
   - **Waiting.** Selection waits while any space covered by the scope is
     already a victim of either scope, as Linux `oom_evaluate_task` does.
     Global selection therefore also waits for retiring budget victims.
@@ -9292,6 +9313,9 @@ together with its credentials and its descriptors:
 - **Log line:** `WARN  mm: out of memory in sandbox N (limit K kB): killed
   pid P (comm) rss R kB, faulting pid F`. The global line is unchanged, so
   `mm_scale.py`'s `capacity_kill` pattern stays as it is.
+  User-copy refusals return EFAULT and use a per-budget limiter:
+  `WARN  mm: out of memory in sandbox N (limit K kB) resolving a kernel user copy's fault at cr2 0xA; returning EFAULT (suppressed N)`.
+  Global user-copy refusals also have a one-second limiter and suppressed count.
 
 **#540's network cases.** The six `BindConnectInSubNamespace` lines leave
 `gvisor-xfail.txt`.
@@ -9303,8 +9327,11 @@ together with its credentials and its descriptors:
     own namespace's at the same time.
 - `NET_NAMESPACES`, `Process::net_ns`, `NetNs::uplink`,
   `net::namespace::INITIAL` and `InetSocket::location` are spin leaves.
-  Poll takes `location` without sleeping. `InetSocket::route_lock` is a
-  SleepMutex with order `send_lock` → `route_lock` → 9b.
+  Poll takes `location` without sleeping; query revalidation and bind also
+  take it under 9b. `InetSocket::route_lock` is a SleepMutex with order
+  `send_lock` or `recv_lock` → `route_lock` → 9b → `location`.
+  Registry updates allocate snapshots before locking, swap under the lock,
+  and drop retired lists and dead Weaks after unlocking.
 - `MemBudget` is atomics only.
   - `try_charge` is a CAS loop, called before the frame allocation with no
     page-table or frame lock held.
@@ -9343,10 +9370,12 @@ together with its credentials and its descriptors:
       names it.
     - The 16 MiB one prints `done`.
     - The outside process, though larger, survives, and the shell answers.
-    - Per-budget user-copy refusal WARNs are rate-limited; exact admission
-      boundaries and suppression counts are host-tested, never host-timed.
+    - User-copy WARN admission boundaries and suppression counts are
+      host-tested with synthetic ticks, never host-timed.
 - **Host tests:** `cargo:lumen-net` (namespaces, the policy matcher, stack
-  choice) and `cargo:lumen-proc` (victim choice per scope).
+  choice) and `cargo:lumen-proc` (badness ordering, reservations and refunds).
+  Kernel scope filtering is checked by
+  `sandbox_budget_selection_excludes_larger_outsiders`.
 - **Ktests:**
   - charge and uncharge balance across fork, exec, `munmap` and exit;
   - a refused `try_charge` takes no frame;
@@ -10124,12 +10153,12 @@ M11 adds:
     and `MNT_NAMESPACES` (S2);
   - `Process::net_ns`, `NET_NAMESPACES`, `NetNs::uplink`,
     `net::namespace::INITIAL`, and `InetSocket::location` (S3; location is
-    also read from poll under waitqueue locks);
+    also read from poll under waitqueue locks and taken under 9b);
   - C1's audit queue;
   - the devpts `SLAVES` table, already there but unlisted (T).
 
 M11 changes:
-- socket Lock 0 order: `send_lock` → `InetSocket::route_lock` (SleepMutex)
+- socket Lock 0 order: `send_lock` or `recv_lock` → `InetSocket::route_lock` (SleepMutex)
   → 9b; poll never takes `route_lock` (S3);
 - level 9's head, which becomes the per-namespace `MntNamespace::tree` (S2);
 - 9b, which becomes one `NetStack::inner` per namespace, with at most one
@@ -14320,11 +14349,11 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     returns `-EFAULT` rather than `-EPERM`.
   - `/proc/<pid>/ns` and `/proc/<pid>/ns/net` (and via `/proc/self`, #537,
     #549) → directory (`0555`) containing the magic symlink `net` (`0777`),
-    whose `readlink` returns `net:[4026531840]` (Linux v6.12's
-    `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`) and whose traversal
-    (`open(..., O_RDONLY)` / `stat`) resolves to one kernel-wide shared
-    immutable network-namespace inode on unmounted `DevId::NSFS`
-    (`0:10`, `0444`, boot `ino == 4026531840`, private `0x2_0000_0000 + id`,
+    whose `readlink` returns `net:[ino]` (boot `4026531840`, Linux v6.12's
+    `PROC_DYNAMIC_FIRST`) and whose traversal (`open(..., O_RDONLY)` / `stat`)
+    resolves to one immutable inode per live network namespace on unmounted
+    `DevId::NSFS` (`0:10`, `0444`, private IDs from the shared mount/net/user
+    32-bit nsfs allocator beginning at 4026531843,
     one shared `Arc` per live namespace across mounts and lookups so advisory locks conflict, `read`/`readv`/`pread64` `-EINVAL`,
     `pwrite64` on the `O_RDONLY` fd `-EBADF`, `lseek` `-ESPIPE`,
     `O_WRONLY`/`O_RDWR`/`O_TRUNC` `-EPERM`, `statfs`/`fstatfs` returning
@@ -14515,7 +14544,7 @@ charges with atomics and drops retired snapshots after both guards.
  9b. NetStack::inner (SleepMutex; M9, section 7; from M11's S3 one per
     network namespace, at most one held at a time): both interfaces, both
     socket sets, lumen-net's Stack and the virtio-net device; taken under
-    a Lock 0 socket lock (`send_lock` → `InetSocket::route_lock`, a
+    a Lock 0 socket lock (`send_lock` or `recv_lock` → `InetSocket::route_lock`, a
     SleepMutex; poll uses the location spin leaf instead), `net::virtio_net::SELFTEST_SERIAL` (a Lock 0
     sleep mutex serializing shell diagnostic requests), or an epoll mutex,
     or standalone by `NetStack::poll_loopback_inline` after releasing
@@ -14557,7 +14586,7 @@ charges with atomics and drops retired snapshots after both guards.
        state), M11's Process::creds (replacing Process::groups) and
        initial_creds::INITIAL (neither allocates or takes another lock),
        Process::exe_location, MNT_NAMESPACES, vfs::namespace::INITIAL,
-       Process::net_ns, NET_NAMESPACES (#657; retire final namespace Arcs outside locks),
+       Process::net_ns, NET_NAMESPACES (#657; allocate snapshots and retire lists/Weaks/final namespace Arcs outside locks),
        NetNs::uplink, net::namespace::INITIAL (#657), atomics-only MemBudget (reserve before frames; table charges never allocate), and C1's audit queue, the devpts SLAVES table (taken under Tty::lock),
        Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf
        under Process::signal, allocates on arm, #599), an inode's mappers list
@@ -14567,7 +14596,7 @@ charges with atomics and drops retired snapshots after both guards.
        from M9: KernelFile::epitems, UNIX_BOUND, UNIX_ABSTRACT,
        UNIX_INFLIGHT, a UnixSocket's state, a datagram socket's
        SendBudget (taken briefly under a receiver's Lock 0 queue lock), an
-       InetSocket's options and location (location is also taken from poll), an eventfd's or timerfd's counter, `inotify::DEFAULT_USER` (M10, #601), and TIMERS
+       InetSocket's options and location (also taken from poll and under 9b), an eventfd's or timerfd's counter, `inotify::DEFAULT_USER` (M10, #601), and TIMERS
        with its timerfd entries: a timerfd's counter, then TIMERS (the
        worker moves expired entries out of TIMERS before it takes a
        counter), the one nesting among these (section 10)

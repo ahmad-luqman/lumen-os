@@ -2,7 +2,7 @@
 //! the kernel's procfs (`kernel/src/vfs/procfs.rs`).
 //!
 //! The fixed `/proc` nodes have inode numbers 1..=16, and the shared initial
-//! network namespace target ([`ProcKind::NetNs(0)`], on [`DevId::NSFS`]) has
+//! network namespace target (`ProcKind::NetNs(0)`, on [`DevId::NSFS`]) has
 //! [`INO_INIT_NET_NS`] (`0xf000_0000`, Linux's `PROC_DYNAMIC_FIRST`). A
 //! per-process node's number is `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT`
 //! is far above), bits 16..48 hold the pid and bits 0..16 the tag
@@ -42,10 +42,25 @@ const INO_INOTIFY_MAX_USER_WATCHES: u64 = 15;
 const INO_FILESYSTEMS: u64 = 16;
 /// Initial network namespace inode number (`net:[4026531840]`, Linux v6.12's
 /// `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`).
-/// Only the boot namespace uses this identity. Private namespaces use the
-/// disjoint 0x2_0000_0000 base (above mount nsfs IDs and below pid-tagged inos).
+/// Only the boot network namespace uses this identity; mount and user boot
+/// namespaces use the next two numbers. Lumen never reuses private IDs; their
+/// 32-bit width matches Linux v6.12 `fs/nsfs.c`'s `%u` namespace names.
 pub const INO_INIT_NET_NS: u64 = 0xf000_0000;
-/// Canonical `readlink` and `/proc/<pid>/fd/<n>` name for [`ProcKind::NetNs(0)`].
+pub const INO_INIT_MNT_NS: u64 = INO_INIT_NET_NS + 1;
+pub const INO_INIT_USER_NS: u64 = INO_INIT_NET_NS + 2;
+static NEXT_NS_INO: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(INO_INIT_USER_NS as u32 + 1);
+
+/// Allocate a unique nsfs inode for mount, network or user namespaces.
+/// Exhaustion is permanent: no namespace type may wrap or reuse an inode.
+pub fn allocate_ns_ino() -> Result<u64, VfsError> {
+    allocate_ns_ino_from(&NEXT_NS_INO).map(u64::from)
+}
+fn allocate_ns_ino_from(next: &core::sync::atomic::AtomicU32) -> Result<u32, VfsError> {
+    use core::sync::atomic::Ordering;
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).map_err(|_| VfsError::NoSpc)
+}
+
+/// Canonical `readlink` and `/proc/<pid>/fd/<n>` name for `ProcKind::NetNs(0)`.
 pub const INIT_NET_NS_NAME: &[u8] = b"net:[4026531840]";
 
 /// Static contents of `/proc/filesystems` in Linux's `<prefix>\t<name>\n`
@@ -254,7 +269,7 @@ pub enum ProcKind {
     Version,
     /// `/proc/self`, a symlink to the caller's `<pid>`.
     SelfLink,
-    /// Shared target of `/proc/<pid>/ns/net` (the single initial network namespace).
+    /// Shared target of `/proc/<pid>/ns/net`, one immutable identity per namespace.
     NetNs(u64),
     /// Shared initial mount namespace identity.
     InitMntNs,
@@ -289,7 +304,7 @@ pub enum ProcKind {
     PidGidMap(u32),
     /// `/proc/<pid>/ns`.
     PidNsDir(u32),
-    /// `/proc/<pid>/ns/net` (magic symlink to [`Self::NetNs(_)`]).
+    /// `/proc/<pid>/ns/net` (magic symlink to [`Self::NetNs`]).
     PidNsNet(u32),
     /// `/proc/<pid>/statm`.
     PidStatm(u32),
@@ -340,13 +355,19 @@ impl ProcKind {
                 if id == 0 {
                     INO_INIT_NET_NS
                 } else {
-                    0x2_0000_0000 + id
+                    id
                 }
             }
-            Self::InitMntNs => INO_INIT_NET_NS + 1,
-            Self::MntNs(id) => INO_INIT_NET_NS + id,
+            Self::InitMntNs => INO_INIT_MNT_NS,
+            Self::MntNs(id) => id,
             Self::PidSetgroups(p) => pid_ino(p, 13),
-            Self::UserNs(id) => 0x1_0000_0000 + id,
+            Self::UserNs(id) => {
+                if id == 0 {
+                    INO_INIT_USER_NS
+                } else {
+                    id
+                }
+            }
             Self::PidNsUser(p) => pid_ino(p, 14),
             Self::PidNsMnt(p) => pid_ino(p, 15),
             Self::PidDir(p) => pid_ino(p, TAG_PID_DIR),
@@ -418,7 +439,7 @@ impl ProcKind {
     /// reused after reap, so the VFS caches stay clear of them (#263); the
     /// kernel's procfs instead caches per-pid nodes per mount, bound to a
     /// `Weak<Process>` and evicted on reuse. `self` names a different process
-    /// for each caller, so it stays out too. `InitNetNs` lives on the unmounted
+    /// for each caller, so it stays out too. `ProcKind::NetNs(0)` lives on the unmounted
     /// `DevId::NSFS` device and is already held as the single kernel-wide
     /// `INIT_NET_NS` inode, so it stays out of `InodeCache` as well. Fixed per
     /// node: the VFS asks under Lock 9.
@@ -469,7 +490,7 @@ impl ProcKind {
     /// writable sysctls, `comm`, and `uid_map`/`gid_map` skip `/proc`'s
     /// read-only mount check so `write_at` (sysctl update, process-name update,
     /// or `-EPERM` in the initial user namespace) and metadata hooks run,
-    /// `InitNetNs` is immutable (`-EPERM`), and all other nodes follow normal
+    /// `ProcKind::NetNs(0)` is immutable (`-EPERM`), and all other nodes follow normal
     /// read-only mount rules (`-EROFS`).
     pub const fn write_policy(self) -> WritePolicy {
         match self {
@@ -516,7 +537,7 @@ impl ProcKind {
     }
 
     /// Pure kind-level liveness given the caller's process and fd predicates:
-    /// fixed nodes and the shared [`Self::NetNs(_)`] stay live;
+    /// fixed nodes and the shared [`Self::NetNs`] stay live;
     /// `/proc/<pid>/fd/<fd>` dies when the fd closes; every other per-process
     /// node (including `/proc/<pid>/ns/net`, whose `lstat`/`lookup`/`readdir`
     /// stay live on an unreaped zombie as in Linux `fs/proc/namespaces.c`)
@@ -1020,7 +1041,7 @@ mod tests {
             );
             assert_eq!(kind.cacheable(), cacheable, "{kind:?}");
             // The kernel's ktest tells the uncacheable ones by number: `self`,
-            // `InitNetNs`, or one numbered from `/proc/0`'s up.
+            // `ProcKind::NetNs(0)`, or one numbered from `/proc/0`'s up.
             let by_ino = kind.ino() == ProcKind::SelfLink.ino()
                 || kind.ino() == ProcKind::NetNs(0).ino()
                 || kind.ino() >= ProcKind::PidDir(0).ino();
@@ -1206,5 +1227,26 @@ Max nice priority         0                    20                   \n\
 Max realtime priority     0                    0                    \n\
 Max realtime timeout      500000               unlimited            us        \n";
         assert_eq!(out, expected);
+    }
+}
+
+#[cfg(test)]
+mod nsfs_ids {
+    use super::*;
+    #[test]
+    fn namespace_ids_are_shared_u32_and_exhaustion_never_wraps() {
+        use core::sync::atomic::AtomicU32;
+        let ids = [allocate_ns_ino().unwrap(), allocate_ns_ino().unwrap(), allocate_ns_ino().unwrap()];
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+        assert!(ids.iter().all(|id| *id > INO_INIT_USER_NS && u32::try_from(*id).is_ok()));
+        assert_eq!(ProcKind::NetNs(ids[0]).ino(), ids[0]);
+        assert_eq!(ProcKind::MntNs(ids[1]).ino(), ids[1]);
+        assert_eq!(ProcKind::UserNs(ids[2]).ino(), ids[2]);
+        assert_eq!(ProcKind::UserNs(0).ino(), INO_INIT_USER_NS);
+        assert_eq!(ProcKind::InitMntNs.ino(), INO_INIT_MNT_NS);
+        let end = AtomicU32::new(u32::MAX - 1);
+        assert_eq!(allocate_ns_ino_from(&end), Ok(u32::MAX - 1));
+        assert_eq!(allocate_ns_ino_from(&end), Err(VfsError::NoSpc));
+        assert_eq!(allocate_ns_ino_from(&end), Err(VfsError::NoSpc));
     }
 }

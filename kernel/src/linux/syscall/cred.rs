@@ -128,8 +128,7 @@ pub(crate) fn namespace_flags(flags: u32) -> Result<(), u32> {
 }
 
 pub(crate) fn child_namespace(old: &Creds) -> Result<Creds, u32> {
-    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-    old.new_user_namespace(NEXT.fetch_add(1, Ordering::Relaxed)).map_err(error)
+    old.new_user_namespace(lumen_vfs::procfs::allocate_ns_ino().map_err(|_| errno::ENOSPC)?).map_err(error)
 }
 
 pub(super) fn sys_unshare(flags: u32) -> u64 {
@@ -673,6 +672,9 @@ crate::ktest!(
             let original_ino = oldfd.file().map_err(|_| "boot fd")?.inode().stat().map_err(|_| "boot stat")?.ino;
             let private_ino = first.inode().stat().map_err(|_| "private stat")?.ino;
             kassert!(original_ino != private_ino);
+            kassert!(u32::try_from(private_ino).is_ok());
+            kassert!(private_ino != lumen_vfs::procfs::ProcKind::MntNs(p.mount_namespace().id()).ino());
+            kassert!(private_ino != lumen_vfs::procfs::ProcKind::UserNs(p.creds().user_ns().id()).ino());
             kassert_eq!(
                 p.fd_target(nsfd.raw()).ok_or("fd target")?.1,
                 alloc::format!("net:[{private_ino}]").into_bytes()
@@ -692,19 +694,11 @@ crate::ktest!(
             kassert_eq!(sys_setns(nsfd, general::CLONE_NEWNET), 0);
             kassert_eq!(p.net_namespace().id(), private.id());
             kassert_eq!(sys_setns(oldfd, general::CLONE_NEWNET), 0);
-            let budget_before = p.address_space().and_then(|mm| mm.budget().cloned());
             let creds = p.creds();
             p.update_creds(|_| Ok((Creds::sandbox(100000, 100000, 0).map_err(error)?, ())))
                 .map_err(|_| "sandbox creds")?;
             kassert_eq!(sys_setns(nsfd, general::CLONE_NEWNET), neg_errno(errno::EPERM));
             kassert_eq!(p.net_namespace().id(), original.id());
-            kassert!(
-                p.address_space()
-                    .and_then(|mm| mm.budget().cloned())
-                    .as_ref()
-                    .zip(budget_before.as_ref())
-                    .is_none_or(|(a, b)| alloc::sync::Arc::ptr_eq(a, b))
-            );
             p.update_creds(|_| Ok(((*creds).clone(), ()))).map_err(|_| "restore creds")?;
             kassert_eq!(sys_close(oldfd), 0);
             kassert_eq!(sys_close(nsfd), 0);

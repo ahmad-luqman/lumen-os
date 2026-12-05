@@ -513,7 +513,7 @@ pub struct LoopbackPoll {
     pub queued_after_egress: usize,
 }
 
-pub(crate) fn canonical(addr: IpAddress) -> IpAddress {
+pub fn canonical(addr: IpAddress) -> IpAddress {
     match addr {
         IpAddress::Ipv6(v6) => v6.to_ipv4_mapped().map(IpAddress::Ipv4).unwrap_or(addr),
         _ => addr,

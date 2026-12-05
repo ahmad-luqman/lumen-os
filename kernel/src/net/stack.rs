@@ -200,7 +200,7 @@ impl NetStack {
     /// `net` thread, except [`Self::poll_loopback_inline`] for UDP/ICMP sends
     /// and [`Self::flush_abortive_close`] for TCP linger-zero close (ARCHITECTURE section 7). After mutations,
     /// call kick; socket operations use InetSocket::with to also notify inline.
-    /// Never drop an InetSocket or call InetSocket::from_id inside this closure.
+    /// Never drop an InetSocket or call InetSocket::from_id_in/accepted inside this closure.
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut Stack<VirtioNet>) -> R) -> R {
         f(&mut self.lock().stack)
     }
@@ -212,8 +212,8 @@ impl NetStack {
     pub fn set_local_port_range(&self, min: u16, max: u16) -> Result<(), NetError> {
         self.with(|s| s.set_local_port_range(min, max))
     }
-    /// Wakes the one worker on the boot stack's waitqueue, including when
-    /// private namespace work arrives. Safe in the device interrupt handler.
+    /// Set this stack's work flag and wake its own queue, then forward private
+    /// work to the boot worker's queue. Safe in the device interrupt handler.
     pub fn kick(&self) {
         self.kicked.store(true, Ordering::Release);
         self.wake.wake_one();

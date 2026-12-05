@@ -2,8 +2,7 @@
 //!
 //! Linux v6.12 `net/core/net_namespace.c` gives each namespace independent
 //! interfaces and ports. The optional uplink grants, replaced only by a kernel
-//! superset grant, are
-//! Lumen policy; no Linux syscall installs or widens them.
+//! superset grant, are Lumen policy; no Linux syscall installs or widens them.
 
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
@@ -42,6 +41,10 @@ impl IpPrefix {
         self.0.contains_addr(&canonical(addr))
     }
 
+    fn covers(self, other: Self) -> bool {
+        self.0.prefix_len() <= other.0.prefix_len() && self.contains(other.0.address())
+    }
+
     fn exact(self) -> bool {
         self.0.prefix_len() == max_prefix(self.0.address())
     }
@@ -53,6 +56,16 @@ pub enum Protocol {
     Tcp,
     Udp,
     Any,
+}
+
+impl Protocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Any => "any",
+        }
+    }
 }
 
 /// One inclusive address, port and protocol grant.
@@ -94,8 +107,7 @@ impl NetPolicy {
     pub fn is_superset_of(&self, old: &Self) -> bool {
         old.peers.iter().all(|before| {
             self.peers.iter().any(|after| {
-                after.net.0.prefix_len() <= before.net.0.prefix_len()
-                    && after.net.contains(before.net.0.address())
+                after.net.covers(before.net)
                     // An exact boot-local grant must remain exact.
                     && (!before.net.exact() || after.net.exact())
                     && after.ports.start() <= before.ports.start()
@@ -112,9 +124,6 @@ impl FromStr for NetPolicy {
     /// Parse comma-separated `IP[/prefix]:port[-port][/tcp|udp|any]` grants.
     /// IPv6 addresses use brackets, for example `[::1]/128:80/tcp`.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        if input.is_empty() {
-            return Err(NetError::Inval);
-        }
         let mut peers = Vec::new();
         for item in input.split(',') {
             let (addr, port_proto) = item.rsplit_once(':').ok_or(NetError::Inval)?;
@@ -126,13 +135,10 @@ impl FromStr for NetPolicy {
                 None => (port_proto, Protocol::Any),
             };
             let (addr, prefix) = addr.split_once('/').map_or((addr, None), |(a, p)| (a, Some(p)));
-            let addr = if addr.starts_with('[') {
-                addr.strip_prefix('[').and_then(|a| a.strip_suffix(']')).ok_or(NetError::Inval)?
-            } else {
-                if addr.contains(':') {
-                    return Err(NetError::Inval);
-                }
-                addr
+            let addr = match addr.strip_prefix('[') {
+                Some(addr) => addr.strip_suffix(']').ok_or(NetError::Inval)?,
+                None if addr.contains(':') => return Err(NetError::Inval),
+                None => addr,
             };
             let addr = addr.parse::<IpAddress>().map_err(|_| NetError::Inval)?;
             let bits = prefix.map_or_else(|| Ok(max_prefix(addr)), decimal::<u8>)?;
@@ -184,14 +190,4 @@ fn decimal<T: FromStr>(value: &str) -> Result<T, NetError> {
         return Err(NetError::Inval);
     }
     value.parse().map_err(|_| NetError::Inval)
-}
-
-impl Protocol {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-            Self::Any => "any",
-        }
-    }
 }

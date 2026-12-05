@@ -17,7 +17,6 @@ use crate::{FileSystem, Ino, InodeType, LockFamily, VfsError, VfsInode, VfsLock}
 pub mod resolve;
 
 static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
-static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
 
 fn unique_id(next: &AtomicU64) -> Result<u64, VfsError> {
     next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).map_err(|_| VfsError::Overflow)
@@ -387,7 +386,7 @@ where
     F::Lock<MountTree>: Send + Sync,
 {
     fn empty() -> Result<Arc<Self>, VfsError> {
-        Ok(Arc::new(Self { id: unique_id(&NEXT_NAMESPACE)?, tree: F::Lock::new(MountTree::default()) }))
+        Ok(Arc::new(Self { id: crate::procfs::allocate_ns_ino()?, tree: F::Lock::new(MountTree::default()) }))
     }
 
     fn owner(self: &Arc<Self>) -> Weak<dyn MountOwner> {
@@ -396,9 +395,21 @@ where
     }
 
     pub fn new(fs: Arc<dyn FileSystem>, flags: u64) -> Result<Arc<Self>, VfsError> {
+        Self::with_root(fs, flags, Self::empty()?)
+    }
+
+    /// The kernel calls this once for its boot namespace, whose nsfs ID is fixed.
+    pub fn new_initial(fs: Arc<dyn FileSystem>, flags: u64) -> Result<Arc<Self>, VfsError> {
+        Self::with_root(
+            fs,
+            flags,
+            Arc::new(Self { id: crate::procfs::INO_INIT_MNT_NS, tree: F::Lock::new(MountTree::default()) }),
+        )
+    }
+
+    fn with_root(fs: Arc<dyn FileSystem>, flags: u64, ns: Arc<Self>) -> Result<Arc<Self>, VfsError> {
         let root = fs.root_inode();
         let ino = root.ino();
-        let ns = Self::empty()?;
         let mount = Mount::new::<F>(fs, root, ino, flags, ns.owner())?;
         {
             let mut tree = ns.tree.lock();

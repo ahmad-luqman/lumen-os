@@ -1,4 +1,5 @@
-//! Kernel launcher for M11 credential grants and private mount roots.
+//! Kernel launcher for M11 credentials, private mount roots, `--net` peer
+//! grants and `--mem` memory budgets.
 //! Failed mount or credential setup never enters userspace.
 use super::{
     exec::Exec,
@@ -49,10 +50,15 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
                     return ctx.fail("sandbox: expected --net none|allow=IP[/PREFIX]:PORT[-PORT][/tcp|udp|any],...");
                 };
             }
-            "--mem" => match memory_limit(value) {
-                Some(pages) => memory_pages = Some(pages),
-                None => return ctx.fail("sandbox: invalid memory size (bytes or K, M, G)"),
-            },
+            "--mem" => {
+                if memory_pages.is_some() {
+                    return ctx.fail("sandbox: repeated --mem");
+                }
+                match memory_limit(value) {
+                    Some(pages) => memory_pages = Some(pages),
+                    None => return ctx.fail("sandbox: invalid memory size (bytes or K, M, G)"),
+                }
+            }
             "--bind" => match Bind::parse(value) {
                 Some(bind) => binds.push(bind),
                 None => return ctx.fail("sandbox: expected --bind SRC:DST[:ro] with an absolute destination"),
@@ -152,7 +158,16 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let result = creds.exec(facts, true, false);
             let argv: Vec<&[u8]> = command.iter().map(|s| s.as_bytes()).collect();
             let envp: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/tmp", b"TERM=vt100"];
-            let (space, program) = exec.load(&argv, &envp, path.as_bytes()).map_err(|e| alloc::format!("{e}"))?;
+            let (space, program) = exec
+                .load_with_stack(
+                    &argv,
+                    &envp,
+                    path.as_bytes(),
+                    lumen_vm::StackSize::DEFAULT,
+                    u64::MAX,
+                    p.address_space().and_then(|mm| mm.budget().cloned()),
+                )
+                .map_err(|e| alloc::format!("{e}"))?;
             space
                 .set_exec_ids(program.aux_start(argv.len(), envp.len()), exec.has_interp(), &result)
                 .map_err(|_| String::from("initial stack failed"))?;
@@ -377,17 +392,22 @@ crate::ktest!(
 
 /// Parse positive, page-aligned binary sizes without wrapping or rounding up.
 fn memory_limit(value: &str) -> Option<u64> {
-    let (number, scale) = match value.as_bytes().last()? {
-        b'K' => (&value[..value.len() - 1], 1024u64),
-        b'M' => (&value[..value.len() - 1], 1024u64 * 1024),
-        b'G' => (&value[..value.len() - 1], 1024u64 * 1024 * 1024),
-        _ => (value, 1),
+    let (number, scale) = if let Some(number) = value.strip_suffix(['K', 'M', 'G']) {
+        let scale = match value.as_bytes().last()? {
+            b'K' => 1024u64,
+            b'M' => 1024 * 1024,
+            b'G' => 1024 * 1024 * 1024,
+            _ => unreachable!(),
+        };
+        (number, scale)
+    } else {
+        (value, 1)
     };
     if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let bytes = number.parse::<u64>().ok()?.checked_mul(scale)?;
-    (bytes >= 4096 && bytes.is_multiple_of(4096)).then_some(bytes / 4096)
+    (bytes >= lumen_vm::PAGE_SIZE && bytes.is_multiple_of(lumen_vm::PAGE_SIZE)).then_some(bytes / lumen_vm::PAGE_SIZE)
 }
 
 crate::ktest!(

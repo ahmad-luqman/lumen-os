@@ -913,7 +913,7 @@ impl ProcTable {
         let (marked, space, rss_pages) = {
             let mm = process.mm.lock();
             let Some(space) = mm.as_ref() else { return Decision::Retry };
-            let marked = match selection.mark(&space.oom) {
+            let marked = match selection.mark(space) {
                 Ok(marked) => marked,
                 Err(decision) => return decision,
             };

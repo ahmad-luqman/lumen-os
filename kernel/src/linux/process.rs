@@ -3550,7 +3550,7 @@ impl Process {
         let file = self.with_files(|t| t.get(fd).map(|e| Arc::clone(&e.file)))??;
         let inode = Arc::clone(file.inode());
         let mut path = crate::vfs::procfs::mount_namespace(inode.as_ref())
-            .map(|ns| alloc::format!("mnt:[{}]", 0xf000_0000u64 + ns.id()).into_bytes())
+            .map(|ns| alloc::format!("mnt:[{}]", lumen_vfs::procfs::ProcKind::MntNs(ns.id()).ino()).into_bytes())
             .or_else(|| {
                 crate::vfs::procfs::net_namespace(inode.as_ref()).map(|ns| {
                     alloc::format!("net:[{}]", lumen_vfs::procfs::ProcKind::NetNs(ns.id()).ino()).into_bytes()
@@ -6955,6 +6955,13 @@ pub(crate) fn oom_test_child(
     Ok((pid, parked.start()))
 }
 
+/// Model exit's detached-mm window; the caller must drop_user after the child
+/// has left its CPU's address space, and before returning from the test.
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_detach_mm(pid: u32) -> Option<Arc<AddressSpace>> {
+    lookup(pid)?.mm.lock().take()
+}
+
 #[cfg(feature = "ktest")]
 pub(crate) fn oom_test_has_kernel_kill(pid: u32) -> bool {
     lookup(pid).is_some_and(|p| {
@@ -7498,7 +7505,16 @@ crate::ktest!(
             ));
             let old = process.address_space().ok_or("old mm")?;
             let exec = crate::linux::exec::Exec::from_path("/tmp/s3-exec").map_err(|_| "exec plan")?;
-            let (new, _) = exec.load(&[b"s3-exec"], &[], b"/tmp/s3-exec").map_err(|_| "exec load")?;
+            let (new, _) = exec
+                .load_with_stack(
+                    &[b"s3-exec"],
+                    &[],
+                    b"/tmp/s3-exec",
+                    lumen_vm::StackSize::DEFAULT,
+                    u64::MAX,
+                    old.budget().cloned(),
+                )
+                .map_err(|_| "exec load")?;
             kassert!(Arc::ptr_eq(new.budget().ok_or("exec budget")?, &held));
             let new_charge = new.rss_pages() + new.vm_status().page_table_bytes / 4096;
             let old_charge = old.rss_pages() + old.vm_status().page_table_bytes / 4096;

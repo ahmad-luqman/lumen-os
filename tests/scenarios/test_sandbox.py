@@ -2,8 +2,14 @@
 
 import re
 
-from lumen_harness.klog import SANDBOX_MOUNT_ROOT, without_stamp
-from lumen_harness.qemu import Devices
+from lumen_harness.klog import (
+    SANDBOX_MOUNT_ROOT,
+    SANDBOX_NET_DENIED,
+    SANDBOX_OOM_KILL,
+    without_stamp,
+)
+from lumen_harness.netfix import NetFixture
+from lumen_harness.qemu import Devices, require_user_network, wait_restricted_dhcp_lease
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
 from lumen_harness.shell import run
@@ -300,10 +306,6 @@ def test_boot_namespace_bind_keeps_process_launch_paths(boot, tmp_path):
 
 def test_network_policy_blocks_disallowed_peer(boot, artifacts, tmp_path):
     """S3 routes allowed peers, refuses HTTP, and retains private lo/abstract names."""
-    from lumen_harness.klog import SANDBOX_NET_DENIED
-    from lumen_harness.netfix import NetFixture
-    from lumen_harness.qemu import require_user_network, wait_restricted_dhcp_lease
-
     require_user_network()
     with NetFixture(artifacts=artifacts) as net:
         m = boot_with_virtio_rng(
@@ -367,12 +369,12 @@ def test_network_policy_blocks_disallowed_peer(boot, artifacts, tmp_path):
 
 def test_sandbox_memory_budget_kills_inside_only(boot, tmp_path):
     """Budget OOM picks the 24 MiB member while the larger outsider survives."""
-    from lumen_harness.klog import SANDBOX_OOM_KILL
-
     m = boot_with_virtio_rng(
         boot, "qemutest", memory="512M", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
     )
     m.expect(r"lumen> ", 60)
+    repeated = run(m, "sandbox --mem 4K --mem 8K -- /usr/local/bin/m11_mem --park 1")
+    assert "sandbox: repeated --mem" in repeated
     parked = run(m, "linux /usr/local/bin/m11_mem --park 96", 120)
     outside = int(re.search(r"ready (\d+)", parked)[1])
     out = run(

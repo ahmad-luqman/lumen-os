@@ -2145,7 +2145,7 @@ crate::ktest!(
                 kassert_eq!(call(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
             }
 
-            // A second Procfs mount shares the exact same kernel-wide InitNetNs inode.
+            // A second Procfs mount shares the exact same boot `ProcKind::NetNs(0)` inode.
             let want_inode = first_inode.ok_or("outer net ns inode")?;
             let other_proc = Procfs::new(DevId::makedev(0, 141));
             let other_link = other_proc
@@ -2187,7 +2187,7 @@ crate::ktest!(
         //   serves `INIT_ID_MAP` on `read_at` and gives `-EPERM` on `write_at`
         //   (Linux pins the user namespace at open) and a held `ns/net` gives
         //   `-EACCES` on `readlink` and `resolve_magic_link` (`get_proc_task` fails);
-        // - the shared `InitNetNs` inode stays live throughout.
+        // - the shared `ProcKind::NetNs(0)` inode stays live throughout.
         use crate::{kassert, kassert_eq};
         use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_inode_path};
 
@@ -2268,7 +2268,7 @@ crate::ktest!(
                         process::open_kernel_file(ns_path.as_bytes(), OpenFlags::O_RDONLY, 0).err(),
                         Some(VfsError::NoEnt)
                     );
-                    // Held `InitNetNs` target remains valid.
+                    // Held `ProcKind::NetNs(0)` target remains valid.
                     kassert_eq!(held.init_ns.stat().map(|st| (st.dev, st.ino)), Ok((DevId::NSFS, INO_INIT_NET_NS)));
                     kassert_eq!(held.init_ns.read_at(0, &mut buf), Err(VfsError::Inval));
                     Ok(())
@@ -2298,7 +2298,7 @@ crate::ktest!(
                     kassert_eq!(held.ns_net.stat().err(), Some(VfsError::NoEnt));
                     kassert_eq!(held.ns_net.readlink().err(), Some(VfsError::Acces));
                     kassert!(matches!(held.ns_net.resolve_magic_link(), Some(Err(VfsError::Acces))));
-                    // Shared `InitNetNs` target stays live after reap too.
+                    // Shared `ProcKind::NetNs(0)` target stays live after reap too.
                     kassert_eq!(held.init_ns.stat().map(|st| (st.dev, st.ino)), Ok((DevId::NSFS, INO_INIT_NET_NS)));
                     Ok(())
                 },

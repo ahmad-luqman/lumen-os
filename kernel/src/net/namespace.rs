@@ -2,7 +2,6 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 use lumen_net::loopback;
 use lumen_net::namespace::{NetPolicy, Protocol, StackChoice};
 use lumen_net::{IpEndpoint, NetError};
@@ -11,8 +10,8 @@ use super::stack::NetStack;
 use crate::sync::SpinLock;
 
 static INITIAL: SpinLock<Option<Arc<NetNs>>> = SpinLock::new(None);
-static NET_NAMESPACES: SpinLock<Vec<(u64, Weak<NetNs>)>> = SpinLock::new(Vec::new());
-static NEXT: AtomicU64 = AtomicU64::new(1);
+type Registry = Arc<[(u64, Weak<NetNs>)]>;
+static NET_NAMESPACES: SpinLock<Option<Registry>> = SpinLock::new(None);
 
 /// Processes, sockets and nsfs descriptors pin this namespace, as Linux v6.12
 /// `include/net/net_namespace.h` get_net/put_net and `sock_net` require.
@@ -22,6 +21,7 @@ pub struct NetNs {
     id: u64,
     stack: Option<NetStack>,
     uplink: SpinLock<Option<Arc<NetPolicy>>>,
+    // Zero denotes a namespace without a sandbox diagnostic identity.
     sandbox: u64,
     warnings: lumen_proc::budget::RateLimit,
 }
@@ -38,29 +38,48 @@ impl NetNs {
             sandbox: 0,
             warnings: lumen_proc::budget::RateLimit::new(),
         });
-        let result = INITIAL.lock().get_or_insert_with(|| candidate.clone()).clone();
-        drop(candidate);
-        result
+        INITIAL.lock().get_or_insert_with(|| candidate.clone()).clone()
     }
 
     /// Linux v6.12 `net/core/net_namespace.c:copy_net_ns`: a new namespace
     /// has separate ports and interfaces. Lumen starts its loopback up.
     pub fn new(sandbox: u64, policy: Option<Arc<NetPolicy>>) -> Result<Arc<Self>, NetError> {
         let budget = super::socket_budget().ok_or(NetError::NoMem)?;
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = lumen_vfs::procfs::allocate_ns_ino().map_err(|_| NetError::NoMem)?;
         let ns = Arc::new(Self {
             id,
-            stack: Some(NetStack::new(budget, id).map_err(|_| NetError::NoMem)?),
+            stack: Some(
+                NetStack::new(budget, crate::rng::u64().map_or(id, |seed| seed ^ id)).map_err(|_| NetError::NoMem)?,
+            ),
             uplink: SpinLock::new(policy),
             sandbox,
             warnings: lumen_proc::budget::RateLimit::new(),
         });
-        {
-            let mut registry = NET_NAMESPACES.lock();
-            registry.retain(|(_, ns)| ns.strong_count() != 0);
-            registry.try_reserve(1).map_err(|_| NetError::NoMem)?;
-            let index = registry.partition_point(|(id, _)| *id < ns.id);
-            registry.insert(index, (ns.id, Arc::downgrade(&ns)));
+        // Like MNT_NAMESPACES, publish an immutable snapshot. Allocating the
+        // replacement and destroying retired Weak allocations happen outside
+        // the leaf lock, including when another creator wins the race.
+        loop {
+            let old = NET_NAMESPACES.lock().clone();
+            let entries = old.as_deref().unwrap_or_default();
+            let mut next = Vec::new();
+            next.try_reserve(entries.len() + 1).map_err(|_| NetError::NoMem)?;
+            next.extend(entries.iter().filter(|(_, ns)| ns.strong_count() != 0).cloned());
+            let index = next.partition_point(|(id, _)| *id < ns.id);
+            next.insert(index, (ns.id, Arc::downgrade(&ns)));
+            let next = Arc::from(next);
+            let retired = {
+                let mut registry = NET_NAMESPACES.lock();
+                let unchanged = match (&*registry, &old) {
+                    (None, None) => true,
+                    (Some(current), Some(old)) => Arc::ptr_eq(current, old),
+                    _ => false,
+                };
+                if unchanged { Some(registry.replace(next)) } else { None }
+            };
+            if retired.is_some() {
+                drop(retired);
+                break;
+            }
         }
         super::stack::kick();
         Ok(ns)
@@ -110,7 +129,11 @@ impl NetNs {
     }
 
     pub fn check_peer(&self, peer: IpEndpoint, proto: Protocol) -> Result<(), u32> {
-        if self.is_initial() || loopback(peer.addr) {
+        if self.is_initial()
+            || loopback(peer.addr)
+            || lumen_net::canonical(peer.addr).is_unspecified()
+            || peer.port == 0
+        {
             return Ok(());
         }
         let Some(policy) = self.policy() else {
@@ -140,7 +163,8 @@ pub fn current() -> Arc<NetNs> {
 /// Upgrade one weak reference and release the registry before polling or
 /// dropping it. No last NetNs Arc is ever dropped under the registry lock.
 pub(super) fn next(after: u64) -> Option<Arc<NetNs>> {
-    NET_NAMESPACES.lock().iter().filter(|(id, _)| *id > after).find_map(|(_, ns)| ns.upgrade())
+    let snapshot = NET_NAMESPACES.lock().clone();
+    snapshot.as_deref().unwrap_or_default().iter().filter(|(id, _)| *id > after).find_map(|(_, ns)| ns.upgrade())
 }
 
 crate::ktest!(
@@ -186,6 +210,10 @@ crate::ktest!(
             kassert!(weak.upgrade().is_none());
             kassert!(next(id - 1).is_none_or(|next| next.id() != id));
             let exit_ns = NetNs::new(0, None).map_err(|_| "exit namespace")?;
+            let snapshot = NET_NAMESPACES.lock().clone().ok_or("registry")?;
+            kassert!(!snapshot.iter().any(|(entry, _)| *entry == id));
+            kassert!(snapshot.iter().any(|(entry, _)| *entry == exit_ns.id()));
+            drop(snapshot);
             *output.lock() = Some((Arc::downgrade(&exit_ns), p.clone()));
             p.install_net_namespace(exit_ns);
             Ok(())

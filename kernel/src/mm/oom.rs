@@ -54,20 +54,33 @@ impl Record {
 
     /// Called by selection under PROCS (and by ktests). Publish the count before the flag
     /// so a racing teardown cannot decrement an uncounted victim.
-    fn mark(&self, scope: &Scope) -> bool {
-        if let Scope::Budget(budget) = scope {
-            if !budget.begin_oom() {
-                return false;
+    fn mark(&self, scope: &Scope, budget: Option<&lumen_proc::budget::MemBudget>) -> bool {
+        let state = match scope {
+            Scope::Budget(b) => {
+                if !b.begin_oom() {
+                    return false;
+                }
+                BUDGET_VICTIM
             }
-            if self.0.compare_exchange(NONE, BUDGET_VICTIM, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                budget.end_oom();
-                return false;
+            Scope::Global => {
+                if let Some(b) = budget {
+                    b.begin_retiring();
+                }
+                VICTIM
             }
-            return true;
-        }
+        };
+        // Global selection waits for every victim, even after mm detaches.
         OOM_PENDING.fetch_add(1, Ordering::SeqCst);
-        if self.0.compare_exchange(NONE, VICTIM, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        if self.0.compare_exchange(NONE, state, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             OOM_PENDING.fetch_sub(1, Ordering::SeqCst);
+            match scope {
+                Scope::Budget(b) => b.end_oom(),
+                Scope::Global => {
+                    if let Some(b) = budget {
+                        b.end_retiring();
+                    }
+                }
+            }
             return false;
         }
         true
@@ -79,11 +92,14 @@ impl Record {
         let old = self.0.swap(REAPED, Ordering::SeqCst);
         // Publish freed memory before pending can reach zero.
         OOM_GEN.fetch_add(1, Ordering::SeqCst);
-        if old == VICTIM {
+        if matches!(old, VICTIM | BUDGET_VICTIM) {
             let count = OOM_PENDING.fetch_sub(1, Ordering::SeqCst);
             debug_assert!(count > 0);
-        } else if old == BUDGET_VICTIM {
-            budget.expect("budget victim retains its budget").end_oom();
+            if old == BUDGET_VICTIM {
+                budget.expect("budget victim retains its budget").end_oom();
+            } else if let Some(b) = budget {
+                b.end_retiring();
+            }
         }
         // A waiter that sampled the first bump while pending was set must
         // observe another change after pending clears, rather than sleep forever.
@@ -145,8 +161,12 @@ impl Selection<'_> {
     }
 
     /// Consume the token so one selection cannot mark multiple spaces.
-    pub(crate) fn mark(self, record: &Record) -> Result<Marked, Decision> {
-        if record.mark(self.scope) { Ok(Marked { seen: self.seen }) } else { Err(Decision::Retry) }
+    pub(crate) fn mark(self, space: &AddressSpace) -> Result<Marked, Decision> {
+        if space.oom.mark(self.scope, space.budget().map(Arc::as_ref)) {
+            Ok(Marked { seen: self.seen })
+        } else {
+            Err(Decision::Retry)
+        }
     }
 }
 
@@ -214,11 +234,14 @@ pub(crate) fn warn_copy_failure(fault: FaultResult, addr: u64) {
             && let Some(budget) = space.budget()
             && let Some(suppressed) = budget.admit_warning(crate::time::now_ns())
         {
-            let kb = budget.limit_pages * (lumen_vm::PAGE_SIZE / 1024);
+            let kb = budget.limit_kb();
             log::warn!(target: "mm", "out of memory in sandbox {} (limit {kb} kB) resolving a kernel user copy's fault at cr2 {addr:#x}; returning EFAULT (suppressed {suppressed})", budget.id);
         }
     } else {
-        log::warn!(target: "mm", "out of memory resolving a kernel user copy's fault at cr2 {addr:#x}; returning EFAULT");
+        static WARNINGS: lumen_proc::budget::RateLimit = lumen_proc::budget::RateLimit::new();
+        if let Some(suppressed) = WARNINGS.admit(crate::time::now_ns()) {
+            log::warn!(target: "mm", "out of memory resolving a kernel user copy's fault at cr2 {addr:#x}; returning EFAULT (suppressed {suppressed})");
+        }
     }
 }
 
@@ -235,7 +258,9 @@ fn retry(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGrowth) 
         FaultResult::Resolved(_) => Ok(Recovered::Resolved),
         FaultResult::Invalid => Ok(Recovered::Failed(FaultFailure::Invalid)),
         FaultResult::BusError => Ok(Recovered::Failed(FaultFailure::Bus)),
-        failure => Err(failure_scope(space, failure, super::frame::free_frames())),
+        failure @ (FaultResult::OutOfMemory | FaultResult::BudgetExceeded) => {
+            Err(failure_scope(space, failure, super::frame::free_frames()))
+        }
     }
 }
 
@@ -286,7 +311,7 @@ pub fn recover(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGr
                             log::warn!(target: "mm", "out of memory: killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}")
                         }
                         Scope::Budget(b) => {
-                            log::warn!(target: "mm", "out of memory in sandbox {} (limit {} kB): killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}", b.id, b.limit_pages * (lumen_vm::PAGE_SIZE / 1024))
+                            log::warn!(target: "mm", "out of memory in sandbox {} (limit {} kB): killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}", b.id, b.limit_kb())
                         }
                     }
                 } else {
@@ -385,15 +410,15 @@ crate::ktest!(
         kassert!(before_selection(began, &mut last, &Scope::Global).is_ok());
         kassert!(!last); // Plentiful frames alone never skip selection.
         let space = AddressSpace::new().map_err(|_| "space")?;
-        let first_mark = space.oom.mark(&Scope::Global);
-        let duplicate_mark = space.oom.mark(&Scope::Global); // Failed exchanges undo their increment.
+        let first_mark = space.oom.mark(&Scope::Global, None);
+        let duplicate_mark = space.oom.mark(&Scope::Global, None); // Failed exchanges undo their increment.
         let decision = before_selection(began, &mut last, &Scope::Global);
         space.teardown();
         kassert!(first_mark && !duplicate_mark);
         kassert!(matches!(decision, Err(Decision::Wait(seen)) if seen == began));
         kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), 0);
         kassert_eq!(OOM_GEN.load(Ordering::SeqCst), began + 2);
-        let reaped_mark = space.oom.mark(&Scope::Global);
+        let reaped_mark = space.oom.mark(&Scope::Global, None);
         space.teardown();
         kassert!(!reaped_mark); // Reaped cannot become a fresh victim.
         kassert!(matches!(before_selection(began, &mut last, &Scope::Global), Err(Decision::Retry)));
@@ -981,12 +1006,12 @@ crate::ktest!(
         let b = Record::new();
         let other = Record::new();
         let global_before = OOM_PENDING.load(Ordering::SeqCst);
-        kassert!(a.mark(&first_scope));
-        kassert!(!other.mark(&first_scope));
+        kassert!(a.mark(&first_scope, Some(&first)));
+        kassert!(!other.mark(&first_scope, Some(&first)));
         kassert!(first_scope.pending());
         kassert!(!second_scope.pending());
-        kassert!(b.mark(&second_scope));
-        kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), global_before);
+        kassert!(b.mark(&second_scope, Some(&second)));
+        kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), global_before + 2);
         let generation = OOM_GEN.load(Ordering::SeqCst);
         a.reaped(Some(&first));
         kassert!(!first_scope.pending());
@@ -994,7 +1019,7 @@ crate::ktest!(
         kassert!(OOM_GEN.load(Ordering::SeqCst) != generation);
         b.reaped(Some(&second));
         kassert!(!second_scope.pending());
-        kassert!(!a.mark(&first_scope));
+        kassert!(!a.mark(&first_scope, Some(&first)));
         kassert!(!first_scope.pending());
         Ok(())
     }
@@ -1027,7 +1052,8 @@ crate::ktest!(
                 first.drop_user();
                 second.drop_user();
                 let mark_scope = if global_first { Scope::Global } else { Scope::Budget(budget.clone()) };
-                let marked = first.oom.mark(&mark_scope);
+                let marked = first.oom.mark(&mark_scope, Some(&budget));
+                let detached = process::oom_test_detach_mm(first_pid).ok_or("detach victim mm")?;
                 let scope = if global_first { Scope::Budget(budget.clone()) } else { Scope::Global };
                 let decision = process::oom_decide(OOM_GEN.load(Ordering::SeqCst), &mut false, &scope);
                 let waits = matches!(decision, Decision::Wait(_));
@@ -1036,6 +1062,7 @@ crate::ktest!(
                 a.release();
                 b.release();
                 let _ = process::ktest_reap(first_pid, first_handle)?;
+                detached.drop_user();
                 let _ = process::ktest_reap(second_pid, second_handle)?;
                 kassert!(marked);
                 kassert!(waits && second_untouched);
@@ -1095,6 +1122,45 @@ crate::ktest!(
             kassert!(blocked && still_waiting && killed);
             kassert_eq!(status, 9);
             kassert_eq!(result, Recovered::Resolved);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn sandbox_budget_selection_excludes_larger_outsiders() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let budget = Arc::new(lumen_proc::budget::MemBudget::new(657, 64));
+            let member = Arc::new(AddressSpace::new_with_budget(Some(budget.clone())).map_err(|_| "member")?);
+            let outside = Arc::new(AddressSpace::new().map_err(|_| "outsider")?);
+            for (space, pages) in [(&member, 1), (&outside, 8)] {
+                space
+                    .map_eager_with_bytes(TEST_ADDR, pages * 4096, lumen_vm::Prot::READ | lumen_vm::Prot::WRITE, &[])
+                    .map_err(|_| "map")?;
+            }
+            let a = Arc::new(TestGate::default());
+            let b = Arc::new(TestGate::default());
+            let ga = a.clone();
+            let gb = b.clone();
+            let (pid, handle) = process::oom_test_child(member.clone(), move || ga.wait())?;
+            let (other, other_handle) = process::oom_test_child(outside.clone(), move || gb.wait())?;
+            member.drop_user();
+            outside.drop_user();
+            let decision =
+                process::oom_decide(OOM_GEN.load(Ordering::SeqCst), &mut false, &Scope::Budget(budget.clone()));
+            let chosen = match decision {
+                Decision::Victim(v) => Some(v.report.pid),
+                _ => None,
+            };
+            let untouched = !outside.oom.is_victim();
+            a.release();
+            b.release();
+            let _ = process::ktest_reap(pid, handle)?;
+            let _ = process::ktest_reap(other, other_handle)?;
+            kassert_eq!(chosen, Some(pid));
+            kassert!(untouched);
+            kassert_eq!(budget.charged(), 0);
             Ok(())
         })?
     }
