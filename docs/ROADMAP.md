@@ -87,6 +87,7 @@ adopts any crate proves it builds and passes `make audit`.
 | Memory alloc | `buddy_system_allocator` or `talc` **(to verify)** | Optional upgrade if heavy `fork`/`mmap` workloads stress the M1 allocator |
 | Conformance suites | gVisor syscall tests, `musl` `libc-test`, LTP (host-built Linux binaries on test disk) | Driven from `tests/scenarios/` starting in M8 |
 | C cross-compiler (host tool, conformance suites only) | `zig` 0.15.2 (`zig cc -target x86_64-linux-musl`, its musl 1.2.5 matching Alpine 3.21's; pinned by sha256 in `tools/fetch-zig.sh`, `make deps-zig`; #368) | Builds musl's `libc-test` on the host (`make libc-test`, #345, #369; its native run is a host test). Never for the kernel, the apps or Lumen's own Rust test programs, which keep `rustc` + `rust-lld` |
+| Audit hashing | `sha2` `=0.10.9` (#659, MIT elected, `force-soft`) | SHA-256 through `lumen-audit` for M11 C1; `default-features = false`, host-tested known answers and kernel flag audit |
 
 Note on kernel SIMD/soft-float: the kernel itself stays SSE/AVX-free so
 interrupts don't clobber user vector state. In M6, user-mode context switches
