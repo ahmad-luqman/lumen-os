@@ -8,7 +8,7 @@
 //! ran it (or, at the start of a pipeline, to the next command; a usage or
 //! error line goes to the console all the same: `Ctx::fail`).
 
-use super::{Ctx, crash, pipe, snap, sysinfo, xray};
+use super::{Ctx, audit, crash, pipe, snap, sysinfo, xray};
 use crate::arch;
 use alloc::string::String;
 use core::arch::asm;
@@ -443,6 +443,13 @@ pub static COMMANDS: Table<Run> = Table(&[
         usage: "[selftest]",
         about: "network device, addresses, lease, counts and sockets; selftest: ARP to 10.0.2.2",
         run: crate::net::virtio_net::command,
+    },
+    Command {
+        name: "audit",
+        args: &[&["head", "verify"]],
+        usage: "[head | verify [HASH]]",
+        about: "last audit records, trusted head, or on-disk chain verification",
+        run: audit::command,
     },
 ]);
 

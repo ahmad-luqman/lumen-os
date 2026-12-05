@@ -1904,3 +1904,62 @@ fn golden_header_and_one_layer_table_vectors() {
     assert_eq!(&one_layer[64 + 36..64 + 40], b"boot");
     assert_eq!(u64::from_le_bytes(one_layer[7232..7240].try_into().unwrap()), 33); // map_pages[0] at 64 + 64*112
 }
+
+#[test]
+fn audit_sector_io_is_bounded_direct_flushed_and_independent_of_undo() {
+    let base = make_base(8, false);
+    let store = make_store(64, 2, STORE_ID);
+    let (mut engine, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).unwrap();
+    write_base_marker(&*base, Some(STORE_ID)).unwrap();
+    engine.set_base_marked(true);
+    engine.take_snapshot("audit", 0).unwrap();
+    engine.schedule_undo(UndoTarget::Latest).unwrap();
+    base.clear_logs();
+    store.clear_logs();
+    engine.write_audit_sector(0, &[0x55; 512]).unwrap();
+    engine.write_audit_sector(15, &[0xaa; 512]).unwrap();
+    assert_eq!(store.write_log(), [(62 * 8, 512), (64 * 8 - 1, 512)]);
+    assert!(store.read_log().is_empty());
+    assert_eq!(store.flush_calls(), 2);
+    assert!(base.read_log().is_empty() && base.write_log().is_empty());
+    assert_eq!(base.flush_calls(), 0);
+    assert_eq!(engine.write_audit_sector(16, &[0; 512]), Err(BlockError::OutOfRange));
+    assert!(!engine.audit_io_failed());
+    assert_eq!(engine.read_audit_sectors(u64::MAX, &mut [0; 512]), Err(BlockError::OutOfRange));
+    assert_eq!(engine.read_audit_sectors(15, &mut [0; 1024]), Err(BlockError::OutOfRange));
+    assert_eq!(engine.read_audit_sectors(0, &mut [0; 513]), Err(BlockError::Unaligned));
+    assert_eq!(engine.read_audit_sectors(0, &mut []), Err(BlockError::Unaligned));
+    let mut batch = [0; 16 * 512];
+    engine.read_audit_sectors(0, &mut batch).unwrap();
+    assert_eq!(&batch[..512], &[0x55; 512]);
+    assert_eq!(&batch[15 * 512..], &[0xaa; 512]);
+    assert_eq!(store.read_log(), [(62 * 8, 16 * 512)]);
+    store.simulate_power_loss();
+    let (mut reopened, report) = SnapEngine::open_and_recover(base, store.clone()).unwrap();
+    assert!(matches!(report, RecoveryReport::Undone { .. }));
+    let mut bytes = [0; 512];
+    reopened.read_audit_sectors(0, &mut bytes).unwrap();
+    assert_eq!(bytes, [0x55; 512]);
+    reopened.read_audit_sectors(15, &mut bytes).unwrap();
+    assert_eq!(bytes, [0xaa; 512]);
+    store.inject_write_error(BlockError::Io);
+    assert_eq!(reopened.write_audit_sector(1, &[1; 512]), Err(BlockError::Io));
+    assert!(reopened.audit_io_failed());
+    store.inject_flush_error(BlockError::Io);
+    assert_eq!(reopened.write_audit_sector(1, &[1; 512]), Err(BlockError::Io));
+    assert!(reopened.audit_io_failed());
+    store.inject_read_error(BlockError::Io);
+    assert_eq!(reopened.read_audit_sectors(1, &mut bytes), Err(BlockError::Io));
+}
+
+#[test]
+fn audit_store_without_flush_support_refuses_before_writing() {
+    let base = make_base(8, false);
+    let store = Arc::new(MemBlockDevice::with_options(512, 64 * 8, false, false));
+    format_store(&*store, STORE_ID, 2).unwrap();
+    let (mut engine, _) = SnapEngine::open_and_recover(base, store.clone()).unwrap();
+    store.clear_logs();
+    assert_eq!(engine.write_audit_sector(0, &[0x55; 512]), Err(BlockError::Io));
+    assert!(store.write_log().is_empty());
+    assert_eq!(store.flush_calls(), 0);
+}

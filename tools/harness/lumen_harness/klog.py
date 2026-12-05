@@ -353,3 +353,14 @@ SANDBOX_OOM_KILL = (
     r"killed pid (?P<victim>\d+) \((?P<comm>[^\n]*)\) rss (?P<kb>\d+) kB, "
     r"faulting pid (?P<faulter>\d+)$"
 )
+
+# M11 C1 (#660): a record's flushed append, never a trusted external anchor.
+AUDIT_RECORD_INFO = r"INFO  audit: record (?P<seq>\d+) head (?P<head>[0-9a-f]{64})$"
+
+AUDIT_TORN_WARN = r"WARN  audit: torn slot (?P<seq>\d+) ignored$"
+AUDIT_DISABLED_ERROR = r"ERROR audit: appends disabled: (?P<cause>[^\n]+) at seq (?P<seq>\d+)$"
+
+AUDIT_VOLUME_DEVICE_ERROR = (
+    r"ERROR vfs: ext4 DevId\(\d+\): audit failed writing to the device \([^()]+\); "
+    r"the volume is read-only until reboot \(errors=remount-ro\); run e2fsck -f"
+)

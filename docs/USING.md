@@ -329,6 +329,36 @@ snap commit                        # fold every layer into the base volume and e
 undo [all | <id>]                  # schedule undo to latest, first (`all`), or snapshot <id> (N1: takes effect at next boot; volume goes read-only until reboot)
 ```
 
+**Audit log** (#660, also requires the snapshot store):
+
+```text
+audit                              # last 16 records, with escaped payloads and queue-drop counts
+audit head                         # trusted current sequence and SHA-256 head
+audit verify                       # re-read the chain and report the first corrupt sequence
+audit verify HASH                  # also compare the current head against a 64-digit anchor
+```
+
+Refused `sandbox --net allow=...` connects generate `denied_connect` records,
+rate-limited with the sandbox WARN. Record times are nanoseconds since boot;
+sequence numbers continue across boots. Records live outside the volume
+snapshots and survive undo. Each sector append is flushed; the 16 MiB region holds 32,768
+records and never wraps. A full region or device failure refuses synchronous
+appends, with one ERROR explaining the cause; a device failure latches until reboot
+and also makes the paired volume read-only. A lone invalid final slot followed only
+by zeros is ignored with a boot WARN. Verification accepts the preceding head, and
+the next append reuses that uncommitted slot. Interior damage still refuses appends;
+`audit head` labels the refusal rather than presenting that prefix as healthy.
+Without a saved head, verification detects corruption but cannot detect a
+validly rewritten or removed tail. `audit verify HASH` compares the current head:
+a saved anchor is from the moment it was saved and will mismatch after more appends.
+Save the value from `audit head`; userspace
+can imitate serial log lines. The payload's first eight bytes are an
+authenticated little-endian queue-drop count (shown separately); kernel
+producers have 392 bytes for their event data. A full queue drops denied
+connects and includes their count in the first record successfully enqueued after
+the losses. Oversized formatted denials are truncated to fit. The agent field is
+the sandbox id (0 outside a sandbox), saturated to u32::MAX on overflow.
+
 Create or inspect a store image on the host with `tools/mksnapstore.py <path>`
 and `tools/mksnapstore.py --dump <path>`. Raw `blk write` refuses both the
 snapshot store and the snapshotted base volume. Clean `shutdown` and `reboot`

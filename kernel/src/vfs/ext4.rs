@@ -1742,7 +1742,11 @@ impl Ext4FileSystem {
             inner.get_or_create_inode(root_disk, &shared)?
         };
 
-        Ok(Arc::new(Self { shared, rename_lock: SleepMutex::new(()), root }))
+        let fs = Arc::new(Self { shared, rename_lock: SleepMutex::new(()), root });
+        if let Some(snap) = fs.snap_device() {
+            snap.bind_volume(&fs);
+        }
+        Ok(fs)
     }
 
     /// Every live inode (dead entries pruned), for reclaim and `sync`; Lock 6
