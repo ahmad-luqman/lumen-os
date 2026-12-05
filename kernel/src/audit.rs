@@ -3,7 +3,7 @@
 crate::ktest!(
     fn sha256_matches_nist_vectors() {
         // #659: link the software SHA-256 implementation into the ktest ELF
-        // for make audit. black_box keeps LLVM from replacing the hashes
+        // for `make audit`. black_box keeps LLVM from replacing the hashes
         // with constant results.
         use core::hint::black_box;
 

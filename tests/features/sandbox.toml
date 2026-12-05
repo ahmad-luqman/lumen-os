@@ -334,4 +334,5 @@ tests = [
     "cargo:lumen-audit",
     "ktest:lumen_kernel::audit::sha256_matches_nist_vectors",
     "audit:flags",
+    "harness:test_audit::test_sha2_workspace_dependency_uses_force_soft",
 ]

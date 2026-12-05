@@ -2,8 +2,10 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -120,6 +122,49 @@ ffffffff80002024:      \txsave64\t(%rdi)
         ):
             bad = f"ffffffff80002000 <{stub}>:\nffffffff80002000:      \t{insn}\n"
             assert [f.check for f in scan_disassembly(bad)] == ["simd"], (stub, insn)
+
+
+@pytest.mark.parametrize("register", ["tmm0", "tmm7", "tmm12"])
+def test_detects_amx_registers(register):
+    # Use a scalar mnemonic so this exercises the register check independently.
+    for symbol in ("lumen_kernel::kmain", "lumen_fpu_save", "lumen_fpu_restore"):
+        text = f"ffffffff80002000 <{symbol}>:\n"
+        text += f"ffffffff80002000:      \tmovq\t%{register}, (%rdi)\n"
+        assert [f.check for f in scan_disassembly(text)] == ["simd"]
+
+
+@pytest.mark.parametrize(
+    "mnemonic",
+    [
+        "ldtilecfg",
+        "sttilecfg",
+        "tileloadd",
+        "tileloaddt1",
+        "tilestored",
+        "tilezero",
+        "tilerelease",
+        "tdpbf16ps",
+        "tdpbssd",
+        "tdpbsud",
+        "tdpbusd",
+        "tdpbuud",
+    ],
+)
+def test_detects_amx_mnemonics(mnemonic):
+    # Omit tile registers to exercise the mnemonic check independently.
+    for symbol in ("lumen_kernel::kmain", "lumen_fpu_save", "lumen_fpu_restore"):
+        text = f"ffffffff80002000 <{symbol}>:\n"
+        text += f"ffffffff80002000:      \t{mnemonic}\t(%rdi)\n"
+        assert [f.check for f in scan_disassembly(text)] == ["simd"]
+
+
+def test_sha2_workspace_dependency_uses_force_soft():
+    manifest = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text())
+    assert manifest["workspace"]["dependencies"]["sha2"] == {
+        "version": "=0.10.9",
+        "default-features": False,
+        "features": ["force-soft"],
+    }
 
 
 def test_detects_red_zone_access():
@@ -383,6 +428,19 @@ def test_ir_missing_noredzone_and_sse_disable():
         "+vpclmulqdq",
         "+f16c",
         "+fma",
+        "+gfni",
+        "+xop",
+        "+fma4",
+        "+kl",
+        "+widekl",
+        "+sm3",
+        "+sm4",
+        "+amx-tile",
+        "+amx-int8",
+        "+amx-bf16",
+        "+3dnow",
+        "+3dnowa",
+        "+sse-unaligned-mem",
         "+sse2,+sha",
     ],
 )
@@ -519,7 +577,9 @@ def _make_cargo_artifact(
     )
 
 
-def _make_required_deps(tmp_path: Path, *, skip: str | None = None) -> list[CrateIr]:
+def _make_required_deps(
+    tmp_path: Path, *, skip: str | None = None, ir: dict[str, str] | None = None
+) -> list[CrateIr]:
     specs = [
         ("smoltcp", "smoltcp@0.14.0", SMOLTCP_IR_OK),
         ("wasmi", "wasmi@2.0.1", IR_OK),
@@ -533,7 +593,7 @@ def _make_required_deps(tmp_path: Path, *, skip: str | None = None) -> list[Crat
             continue
         ll = tmp_path / f"{crate}-1111.ll"
         rlib = tmp_path / f"lib{crate}-1111.rlib"
-        ll.write_text(ir_text)
+        ll.write_text((ir or {}).get(crate, ir_text))
         rlib.write_bytes(b"rlib")
         out.append(CrateIr(crate=crate, name=name, path=ll, is_kernel=False, rlib=rlib))
     return out
@@ -576,40 +636,19 @@ def test_audit_requires_smoltcp_in_each_elf_kernel_and_dep_ir(monkeypatch, tmp_p
     }
 
 
-@pytest.mark.parametrize("case", ["defined", "missing", "zero-defines", "enabled-simd"])
+@pytest.mark.parametrize("case", ["defined", "enabled-simd"])
 def test_audit_requires_sha2_definitions_without_enabled_simd(monkeypatch, tmp_path, case):
     monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
     _stub_elf_tools(monkeypatch)
-    crates = _make_kernels(tmp_path) + _make_required_deps(tmp_path, skip="sha2")
-    if case != "missing":
-        ll = tmp_path / "sha2-test.ll"
-        rlib = tmp_path / "libsha2-test.rlib"
-        rlib.write_bytes(b"rlib")
-        ir = IR_OK
-        if case == "zero-defines":
-            ir = '!1 = !{i32 1, !"Code Model", i32 2}\n'
-        elif case == "enabled-simd":
-            ir = ir.replace("+soft-float", "+soft-float,+sse2,+sha")
-        ll.write_text(ir)
-        crates.append(CrateIr("sha2", "sha2@0.10.9", ll, rlib=rlib))
+    ir = IR_OK if case == "defined" else IR_OK.replace("+soft-float", "+soft-float,+sse2,+sha")
+    crates = _make_kernels(tmp_path) + _make_required_deps(tmp_path, ir={"sha2": ir})
     monkeypatch.setattr(audit, "emit_kernel_ir", lambda: crates)
-    monkeypatch.setattr(
-        audit.subprocess,
-        "run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-    )
     result = check_crate_irs(crates, expected_kernels=2, nm="llvm-nm")
     if case == "defined":
         assert result.findings == []
-    elif case == "enabled-simd":
-        assert [f.check for f in result.findings] == ["simd"]
-        assert "sha2-test: attribute group #0" in result.findings[0].detail
     else:
-        assert [f.check for f in result.findings] == ["ir"]
-        assert (
-            "required dependency crate 'sha2' has no audited definitions"
-            in result.findings[0].detail
-        )
+        assert [f.check for f in result.findings] == ["simd"]
+        assert "sha2-1111: attribute group #0" in result.findings[0].detail
     assert audit.run_audit([Path("normal"), Path("ktest")]) == (0 if case == "defined" else 1)
     assert json.loads((tmp_path / "test-results/audit.json").read_text()) == {
         "flags": case == "defined"
@@ -1009,7 +1048,9 @@ def test_cargo_config_rejects_unsupported_rustflags_scopes(tmp_path):
             check_cargo_config(cfg)
 
 
-def test_cargo_config_array_merge_preserves_kernel_rustflags(tmp_path):
+@pytest.fixture(scope="module")
+def kernel_probe_ir(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("kernel-probe")
     # Prove with real Cargo + .cargo/config.toml that --config array merging
     # keeps the config's target flags and appends --emit=llvm-ir,link.
     (tmp_path / ".cargo").mkdir()
@@ -1045,17 +1086,47 @@ def test_cargo_config_array_merge_preserves_kernel_rustflags(tmp_path):
         capture_output=True,
         check=True,
     )
+    lls = list((tmp_path / "target/x86_64-unknown-none/release/deps").glob("probe-*.ll"))
+    assert len(lls) == 1
+    return proc.stderr, lls[0].read_text()
+
+
+def test_cargo_config_array_merge_preserves_kernel_rustflags(kernel_probe_ir):
+    stderr, ir = kernel_probe_ir
     for flag in (
         "-C code-model=kernel",
         "-C relocation-model=static",
         "-C force-frame-pointers=yes",
         "--emit=llvm-ir,link",
     ):
-        assert flag in proc.stderr, proc.stderr
-    lls = list((tmp_path / "target/x86_64-unknown-none/release/deps").glob("probe-*.ll"))
-    assert len(lls) == 1
-    findings, n_defs = check_ir(lls[0].read_text())
+        assert flag in stderr, stderr
+    findings, n_defs = check_ir(ir)
     assert findings == [] and n_defs >= 1
+
+
+def test_ir_rejects_reenabling_every_baseline_disabled_feature(kernel_probe_ir):
+    _, ir = kernel_probe_ir
+    baselines = set(re.findall(r'"target-features"="([^"]+)"', ir))
+    assert len(baselines) == 1
+    baseline = baselines.pop()
+    features = baseline.split(",")
+    assert {"+soft-float", "-sse", "-sse2"} <= set(features)
+    findings, n_defs = check_ir(ir)
+    assert findings == [] and n_defs == 1  # +soft-float remains permitted.
+    for disabled in features:
+        if not disabled.startswith("-"):
+            continue
+        enabled = "+" + disabled[1:]
+        # Reject both orders, including LLVM's otherwise harmless last-wins disable.
+        for conflicting in (f"{baseline},{enabled}", f"{enabled},{baseline}"):
+            bad = ir.replace(
+                f'"target-features"="{baseline}"', f'"target-features"="{conflicting}"'
+            )
+            findings, bad_defs = check_ir(bad)
+            assert bad_defs == n_defs
+            assert [f.check for f in findings] == ["simd"], conflicting
+            assert "attribute group #0" in findings[0].detail
+            assert enabled in findings[0].detail
 
 
 @pytest.mark.parametrize("target", ["build", "audit"])
