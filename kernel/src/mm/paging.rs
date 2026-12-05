@@ -276,7 +276,24 @@ pub fn heap_pt_frames() -> usize {
     HEAP_PT_FRAMES.load(Ordering::Relaxed)
 }
 
-struct CountingHhdm<'a>(&'a AtomicUsize, Option<&'a lumen_proc::budget::MemBudget>);
+struct UserCountingHhdm<'a>(&'a lumen_proc::budget::PageCharges);
+impl TableMemory for UserCountingHhdm<'_> {
+    fn read(&self, table: PhysFrame, index: usize) -> Option<u64> {
+        Hhdm.read(table, index)
+    }
+}
+impl TableMemoryMut for UserCountingHhdm<'_> {
+    fn write(&mut self, table: PhysFrame, index: usize, value: u64) {
+        Hhdm.write(table, index, value);
+    }
+    fn alloc_table(&mut self) -> Option<PhysFrame> {
+        let frame = frame::alloc_zeroed()?;
+        self.0.table_allocated();
+        Some(frame)
+    }
+}
+
+struct CountingHhdm<'a>(&'a AtomicUsize);
 
 impl TableMemory for CountingHhdm<'_> {
     fn read(&self, table: PhysFrame, index: usize) -> Option<u64> {
@@ -292,9 +309,6 @@ impl TableMemoryMut for CountingHhdm<'_> {
     fn alloc_table(&mut self) -> Option<PhysFrame> {
         let frame = frame::alloc_zeroed()?;
         self.0.fetch_add(1, Ordering::Relaxed);
-        if let Some(budget) = self.1 {
-            budget.charge_tables(1);
-        }
         Some(frame)
     }
 }
@@ -553,12 +567,11 @@ pub(in crate::mm) unsafe fn map_user_page_counted(
     virt: VirtAddr,
     phys: PhysFrame,
     attrs: Attrs,
-    tables: &AtomicUsize,
-    budget: Option<&lumen_proc::budget::MemBudget>,
+    charges: &lumen_proc::budget::PageCharges,
 ) -> Result<(), MapError> {
     assert_ne!(root, kernel_root());
     assert!(attrs.user());
-    pt::map(&mut CountingHhdm(tables, budget), root, virt, phys, PageSize::Size4K, attrs)
+    pt::map(&mut UserCountingHhdm(charges), root, virt, phys, PageSize::Size4K, attrs)
 }
 
 /// Walk `virt` in user hierarchy `root`. Read-only; takes no lock.
@@ -907,7 +920,7 @@ pub fn map(window: &mut Window, virt: VirtAddr, frame: OwnedFrame, attrs: Attrs)
             return Err(VmError::NotAllocated(raw));
         }
         if (HEAP_BASE..HEAP_LIMIT).contains(&virt.as_u64()) {
-            pt::map(&mut CountingHhdm(&HEAP_PT_FRAMES, None), s.root, virt, raw, PageSize::Size4K, attrs)
+            pt::map(&mut CountingHhdm(&HEAP_PT_FRAMES), s.root, virt, raw, PageSize::Size4K, attrs)
                 .map_err(VmError::Map)
         } else {
             pt::map(&mut Hhdm, s.root, virt, raw, PageSize::Size4K, attrs).map_err(VmError::Map)

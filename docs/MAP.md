@@ -737,10 +737,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `write_back_page` holds the writeback counter guard), `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
   opens, `truncate`/`ftruncate`, `chown`, and `utimensat` succeed (`chmod`
   `-EPERM`), and every write returns `-EPERM` regardless of offset, size, or
-  task reap; `ns/net` resolving to one kernel-wide shared immutable
-  `DevId::NSFS` (`0:10`) inode (`INIT_NET_NS`) with `-EINVAL` read/`pread64`,
+  task reap; `procfs_magic_names_use_reader_root_then_path_namespace` closes its
+  executable references before unlink and asserts both test inodes are released,
+  preventing deferred `/tmp` quota refunds in later ktests (#657); `ns/net` resolving through `net_ns_inode`'s weak registry to
+  one immutable `DevId::NSFS` (`0:10`) inode per namespace (#657) with `-EINVAL` read/`pread64`,
   `-EBADF` `pwrite64` on `O_RDONLY` fd, `-EPERM` write open, `-ESPIPE` `lseek`,
-  `NSFS_MAGIC` on `statfs`/`fstatfs`, `net:[4026531840]` fd link, zombie
+  `NSFS_MAGIC` on `statfs`/`fstatfs`, `net:[ino]` fd links (boot
+  `4026531840`, private `0x2_0000_0000 + id`), zombie
   `lstat`/lookup/readdir succeeding while `readlink`/follow return `-ENOENT`,
   and held link after reap returning `-EACCES`, #537, #549; `mounts`: an errored
   ext4 volume
@@ -1048,14 +1051,6 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `readlink`, `symlink`, `Start::link`, `Start::rename`) and
   `stat_from_metadata`/`statx_from_metadata`; the handlers' rules are in
   ARCHITECTURE section 8, "Handlers".
-  M11 S3 (#657): `net/namespace.rs` owns `NetNs`, the weak `NET_NAMESPACES`
-  registry, immutable socket namespace ownership, peer authority and refusal
-  rate limiting. The one `net/stack.rs` worker polls boot and private stacks;
-  `inet.rs` selects Own/Uplink once, checks sends and received datagrams;
-  `unix.rs` keys abstract names by namespace and type. `Process::net_ns`,
-  NEWNET clone/unshare/setns, and procfs net nsfs inodes retain namespace
-  identity. `sandbox.rs` parses `--net` and `--mem`; `tools/linux-m11/m11_net.c`
-  and `m11_mem.c` drive the S3 rows in `tests/scenarios/test_sandbox.py`.
   `net/` (M9; ARCHITECTURE sections 7, 8 and 10): `net/mod.rs` (`net::init`,
   called at boot after `linux::init`, #472/#474) and
   `net/virtio_net.rs` (#473: `VirtioNetDevice` implements lumen-net's
@@ -1302,6 +1297,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (real last-optimistic-walk rescue survives the exclusive snapshot),
   `snapshot_grows_vec_past_small_capacity`, and
   `outer_rerun_budget_prevents_close_hang`).
+  M11 S3 (#657): `net/namespace.rs` owns `NetNs`, the weak `NET_NAMESPACES`
+  registry, immutable socket namespace ownership, peer authority and refusal
+  rate limiting. The one `net/stack.rs` worker polls boot and private stacks;
+  `inet.rs` serializes Own/Uplink selection and UDP ephemeral re-homing,
+  rejects boot-port binds, checks sends and received datagrams;
+  `unix.rs` keys abstract names by namespace and type. `Process::net_ns`,
+  NEWNET clone/unshare/setns, and procfs net nsfs inodes retain namespace
+  identity. `sandbox.rs` parses `--net` and `--mem`; `tools/linux-m11/m11_net.c`
+  and `m11_mem.c` drive the S3 rows in `tests/scenarios/test_sandbox.py`.
 - `crates/lumen-demo`: fixed-point Mandelbrot, dealing image rows to CPUs
   in bands, and Game of Life with its patterns (host-tested; the `life`
   command's and the Life app's, a path dependency of `apps/`, #202).
@@ -1818,10 +1822,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   edge cases and S1 departures; `tests/r2.rs` covers reviewer mutants and
   round 2 regressions; `tests/invariant.rs` checks fixed-seed
   sequences of all credential transitions and confinement to sandbox grants.
-- `crates/lumen-proc`: M11 S3 (#657) adds atomic `budget::MemBudget` and
-  refunding `Reservation` tokens, plus `oom::choose_victim_in_scope` with
-  host tests for filtering, ordering, overage, overflow and concurrency.
-  The POSIX process tree as logic (M8, #341;
+- `crates/lumen-proc`: the POSIX process tree as host-testable logic (M8, #341;
   ARCHITECTURE section 8): `ProcTree` (pids from 2 to a maximum, wrapping,
   never one in use as a pid, pgid or sid; `spawn_init`, `spawn_root`,
   `fork`, `exec`, `exit` with a reaper giving an `ExitOutcome` of
@@ -1839,6 +1840,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `siginfo`), `ExitStatus`, `RusageSlot`/`SlotRef`, `Errno`/`Bug`/`Error`
   (host-tested, incl. a model, `tests/alloc.rs`: what each operation
   allocates, `tests/threads.rs` (#382), and `src/tests/pid.rs` (#341, #388)).
+  M11 S3 (#657): `budget::MemBudget`, `PageCharges` and `Reservation` own
+  atomic resident/table charges, charge-neutral moves and refunds; `RateLimit`
+  tests warning admission and suppression counts. `oom::choose_victim_in_scope`
+  compares Arc identity before applying the unchanged badness ordering.
+
 - `crates/lumen-trace`: lock-free trace ring (host-tested, incl. threads;
   `read_since`: a polling reader's events since a sequence number, each
   number copied or counted missed once), `kind` (every kind's number, `Stream`

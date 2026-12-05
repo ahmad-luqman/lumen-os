@@ -443,9 +443,7 @@ impl RecvDone {
 ///   after releasing its locks (ARCHITECTURE section 9's end-release rule).
 pub trait SockOps: Pollable + Send + Sync {
     /// The creation namespace remains attached across process namespace switches.
-    fn net_namespace(&self) -> Arc<super::namespace::NetNs> {
-        super::namespace::NetNs::initial()
-    }
+    fn net_namespace(&self) -> Arc<super::namespace::NetNs>;
     fn family(&self) -> Family;
     fn kind(&self) -> SockKind;
     fn bind(&self, addr: &SockAddr) -> Result<(), u32>;
@@ -1085,6 +1083,9 @@ pub(crate) mod ktest_support {
     }
 
     impl SockOps for MockSock {
+        fn net_namespace(&self) -> Arc<super::super::namespace::NetNs> {
+            super::super::namespace::NetNs::initial()
+        }
         fn family(&self) -> Family {
             self.family
         }
@@ -1251,6 +1252,9 @@ pub(crate) mod ktest_support {
     }
 
     impl SockOps for CountingSock {
+        fn net_namespace(&self) -> Arc<super::super::namespace::NetNs> {
+            super::super::namespace::NetNs::initial()
+        }
         fn family(&self) -> Family {
             self.family
         }

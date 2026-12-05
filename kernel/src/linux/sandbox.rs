@@ -25,6 +25,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let mut root_dir = None;
     let mut binds = Vec::new();
     let mut net_policy = None;
+    let mut net_seen = false;
     let mut memory_pages = None;
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
@@ -34,6 +35,9 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         match args[i].as_str() {
             "--root" => root_dir = Some(value.clone()),
             "--net" => {
+                if core::mem::replace(&mut net_seen, true) {
+                    return ctx.fail("sandbox: repeated --net");
+                }
                 net_policy = if value == "none" {
                     None
                 } else if let Some(rules) = value.strip_prefix("allow=") {
@@ -42,7 +46,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
                         Err(_) => return ctx.fail("sandbox: invalid network allowlist"),
                     }
                 } else {
-                    return ctx.fail("sandbox: expected --net none|allow=IP:PORT[/tcp|udp],...");
+                    return ctx.fail("sandbox: expected --net none|allow=IP[/PREFIX]:PORT[-PORT][/tcp|udp|any],...");
                 };
             }
             "--mem" => match memory_limit(value) {
@@ -379,6 +383,9 @@ fn memory_limit(value: &str) -> Option<u64> {
         b'G' => (&value[..value.len() - 1], 1024u64 * 1024 * 1024),
         _ => (value, 1),
     };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let bytes = number.parse::<u64>().ok()?.checked_mul(scale)?;
     (bytes >= 4096 && bytes.is_multiple_of(4096)).then_some(bytes / 4096)
 }
@@ -389,7 +396,7 @@ crate::ktest!(
         for (input, pages) in [("4096", 1), ("4K", 1), ("32M", 8192), ("1G", 262144)] {
             kassert_eq!(memory_limit(input), Some(pages));
         }
-        for input in ["0", "1", "4097", "1K", "-1M", "32m", "18446744073709551615G", ""] {
+        for input in ["+4K", "0", "1", "4097", "1K", "-1M", "32m", "18446744073709551615G", ""] {
             kassert_eq!(memory_limit(input), None);
         }
         Ok(())

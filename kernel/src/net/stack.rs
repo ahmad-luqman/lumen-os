@@ -142,6 +142,13 @@ pub fn now() -> Instant {
     Instant::from_micros((crate::time::now_ns() / 1000) as i64)
 }
 
+struct PollResult {
+    deadline: u64,
+    answered: bool,
+    before_poll: u64,
+    after_poll: u64,
+}
+
 impl NetStack {
     pub(super) fn new(budget: &'static Budget, seed: u64) -> Result<Self, NetError> {
         let stack = Stack::try_new(Loopback::try_new(LO_MTU, 16)?, now(), seed)?;
@@ -205,7 +212,8 @@ impl NetStack {
     pub fn set_local_port_range(&self, min: u16, max: u16) -> Result<(), NetError> {
         self.with(|s| s.set_local_port_range(min, max))
     }
-    /// Wakes the polling thread; safe in the device interrupt handler.
+    /// Wakes the one worker on the boot stack's waitqueue, including when
+    /// private namespace work arrives. Safe in the device interrupt handler.
     pub fn kick(&self) {
         self.kicked.store(true, Ordering::Release);
         self.wake.wake_one();
@@ -429,7 +437,7 @@ impl NetStack {
             entry.warned = false;
         }
     }
-    fn poll_once(&self, notifications: &mut Notifications, shortfalls: &mut Shortfalls) -> (u64, bool, u64, u64) {
+    fn poll_once(&self, notifications: &mut Notifications, shortfalls: &mut Shortfalls) -> PollResult {
         let (more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome) = {
             let mut inner = self.lock();
             // Sample immediately before looking at the device, including
@@ -509,7 +517,7 @@ impl NetStack {
         // Immediate receive work wins over Ethernet backpressure. An
         // expired egress deadline on a full TX queue must not busy-loop.
         let deadline = if more || installed { 0 } else { idle_deadline(now_ns, time, next) };
-        (deadline, answered, before_poll, after_poll)
+        PollResult { deadline, answered, before_poll, after_poll }
     }
 
     fn run(&self, mut notifications: Notifications, mut shortfalls: Shortfalls) -> ! {
@@ -538,7 +546,8 @@ impl NetStack {
             // visible at the next wait. B2 also rings after 16 bad RX entries.
             self.kicked.store(false, Ordering::Release);
             let silent_deadline = !woke && started < deadline;
-            let (next, answered, before_poll, after_poll) = self.poll_once(&mut notifications, &mut shortfalls);
+            let PollResult { deadline: next, answered, before_poll, after_poll } =
+                self.poll_once(&mut notifications, &mut shortfalls);
             if silent_deadline && before_poll == seen && after_poll == seen && answered {
                 // The IRQ can still be in flight after the final sample. This
                 // recovery observation must not make a healthy boot warn.
@@ -549,7 +558,7 @@ impl NetStack {
             let mut cursor = 0;
             while let Some(ns) = super::namespace::next(cursor) {
                 cursor = ns.id();
-                let (next, _, _, _) = ns.stack().poll_once(&mut notifications, &mut shortfalls);
+                let next = ns.stack().poll_once(&mut notifications, &mut shortfalls).deadline;
                 deadline = deadline.min(next);
             }
         }

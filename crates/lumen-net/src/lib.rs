@@ -531,7 +531,7 @@ impl IpFamily for IpAddress {
         matches!(self, Self::Ipv6(_))
     }
 }
-pub(crate) fn loopback(addr: IpAddress) -> bool {
+pub fn loopback(addr: IpAddress) -> bool {
     match canonical(addr) {
         IpAddress::Ipv4(v4) => v4.octets()[0] == 127,
         IpAddress::Ipv6(v6) => v6 == Ipv6Address::LOCALHOST,

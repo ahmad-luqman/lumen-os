@@ -161,7 +161,7 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
             None
         };
         let net = if flags & general::CLONE_NEWNET != 0 {
-            Some(crate::net::namespace::NetNs::new(0, None).map_err(|e| e.to_errno().unwrap_or(errno::ENOMEM))?)
+            Some(crate::net::namespace::NetNs::new(0, None).map_err(|_| errno::ENOMEM)?)
         } else {
             None
         };
@@ -670,12 +670,42 @@ crate::ktest!(
             let first = nsfd.file().map_err(|_| "file")?;
             let second = again.file().map_err(|_| "file again")?;
             kassert!(alloc::sync::Arc::ptr_eq(first.inode(), second.inode()));
+            let original_ino = oldfd.file().map_err(|_| "boot fd")?.inode().stat().map_err(|_| "boot stat")?.ino;
+            let private_ino = first.inode().stat().map_err(|_| "private stat")?.ino;
+            kassert!(original_ino != private_ino);
+            kassert_eq!(
+                p.fd_target(nsfd.raw()).ok_or("fd target")?.1,
+                alloc::format!("net:[{private_ino}]").into_bytes()
+            );
+            kassert_eq!(sys_unshare(general::CLONE_NEWNET), 0);
+            let thirdfd = ktest_open(3, path.as_bytes(), 0).map_err(|_| "third nsfd")?;
+            let third_ino = thirdfd.file().map_err(|_| "third file")?.inode().stat().map_err(|_| "third stat")?.ino;
+            kassert!(third_ino != private_ino && third_ino != original_ino);
+            kassert_eq!(
+                p.fd_target(thirdfd.raw()).ok_or("third target")?.1,
+                alloc::format!("net:[{third_ino}]").into_bytes()
+            );
+            kassert_eq!(sys_close(thirdfd), 0);
             kassert_eq!(sys_setns(nsfd, general::CLONE_NEWNS), neg_errno(errno::EINVAL));
             kassert_eq!(sys_setns(oldfd, 0), 0);
             kassert_eq!(p.net_namespace().id(), original.id());
             kassert_eq!(sys_setns(nsfd, general::CLONE_NEWNET), 0);
             kassert_eq!(p.net_namespace().id(), private.id());
             kassert_eq!(sys_setns(oldfd, general::CLONE_NEWNET), 0);
+            let budget_before = p.address_space().and_then(|mm| mm.budget().cloned());
+            let creds = p.creds();
+            p.update_creds(|_| Ok((Creds::sandbox(100000, 100000, 0).map_err(error)?, ())))
+                .map_err(|_| "sandbox creds")?;
+            kassert_eq!(sys_setns(nsfd, general::CLONE_NEWNET), neg_errno(errno::EPERM));
+            kassert_eq!(p.net_namespace().id(), original.id());
+            kassert!(
+                p.address_space()
+                    .and_then(|mm| mm.budget().cloned())
+                    .as_ref()
+                    .zip(budget_before.as_ref())
+                    .is_none_or(|(a, b)| alloc::sync::Arc::ptr_eq(a, b))
+            );
+            p.update_creds(|_| Ok(((*creds).clone(), ()))).map_err(|_| "restore creds")?;
             kassert_eq!(sys_close(oldfd), 0);
             kassert_eq!(sys_close(nsfd), 0);
             kassert_eq!(sys_close(again), 0);

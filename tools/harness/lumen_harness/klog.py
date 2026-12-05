@@ -315,7 +315,8 @@ SANDBOX_MOUNT_ROOT = (
     r"(?P<binds>\d+) binds, mount ns (?P<namespace>\d+)$"
 )
 
-# S3 peer refusals are policy decisions, never host-timed allowances.
+# S3 peer refusals and budget victim reports describe policy decisions.
+# Admission timing and suppression counts are checked with synthetic host inputs.
 SANDBOX_NET_DENIED = (
     r"WARN  sandbox: sandbox (?P<number>\d+): denied connect from pid (?P<pid>\d+) "
     r"\((?P<comm>[^\n]*)\) to (?P<address>[^ ]+):(?P<port>\d+)/(?P<protocol>tcp|udp) "

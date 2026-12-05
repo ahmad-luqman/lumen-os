@@ -23,11 +23,17 @@ pub fn choose_victim(candidates: impl Iterator<Item = Candidate>) -> Option<u32>
 
 /// Apply the memory-budget boundary before the unchanged badness ordering.
 /// `None` is global OOM and may select any eligible address space.
-pub fn choose_victim_in_scope(
-    scope: Option<u64>,
-    candidates: impl Iterator<Item = (Candidate, Option<u64>)>,
+pub fn choose_victim_in_scope<'a, T: 'a>(
+    scope: Option<&alloc::sync::Arc<T>>,
+    candidates: impl Iterator<Item = (Candidate, Option<&'a alloc::sync::Arc<T>>)>,
 ) -> Option<u32> {
-    choose_victim(candidates.filter(|(_, budget)| scope.is_none() || *budget == scope).map(|(candidate, _)| candidate))
+    choose_victim(
+        candidates
+            .filter(|(_, budget)| {
+                scope.is_none_or(|scope| budget.is_some_and(|budget| alloc::sync::Arc::ptr_eq(scope, budget)))
+            })
+            .map(|(candidate, _)| candidate),
+    )
 }
 
 #[cfg(test)]
@@ -40,15 +46,18 @@ mod tests {
         let b = Candidate { pid: 3, order: 2, rss: 9, tables: 3, ..a };
         let outside = Candidate { pid: 4, order: 3, rss: 1000, ..a };
         let other = Candidate { pid: 5, order: 4, rss: 2000, ..a };
-        let candidates = [(a, Some(7)), (b, Some(7)), (outside, None), (other, Some(8))];
+        let one = alloc::sync::Arc::new(7);
+        let two = alloc::sync::Arc::new(7); // Equal diagnostic ids never confer membership.
+        let missing = alloc::sync::Arc::new(9);
+        let candidates = [(a, Some(&one)), (b, Some(&one)), (outside, None), (other, Some(&two))];
         for reversed in [false, true] {
             let mut c = candidates;
             if reversed {
                 c.reverse();
             }
-            assert_eq!(choose_victim_in_scope(Some(7), c.into_iter()), Some(3));
-            assert_eq!(choose_victim_in_scope(Some(8), c.into_iter()), Some(5));
-            assert_eq!(choose_victim_in_scope(Some(9), c.into_iter()), None);
+            assert_eq!(choose_victim_in_scope(Some(&one), c.into_iter()), Some(3));
+            assert_eq!(choose_victim_in_scope(Some(&two), c.into_iter()), Some(5));
+            assert_eq!(choose_victim_in_scope(Some(&missing), c.into_iter()), None);
             assert_eq!(choose_victim_in_scope(None, c.into_iter()), Some(5));
         }
     }

@@ -251,12 +251,17 @@ sandbox --net allow=10.0.2.100:7/tcp --mem 32M -- m11_net
 ```
 
 Networking defaults to `--net none`: only private IPv4/IPv6 loopback is
-available. `--net allow=IP[/PREFIX]:PORT[-PORT][/tcp|udp|any],…` grants
+available; external destinations return `ENETUNREACH`. `--net allow=IP[/PREFIX]:PORT[-PORT][/tcp|udp|any],…` grants
 external peers through the boot uplink; bracket IPv6 addresses. A denied
-peer returns `EACCES`. Wildcard or non-loopback TCP listeners and ICMP
+peer returns `EACCES`. The machine's own address (for example 10.0.2.15)
+requires an exact host rule, not a containing subnet. Wildcard or non-loopback TCP listeners and ICMP
 are refused with an uplink. Bind/send/connect fixes a socket to private
 loopback or the uplink; a later destination requiring the other stack
-returns `ENETUNREACH`. Abstract UNIX socket names are private too.
+returns `ENETUNREACH`. An unconnected UDP wildcard bind with port zero
+can re-home on its first external send, acquiring a new ephemeral port.
+This supports DNS with `--net allow=10.0.2.3/32:53/udp`; explicit ports,
+connected sockets and TCP cannot re-home. Private explicit non-loopback
+binds return `EADDRNOTAVAIL`. Abstract UNIX socket names are private too.
 
 `--mem SIZE` limits resident pages plus user page tables for the process
 and its descendants, across fork and exec. Sizes are page-aligned bytes or

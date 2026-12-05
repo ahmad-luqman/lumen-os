@@ -208,3 +208,43 @@ def test_oom_writable_fallback_warning_is_exact_and_not_host_timed():
     assert not re.search(OOM_WRITABLE_FALLBACK_WARNING, line + " extra")
     stamped = f"[    1.000000] {line}"
     assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]
+
+
+@pytest.mark.parametrize("address", ["10.0.2.100", "[2001:db8::1]"])
+def test_sandbox_net_denied_fields(address):
+    from lumen_harness.klog import SANDBOX_NET_DENIED
+
+    line = (
+        f"WARN  sandbox: sandbox 7: denied connect from pid 42 (probe) to {address}:80/tcp "
+        "(suppressed 3)"
+    )
+    found = re.fullmatch(SANDBOX_NET_DENIED, line)
+    assert found and found.groupdict() == {
+        "number": "7",
+        "pid": "42",
+        "comm": "probe",
+        "address": address,
+        "port": "80",
+        "protocol": "tcp",
+        "suppressed": "3",
+    }
+    assert not re.fullmatch(SANDBOX_NET_DENIED, line + " extra")
+
+
+def test_sandbox_oom_kill_fields():
+    from lumen_harness.klog import SANDBOX_OOM_KILL
+
+    line = (
+        "WARN  mm: out of memory in sandbox 7 (limit 32768 kB): "
+        "killed pid 42 (m11_mem) rss 24576 kB, faulting pid 43"
+    )
+    found = re.fullmatch(SANDBOX_OOM_KILL, line)
+    assert found and found.groupdict() == {
+        "number": "7",
+        "limit": "32768",
+        "victim": "42",
+        "comm": "m11_mem",
+        "kb": "24576",
+        "faulter": "43",
+    }
+    assert not re.fullmatch(SANDBOX_OOM_KILL, line + " extra")

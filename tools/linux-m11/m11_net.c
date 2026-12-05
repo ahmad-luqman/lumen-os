@@ -16,15 +16,18 @@ static void check(const char *name, int ok) {
     printf("%s %s\n", ok ? "ok" : "FAIL", name);
     failures += !ok;
 }
+static int close_error(int fd) {
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+}
 static int tcp(const char *ip, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in peer = {.sin_family = AF_INET, .sin_port = htons(port)};
     if (fd < 0 || inet_pton(AF_INET, ip, &peer.sin_addr) != 1) exit(2);
     if (connect(fd, (void *)&peer, sizeof(peer))) {
-        int error = errno;
-        close(fd);
-        errno = error;
-        return -1;
+        return close_error(fd);
     }
     return fd;
 }
@@ -38,7 +41,7 @@ static int unix_connect(void) {
     struct sockaddr_un name = abstract();
     if (fd < 0) exit(2);
     if (connect(fd, (void *)&name, offsetof(struct sockaddr_un, sun_path) + 12)) {
-        int error = errno; close(fd); errno = error; return -1;
+        return close_error(fd);
     }
     return fd;
 }
@@ -90,6 +93,9 @@ int main(int argc, char **argv) {
         struct ifconf list = {.ifc_len = sizeof(rows), .ifc_req = rows};
         if (fd < 0 || ioctl(fd, SIOCGIFCONF, &list)) return 2;
         check("only_lo", list.ifc_len == sizeof(rows[0]) && !strcmp(rows[0].ifr_name, "lo"));
+        struct ifreq eth = {0};
+        strcpy(eth.ifr_name, "eth0");
+        check("eth0_absent", ioctl(fd, SIOCGIFINDEX, &eth) == -1 && errno == ENODEV);
         close(fd); return failures != 0;
     }
     int fd = tcp("10.0.2.100", 7);
@@ -105,6 +111,11 @@ int main(int argc, char **argv) {
     fd = unix_connect();
     check("abstract_isolated", fd == -1 && errno == ECONNREFUSED);
     if (fd >= 0) close(fd);
+    int wildcard = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in any = {.sin_family = AF_INET};
+    if (wildcard < 0 || bind(wildcard, (void *)&any, sizeof(any))) return 2;
+    check("wildcard_listen_denied", listen(wildcard, 1) == -1 && errno == EACCES);
+    close(wildcard);
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in local = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t len = sizeof(local);
@@ -114,7 +125,11 @@ int main(int argc, char **argv) {
     if (fd >= 0) {
         int accepted = accept(listener, NULL, NULL);
         check("own_accept", accepted >= 0);
-        if (accepted >= 0) close(accepted);
+        if (accepted >= 0) {
+            char byte = 0;
+            check("accepted_exchange", write(fd, "x", 1) == 1 && read(accepted, &byte, 1) == 1 && byte == 'x');
+            close(accepted);
+        }
         close(fd);
     }
     close(listener);

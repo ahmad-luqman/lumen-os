@@ -2,7 +2,7 @@
 //! the kernel's procfs (`kernel/src/vfs/procfs.rs`).
 //!
 //! The fixed `/proc` nodes have inode numbers 1..=16, and the shared initial
-//! network namespace target ([`ProcKind::InitNetNs`], on [`DevId::NSFS`]) has
+//! network namespace target ([`ProcKind::NetNs(0)`], on [`DevId::NSFS`]) has
 //! [`INO_INIT_NET_NS`] (`0xf000_0000`, Linux's `PROC_DYNAMIC_FIRST`). A
 //! per-process node's number is `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT`
 //! is far above), bits 16..48 hold the pid and bits 0..16 the tag
@@ -42,9 +42,10 @@ const INO_INOTIFY_MAX_USER_WATCHES: u64 = 15;
 const INO_FILESYSTEMS: u64 = 16;
 /// Initial network namespace inode number (`net:[4026531840]`, Linux v6.12's
 /// `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`).
-/// Shared across every process: Lumen has one network namespace.
+/// Only the boot namespace uses this identity. Private namespaces use the
+/// disjoint 0x2_0000_0000 base (above mount nsfs IDs and below pid-tagged inos).
 pub const INO_INIT_NET_NS: u64 = 0xf000_0000;
-/// Canonical `readlink` and `/proc/<pid>/fd/<n>` name for [`ProcKind::InitNetNs`].
+/// Canonical `readlink` and `/proc/<pid>/fd/<n>` name for [`ProcKind::NetNs(0)`].
 pub const INIT_NET_NS_NAME: &[u8] = b"net:[4026531840]";
 
 /// Static contents of `/proc/filesystems` in Linux's `<prefix>\t<name>\n`
@@ -254,7 +255,7 @@ pub enum ProcKind {
     /// `/proc/self`, a symlink to the caller's `<pid>`.
     SelfLink,
     /// Shared target of `/proc/<pid>/ns/net` (the single initial network namespace).
-    InitNetNs,
+    NetNs(u64),
     /// Shared initial mount namespace identity.
     InitMntNs,
     MntNs(u64),
@@ -288,7 +289,7 @@ pub enum ProcKind {
     PidGidMap(u32),
     /// `/proc/<pid>/ns`.
     PidNsDir(u32),
-    /// `/proc/<pid>/ns/net` (magic symlink to [`Self::InitNetNs`]).
+    /// `/proc/<pid>/ns/net` (magic symlink to [`Self::NetNs(_)`]).
     PidNsNet(u32),
     /// `/proc/<pid>/statm`.
     PidStatm(u32),
@@ -335,7 +336,13 @@ impl ProcKind {
             Self::Filesystems => INO_FILESYSTEMS,
             Self::Version => INO_VERSION,
             Self::SelfLink => INO_SELF,
-            Self::InitNetNs => INO_INIT_NET_NS,
+            Self::NetNs(id) => {
+                if id == 0 {
+                    INO_INIT_NET_NS
+                } else {
+                    0x2_0000_0000 + id
+                }
+            }
             Self::InitMntNs => INO_INIT_NET_NS + 1,
             Self::MntNs(id) => INO_INIT_NET_NS + id,
             Self::PidSetgroups(p) => pid_ino(p, 13),
@@ -389,7 +396,7 @@ impl ProcKind {
             | Self::Mounts
             | Self::Filesystems
             | Self::Version
-            | Self::InitNetNs
+            | Self::NetNs(_)
             | Self::InitMntNs
             | Self::MntNs(_)
             | Self::UserNs(_)
@@ -431,7 +438,7 @@ impl ProcKind {
             | Self::Filesystems
             | Self::Version => true,
             Self::SelfLink
-            | Self::InitNetNs
+            | Self::NetNs(_)
             | Self::InitMntNs
             | Self::MntNs(_)
             | Self::UserNs(_)
@@ -472,7 +479,7 @@ impl ProcKind {
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
             | Self::PidSetgroups(_) => WritePolicy::SkipRoMount,
-            Self::InitNetNs | Self::InitMntNs | Self::MntNs(_) | Self::UserNs(_) => WritePolicy::Immutable,
+            Self::NetNs(_) | Self::InitMntNs | Self::MntNs(_) | Self::UserNs(_) => WritePolicy::Immutable,
             _ => WritePolicy::Normal,
         }
     }
@@ -509,7 +516,7 @@ impl ProcKind {
     }
 
     /// Pure kind-level liveness given the caller's process and fd predicates:
-    /// fixed nodes and the shared [`Self::InitNetNs`] stay live;
+    /// fixed nodes and the shared [`Self::NetNs(_)`] stay live;
     /// `/proc/<pid>/fd/<fd>` dies when the fd closes; every other per-process
     /// node (including `/proc/<pid>/ns/net`, whose `lstat`/`lookup`/`readdir`
     /// stay live on an unreaped zombie as in Linux `fs/proc/namespaces.c`)
@@ -553,7 +560,7 @@ impl ProcKind {
             | Self::Filesystems
             | Self::Version
             | Self::SelfLink
-            | Self::InitNetNs
+            | Self::NetNs(_)
             | Self::InitMntNs
             | Self::MntNs(_)
             | Self::UserNs(_) => true,
@@ -764,7 +771,7 @@ mod tests {
             ProcKind::Filesystems,
             ProcKind::Version,
             ProcKind::SelfLink,
-            ProcKind::InitNetNs,
+            ProcKind::NetNs(0),
             ProcKind::PidDir(p),
             ProcKind::PidExe(p),
             ProcKind::PidMaps(p),
@@ -810,7 +817,7 @@ mod tests {
     fn each_per_process_node_has_its_own_tag() {
         let p = 7;
         let base = 0x0001_0000_0007_0000;
-        assert_eq!(ProcKind::InitNetNs.ino(), INO_INIT_NET_NS);
+        assert_eq!(ProcKind::NetNs(0).ino(), INO_INIT_NET_NS);
         assert_eq!(ProcKind::PidDir(p).ino(), base);
         assert_eq!(ProcKind::PidExe(p).ino(), base + 1);
         assert_eq!(ProcKind::PidMaps(p).ino(), base + 2);
@@ -865,7 +872,7 @@ mod tests {
         for kind in FIXED {
             assert!(!seen.contains(&kind.ino()));
         }
-        assert!(!seen.contains(&ProcKind::InitNetNs.ino()));
+        assert!(!seen.contains(&ProcKind::NetNs(0).ino()));
     }
 
     #[test]
@@ -912,7 +919,7 @@ mod tests {
             (ProcKind::Filesystems, InodeType::File, 0o444),
             (ProcKind::Version, InodeType::File, 0o444),
             (ProcKind::SelfLink, InodeType::Symlink, 0o777),
-            (ProcKind::InitNetNs, InodeType::File, 0o444),
+            (ProcKind::NetNs(0), InodeType::File, 0o444),
             (ProcKind::PidDir(p), InodeType::Dir, 0o555),
             (ProcKind::PidExe(p), InodeType::Symlink, 0o777),
             (ProcKind::PidMaps(p), InodeType::File, 0o444),
@@ -938,7 +945,7 @@ mod tests {
         for kind in all_kinds(9) {
             let want = match kind {
                 ProcKind::PidComm(_) | ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => WritePolicy::SkipRoMount,
-                ProcKind::InitNetNs => WritePolicy::Immutable,
+                ProcKind::NetNs(0) => WritePolicy::Immutable,
                 _ => WritePolicy::Normal,
             };
             assert_eq!(kind.write_policy(), want, "{kind:?}");
@@ -970,7 +977,7 @@ mod tests {
             ProcKind::Filesystems,
             ProcKind::Version,
             ProcKind::SelfLink,
-            ProcKind::InitNetNs,
+            ProcKind::NetNs(0),
         ] {
             assert!(check(fixed), "{fixed:?}");
         }
@@ -993,7 +1000,7 @@ mod tests {
                     | ProcKind::Filesystems
                     | ProcKind::Version
                     | ProcKind::SelfLink
-                    | ProcKind::InitNetNs
+                    | ProcKind::NetNs(0)
             );
             assert_eq!(check(kind), want, "dead {kind:?}");
         }
@@ -1015,7 +1022,7 @@ mod tests {
             // The kernel's ktest tells the uncacheable ones by number: `self`,
             // `InitNetNs`, or one numbered from `/proc/0`'s up.
             let by_ino = kind.ino() == ProcKind::SelfLink.ino()
-                || kind.ino() == ProcKind::InitNetNs.ino()
+                || kind.ino() == ProcKind::NetNs(0).ino()
                 || kind.ino() >= ProcKind::PidDir(0).ino();
             assert_eq!(by_ino, !cacheable, "{kind:?}");
         }

@@ -865,7 +865,6 @@ pub struct Process {
     /// 10c leaf. Retired references always leave the guard before dropping.
     fs_context: SpinLock<ProcessFs>,
     net_ns: SpinLock<Arc<crate::net::namespace::NetNs>>,
-    pub(crate) budget: Option<Arc<lumen_proc::budget::MemBudget>>,
     /// Its signal dispositions, and each thread's mask.
     signal: SpinLock<SignalState>,
     /// Lock-free mirror of the soft `RLIMIT_AS` (`u64::MAX` for unlimited),
@@ -1088,7 +1087,6 @@ impl Process {
             .then(|| crate::vfs::namespace::initial().expect("VFS precedes process initialization"));
         Self {
             pid: AtomicU32::new(0),
-            budget: mm.as_ref().and_then(|mm| mm.budget.clone()),
             mm: SpinLock::new(mm),
             files: SpinLock::new(files),
             files_access: FilesAccess::new(),
@@ -1628,11 +1626,11 @@ impl Process {
         } else {
             creds
         };
-        let new = NewProcess::empty(console, parent.allow_test_syscalls, exe, parent.budget.clone());
+        let new = NewProcess::empty(console, parent.allow_test_syscalls, exe);
         let location = parent.exe_location.lock().clone();
         *new.process.exe_location.lock() = location;
         let net_ns = if flags & general::CLONE_NEWNET != 0 {
-            crate::net::namespace::NetNs::new(0, None).map_err(|e| e.to_errno().unwrap_or(errno::ENOMEM))?
+            crate::net::namespace::NetNs::new(0, None).map_err(|_| errno::ENOMEM)?
         } else {
             parent.net_namespace()
         };
@@ -1965,14 +1963,8 @@ struct NewProcess {
 }
 
 impl NewProcess {
-    fn empty(
-        console: ConsoleState,
-        allow_test_syscalls: bool,
-        exe: Option<Arc<[u8]>>,
-        budget: Option<Arc<lumen_proc::budget::MemBudget>>,
-    ) -> Self {
-        let mut process = Process::new(None, None, None, SignalState::new(), console, allow_test_syscalls, exe);
-        process.budget = budget;
+    fn empty(console: ConsoleState, allow_test_syscalls: bool, exe: Option<Arc<[u8]>>) -> Self {
+        let process = Process::new(None, None, None, SignalState::new(), console, allow_test_syscalls, exe);
         Self { process: Arc::new(process), armed: true }
     }
 
@@ -2370,12 +2362,12 @@ static PROCS: SpinLock<ProcTable> = SpinLock::new(ProcTable::new(PID_MAX));
 
 /// Decide, mark and signal in one process-table hold. Owning references in
 /// the result are released by recovery only after this guard is gone.
-pub(crate) fn oom_decide_scoped(
+pub(crate) fn oom_decide(
     began: u64,
     last_chance: &mut bool,
     scope: &crate::mm::oom::Scope,
 ) -> crate::mm::oom::Decision {
-    PROCS.lock().oom_decide_scoped(began, last_chance, scope)
+    PROCS.lock().oom_decide(began, last_chance, scope)
 }
 
 /// Each process's `RusageSlot` value: any unique number, taken before its
@@ -3559,6 +3551,11 @@ impl Process {
         let inode = Arc::clone(file.inode());
         let mut path = crate::vfs::procfs::mount_namespace(inode.as_ref())
             .map(|ns| alloc::format!("mnt:[{}]", 0xf000_0000u64 + ns.id()).into_bytes())
+            .or_else(|| {
+                crate::vfs::procfs::net_namespace(inode.as_ref()).map(|ns| {
+                    alloc::format!("net:[{}]", lumen_vfs::procfs::ProcKind::NetNs(ns.id()).ino()).into_bytes()
+                })
+            })
             .unwrap_or_else(|| file.path.to_vec());
         drop(file);
         let unlinked = inode.is_detached() || inode.stat().ok().is_some_and(|m| m.nlink == 0);
@@ -5081,7 +5078,7 @@ crate::ktest!(
             let before = file.fd_ref_count();
             // A private two-pid table forces the same fork refusal as a
             // full production table, without exhausting the whole kernel.
-            let root = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None, None);
+            let root = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None);
             let leader = Arc::new(UserThread::unbound_for_ktest(Arc::clone(&root.process)));
             let mut table = ProcTable::new(2);
             kassert_eq!(table.link_root(&leader), Some(2));
@@ -6941,7 +6938,7 @@ pub(crate) fn oom_test_child(
     run: impl FnOnce() + Send + 'static,
 ) -> Result<(u32, sched::JoinHandle), &'static str> {
     let caller = current_thread();
-    let new = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None, None);
+    let new = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None);
     if !space.add_user() {
         return Err("retired OOM fixture space");
     }
@@ -6982,7 +6979,7 @@ pub(crate) fn oom_test_mark_exiting() {
 pub(crate) fn oom_test_candidate(pid: u32) -> Option<lumen_proc::oom::Candidate> {
     let table = PROCS.lock();
     let process = table.lookup(pid)?;
-    table.oom_candidate(&process)
+    table.oom_candidate(&process, &crate::mm::oom::Scope::Global).map(|(candidate, _)| candidate)
 }
 
 crate::ktest!(
@@ -7495,11 +7492,14 @@ crate::ktest!(
         let held = budget.clone();
         in_test_process_with_budget(Some(budget.clone()), move |_| {
             let process = current_process();
-            kassert!(Arc::ptr_eq(process.budget.as_ref().ok_or("process budget")?, &held));
+            kassert!(Arc::ptr_eq(
+                process.address_space().as_ref().and_then(|mm| mm.budget()).ok_or("process budget")?,
+                &held
+            ));
             let old = process.address_space().ok_or("old mm")?;
             let exec = crate::linux::exec::Exec::from_path("/tmp/s3-exec").map_err(|_| "exec plan")?;
             let (new, _) = exec.load(&[b"s3-exec"], &[], b"/tmp/s3-exec").map_err(|_| "exec load")?;
-            kassert!(Arc::ptr_eq(new.budget.as_ref().ok_or("exec budget")?, &held));
+            kassert!(Arc::ptr_eq(new.budget().ok_or("exec budget")?, &held));
             let new_charge = new.rss_pages() + new.vm_status().page_table_bytes / 4096;
             let old_charge = old.rss_pages() + old.vm_status().page_table_bytes / 4096;
             kassert_eq!(held.charged(), new_charge + old_charge);
@@ -7513,7 +7513,7 @@ crate::ktest!(
 );
 
 crate::ktest!(
-    fn network_namespace_clone_and_setns_preserve_memory_budget() {
+    fn network_namespace_clone_and_switch_preserve_memory_budget() {
         use crate::{kassert, kassert_eq};
         let budget = Arc::new(lumen_proc::budget::MemBudget::new(664, 4096));
         let held = budget.clone();
@@ -7522,12 +7522,36 @@ crate::ktest!(
             let own = crate::net::namespace::NetNs::new(0, Some(Arc::new(lumen_net::namespace::NetPolicy::default())))
                 .map_err(|_| "namespace")?;
             parent.install_net_namespace(own.clone());
+            kassert_eq!(
+                clone_flags(
+                    general::CLONE_THREAD | general::CLONE_SIGHAND | general::CLONE_VM | general::CLONE_NEWNET,
+                    0
+                )
+                .err(),
+                Some(errno::EINVAL)
+            );
+            kassert_eq!(
+                clone_flags(
+                    general::CLONE_THREAD
+                        | general::CLONE_SIGHAND
+                        | general::CLONE_VM
+                        | general::CLONE_FS
+                        | general::CLONE_FILES
+                        | general::CLONE_NEWNET,
+                    0
+                )
+                .err(),
+                Some(errno::EINVAL)
+            );
             for flags in [0, general::CLONE_NEWNET] {
                 let request = clone_flags(flags | general::SIGCHLD, 0).map_err(|_| "clone flags")?;
                 let child = Process::copy_for_fork(&parent, request.bits()).map_err(|_| "fork")?;
-                kassert!(Arc::ptr_eq(child.process.budget.as_ref().ok_or("child budget")?, &held));
                 kassert!(Arc::ptr_eq(
-                    child.process.address_space().ok_or("child mm")?.budget.as_ref().ok_or("mm budget")?,
+                    child.process.address_space().as_ref().and_then(|mm| mm.budget()).ok_or("child budget")?,
+                    &held
+                ));
+                kassert!(Arc::ptr_eq(
+                    child.process.address_space().ok_or("child mm")?.budget().ok_or("mm budget")?,
                     &held
                 ));
                 let inherited = child.process.net_namespace();
@@ -7535,7 +7559,10 @@ crate::ktest!(
                 kassert_eq!(inherited.policy().is_some(), flags == 0);
                 // Namespace switching has no authority to replace the budget.
                 child.process.install_net_namespace(crate::net::namespace::NetNs::initial());
-                kassert!(Arc::ptr_eq(child.process.budget.as_ref().ok_or("switched budget")?, &held));
+                kassert!(Arc::ptr_eq(
+                    child.process.address_space().as_ref().and_then(|mm| mm.budget()).ok_or("switched budget")?,
+                    &held
+                ));
                 drop(child);
             }
             parent

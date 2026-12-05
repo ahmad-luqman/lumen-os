@@ -1,7 +1,8 @@
 //! Namespace routing and Lumen's address-based peer grants (#657).
 //!
 //! Linux v6.12 `net/core/net_namespace.c` gives each namespace independent
-//! interfaces and ports. The optional uplink and its immutable grants are
+//! interfaces and ports. The optional uplink grants, replaced only by a kernel
+//! superset grant, are
 //! Lumen policy; no Linux syscall installs or widens them.
 
 use alloc::vec::Vec;
@@ -22,10 +23,18 @@ impl IpPrefix {
             }
             _ => (addr, bits),
         };
-        let width = if matches!(addr, IpAddress::Ipv4(_)) { 32 } else { 128 };
+        let width = max_prefix(addr);
         if bits > width {
             return Err(NetError::Inval);
         }
+        let addr = match addr {
+            IpAddress::Ipv4(a) => {
+                IpAddress::Ipv4((u32::from(a) & u32::MAX.checked_shl(u32::from(32 - bits)).unwrap_or(0)).into())
+            }
+            IpAddress::Ipv6(a) => {
+                IpAddress::Ipv6((u128::from(a) & u128::MAX.checked_shl(u32::from(128 - bits)).unwrap_or(0)).into())
+            }
+        };
         Ok(Self(IpCidr::new(addr, bits)))
     }
 
@@ -34,7 +43,7 @@ impl IpPrefix {
     }
 
     fn exact(self) -> bool {
-        self.0.prefix_len() == if matches!(self.0.address(), IpAddress::Ipv4(_)) { 32 } else { 128 }
+        self.0.prefix_len() == max_prefix(self.0.address())
     }
 }
 
@@ -71,12 +80,13 @@ impl NetPolicy {
     /// Match a peer after IPv4-mapped normalization. Boot-local addresses
     /// require an exact host rule, even when a broader prefix includes them.
     pub fn allows(&self, peer: IpEndpoint, proto: Protocol, boot_local: bool) -> bool {
-        self.peers.iter().any(|rule| {
-            (!boot_local || rule.net.exact())
-                && rule.net.contains(peer.addr)
-                && rule.ports.contains(&peer.port)
-                && (rule.proto == Protocol::Any || rule.proto == proto)
-        })
+        proto != Protocol::Any
+            && self.peers.iter().any(|rule| {
+                (!boot_local || rule.net.exact())
+                    && rule.net.contains(peer.addr)
+                    && rule.ports.contains(&peer.port)
+                    && (rule.proto == Protocol::Any || rule.proto == proto)
+            })
     }
 
     /// Conservative superset proof: every old grant must fit within a new
@@ -103,7 +113,7 @@ impl FromStr for NetPolicy {
     /// IPv6 addresses use brackets, for example `[::1]/128:80/tcp`.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         if input.is_empty() {
-            return Ok(Self::default());
+            return Err(NetError::Inval);
         }
         let mut peers = Vec::new();
         for item in input.split(',') {
@@ -125,13 +135,10 @@ impl FromStr for NetPolicy {
                 addr
             };
             let addr = addr.parse::<IpAddress>().map_err(|_| NetError::Inval)?;
-            let bits = prefix.map_or_else(
-                || Ok(if matches!(addr, IpAddress::Ipv4(_)) { 32 } else { 128 }),
-                |p| p.parse::<u8>().map_err(|_| NetError::Inval),
-            )?;
+            let bits = prefix.map_or_else(|| Ok(max_prefix(addr)), decimal::<u8>)?;
             let (first, last) = port.split_once('-').unwrap_or((port, port));
-            let first = first.parse::<u16>().map_err(|_| NetError::Inval)?;
-            let last = last.parse::<u16>().map_err(|_| NetError::Inval)?;
+            let first = decimal::<u16>(first)?;
+            let last = decimal::<u16>(last)?;
             peers.try_reserve(1).map_err(|_| NetError::NoMem)?;
             peers.push(Peer { net: IpPrefix::new(addr, bits)?, ports: first..=last, proto });
         }
@@ -168,7 +175,23 @@ pub fn choose_stack(
     Ok(wanted)
 }
 
-/// Loopback traffic stays within the socket's creation namespace.
-pub fn is_loopback(addr: IpAddress) -> bool {
-    loopback(addr)
+fn max_prefix(addr: IpAddress) -> u8 {
+    if matches!(addr, IpAddress::Ipv4(_)) { 32 } else { 128 }
+}
+
+fn decimal<T: FromStr>(value: &str) -> Result<T, NetError> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(NetError::Inval);
+    }
+    value.parse().map_err(|_| NetError::Inval)
+}
+
+impl Protocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Any => "any",
+        }
+    }
 }

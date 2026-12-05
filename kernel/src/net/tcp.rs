@@ -96,7 +96,7 @@ pub(super) fn bind(socket: &InetSocket, addr: &SockAddr) -> Result<(), u32> {
         (opts.reuse_addr, opts.reuse_port)
     };
     let req = BindReq { addr: Some(ep.addr), port: ep.port, reuse_addr, reuse_port };
-    socket.with(|s, id| s.bind(id, req, Preps::None, now())).map_err(net_errno)
+    socket.with(|s, id| socket.bind_commit(s, id, req, Preps::None)).map_err(net_errno)
 }
 
 /// `listen`: the backlog clamped as `__sys_listen`, the LISTEN pool on

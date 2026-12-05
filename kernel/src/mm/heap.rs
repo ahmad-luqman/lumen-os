@@ -597,11 +597,13 @@ crate::ktest!(
         use alloc::vec::Vec;
         let tables = paging::active_table_count;
         let (free0, tables0, size0) = (frame::free_frames(), tables()?, stats().size);
+        // Include the already mapped heap: earlier tests may have left a
+        // reusable block larger than all remaining free frames.
         // `black_box`: LLVM may assume an allocation it can see through
         // succeeds, and skip it.
         let mut owned = Vec::<u8>::new();
         let v = core::hint::black_box(&mut owned);
-        kassert!(v.try_reserve_exact((free0 + 1024) * FRAME_SIZE as usize).is_err());
+        kassert!(v.try_reserve_exact(size0 + (free0 + 1024) * FRAME_SIZE as usize).is_err());
         kassert!(matches!(
             last_error(),
             Some(GrowError::OutOfFrames | GrowError::Map(paging::VmError::Map(MapError::OutOfMemory)))

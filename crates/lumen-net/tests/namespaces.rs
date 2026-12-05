@@ -116,18 +116,51 @@ fn namespace_stacks_isolate_ports_and_loopback_delivery() {
 fn namespace_migration_preserves_options_and_shutdown_and_refuses_bound_socket() {
     let mut own = stack();
     let mut boot = stack();
-    let id = own.open(Family::V6, Proto::Tcp).unwrap();
+    let id = own.open(Family::V6, Proto::Udp).unwrap();
     own.set_opt(id, NetOpt::V6Only(true), Instant::ZERO).unwrap();
     own.set_opt(id, NetOpt::Ttl(23), Instant::ZERO).unwrap();
     let _ = own.shutdown(id, Shut::RdWr, Instant::ZERO);
     let state = own.unbound_state(id).unwrap();
-    let migrated = boot.open(Family::V6, Proto::Tcp).unwrap();
+    let migrated = boot.open(Family::V6, Proto::Udp).unwrap();
     boot.install_unbound_state(migrated, state).unwrap();
     assert_eq!(boot.get_opt(migrated, OptQuery::V6Only), Ok(NetOpt::V6Only(true)));
     assert_eq!(boot.get_opt(migrated, OptQuery::Ttl), Ok(NetOpt::Ttl(23)));
     assert_eq!(boot.readiness(migrated), own.readiness(id));
-    own.bind(id, BindReq { addr: Some(addr(true)), port: 1234, ..Default::default() }, Preps::None, Instant::ZERO)
-        .unwrap();
+    assert!(boot.readiness(migrated).rdhup);
+    assert_eq!(boot.send(migrated, b"x", Some(endpoint("::1", 1234)), Preps::None, Instant::ZERO), Err(NetError::Pipe));
+    own.bind(
+        id,
+        BindReq { addr: Some(addr(true)), port: 1234, ..Default::default() },
+        Preps::Udp(&mut [udp(budget())].into_iter()),
+        Instant::ZERO,
+    )
+    .unwrap();
     assert!(own.unbound_state(id).is_err());
     assert!(own.install_unbound_state(id, state).is_err());
+}
+
+#[test]
+fn namespace_policy_superset_checks_each_clause_and_ipv6_exactness() {
+    for (new, old) in [
+        ("10.0.2.0/32:53", "10.0.2.0/24:53"),
+        ("10.0.3.0/24:53", "10.0.2.0/24:53"),
+        ("10.0.2.0/24:53-60", "10.0.2.0/24:50-60"),
+        ("10.0.2.0/24:50-55", "10.0.2.0/24:50-60"),
+        ("10.0.2.0/24:53/udp", "10.0.2.0/24:53/any"),
+    ] {
+        assert!(
+            !new.parse::<NetPolicy>().unwrap().is_superset_of(&old.parse().unwrap()),
+            "{new} must not contain {old}"
+        );
+    }
+    let broad: NetPolicy = "[fec0::]/64:53".parse().unwrap();
+    let exact: NetPolicy = "[fec0::]/128:53".parse().unwrap();
+    assert!(!broad.allows(endpoint("fec0::", 53), Protocol::Udp, true));
+    assert!(exact.allows(endpoint("fec0::", 53), Protocol::Udp, true));
+    assert!(!exact.allows(endpoint("fec0::", 53), Protocol::Any, false));
+    assert_eq!("10.0.2.5/24:53".parse::<NetPolicy>(), "10.0.2.0/24:53".parse());
+    assert_eq!("[fec0::5]/64:53".parse::<NetPolicy>(), "[fec0::]/64:53".parse());
+    for bad in ["", "10.0.2.0/+24:53", "10.0.2.0: +53", "10.0.2.0:+53", "10.0.2.0:50-+60"] {
+        assert_eq!(bad.parse::<NetPolicy>(), Err(NetError::Inval), "{bad}");
+    }
 }

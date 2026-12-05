@@ -250,14 +250,14 @@ milestone = "M11"
 tests = ["ktest:lumen_kernel::mm::oom::sandbox_budget_pending_is_independent_and_teardown_wakes"]
 
 [[feature]]
-name = "Concurrent OOM scopes select distinct live victims (#657)"
+name = "Concurrent OOM scopes wait for retiring victims (#657)"
 milestone = "M11"
-tests = ["ktest:lumen_kernel::mm::oom::sandbox_budget_selection_skips_another_scopes_pending_victim"]
+tests = ["ktest:lumen_kernel::mm::oom::sandbox_budget_selection_waits_for_another_scopes_pending_victim"]
 
 [[feature]]
 name = "Network namespace cloning retains immutable memory budgets (#657)"
 milestone = "M11"
-tests = ["ktest:lumen_kernel::linux::process::network_namespace_clone_and_setns_preserve_memory_budget"]
+tests = ["ktest:lumen_kernel::linux::process::network_namespace_clone_and_switch_preserve_memory_budget"]
 
 [[feature]]
 name = "UDP receive policy consumes denied datagrams including PEEK (#657)"
@@ -268,3 +268,29 @@ tests = ["ktest:lumen_kernel::net::inet::network_namespace_udp_receive_drops_den
 name = "File faults and mremap preserve memory charges (#657)"
 milestone = "M11"
 tests = ["ktest:lumen_kernel::mm::user_vm::sandbox_budget_file_fault_and_mremap_balance"]
+
+[[feature]]
+name = "Review regressions: private binds, invalid faults and uplink loopback (#657)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::net::inet::network_namespace_bind_cannot_claim_boot_ports",
+    "ktest:lumen_kernel::net::inet::network_namespace_uplink_excludes_boot_loopback",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_full_preserves_invalid_and_bus_faults",
+]
+
+[[feature]]
+name = "Round 1 ownership, ABI and accounting regressions (#657)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::net::namespace::network_namespace_widen_is_monotonic_and_boot_local_is_exact",
+    "ktest:lumen_kernel::net::namespace::network_namespace_last_owner_and_exit_release_registry_entry",
+    "ktest:lumen_kernel::net::inet::network_namespace_listen_icmp_interfaces_and_accepted_traffic",
+    "ktest:lumen_kernel::net::inet::network_namespace_udp_ephemeral_rehomes_and_receives_reply",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_mremap_moves_without_double_charge",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_exact_fit_fork_and_shared_anon_population",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_populate_usercopy_shared_file_and_injected_failure",
+    "ktest:lumen_kernel::mm::oom::sandbox_budget_empty_allocator_is_global_and_scope_uses_identity",
+    "ktest:lumen_kernel::mm::oom::oom_shortage_waits_until_victim_teardown",
+    "ktest:lumen_kernel::vfs::procfs::network_namespace_port_range_sysctl_is_private",
+    "ktest:lumen_kernel::mm::frame::fork_copy_out_of_frames_rolls_back",
+]

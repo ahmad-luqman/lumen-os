@@ -829,10 +829,26 @@ pub struct VirtioNet {
     pub(super) device: VirtioNetDevice,
     selftest: Selftest,
     reply: Option<SelftestOutcome>,
+    #[cfg(feature = "ktest")]
+    test_rx: Option<([u8; ETH_FRAME_MAX], usize)>,
 }
 impl VirtioNet {
     pub(super) fn new(device: VirtioNetDevice) -> Self {
-        Self { device, selftest: Selftest::Idle, reply: None }
+        Self {
+            device,
+            selftest: Selftest::Idle,
+            reply: None,
+            #[cfg(feature = "ktest")]
+            test_rx: None,
+        }
+    }
+    /// Supply one Ethernet frame to the normal ingress path without host networking.
+    #[cfg(feature = "ktest")]
+    pub(super) fn inject_frame(&mut self, frame: &[u8]) {
+        assert!(self.test_rx.is_none() && frame.len() <= ETH_FRAME_MAX);
+        let mut bytes = [0; ETH_FRAME_MAX];
+        bytes[..frame.len()].copy_from_slice(frame);
+        self.test_rx = Some((bytes, frame.len()));
     }
     pub(super) fn usable(&self) -> bool {
         self.device.health != Health::Broken && self.device.status.check_ready().is_ok()
@@ -898,6 +914,11 @@ impl NetDevice for VirtioNet {
         self.device.tx_ready()
     }
     fn receive(&mut self, out: &mut [u8; ETH_FRAME_MAX]) -> Option<usize> {
+        #[cfg(feature = "ktest")]
+        if let Some((bytes, len)) = self.test_rx.take() {
+            out[..len].copy_from_slice(&bytes[..len]);
+            return Some(len);
+        }
         let len = self.device.receive(out)?;
         if self.selftest == Selftest::Watching
             && let Some(mac) = arp_reply(&out[..len], self.device.info().mac)

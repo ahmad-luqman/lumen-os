@@ -313,6 +313,13 @@ def test_network_policy_blocks_disallowed_peer(boot, artifacts, tmp_path):
         )
         m.expect(r"lumen> ", 60)
         wait_restricted_dhcp_lease(m)
+        for options, error in (
+            ("--net none --net none", "repeated --net"),
+            ("--net allow=", "invalid network allowlist"),
+            ("--mem +4K", "invalid memory size"),
+        ):
+            refused = run(m, f"sandbox {options} -- m11_net --isolated", 90)
+            assert error in refused and "sandbox: exit=0" not in refused, refused
         listener = run(m, "linux /usr/local/bin/m11_net --listen", 90)
         listener_pid = int(re.search(r"ready (\d+)", listener)[1])
         control = run(m, "linux /usr/local/bin/m11_net --control", 90)
@@ -330,6 +337,8 @@ def test_network_policy_blocks_disallowed_peer(boot, artifacts, tmp_path):
             "abstract_isolated",
             "own_loopback",
             "own_accept",
+            "accepted_exchange",
+            "wildcard_listen_denied",
         ):
             assert f"ok {check}" in out, out
         assert "FAIL" not in out and "sandbox: exit=0" in out, out
@@ -344,12 +353,14 @@ def test_network_policy_blocks_disallowed_peer(boot, artifacts, tmp_path):
         assert net.accepted("http") == 0
         isolated = run(m, "linux /bin/busybox unshare -n /usr/local/bin/m11_net --isolated", 90)
         assert "ok no_uplink" in isolated and "FAIL" not in isolated, isolated
-        parked = run(m, "sandbox --net none -- m11_net --park", 90)
+        parked = run(m, "sandbox -- m11_net --park", 90)
         target = int(re.search(r"ready (\d+)", parked)[1])
         entered = run(
             m, f"linux /bin/busybox nsenter -t {target} -n /usr/local/bin/m11_net --interfaces", 90
         )
-        assert "ok only_lo" in entered and "FAIL" not in entered, entered
+        assert "ok only_lo" in entered and "ok eth0_absent" in entered and "FAIL" not in entered, (
+            entered
+        )
         run(m, f"linux /bin/busybox kill -9 {target} {listener_pid}", 90)
         m.close()
 
@@ -364,23 +375,9 @@ def test_sandbox_memory_budget_kills_inside_only(boot, tmp_path):
     m.expect(r"lumen> ", 60)
     parked = run(m, "linux /usr/local/bin/m11_mem --park 96", 120)
     outside = int(re.search(r"ready (\d+)", parked)[1])
-    script = (
-        "m11_mem --hold 24 /tmp/s3-ready & first=$!; "
-        "while [ ! -s /tmp/s3-ready ]; do sleep 0.01; done; "
-        "m11_mem --fill 16; second=$?; wait $first; victim=$?; "
-        "echo victim_pid=$first victim_status=$victim fill_status=$second"
-    )
-    # Keep each serial shell command below its 160-column limit; the complete
-    # script enters through a read-only bind into the fresh sandbox root.
-    import base64
-
-    encoded = base64.b64encode(script.encode()).decode()
-    for start in range(0, len(encoded), 64):
-        run(m, f"linux /bin/sh -c 'echo {encoded[start : start + 64]} >> /tmp/s3-b64'", 90)
-    run(m, "linux /bin/sh -c 'base64 -d /tmp/s3-b64 > /tmp/s3-mem'", 90)
     out = run(
         m,
-        "sandbox --bind /tmp/s3-mem:/script:ro --mem 32M -- /bin/sh /script",
+        "sandbox --mem 32M -- m11_mem --scenario",
         180,
         allow=SANDBOX_OOM_KILL,
     )
