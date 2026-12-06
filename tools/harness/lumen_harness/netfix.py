@@ -5,7 +5,8 @@ Use ``with NetFixture(artifacts=path) as net`` before
 close the machine first. HTTP, HTTPS and TCP echo use private Unix sockets,
 never host TCP ports. QEMU starts this file's --relay helper per guest TCP
 connection. ``prepare_image`` copies an ext4 image and installs this run's
-CA, apk public key, local repository URL and /etc/hosts entries into the copy.
+CA and /etc/hosts entries into the copy, plus an apk public key and local
+repository URL when ``apk_repository=True`` (the default).
 
 DHCP stays with slirp. No host UDP service is offered: guestfwd is TCP only.
 M9 scenarios resolve fixture names via /etc/hosts; DNS and UDP scenarios
@@ -293,10 +294,12 @@ class _Connection(socketserver.BaseRequestHandler):
 
 
 class NetFixture:
-    """Per-run CA, signed pinned repository, HTTP(S), and TCP echo; no host ports.
+    """Per-run CA, optional signed repository, HTTP(S), and TCP echo; no host ports.
 
     ``lock`` and ``packages`` default to the checked-in Alpine lock and already
     downloaded cache. Missing or mismatched packages fail; nothing is fetched.
+    ``apk_repository=False`` skips the repository and APK signing key, allowing
+    an absent package cache; ``prepare_image`` then preserves APK configuration.
     Generated keys and sockets are private and removed on exit, including when
     initialization fails. With ``artifacts``, relay.log and services.log survive
     teardown there. Late relay output after teardown may be lost.
@@ -313,11 +316,13 @@ class NetFixture:
         lock: Path | None = None,
         packages: Path | None = None,
         artifacts: Path | None = None,
+        apk_repository: bool = True,
         https_handlers: Mapping[str, tuple[int, Callable]] | None = None,
     ):
         self.lockfile = lock or REPO_ROOT / "tools/alpine-packages.lock"
         self.packages = packages or BUILD_DIR / "deps/alpine-packages"
         self.artifacts = artifacts
+        self.apk_repository = apk_repository
         handlers = dict(https_handlers or {})
         self.ports = dict(SERVICE_PORTS)
         self._by_port: dict[int, tuple[str, Callable]] = {}
@@ -363,7 +368,8 @@ class NetFixture:
             self.ca = self.directory / "ca.pem"
             self.apk_public_key = self.directory / APK_KEY_NAME
             self._certificates()
-            self._repository()
+            if self.apk_repository:
+                self._repository()
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(self.directory / "server.pem", self.directory / "server.key")
             self.services: tuple[Service, ...] = tuple(
@@ -459,9 +465,13 @@ class NetFixture:
             "-CAkey", str(root / "ca.key"), "-CAcreateserial", "-days", "2", "-sha256",
             "-extfile", str(extensions), "-out", str(root / "server.pem"),
         )  # fmt: skip
-        _openssl("genrsa", "-out", str(root / "apk.key"), "2048")
-        _openssl("rsa", "-in", str(root / "apk.key"), "-pubout", "-out", str(self.apk_public_key))
-        for name in ("ca.key", "server.key", "apk.key"):
+        if self.apk_repository:
+            _openssl("genrsa", "-out", str(root / "apk.key"), "2048")
+            _openssl(
+                "rsa", "-in", str(root / "apk.key"), "-pubout", "-out", str(self.apk_public_key)
+            )
+            (root / "apk.key").chmod(0o600)
+        for name in ("ca.key", "server.key"):
             (root / name).chmod(0o600)
 
     def _repository(self) -> None:
@@ -516,6 +526,8 @@ class NetFixture:
         ca-certificates.crt bundles, ca-cert-lumen-run.pem and its OpenSSL
         new-style subject-hash link. /etc/ssl/cert.pem is replaced too, so
         CAfile and CApath users both trust only the run CA.
+        With ``apk_repository=False``, APK keys and repository settings are
+        preserved instead; CA, hosts and resolver setup still applies.
         The source is never written. The copy's resolver points at guest
         loopback; a DNS scenario supplies its own responder there. DHCP clients
         must not replace this resolv.conf with slirp's advertised DNS proxy.
@@ -555,9 +567,10 @@ class NetFixture:
             "/etc/ssl/certs/ca-certificates.crt": ca,
             "/etc/ssl/certs/cert.pem": ca,
             "/etc/ssl/certs/ca-cert-lumen-run.pem": ca,
-            "/etc/apk/repositories": b"https://repo.lumen.test/repo\n",
-            f"/etc/apk/keys/{APK_KEY_NAME}": self.apk_public_key.read_bytes(),
         }
+        if self.apk_repository:
+            files["/etc/apk/repositories"] = b"https://repo.lumen.test/repo\n"
+            files[f"/etc/apk/keys/{APK_KEY_NAME}"] = self.apk_public_key.read_bytes()
         for target, content in files.items():
             path = Path(target)
             for parent in reversed(path.parents):

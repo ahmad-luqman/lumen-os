@@ -137,7 +137,11 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
     require_heavy_shard("agent-heavy", 4)
     source = require_image(BUILD_DIR / "alpine-agent.ext4", "make deps-agent rootfs-agent")
     mock = MockClaude()
-    with NetFixture(artifacts=tmp_path / "net", https_handlers={"claude": (8443, mock)}) as net:
+    with NetFixture(
+        artifacts=tmp_path / "net",
+        apk_repository=False,
+        https_handlers={"claude": (8443, mock)},
+    ) as net:
         disk = net.prepare_image(tmp_path, src=source)
         config = tmp_path / "agent.env"
         config.write_text("ANTHROPIC_API_KEY=lumen-dummy\nANTHROPIC_MODEL=mock\n")

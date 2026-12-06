@@ -1,7 +1,7 @@
 // Lumen C2: every local tool waits for a durable snapshot/audit acknowledgement.
 import Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { open, writeFile } from 'node:fs/promises';
 import { readSync, writeSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 
@@ -68,7 +68,17 @@ async function execute(tool) {
   }
   try {
     switch (tool.name) {
-      case 'read_file': return (await readFile(tool.input.path, 'utf8')).slice(0, 16384);
+      case 'read_file': {
+        const file = await open(tool.input.path, 'r');
+        try {
+          // A single bounded read also terminates for streams such as /dev/zero.
+          const buffer = Buffer.alloc(64 * 1024);
+          const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
+          return buffer.subarray(0, bytesRead).toString('utf8').slice(0, 16384);
+        } finally {
+          await file.close();
+        }
+      }
       case 'write_file': await writeFile(tool.input.path, tool.input.content); return 'written';
       case 'run': return await run(tool.input.command);
     }

@@ -42,7 +42,7 @@ def _launch(node, wrapper, script, tmp_path, extra_env=None):
         finally:
             stream.close()
             if process.poll() is None:
-                process.kill()
+                process.terminate()
                 process.communicate(timeout=10)
 
 
@@ -62,8 +62,55 @@ const child = spawn(process.execPath, [process.argv[2], 'task'], {
   stdio: ['ignore', 'inherit', 'inherit', Number(process.env.CONTROL_FD)]
 });
 child.on('exit', code => { process.exitCode = code; });
+process.on('SIGTERM', () => child.kill('SIGKILL'));
 """)
     return wrapper, script
+
+
+@pytest.mark.parametrize("source", ["large-file", "dev-zero"])
+def test_agent_program_read_file_is_bounded(tmp_path, source):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("host node unavailable; guest Node is covered by agent-heavy")
+    if source == "dev-zero":
+        probe = subprocess.run(
+            [node, "--input-type=module", "-e",
+             "import {open} from 'node:fs/promises'; await (await open('/dev/zero', 'r')).close();"],
+            capture_output=True, timeout=10, check=False,
+        )  # fmt: skip
+        if probe.returncode:
+            pytest.skip("host Node cannot open /dev/zero")
+        path, character = "/dev/zero", "\0"
+    else:
+        path, character = str(tmp_path / "large.txt"), "€"
+        # 192 KiB exceeds the byte-read bound; multibyte text checks UTF-8 decoding.
+        (tmp_path / "large.txt").write_text(character * 65536, encoding="utf-8")
+    wrapper, script = _stage_agent(
+        tmp_path,
+        """
+export default class Anthropic {
+  constructor() {
+    let n = 0;
+    this.messages = { create: async (request) => {
+      if (n++ === 0) return {stop_reason:'tool_use', content:[
+        {type:'tool_use', id:'read', name:'read_file', input:{path:process.env.READ_PATH}}]};
+      const result = JSON.parse(request.messages.at(-1).content[0].content);
+      if (result !== process.env.READ_CHARACTER.repeat(16384))
+        throw Error('expected bounded file contents');
+      return {stop_reason:'end_turn',content:[]};
+    }};
+  }
+}
+""".replace("process.env.READ_CHARACTER", json.dumps(character)),
+    )
+    with _launch(node, wrapper, script, tmp_path, {"READ_PATH": path}) as (process, parent, stream):
+        request = json.loads(stream.readline())
+        assert request["op"] == "step" and request["tool"] == "read_file"
+        parent.sendall(b'{"ok":true,"snapshot":1}\n')
+        assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
+        parent.sendall(b'{"ok":true}\n')
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 0, (stdout, stderr)
 
 
 @pytest.mark.parametrize("allow_step", [True, False])

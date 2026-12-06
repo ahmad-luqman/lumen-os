@@ -2165,6 +2165,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   per-run CA (with `IP:10.0.2.100` in `_certificates` SAN, #661) and signed apk
   index from sha256-checked, hard-linked packages
   (read-only symlink fallback for cross-filesystem/protected caches);
+  `apk_repository=False` skips repository construction and APK signing keys,
+  needs no package cache, and preserves APK configuration in `prepare_image`;
   `prepare_image` replaces CAfile bundles and all inherited CApath entries with
   the run CA (PEM plus a new-style OpenSSL subject-hash link); all fixture
   certificate generation, apk signing and hashing use #452's OpenSSL >= 3
@@ -2777,7 +2779,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   multi-grant widening, killable grant interruption (stop/exit/release vs
   non-fatal kick), real `setsid` descendant teardown, one-active-agent gate,
   `active` clearing after started `done`/exit, and env-file metadata checks.
-- `tools/lumen-agent/` (#661) holds the SDK-based `agent.mjs` (stripping
+- `tools/lumen-agent/` (#661) holds the SDK-based `agent.mjs` (with
+  `read_file` capped at a single 64 KiB read and 16384 result characters, stripping
   `ANTHROPIC_*` from `run` child environments, answering unknown tools locally
   without a step, default model `claude-sonnet-5-5`), `sdk.lock`, verified
   registry/mirror fetch (`fetch.py`, `make deps-agent`) and deterministic
@@ -2792,7 +2795,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   offline mirror fallback/error paths; `test_agent_program.py` drives the real
   JS loop with an SDK test double and confirms a refused step cannot execute
   its write tool, `run` children see no `ANTHROPIC_*` env vars, unknown tools
-  skip `step`, and `request_grant` forwards the reply. `tests/scenarios/test_agent.py`
+  skip `step`, `request_grant` forwards the reply, and large-file/`/dev/zero` reads
+  return bounded UTF-8 results. `tests/scenarios/test_agent.py`
   adds `test_userspace_agent_undo_and_capability_denial` (placed on heavy shard
   4; ~20.3-minute worst-case watchdog sum), registered as the `agent-heavy` gate
   in `tests/features/agent.toml` alongside the C2 host, ktest and harness rows.

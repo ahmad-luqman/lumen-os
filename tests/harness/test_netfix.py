@@ -54,6 +54,35 @@ def get(net, path="/", *, context=None, hostname="https.lumen.test"):
         return response.status, response.read()
 
 
+@pytest.mark.parametrize("cache_exists", [False, True])
+def test_https_handler_without_apk_repository_needs_no_package_cache(tmp_path, cache_exists):
+    cache = tmp_path / "empty-packages"
+    if cache_exists:
+        cache.mkdir()
+
+    def handler(client, address, server):
+        netfix._HTTP(client, address, server, directory=str(server.web))
+
+    with NetFixture(
+        packages=cache, apk_repository=False, https_handlers={"claude": (8443, handler)}
+    ) as net:
+        context = ssl.create_default_context(cafile=str(net.ca))
+        with connect(net, "claude", context, hostname=SERVICE_ADDRESS) as client:
+            client.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            assert response.status == 200
+            assert response.read() == b"Lumen offline network fixture\n"
+        assert not (net.web / "repo").exists()
+        assert not (net.directory / "apk.key").exists()
+        assert not net.apk_public_key.exists()
+
+    with pytest.raises(FileNotFoundError) as caught, NetFixture(packages=cache):
+        pytest.fail("default fixture accepted a missing package cache")
+    package = net._lock_packages[0].filename
+    assert str(caught.value) == f"{cache / package}: missing package cache; run make deps-dev"
+
+
 def test_https_server_trusts_only_the_run_ca(packages):
     with NetFixture(**packages) as first, NetFixture(**packages) as second:
         own = ssl.create_default_context(cafile=str(first.ca))
@@ -278,7 +307,10 @@ def test_fixture_shutdown_closes_idle_clients(packages, monkeypatch):
     assert not net.directory.exists()
 
 
-def test_prepare_image_installs_local_routes_and_run_trust_only_in_copy(packages, tmp_path):
+@pytest.mark.parametrize("apk_repository", [True, False])
+def test_prepare_image_installs_local_routes_and_run_trust_only_in_copy(
+    packages, tmp_path, apk_repository
+):
     source = tmp_path / "master.ext4"
     source.write_bytes(b"")
     with source.open("wb") as stream:
@@ -346,23 +378,29 @@ def test_prepare_image_installs_local_routes_and_run_trust_only_in_copy(packages
     assert verified.returncode == 0, verified.stdout + verified.stderr
     subprocess.run([str(mkfs), "-q", "-t", "ext4", "-F", "-d", str(stage), str(source)], check=True)
     before = hashlib.sha256(source.read_bytes()).digest()
-    with NetFixture(**packages) as net:
+    with NetFixture(**packages, apk_repository=apk_repository) as net:
         image = net.prepare_image(tmp_path / "copy", src=source)
         assert image != source
         expected = {
-            f"/etc/apk/keys/{APK_KEY_NAME}": net.apk_public_key.read_text(),
+            f"/etc/apk/keys/{APK_KEY_NAME}": (
+                net.apk_public_key.read_text() if apk_repository else "upstream key\n"
+            ),
             "/etc/ssl/cert.pem": net.ca.read_text(),
             "/etc/ssl/certs/ca-certificates.crt": net.ca.read_text(),
             "/etc/ssl/certs/cert.pem": net.ca.read_text(),
             "/etc/ssl/certs/ca-cert-lumen-run.pem": net.ca.read_text(),
-            "/etc/apk/repositories": "https://repo.lumen.test/repo\n",
+            "/etc/apk/repositories": (
+                "https://repo.lumen.test/repo\n" if apk_repository else "old configuration\n"
+            ),
             "/etc/resolv.conf": "nameserver 127.0.0.1\n",
             "/etc/hosts": f"127.0.0.1 localhost\n{SERVICE_ADDRESS} {' '.join(netfix.NAMES)}\n",
         }
         for path, content in expected.items():
             assert rootfs.debugfs(image, f"cat {path}") == content
         assert "Type: regular" in rootfs.debugfs(image, "stat /etc/ssl/cert.pem")
-        assert rootfs.debugfs_names(image, "/etc/apk/keys") == {APK_KEY_NAME}
+        assert rootfs.debugfs_names(image, "/etc/apk/keys") == (
+            {APK_KEY_NAME} if apk_repository else {entry.name for entry in keys.iterdir()}
+        )
         ca_hash = (
             netfix._openssl("x509", "-in", str(net.ca), "-noout", "-subject_hash").decode().strip()
         )
