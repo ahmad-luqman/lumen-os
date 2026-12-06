@@ -299,7 +299,7 @@ pub static COMMANDS: Table<Run> = Table(&[
         name: "undo",
         args: &[&["all"]],
         usage: snap::UNDO_USAGE.split_at("usage: undo ".len()).1,
-        about: "revert the root volume to a snapshot (N1: takes effect at the next boot)",
+        about: "roll the root volume back live to a snapshot (latest, `all` = first, or N)",
         run: snap::undo_command,
     },
     Command {

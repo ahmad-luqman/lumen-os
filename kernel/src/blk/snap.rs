@@ -11,7 +11,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use lumen_bcache::{BlockDevice, BlockError, BlockInfo};
 use lumen_snap::{
-    CommitReport, LayerSummary, OpenError, RecoveryReport, SnapEngine, SnapError, StoreStatus, UndoTarget,
+    CommitReport, LayerSummary, OpenError, PreparedUndo, RecoveryReport, SnapEngine, SnapError, StoreStatus,
+    UndoReport, UndoTarget,
 };
 
 use crate::sync::SleepMutex;
@@ -68,7 +69,6 @@ impl SnapDevice {
     }
 
     /// Reset the `store_full` flag after live undo frees store blocks.
-    #[expect(dead_code, reason = "used by N2 live undo after freeing blocks")]
     pub fn clear_store_full(&self) {
         self.store_full.store(false, Ordering::Release);
     }
@@ -114,7 +114,8 @@ impl SnapDevice {
         self.state.lock().is_committing()
     }
 
-    /// Pending N1 next-boot undo target, if any.
+    /// Pending undo committed (step 4) but not finished (step 5), which boot
+    /// recovery completes.
     pub fn undo_pending(&self) -> Option<u32> {
         self.state.lock().undo_pending()
     }
@@ -150,9 +151,19 @@ impl SnapDevice {
         self.state.lock().commit_layers()
     }
 
-    /// Record `undo_target` durably in the store table (N1 next-boot undo).
-    pub fn schedule_undo(&self, target: UndoTarget) -> Result<u32, SnapError> {
-        self.state.lock().schedule_undo(target)
+    /// Validate `target` and pre-allocate live-undo buffers before step 4 (M11 N2, #658).
+    pub fn prepare_live_undo(&self, target: UndoTarget) -> Result<PreparedUndo, SnapError> {
+        self.state.lock().prepare_live_undo(target)
+    }
+
+    /// Re-check that `prepared` is still bound to the current table version before step 2 (#658).
+    pub fn check_prepared_undo(&self, prepared: &PreparedUndo) -> Result<(), SnapError> {
+        self.state.lock().check_prepared_undo(prepared)
+    }
+
+    /// Execute live-undo steps 4 (commit point) and 5 (free & rebuild index) (M11 N2, #658).
+    pub fn execute_live_undo(&self, prepared: PreparedUndo) -> Result<UndoReport, SnapError> {
+        self.state.lock().execute_live_undo(prepared)
     }
 
     /// Persist Open map pages and durably set `clean = true` before power-off.
@@ -173,9 +184,11 @@ impl SnapDevice {
                 BlockError::Io
             }
             SnapError::ReadOnly => BlockError::ReadOnly,
-            SnapError::TooManyLayers | SnapError::NoSnapshots | SnapError::NotFound | SnapError::Format(_) => {
-                BlockError::Io
-            }
+            SnapError::TooManyLayers
+            | SnapError::NoSnapshots
+            | SnapError::NotFound
+            | SnapError::NoMem
+            | SnapError::Format(_) => BlockError::Io,
         }
     }
 }

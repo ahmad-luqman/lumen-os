@@ -3007,7 +3007,9 @@ fn release_locks(file: &FileRef, owners: LockOwners<'_>, flock: bool) {
             freed |= locks.release_flock(file.id);
         }
     });
-    if let Err(error) = released {
+    if let Err(error) = released
+        && error != VfsError::Stale
+    {
         log::error!(target: "linux", "releasing locks on {}: {error:?}", Escaped(&file.path));
     }
     if freed {

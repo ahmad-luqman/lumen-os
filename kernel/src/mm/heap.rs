@@ -155,8 +155,24 @@ unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         debug_assert!(!crate::term::drawing_here(), "allocation under the screen's lock");
         #[cfg(feature = "ktest")]
-        if layout.size() >= REFUSE_FROM.load(Ordering::Relaxed) {
-            return ptr::null_mut();
+        {
+            if layout.size() >= REFUSE_FROM.load(Ordering::Relaxed) {
+                return ptr::null_mut();
+            }
+            if REFUSE_AFTER.load(Ordering::Relaxed) != usize::MAX
+                && REFUSE_AFTER_TID.load(Ordering::Relaxed) == crate::sched::current_thread_id()
+            {
+                let mut rem = REFUSE_AFTER.load(Ordering::Relaxed);
+                while rem != usize::MAX {
+                    if rem == 0 {
+                        return ptr::null_mut();
+                    }
+                    match REFUSE_AFTER.compare_exchange_weak(rem, rem - 1, Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => break,
+                        Err(cur) => rem = cur,
+                    }
+                }
+            }
         }
         let mut state = STATE.lock();
         if let Some(p) = state.heap.alloc(layout) {
@@ -254,11 +270,31 @@ impl From<window::WindowError> for GrowError {
 #[cfg(feature = "ktest")]
 static REFUSE_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// ktest seam: allow the next N allocations on `REFUSE_AFTER_TID`, then refuse
+/// all further allocations on that thread (`usize::MAX`: disabled; #658).
+#[cfg(feature = "ktest")]
+static REFUSE_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(feature = "ktest")]
+static REFUSE_AFTER_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// Refuse every allocation of at least `bytes` (`usize::MAX`: none again),
 /// for a ktest of a caller that copes with running out.
 #[cfg(feature = "ktest")]
 pub fn refuse_from(bytes: usize) {
     REFUSE_FROM.store(bytes, Ordering::Relaxed);
+}
+
+/// Allow the next `n` allocations on the calling thread, then refuse further
+/// allocations on this thread (`usize::MAX`: disabled; #658).
+#[cfg(feature = "ktest")]
+pub fn refuse_after(n: usize) {
+    if n == usize::MAX {
+        REFUSE_AFTER.store(usize::MAX, Ordering::Relaxed);
+        REFUSE_AFTER_TID.store(u64::MAX, Ordering::Relaxed);
+    } else {
+        REFUSE_AFTER_TID.store(crate::sched::current_thread_id(), Ordering::Relaxed);
+        REFUSE_AFTER.store(n, Ordering::Relaxed);
+    }
 }
 
 /// Raise [`PEAK`] to what is in use now (the heap's lock held).

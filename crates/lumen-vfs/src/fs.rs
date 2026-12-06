@@ -125,6 +125,16 @@ pub trait VfsInode: Send + Sync {
         false
     }
 
+    /// True if a live `undo` (M11 N2, #658) invalidated this inode because it
+    /// was freed, reused with a different `i_generation`, or changed type.
+    ///
+    /// Called under Lock 9 (`InodeCache` and `MountTree` stale-mount detach)
+    /// and on lookup starts: must not lock or block (an atomic load on `ext4`,
+    /// constant `false` elsewhere).
+    fn is_stale(&self) -> bool {
+        false
+    }
+
     /// Host tests only: runs where `open_inode` decides the read-only
     /// mount's `-EROFS` (after the lookup and Lock 3, before the open
     /// reference), for the Gate tests' hooks.

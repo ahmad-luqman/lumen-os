@@ -101,7 +101,10 @@ pub(super) fn sys_execve(path: UserPtr, argv: UserPtr, envp: UserPtr, frame: &mu
 
 fn execve(path: UserPtr, argv: UserPtr, envp: UserPtr) -> Result<crate::mm::user_vm::LoadedProgram, u32> {
     let path = super::at::UserPath::copy_in(path, false)?;
-    let file = open_exec(path.as_bytes()).map_err(|e| e.to_errno())?;
+    let mut file = open_exec(path.as_bytes()).map_err(|e| e.to_errno())?;
+    // Enter the volume's SnapGate once before `follow_scripts` reads `#!` so
+    // script-header inspection and ELF loading see one consistent snapshot (#658).
+    file.enter_snap_gate().map_err(|e| e.to_errno())?;
     current_process().check_exec()?;
     let stack = lumen_vm::StackSize::from_rlimit(
         current_process().rlimit(process::RlimitKind::Stack, None).expect("rlimit read").soft(),
@@ -161,7 +164,8 @@ fn follow_scripts(
         if let Some(error) = script.open_error() {
             return Err(exec_errno(error.errno()));
         }
-        let next = open_exec(script.interpreter()).map_err(|e| e.to_errno())?;
+        let mut next = open_exec(script.interpreter()).map_err(|e| e.to_errno())?;
+        next.enter_snap_gate().map_err(|e| e.to_errno())?;
         nesting.follow_interpreter().map_err(|e| exec_errno(e.errno()))?;
         spelling = exec_copy(script.interpreter())?;
         file = next;

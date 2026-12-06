@@ -780,6 +780,14 @@ pub struct VfsTables<F: LockFamily> {
     init_owner: InitOwnerHook,
 }
 
+/// Pre-allocated scratch storage for [`VfsTables::invalidate_fs_caches_with`]
+/// so cache invalidation after a live `undo` commit point allocates nothing
+/// under Lock 9 and drops evicted inode references strictly outside Lock 9
+/// (M11 N2, #658).
+pub struct FsInvalidationScratch {
+    evicted: Vec<Arc<dyn VfsInode>>,
+}
+
 impl<F: LockFamily> VfsTables<F> {
     /// Register a mount before it can publish cache entries. The same inode
     /// lock serializes final retirement against all namespace-cache insertions.
@@ -917,6 +925,38 @@ impl<F: LockFamily> VfsTables<F> {
     /// How many names `DentryCache` holds.
     pub fn dentry_count(&self) -> usize {
         self.dentries.lock().len()
+    }
+
+    /// Pre-allocate scratch capacity for [`Self::invalidate_fs_caches_with`]
+    /// and pre-populate `dev`'s `fs_evict_gen` slot before a live `undo`
+    /// commit point (M11 N2, #658).
+    pub fn prepare_fs_invalidation(&self, dev: DevId) -> Result<FsInvalidationScratch, VfsError> {
+        let mut inodes = self.inodes.lock();
+        inodes.ensure_dev_evict_slot(dev)?;
+        let needed = inodes.dev_entry_count(dev);
+        drop(inodes);
+        let mut evicted = Vec::new();
+        evicted.try_reserve_exact(needed.saturating_add(8)).map_err(|_| VfsError::NoMem)?;
+        Ok(FsInvalidationScratch { evicted })
+    }
+
+    /// Purge all `DentryCache` and `InodeCache` entries for `dev` in Lock-9
+    /// order (`DentryCache -> InodeCache`), dropping every evicted inode only
+    /// after both Lock-9 guards are released (M11 N2, #658).
+    ///
+    /// Never reallocates `scratch` after the commit point: any cache entries
+    /// inserted past `scratch`'s capacity stay stale via the bumped
+    /// `fs_evict_gen` and are dropped lazily on next probe. Returns the number
+    /// of deferred entries (0 in the common case).
+    pub fn invalidate_fs_caches_with(&self, dev: DevId, scratch: &mut FsInvalidationScratch) -> usize {
+        let overflow = {
+            let mut dentries = self.dentries.lock();
+            let mut inodes = self.inodes.lock();
+            dentries.invalidate_fs(dev);
+            inodes.evict_fs_into(dev, &mut scratch.evicted)
+        };
+        scratch.evicted.clear();
+        overflow
     }
 
     /// Every active mount, `/` first; the filesystems are asked for their

@@ -1380,6 +1380,19 @@ impl PageCache {
         self.release_accounting(removed.len());
     }
 
+    /// Drop every cached page (clean or dirty) without writing back, updating
+    /// global page-cache and dirty accounting (M11 N2 live `undo`, #658).
+    pub fn discard_all(&mut self) {
+        for page in self.pages.values() {
+            page.count_ext4(false);
+        }
+        let count = self.pages.len();
+        self.pages.clear();
+        self.clean_cursor = 0;
+        self.dirty_cursor = 0;
+        self.release_accounting(count);
+    }
+
     /// Punch page indices `[start, end)` from a shmem file without changing its size.
     /// Mapped pins keep retired frames alive until the VM invalidates leaves.
     pub(super) fn punch_pages(&mut self, start: u64, end: u64) {

@@ -411,7 +411,12 @@ pub(super) fn start_dir(dirfd: Dirfd, path: &UserPath) -> Result<Start, u32> {
         return Ok(Start { base: None, location: root.clone(), root });
     }
     let (inode, base, location) = match dirfd {
-        Dirfd::Cwd => (cwd.inode().clone(), cwd_name, cwd),
+        Dirfd::Cwd => {
+            if cwd.inode().is_stale() {
+                return Err(errno::ENOENT);
+            }
+            (cwd.inode().clone(), cwd_name, cwd)
+        }
         Dirfd::Fd(fd) => {
             let file = fd.file()?;
             (Arc::clone(file.inode()), Arc::clone(&file.path), file_location(&file)?)

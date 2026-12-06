@@ -10,7 +10,6 @@
 //! - Blocks `audit_start_block .. total_blocks`: Audit region (default 16 MiB;
 //!   start and size in the header; C1)
 
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -264,6 +263,27 @@ pub struct LayerMeta {
     pub map_pages: Vec<u64>,
 }
 
+impl LayerMeta {
+    /// Fallibly clone layer metadata without panicking on OOM (M11 N2, #658).
+    pub fn try_clone(&self) -> Result<Self, FormatError> {
+        let mut label = String::new();
+        label.try_reserve_exact(self.label.len()).map_err(|_| FormatError::NoMem)?;
+        label.push_str(&self.label);
+        let mut map_pages = Vec::new();
+        map_pages.try_reserve_exact(self.map_pages.len()).map_err(|_| FormatError::NoMem)?;
+        map_pages.extend_from_slice(&self.map_pages);
+        Ok(Self {
+            id: self.id,
+            parent: self.parent,
+            state: self.state,
+            created_sec: self.created_sec,
+            block_count: self.block_count,
+            label,
+            map_pages,
+        })
+    }
+}
+
 /// Decoded contents of one A/B layer table copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerTable {
@@ -278,6 +298,22 @@ impl LayerTable {
     /// Initial empty layer table (`seq = 0`, `next_layer_id = 1`, `clean = false`).
     pub fn empty() -> Self {
         Self { seq: 0, next_layer_id: 1, clean: false, undo_target: None, layers: Vec::new() }
+    }
+
+    /// Fallibly clone the layer table without panicking on OOM (M11 N2, #658).
+    pub fn try_clone(&self) -> Result<Self, FormatError> {
+        let mut layers = Vec::new();
+        layers.try_reserve_exact(self.layers.len()).map_err(|_| FormatError::NoMem)?;
+        for layer in &self.layers {
+            layers.push(layer.try_clone()?);
+        }
+        Ok(Self {
+            seq: self.seq,
+            next_layer_id: self.next_layer_id,
+            clean: self.clean,
+            undo_target: self.undo_target,
+            layers,
+        })
     }
 
     /// Return a copy of this table's metadata (`seq`, `next_layer_id`) with all
@@ -305,7 +341,8 @@ impl LayerTable {
             return Ok(0);
         }
 
-        let mut seen_pages = BTreeSet::new();
+        let mut seen_pages = Vec::new();
+        seen_pages.try_reserve_exact(total_map_pages).map_err(|_| FormatError::NoMem)?;
         let mut prev_id = 0u32;
         for (i, layer) in self.layers.iter().enumerate() {
             if layer.id == 0 || layer.id >= self.next_layer_id || layer.label.len() > MAX_LABEL_LEN {
@@ -325,10 +362,12 @@ impl LayerTable {
                 {
                     return Err(FormatError::InvalidTable);
                 }
-                if !seen_pages.insert(blk) {
-                    return Err(FormatError::InvalidTable);
-                }
+                seen_pages.push(blk);
             }
+        }
+        seen_pages.sort_unstable();
+        if seen_pages.windows(2).any(|w| w[0] == w[1]) {
+            return Err(FormatError::InvalidTable);
         }
 
         let any_committing = self.layers.iter().any(|l| l.state == LayerState::Committing);
@@ -385,8 +424,19 @@ impl LayerTable {
     /// Refuses labels exceeding [`MAX_LABEL_LEN`] bytes instead of truncating
     /// mid-character.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        let total_map_pages = self.validate(None)?;
         let mut buf = vec![0u8; TABLE_BYTES];
+        self.encode_into(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Encode this table into a caller-supplied 64 KiB buffer (`TABLE_BYTES`)
+    /// with CRC-32C (used by live `undo` pre-allocation, #658).
+    pub fn encode_into(&self, buf: &mut [u8]) -> Result<(), FormatError> {
+        if buf.len() != TABLE_BYTES {
+            return Err(FormatError::InvalidTable);
+        }
+        let total_map_pages = self.validate(None)?;
+        buf.fill(0);
         buf[0..8].copy_from_slice(&TABLE_MAGIC);
         buf[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         buf[12..20].copy_from_slice(&self.seq.to_le_bytes());
@@ -420,9 +470,9 @@ impl LayerTable {
             }
         }
 
-        let crc = crc32c(&buf);
+        let crc = crc32c(buf);
         buf[40..44].copy_from_slice(&crc.to_le_bytes());
-        Ok(buf)
+        Ok(())
     }
 
     /// Decode and validate a 64 KiB layer table buffer against `header`.
@@ -669,6 +719,7 @@ pub enum FormatError {
     InvalidTable,
     InvalidMapPage,
     NotExt4,
+    NoMem,
     Io(BlockError),
 }
 

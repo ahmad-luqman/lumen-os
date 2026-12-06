@@ -317,6 +317,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `FaultResult::Retry` and `handle_page_fault_retrying` for closed snap gates #655),
   `write_protect_file_mappings` / `write_protect_shared_file` (cross-space
   shared-leaf write-protection before snap sync, #655),
+  `invalidate_file_cache_mappings` / `invalidate_file_cache_leaves` (leaf-selective
+  page-cache unmap preserving CoW private pages for live `undo`, #658),
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
   (`linux::futex::KeyResolution`, #383), teardown (every counted frame released);
@@ -432,7 +434,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
-  `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
+  `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`, #658 `prepare_live_undo`/`execute_live_undo`/`clear_store_full`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
   `flush`, straight to the device, past its cache; `set_write_protected` makes `blk write` refuse snapshot stores and their snapshotted base). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
   `sources`, `stats` (the shell's `random`, rhai's `random()`),
   `is_seeded`, `poll_seeded`, `SEED_WAIT` and `mix_seed` (seeding wait queue for devfs, #547), RDRAND and
@@ -538,7 +540,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sound.rs`: the virtio-sound driver (its `sound` thread owns the device,
   playing `lumen-synth` sources paced by the device), `beep`, `play`,
   `volume` and `sound`.
-  `vfs/` (M7, #253; M11 N1, #655; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
+  `vfs/` (M7, #253; M11 N1, #655; M11 N2, #658; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
   tables (`KernelVfsTables`: lumen-vfs's `VfsTables` on `SleepMutex`;
   `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (recognises snapshot stores by
   `lumen-snap` magic without formatting, pairs and runs boot recovery via `SnapDevice::open_and_recover`
@@ -547,8 +549,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `/dev/pts` (#388), `/dev/shm` (a 1777 tmpfs on `DevId::DEV_SHM`, #433),
   `/proc` over it), `vfs/snap_gate.rs` (per-volume `SnapGate`, `GateGuard`, non-`Clone` `GateClosed`,
   closer serialization, 10 s `EBUSY` drain timeout, per-thread depth slots on `sched::Thread`,
-  entered by ext4 VFS ops and `try_enter`ed by `user_vm`'s fault path with `FaultResult::Retry` and
-  `write_protect_file_mappings` plus `ext4::reclaim_dirty_pages`; `ext4::TripCause::{Device,StoreFull,Corrupt}`), `sync_all` (each distinct filesystem across registered mount namespaces
+  entered by ext4 VFS ops and `linux::exec::Image::parse` and `try_enter`ed by `user_vm`'s fault path with `FaultResult::Retry` and
+  `write_protect_file_mappings` plus `ext4::reclaim_dirty_pages`; `ext4::TripCause::{Device,StoreFull,Corrupt}` with escalation from `StoreFull` and reset on live `undo`),
+  `ext4::Ext4FileSystem::live_undo` (pre-commit scratch/pin checks, `PageCache::discard_all`, `BlockCache::invalidate_all`, zero-alloc `Ext4::reload_in_place` and `Inode::read_into`, single atomic `Ext4Inode` Live/Detached/Stale lifecycle, `i_generation` + type checks on revalidation and disk re-reads, `FsInvalidationScratch`, and `StaleDetachPlan` across `MNT_NAMESPACES`), `sync_all` (each distinct filesystem across registered mount namespaces
   flushing its own inodes once),
   and the `mount`, `sync` and `vfstest` commands (`mount`'s `used`/`limit`:
   a tmpfs mount's quota, through `mounts_with_fs` and `tmpfs::quota_use`,
@@ -1497,7 +1500,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   failed device write or flush, kept for good); `Writeback` running, stopped
   (`stop_writeback_on_failure`: at the first failure) or frozen (`freeze`:
   writes into the cache refused too), a read miss with no clean slot then
-  read uncached, `read_uncached`; `stop_writeback`/`thaw` behind the `test-util`
+  read uncached, `read_uncached`; #658: `invalidate_all` discards clean and
+  dirty slots without writeback or allocation and `resume_writeback` re-arms
+  writeback after a `StoreFull` live undo reset; `stop_writeback`/`thaw` behind the `test-util`
   feature, the ktest kernel's) and `MemBlockDevice` (in memory: injected
   errors, power loss) (host-tested).
 - `crates/lumen-audit` (M11 C1 dependency, #659; ARCHITECTURE section 8):
@@ -1513,7 +1518,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the 8-byte drop envelope (`dropped`/`body`, `MAX_BODY=392`), private
   validated records, region capacity bounds, every field, padding, tampering, truncation/rewrite
   with and without anchors, and the 32,768-record limit.
-- `crates/lumen-snap` (M11 N1, #655; ARCHITECTURE section 8): `no_std`
+- `crates/lumen-snap` (M11 N1, #655; N2, #658; ARCHITECTURE section 8): `no_std`
   block-level redirect-on-write snapshot store engine (`crc32c.rs` software
   RFC 3720 CRC-32C and ext4 superblock checksum; `format.rs` 4 KiB header,
   A/B 64 KiB layer tables, 4 KiB map pages, trailing audit region (default
@@ -1525,15 +1530,25 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   #660 `read_audit_sectors`/`write_audit_sector` (bounded
   batch reads and direct 512-byte writes, flushed under `SnapDevice` Lock 7a, independent of volume undo;
   `audit_io_failed` distinguishes actual I/O failures from invalid slots for the volume latch),
-  redo-safe `commit_layers`/`commit_with_base_marker`, N1 `schedule_undo`,
-  `mark_clean`/`clear_clean_if_set`, and `open_and_recover`, host-tested with
+  redo-safe `commit_layers`/`commit_with_base_marker`, N2 pre-allocated live undo
+  (`prepare_live_undo`/`check_prepared_undo`/`execute_live_undo`, `#[cfg(test)] live_undo`,
+  `UndoReport`, `PreparedUndo`),
+  `mark_clean`/`clear_clean_if_set`, and `open_and_recover` (including `Dropping`
+  boot recovery), host-tested with
   `MemBlockDevice::simulate_power_loss` at every flush boundary). Host tool
   `tools/mksnapstore.py` (with `--dump`) creates and inspects sparse stores;
-  `kernel/src/shell/snap.rs` owns `snap` (`status`, `list`, `commit`) and `undo`.
+  `kernel/src/shell/snap.rs` owns `snap` (`status`, `list`, `commit`) and live `undo`
+  (`Ext4FileSystem::live_undo` in `vfs/ext4.rs`, `PageCache::discard_all` in
+  `vfs/page_cache.rs`, leaf-selective `invalidate_file_cache_mappings` in
+  `mm/user_vm.rs`, and `prepare_stale_detach`/`detach_stale_mounts_with` in
+  `vfs/namespace.rs`).
 - `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9): the
   M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
   `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
-  bind/recursive-bind, namespace copy, remount, detach and pivot topology.
+  bind/recursive-bind, namespace copy, remount, detach and pivot topology
+  (#658: `VfsError::Stale`/`ESTALE`, `VfsInode::is_stale`, zero-alloc
+  `DentryCache::invalidate_fs`/`InodeCache::evict_fs_into`/`VfsTables::invalidate_fs_caches_with`,
+  `MntNamespace::detach_stale_mounts_with`, and stale cwd `ENOENT` in `namespace/resolve.rs`).
   `MountUse` counts real users independently of topology snapshots;
   `Path::want_write` is the common filesystem/mount write gate. `RenameGuard`
   and `retry_mount_change` cover cross-filesystem ancestry races with bounded
@@ -2076,7 +2091,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   mismatch reported as its own error; #655: `Superblock::set_lumen_snap_marker`
   preserves the 32-byte base marker at `s_reserved` `0x3d8..0x3f8` across
   superblock writes before recomputing `s_checksum`, host-tested in
-  `crates/lumen-vfs/tests/ext4plus_snap_marker.rs`).
+  `crates/lumen-vfs/tests/ext4plus_snap_marker.rs`; #658: per-volume
+  `AtomicU32` `next_generation` seeded at mount assigns unique non-zero
+  `i_generation` on `Inode::create` across free and reallocation, plus
+  zero-allocation in-place reload (`prepare_reload`/`ReloadPrepareError`,
+  `reload_in_place`/`reload_in_place_with_sb`, `ReloadScratch`, stack-allocated
+  descriptor scratch, `Inode::read_into`/`into_raw_buf`, `Journal::clear`, and
+  `Ext4Error::ReloadShared`/`CorruptKind::ReloadGeometryMismatch`), host-tested
+  in `crates/lumen-vfs/tests/ext4plus_inode_generation.rs`).
 - `apps/`: the WASM apps (M5), their own cargo workspace (out of the root
   one; every directory but dot ones a member, named after its crate; output
   in `target-apps/`) for `wasm32-unknown-unknown`, `no_std`
@@ -2582,7 +2604,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
-- `tools/linux-m11/` (#652, #653, #654, #656, #657): M11 test probes staged in
+- `tools/linux-m11/` (#652, #653, #654, #656, #657, #658): M11 test probes staged in
   `alpine-rootfs.ext4` and `alpine-dev.ext4`: `m11_winch` (Rust, built with
   `$(MUSL_EXE)`) prints `W <n> <rows> <cols>` for foreground SIGWINCH/PTY
   resize. The static musl C probes use `zig cc`: `m11_cred` checks credentials,
@@ -2594,8 +2616,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `m11_xray` (`-pthread`) exercises 1000 `getppid`, 64 anon faults, 32 child
   CoW faults, and a futex wait/wake handshake for X-ray's Linux workload
   scenario. `m11_net` checks peer policy and abstract socket isolation;
-  `m11_mem` coordinates budget members and a larger outsider.
-  `test_sandbox.py` drives these alongside credential and escape probes.
+  `m11_mem` coordinates budget members and a larger outsider; `m11_undo` (#658)
+  parks across live `undo` holding a pre-snapshot file, a post-snapshot file,
+  and a post-snapshot directory open/mapped/cwd, verifying pre-snapshot bytes
+  on refresh, `ESTALE`/`SIGBUS` on the stale file, and `ENOENT`/`ESTALE` on
+  the stale cwd/dirfd. `test_sandbox.py` drives the credential, escape, net,
+  and mem probes, and `test_fs.py` drives `m11_undo`.
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

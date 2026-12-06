@@ -364,6 +364,9 @@ pub(super) fn sys_fchdir(fd: Fd) -> u64 {
 
 fn fchdir(fd: Fd) -> Result<u64, u32> {
     let file = fd.file()?;
+    if file.inode().is_stale() {
+        return Err(errno::ESTALE);
+    }
     // Another reference on the open file's own: never refused, where a
     // fresh `try_new` would be on an ended process's `/proc/<pid>`.
     let guard = file.open_guard().clone();

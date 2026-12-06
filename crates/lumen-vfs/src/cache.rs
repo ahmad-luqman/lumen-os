@@ -104,7 +104,7 @@ pub struct InodeCache {
     recent_removals: BTreeMap<(DevId, Ino), u64>,
     removal_order: VecDeque<((DevId, Ino), u64)>,
     dev_overflow_gen: BTreeMap<DevId, u64>,
-    fs_evict_gen: BTreeMap<DevId, u64>,
+    fs_evict_gen: Vec<(DevId, u64)>,
     pending_removals: BTreeMap<(DevId, Ino), usize>,
     removed_dirs: Vec<RemovedDir>,
 }
@@ -132,7 +132,7 @@ impl InodeCache {
             recent_removals: BTreeMap::new(),
             removal_order: VecDeque::new(),
             dev_overflow_gen: BTreeMap::new(),
-            fs_evict_gen: BTreeMap::new(),
+            fs_evict_gen: Vec::new(),
             pending_removals: BTreeMap::new(),
             removed_dirs: Vec::new(),
         }
@@ -196,11 +196,15 @@ impl InodeCache {
         gen_id
     }
 
-    /// If `(dev, ino)` is absent from the cache (or detached / `ino`-mismatched,
-    /// in which case it is evicted first), atomically record a removal generation
-    /// and return `Ok(gen_id)`. Otherwise return `Err(Arc::clone(&existing))` so
-    /// the caller can check `is_inode_dead` outside Lock 9. An evicted entry
-    /// goes into `released`.
+    fn entry_stale(inode: &Arc<dyn VfsInode>, expected_ino: Ino) -> bool {
+        inode.is_detached() || inode.is_stale() || inode.ino() != expected_ino
+    }
+
+    /// If `(dev, ino)` is absent from the cache (or detached / stale /
+    /// `ino`-mismatched, in which case it is evicted first), atomically record
+    /// a removal generation and return `Ok(gen_id)`. Otherwise return
+    /// `Err(Arc::clone(&existing))` so the caller can check `is_inode_dead`
+    /// outside Lock 9. An evicted entry goes into `released`.
     pub(crate) fn record_removal_if_absent(
         &mut self,
         dev: DevId,
@@ -209,7 +213,7 @@ impl InodeCache {
     ) -> Result<u64, Arc<dyn VfsInode>> {
         let key = (dev, ino);
         if let Some(existing) = self.inodes.get(&key) {
-            if !existing.inode.is_detached() && existing.inode.ino() == ino {
+            if !Self::entry_stale(&existing.inode, ino) {
                 return Err(Arc::clone(&existing.inode));
             }
             self.evict_into(key, released);
@@ -221,7 +225,7 @@ impl InodeCache {
         if self.removal_gen == since_gen {
             return false;
         }
-        if self.fs_evict_gen.get(&dev).is_some_and(|&g| Self::gen_gt(g, since_gen)) {
+        if self.fs_evict_gen(dev).is_some_and(|g| Self::gen_gt(g, since_gen)) {
             return true;
         }
         if self.dev_overflow_gen.get(&dev).is_some_and(|&g| Self::gen_gt(g, since_gen)) {
@@ -230,17 +234,14 @@ impl InodeCache {
         self.recent_removals.get(&(dev, ino)).is_some_and(|&g| Self::gen_gt(g, since_gen))
     }
 
-    /// Look up a live (non-detached, `ino`-matching) inode by `(dev, ino)`.
+    /// Look up a live (non-detached, non-stale, `ino`-matching) inode by `(dev, ino)`.
     pub fn get(&self, dev: DevId, ino: Ino) -> Option<Arc<dyn VfsInode>> {
-        self.inodes
-            .get(&(dev, ino))
-            .filter(|c| !c.inode.is_detached() && c.inode.ino() == ino)
-            .map(|c| Arc::clone(&c.inode))
+        self.inodes.get(&(dev, ino)).filter(|c| !Self::entry_stale(&c.inode, ino)).map(|c| Arc::clone(&c.inode))
     }
 
     /// Look up a cached inode only if `(dev, ino)` has no in-flight removal and
     /// has not been removed or its filesystem evicted since `since_gen`. Eagerly
-    /// evicts any detached or `ino`-mismatched cached entry, into `released`.
+    /// evicts any detached, stale, or `ino`-mismatched cached entry, into `released`.
     pub(crate) fn get_if_fresh(
         &mut self,
         dev: DevId,
@@ -249,7 +250,7 @@ impl InodeCache {
         released: &mut Released,
     ) -> Option<Arc<dyn VfsInode>> {
         let key = (dev, ino);
-        if self.inodes.get(&key).is_some_and(|c| c.inode.is_detached() || c.inode.ino() != ino) {
+        if self.inodes.get(&key).is_some_and(|c| Self::entry_stale(&c.inode, ino)) {
             self.evict_into(key, released);
             let _ = self.record_removal(dev, ino);
             return None;
@@ -261,16 +262,16 @@ impl InodeCache {
     }
 
     /// Return an existing live cached inode for `(inode.dev_id(), inode.ino())`,
-    /// or insert and return `inode` (skipping detached inodes and eagerly
-    /// evicting any stale detached/`ino`-mismatched entry). The stale entry,
-    /// or `inode` when it loses to a live cached one, goes into `released`.
+    /// or insert and return `inode` (skipping detached/stale inodes and eagerly
+    /// evicting any stale entry). The stale entry, or `inode` when it loses to
+    /// a live cached one, goes into `released`.
     pub(crate) fn get_or_insert(&mut self, inode: Arc<dyn VfsInode>, released: &mut Released) -> Arc<dyn VfsInode> {
-        if inode.is_detached() {
+        if inode.is_detached() || inode.is_stale() {
             return inode;
         }
         let key = (inode.dev_id(), inode.ino());
         if let Some(existing) = self.inodes.get(&key) {
-            if !existing.inode.is_detached() && existing.inode.ino() == key.1 {
+            if !Self::entry_stale(&existing.inode, key.1) {
                 released.hold(inode);
                 return Arc::clone(&existing.inode);
             }
@@ -281,19 +282,19 @@ impl InodeCache {
         inode
     }
 
-    /// Unify `inode` into the cache only if it is non-detached, `(dev, ino)`
-    /// has no in-flight removal and was not removed/evicted since `since_gen`,
-    /// and any existing entry is live and `ino`-matching. Returns `Err(inode)`
-    /// on race/staleness so the caller can retry or return `inode` uncached
-    /// without aliasing. A stale entry evicted, or `inode` when it loses to
-    /// a live cached one, goes into `released`.
+    /// Unify `inode` into the cache only if it is non-detached, non-stale,
+    /// `(dev, ino)` has no in-flight removal and was not removed/evicted since
+    /// `since_gen`, and any existing entry is live and `ino`-matching. Returns
+    /// `Err(inode)` on race/staleness so the caller can retry or return `inode`
+    /// uncached without aliasing. A stale entry evicted, or `inode` when it
+    /// loses to a live cached one, goes into `released`.
     pub(crate) fn get_or_insert_if_fresh(
         &mut self,
         inode: Arc<dyn VfsInode>,
         since_gen: u64,
         released: &mut Released,
     ) -> Result<Arc<dyn VfsInode>, Arc<dyn VfsInode>> {
-        if inode.is_detached() {
+        if inode.is_detached() || inode.is_stale() {
             return Err(inode);
         }
         let key = (inode.dev_id(), inode.ino());
@@ -301,7 +302,7 @@ impl InodeCache {
             return Err(inode);
         }
         if let Some(existing) = self.inodes.get(&key) {
-            if !existing.inode.is_detached() && existing.inode.ino() == key.1 {
+            if !Self::entry_stale(&existing.inode, key.1) {
                 released.hold(inode);
                 return Ok(Arc::clone(&existing.inode));
             }
@@ -325,7 +326,7 @@ impl InodeCache {
         since_gen: u64,
         released: &mut Released,
     ) -> Result<Arc<dyn VfsInode>, Arc<dyn VfsInode>> {
-        if inode.is_detached() {
+        if inode.is_detached() || inode.is_stale() {
             return Err(inode);
         }
         let key = (inode.dev_id(), inode.ino());
@@ -333,7 +334,7 @@ impl InodeCache {
             return Err(inode);
         }
         if let Some(existing) = self.inodes.get(&key) {
-            if !existing.inode.is_detached() && existing.inode.ino() == key.1 {
+            if !Self::entry_stale(&existing.inode, key.1) {
                 released.hold(inode);
                 return Ok(Arc::clone(&existing.inode));
             }
@@ -355,7 +356,7 @@ impl InodeCache {
         let key = (dev, ino);
         *self.pending_removals.entry(key).or_insert(0) += 1;
 
-        let known_key_removed = self.fs_evict_gen.get(&dev).is_some_and(|&g| Self::gen_gt(g, since_gen))
+        let known_key_removed = self.fs_evict_gen(dev).is_some_and(|g| Self::gen_gt(g, since_gen))
             || self.recent_removals.get(&key).is_some_and(|&g| Self::gen_gt(g, since_gen));
         let dev_overflowed = self.dev_overflow_gen.get(&dev).is_some_and(|&g| Self::gen_gt(g, since_gen));
 
@@ -439,30 +440,81 @@ impl InodeCache {
         self.inodes.remove(&(dev, ino)).map(|c| c.inode)
     }
 
+    fn fs_evict_gen(&self, dev: DevId) -> Option<u64> {
+        self.fs_evict_gen.binary_search_by_key(&dev, |&(d, _)| d).ok().map(|i| self.fs_evict_gen[i].1)
+    }
+
+    /// Ensure `fs_evict_gen` has a slot for `dev` using fallible reservation
+    /// (`VfsError::NoMem` on OOM) so a subsequent [`Self::evict_fs_into`]
+    /// updates it in place without allocating (#658).
+    pub fn ensure_dev_evict_slot(&mut self, dev: DevId) -> Result<(), crate::VfsError> {
+        if let Err(pos) = self.fs_evict_gen.binary_search_by_key(&dev, |&(d, _)| d) {
+            self.fs_evict_gen.try_reserve(1).map_err(|_| crate::VfsError::NoMem)?;
+            self.fs_evict_gen.insert(pos, (dev, 0));
+        }
+        Ok(())
+    }
+
+    /// Number of cached inodes plus removed-directory records belonging to `dev`.
+    pub fn dev_entry_count(&self, dev: DevId) -> usize {
+        self.inodes.keys().filter(|&&(d, _)| d == dev).count()
+            + self.removed_dirs.iter().filter(|r| r.parent.dev_id() == dev).count()
+    }
+
+    /// Evict all cached inodes belonging to filesystem `dev` into `evicted` and
+    /// bump `fs_evict_gen`, and drop its removed directories' records (#318),
+    /// pushing their parents into `evicted` so nothing drops under Lock 9.
+    ///
+    /// Never reallocates `evicted`: pushes are bounded by `evicted.capacity()`.
+    /// Any entry for `dev` beyond `evicted.capacity()` stays in the map with a
+    /// generation strictly below the new `fs_evict_gen[dev]`, so subsequent
+    /// probes treat it as stale and drop it outside Lock 9. Returns the number
+    /// of entries deferred due to capacity overflow (0 in the common case).
+    pub fn evict_fs_into(&mut self, dev: DevId, evicted: &mut Vec<Arc<dyn VfsInode>>) -> usize {
+        self.removal_gen = self.removal_gen.wrapping_add(1);
+        match self.fs_evict_gen.binary_search_by_key(&dev, |&(d, _)| d) {
+            Ok(i) => self.fs_evict_gen[i].1 = self.removal_gen,
+            Err(pos) => self.fs_evict_gen.insert(pos, (dev, self.removal_gen)),
+        }
+        let mut overflow = 0usize;
+        self.inodes.retain(|&(d, _), c| {
+            if d == dev {
+                if evicted.len() < evicted.capacity() {
+                    evicted.push(Arc::clone(&c.inode));
+                    false
+                } else {
+                    overflow += 1;
+                    true
+                }
+            } else {
+                true
+            }
+        });
+        // A removed directory and its parent are on one filesystem (`rmdir`
+        // and `rename` never cross one), so the parent's device is both's.
+        self.removed_dirs.retain(|r| {
+            if r.parent.dev_id() == dev {
+                if evicted.len() < evicted.capacity() {
+                    evicted.push(Arc::clone(&r.parent));
+                    false
+                } else {
+                    overflow += 1;
+                    true
+                }
+            } else {
+                true
+            }
+        });
+        overflow
+    }
+
     /// Evict all cached inodes belonging to filesystem `dev` and bump
     /// `fs_evict_gen`, and drop its removed directories' records (#318),
     /// their parents returned with the evicted inodes.
     #[must_use = "the evicted inodes go after Lock 9 is released (#320)"]
     pub fn evict_fs(&mut self, dev: DevId) -> Vec<Arc<dyn VfsInode>> {
-        self.removal_gen = self.removal_gen.wrapping_add(1);
-        self.fs_evict_gen.insert(dev, self.removal_gen);
-        let keys: Vec<(DevId, Ino)> = self.inodes.keys().copied().filter(|&(d, _)| d == dev).collect();
-        let mut evicted = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(c) = self.inodes.remove(&key) {
-                evicted.push(c.inode);
-            }
-        }
-        // A removed directory and its parent are on one filesystem (`rmdir`
-        // and `rename` never cross one), so the parent's device is both's.
-        self.removed_dirs.retain(|r| {
-            if r.parent.dev_id() == dev {
-                evicted.push(Arc::clone(&r.parent));
-                false
-            } else {
-                true
-            }
-        });
+        let mut evicted = Vec::with_capacity(self.dev_entry_count(dev));
+        self.evict_fs_into(dev, &mut evicted);
         evicted
     }
 
@@ -700,17 +752,10 @@ impl DentryCache {
     }
 
     /// Invalidate all entries whose parent or target belongs to filesystem `dev`.
+    /// Uses `BTreeMap::retain` so invalidation performs zero heap allocations.
     pub fn invalidate_fs(&mut self, dev: DevId) {
         self.invalidation_gen = self.invalidation_gen.wrapping_add(1);
-        let keys: Vec<DentryKey> = self
-            .entries
-            .iter()
-            .filter(|((pd, _, _), (target, _))| *pd == dev || target.dev == dev)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in keys {
-            self.entries.remove(&key);
-        }
+        self.entries.retain(|(pd, _, _), (target, _)| *pd != dev && target.dev != dev);
     }
 
     /// Number of currently cached dentries.

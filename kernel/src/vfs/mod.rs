@@ -354,6 +354,20 @@ fn log_recovery(base_blk_id: usize, store_blk_id: usize, report: lumen_snap::Rec
     }
 }
 
+/// Run the boot snapshot open-and-recover path and emit its standard
+/// [`log_recovery`] log line (ktest helper for M11 N1/N2 boot recovery, #658).
+#[cfg(feature = "ktest")]
+pub(crate) fn open_and_log_snap_recovery_for_ktest(
+    base_blk_id: usize,
+    base_dev: Arc<dyn BlockDevice>,
+    store_blk_id: usize,
+    store_dev: Arc<dyn BlockDevice>,
+) -> Result<(Arc<crate::blk::SnapDevice>, lumen_snap::RecoveryReport), lumen_snap::OpenError> {
+    let (snap, report) = crate::blk::SnapDevice::open_and_recover(base_dev, store_dev)?;
+    log_recovery(base_blk_id, store_blk_id, report);
+    Ok((snap, report))
+}
+
 /// Pair ext4 volume `base_dev` with a matching snapshot store from `snap_stores`
 /// and run boot recovery before mounting (#655).
 ///

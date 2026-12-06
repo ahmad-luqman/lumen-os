@@ -1,5 +1,4 @@
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::{Ref, RefCell, RefMut};
 use core::ops::{Deref, DerefMut};
@@ -41,18 +40,130 @@ struct Slot {
     pin_count: usize,
     prev: Option<usize>,
     next: Option<usize>,
-    data: Box<RefCell<[u8; BLOCK_SIZE]>>,
+    /// Empty until its 4 KiB buffer is allocated (slot 0 is pre-allocated in
+    /// [`CacheInner::new`]; additional slots allocate lazily via fallible
+    /// `try_reserve_exact(BLOCK_SIZE)` and fall back to LRU eviction on OOM).
+    data: RefCell<Vec<u8>>,
 }
 
 impl Slot {
-    fn new_empty() -> Self {
-        Self {
-            state: SlotState::Empty,
-            pin_count: 0,
-            prev: None,
-            next: None,
-            data: Box::new(RefCell::new([0u8; BLOCK_SIZE])),
+    fn unallocated() -> Self {
+        Self { state: SlotState::Empty, pin_count: 0, prev: None, next: None, data: RefCell::new(Vec::new()) }
+    }
+
+    fn try_alloc_buf(&mut self) -> bool {
+        let buf = self.data.get_mut();
+        if !buf.is_empty() {
+            return true;
         }
+        if buf.try_reserve_exact(BLOCK_SIZE).is_err() {
+            return false;
+        }
+        buf.resize(BLOCK_SIZE, 0);
+        true
+    }
+}
+
+/// Fixed-capacity open-addressing hash table mapping `block_id -> slot_idx`.
+///
+/// Allocated once in [`CacheInner::new`] with a power-of-two bucket array of at
+/// least `2 * capacity` entries (load factor <= 0.5) and backward-shift
+/// deletion so lookups, inserts, removals, and clears perform zero heap
+/// allocations for the lifetime of the cache (#658).
+struct SlotIndex {
+    buckets: Box<[Option<(u64, usize)>]>,
+    mask: usize,
+    len: usize,
+}
+
+impl SlotIndex {
+    fn new(capacity: usize) -> Self {
+        let table_len = capacity.saturating_mul(2).max(2).next_power_of_two();
+        Self { buckets: alloc::vec![None; table_len].into_boxed_slice(), mask: table_len - 1, len: 0 }
+    }
+
+    #[inline]
+    fn hash(&self, key: u64) -> usize {
+        let mut x = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        (x ^ (x >> 31)) as usize & self.mask
+    }
+
+    fn get(&self, key: u64) -> Option<usize> {
+        let mut pos = self.hash(key);
+        while let Some((k, v)) = self.buckets[pos] {
+            if k == key {
+                return Some(v);
+            }
+            pos = (pos + 1) & self.mask;
+        }
+        None
+    }
+
+    fn contains_key(&self, key: u64) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn insert(&mut self, key: u64, value: usize) {
+        debug_assert!(self.len < self.buckets.len() - 1);
+        let mut pos = self.hash(key);
+        loop {
+            match self.buckets[pos] {
+                Some((k, _)) if k == key => {
+                    self.buckets[pos] = Some((key, value));
+                    return;
+                }
+                Some(_) => pos = (pos + 1) & self.mask,
+                None => {
+                    self.buckets[pos] = Some((key, value));
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, key: u64) -> Option<usize> {
+        let mut pos = self.hash(key);
+        let removed = loop {
+            match self.buckets[pos] {
+                Some((k, v)) if k == key => break v,
+                Some(_) => pos = (pos + 1) & self.mask,
+                None => return None,
+            }
+        };
+        self.buckets[pos] = None;
+        self.len -= 1;
+        // Backward-shift deletion preserves linear-probe chains without tombstones.
+        let mut hole = pos;
+        let mut cur = (hole + 1) & self.mask;
+        while let Some((k, v)) = self.buckets[cur] {
+            let ideal = self.hash(k);
+            let dist_cur = cur.wrapping_sub(ideal) & self.mask;
+            let dist_hole = hole.wrapping_sub(ideal) & self.mask;
+            if dist_hole < dist_cur {
+                self.buckets[hole] = Some((k, v));
+                self.buckets[cur] = None;
+                hole = cur;
+            }
+            cur = (cur + 1) & self.mask;
+        }
+        Some(removed)
+    }
+
+    fn clear(&mut self) {
+        self.buckets.fill(None);
+        self.len = 0;
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        self.buckets.iter().filter_map(|b| *b)
     }
 }
 
@@ -70,9 +181,12 @@ enum Writeback {
 
 struct CacheInner {
     capacity: usize,
-    slots: Vec<Slot>,
+    /// Fixed-length slot array (`slots[..allocated_slots]` have 4 KiB buffers).
+    /// Stored as a `Box<[Slot]>` so slot addresses never move across borrows.
+    slots: Box<[Slot]>,
+    allocated_slots: usize,
     free_slots: Vec<usize>,
-    index: BTreeMap<u64, usize>,
+    index: SlotIndex,
     mru_head: Option<usize>,
     lru_tail: Option<usize>,
     needs_device_flush: bool,
@@ -91,11 +205,22 @@ struct CacheInner {
 
 impl CacheInner {
     fn new(capacity: usize) -> Self {
+        let mut slots_vec = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            slots_vec.push(Slot::unallocated());
+        }
+        let mut slots = slots_vec.into_boxed_slice();
+        // Pre-allocate slot 0 so even a cold cache can serve misses via LRU
+        // eviction without allocating under a post-commit no-allocation window.
+        assert!(slots[0].try_alloc_buf(), "initial block cache slot allocation failed");
+        let mut free_slots = Vec::with_capacity(capacity);
+        free_slots.push(0);
         Self {
             capacity,
-            slots: Vec::with_capacity(capacity),
-            free_slots: Vec::new(),
-            index: BTreeMap::new(),
+            slots,
+            allocated_slots: 1,
+            free_slots,
+            index: SlotIndex::new(capacity),
             mru_head: None,
             lru_tail: None,
             needs_device_flush: false,
@@ -294,6 +419,63 @@ impl<B: BlockDevice> BlockCache<B> {
         self.inner.borrow_mut().writeback = Writeback::Running;
     }
 
+    /// Whether any cache slot is currently pinned (`pin_count > 0`) or the
+    /// cache inner borrow is active (M11 N2, #658: checked before discarding
+    /// dirty page-cache pages in live `undo`).
+    pub fn has_pinned_slots(&self) -> bool {
+        let Ok(inner) = self.inner.try_borrow() else {
+            return true;
+        };
+        inner.slots.iter().any(|s| s.pin_count > 0)
+    }
+
+    /// Discard every cached block (clean and dirty) without writing back to
+    /// the underlying device (M11 N2, #658).
+    ///
+    /// Returns [`BlockError::CacheFull`] without modifying the cache if any
+    /// slot is currently pinned (`pin_count > 0`) or an active inner borrow
+    /// prevents exclusive access (`try_borrow_mut`). Allocates nothing because
+    /// `free_slots` is preallocated to `capacity`.
+    pub fn invalidate_all(&self) -> Result<(), BlockError> {
+        let mut inner = self.inner.try_borrow_mut().map_err(|_| BlockError::CacheFull)?;
+        if inner.slots.iter().any(|s| s.pin_count > 0) {
+            return Err(BlockError::CacheFull);
+        }
+        inner.index.clear();
+        inner.mru_head = None;
+        inner.lru_tail = None;
+        inner.free_slots.clear();
+        let len = inner.allocated_slots;
+        for slot in &mut inner.slots[..len] {
+            slot.state = SlotState::Empty;
+            slot.prev = None;
+            slot.next = None;
+        }
+        inner.free_slots.extend(0..len);
+        inner.needs_device_flush = false;
+        Ok(())
+    }
+
+    /// Resume writeback and clear `first_failure` and `needs_device_flush`
+    /// after dirty blocks have been discarded (e.g. `StoreFull` reset at
+    /// step 8 of live `undo`, after step 6 called [`Self::invalidate_all`]
+    /// and re-read clean metadata blocks; M11 N2, #658).
+    ///
+    /// Clean resident blocks are preserved. Returns `Err(BlockError::Io)`
+    /// without resuming writeback if any dirty block is still resident so
+    /// nothing written while the latch was frozen can survive into resumed
+    /// writeback.
+    pub fn resume_writeback(&self) -> Result<(), BlockError> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.slots.iter().any(|s| matches!(s.state, SlotState::Occupied { dirty: true, .. })) {
+            return Err(BlockError::Io);
+        }
+        inner.writeback = Writeback::Running;
+        inner.first_failure = None;
+        inner.needs_device_flush = false;
+        Ok(())
+    }
+
     /// How many block writebacks and flushes the device has failed: an
     /// eviction's (which fails the `read_at`, `write_at` or pin whose miss
     /// needed the slot, a read included), a sync's block (the sync stops
@@ -341,7 +523,7 @@ impl<B: BlockDevice> BlockCache<B> {
         let inner = self.inner.borrow();
         let mut pinned = 0usize;
         let mut dirty = 0usize;
-        for &slot_idx in inner.index.values() {
+        for (_, slot_idx) in inner.index.iter() {
             let slot = &inner.slots[slot_idx];
             if slot.pin_count > 0 {
                 pinned += 1;
@@ -386,22 +568,27 @@ impl<B: BlockDevice> BlockCache<B> {
         // Step 1: fast path hit or acquire/evict a slot.
         let slot_idx = loop {
             let mut inner = self.inner.try_borrow_mut().map_err(|_| BlockError::CacheFull)?;
-            if let Some(&slot_idx) = inner.index.get(&block_id) {
+            if let Some(slot_idx) = inner.index.get(block_id) {
                 inner.touch_mru(slot_idx);
                 inner.hits += 1;
                 return Ok(slot_idx);
             }
 
             if let Some(slot_idx) = inner.free_slots.pop() {
+                debug_assert!(slot_idx < inner.allocated_slots, "free slot index past allocated_slots");
                 inner.slots[slot_idx].pin_count += 1;
                 break slot_idx;
             }
 
-            if inner.slots.len() < inner.capacity {
-                let slot_idx = inner.slots.len();
-                inner.slots.push(Slot::new_empty());
-                inner.slots[slot_idx].pin_count += 1;
-                break slot_idx;
+            if inner.allocated_slots < inner.capacity {
+                let slot_idx = inner.allocated_slots;
+                if inner.slots[slot_idx].try_alloc_buf() {
+                    inner.allocated_slots += 1;
+                    inner.slots[slot_idx].pin_count += 1;
+                    break slot_idx;
+                }
+                // Fall through to evict an existing LRU slot when out of memory
+                // (e.g. under live `undo`'s post-commit no-allocation window).
             }
 
             let victim_idx = inner.find_lru_unpinned().ok_or(BlockError::CacheFull)?;
@@ -411,15 +598,15 @@ impl<B: BlockDevice> BlockCache<B> {
 
             if dirty {
                 let (old_lba, old_valid_bytes) = self.block_extent(old_block_id)?;
-                // Pin victim across the blocking writeback so its Box<RefCell> stays immovable.
+                // Pin victim across the blocking writeback so its slot buffer stays live.
                 inner.slots[victim_idx].pin_count += 1;
-                let data_ptr: *const RefCell<[u8; BLOCK_SIZE]> = &*inner.slots[victim_idx].data;
+                let data_ptr: *const RefCell<Vec<u8>> = &inner.slots[victim_idx].data;
                 drop(inner);
 
                 // `Ok(Err(_))`: the device's failure; `Err(_)`: the block busy.
                 let write_res = {
-                    // SAFETY: `victim_idx` has `pin_count > 0` and its slot `Box` is never moved/dropped
-                    // while `BlockCache` is borrowed; `BlockCache` is `!Sync`.
+                    // SAFETY: `slots: Box<[Slot]>` never moves while `BlockCache` lives,
+                    // `victim_idx` has `pin_count > 0`, and `BlockCache` is `!Sync`.
                     match unsafe { &*data_ptr }.try_borrow() {
                         Ok(buf) => Ok(self.device.write_sectors(old_lba, &buf[..old_valid_bytes])),
                         Err(_) => Err(BlockError::CacheFull),
@@ -451,7 +638,7 @@ impl<B: BlockDevice> BlockCache<B> {
                 }
             } else {
                 inner.unlink(victim_idx);
-                inner.index.remove(&old_block_id);
+                inner.index.remove(old_block_id);
                 inner.slots[victim_idx].state = SlotState::Empty;
                 inner.evictions += 1;
                 inner.slots[victim_idx].pin_count += 1;
@@ -460,9 +647,9 @@ impl<B: BlockDevice> BlockCache<B> {
         };
 
         // Step 2: load `block_id` into `slot_idx` (currently `Empty` and pinned).
-        let data_ptr: *const RefCell<[u8; BLOCK_SIZE]> = {
+        let data_ptr: *const RefCell<Vec<u8>> = {
             let inner = self.inner.borrow();
-            &*inner.slots[slot_idx].data
+            &inner.slots[slot_idx].data
         };
 
         let load_res = {
@@ -470,7 +657,7 @@ impl<B: BlockDevice> BlockCache<B> {
             let mut buf = unsafe { &*data_ptr }.borrow_mut();
             let res = if skip_read { Ok(()) } else { self.device.read_sectors(lba, &mut buf[..valid_bytes]) };
             if res.is_ok() && valid_bytes < BLOCK_SIZE {
-                buf[valid_bytes..].fill(0);
+                buf[valid_bytes..BLOCK_SIZE].fill(0);
             }
             res
         };
@@ -497,9 +684,10 @@ impl<B: BlockDevice> BlockCache<B> {
     pub fn pin(&self, block_id: u64) -> Result<PinnedBlock<'_, B>, BlockError> {
         let slot_idx = self.ensure_slot(block_id, false)?;
         let mut inner = self.inner.borrow_mut();
-        let data_ptr: *const RefCell<[u8; BLOCK_SIZE]> = &*inner.slots[slot_idx].data;
-        // SAFETY: slot `Box` lives as long as `&self`, and `pin_count` prevents eviction/replacement.
-        let guard = unsafe { &*data_ptr }.try_borrow().map_err(|_| BlockError::CacheFull)?;
+        let data_ptr: *const RefCell<Vec<u8>> = &inner.slots[slot_idx].data;
+        // SAFETY: `slots: Box<[Slot]>` lives as long as `&self`, and `pin_count` prevents eviction/replacement.
+        let raw = unsafe { &*data_ptr }.try_borrow().map_err(|_| BlockError::CacheFull)?;
+        let guard = Ref::map(raw, |v| v.as_slice().try_into().expect("4 KiB cache slot"));
         inner.slots[slot_idx].pin_count += 1;
         Ok(PinnedBlock { guard, cache: self, slot_idx })
     }
@@ -509,9 +697,10 @@ impl<B: BlockDevice> BlockCache<B> {
         self.check_writable()?;
         let slot_idx = self.ensure_slot(block_id, false)?;
         let mut inner = self.inner.borrow_mut();
-        let data_ptr: *const RefCell<[u8; BLOCK_SIZE]> = &*inner.slots[slot_idx].data;
-        // SAFETY: slot `Box` lives as long as `&self`, and `pin_count` prevents eviction/replacement.
-        let guard = unsafe { &*data_ptr }.try_borrow_mut().map_err(|_| BlockError::CacheFull)?;
+        let data_ptr: *const RefCell<Vec<u8>> = &inner.slots[slot_idx].data;
+        // SAFETY: `slots: Box<[Slot]>` lives as long as `&self`, and `pin_count` prevents eviction/replacement.
+        let raw = unsafe { &*data_ptr }.try_borrow_mut().map_err(|_| BlockError::CacheFull)?;
+        let guard = RefMut::map(raw, |v| v.as_mut_slice().try_into().expect("4 KiB cache slot"));
         inner.slots[slot_idx].pin_count += 1;
         Ok(PinnedBlockMut { guard, cache: self, slot_idx })
     }
@@ -565,7 +754,7 @@ impl<B: BlockDevice> BlockCache<B> {
     /// good) and the block isn't cached, so the device holds its bytes.
     fn reads_past_the_cache(&self, block_id: u64) -> bool {
         let inner = self.inner.borrow();
-        inner.writeback != Writeback::Running && !inner.index.contains_key(&block_id)
+        inner.writeback != Writeback::Running && !inner.index.contains_key(block_id)
     }
 
     /// `dst.len()` bytes of block `block_id` from `in_block` on, read
@@ -634,7 +823,7 @@ impl<B: BlockDevice> BlockCache<B> {
             let inner = self.inner.borrow();
             let mut out = Vec::new();
             for id in targets {
-                if let Some(&slot_idx) = inner.index.get(&id)
+                if let Some(slot_idx) = inner.index.get(id)
                     && matches!(inner.slots[slot_idx].state, SlotState::Occupied { dirty: true, .. })
                 {
                     out.push((id, slot_idx));
@@ -649,17 +838,18 @@ impl<B: BlockDevice> BlockCache<B> {
     /// Write back all dirty blocks in ascending `block_id` order, then invoke
     /// [`BlockDevice::flush`] if `needs_device_flush` is set.
     pub fn sync(&self) -> Result<(), BlockError> {
-        let dirty_list: Vec<(u64, usize)> = {
+        let mut dirty_list: Vec<(u64, usize)> = {
             let inner = self.inner.borrow();
             inner
                 .index
                 .iter()
-                .filter_map(|(&block_id, &slot_idx)| match inner.slots[slot_idx].state {
+                .filter_map(|(block_id, slot_idx)| match inner.slots[slot_idx].state {
                     SlotState::Occupied { dirty: true, .. } => Some((block_id, slot_idx)),
                     _ => None,
                 })
                 .collect()
         };
+        dirty_list.sort_unstable_by_key(|&(block_id, _)| block_id);
 
         self.writeback_and_flush(&dirty_list)
     }
@@ -681,15 +871,15 @@ impl<B: BlockDevice> BlockCache<B> {
 
         for &(block_id, slot_idx) in dirty_list {
             let (lba, valid_bytes) = self.block_extent(block_id)?;
-            let data_ptr: *const RefCell<[u8; BLOCK_SIZE]> = {
+            let data_ptr: *const RefCell<Vec<u8>> = {
                 let mut inner = self.inner.borrow_mut();
                 if !matches!(inner.slots[slot_idx].state, SlotState::Occupied { block_id: b, dirty: true } if b == block_id)
                 {
                     continue;
                 }
-                // Pin across `write_sectors` so the slot's Box<RefCell> stays immovable.
+                // Pin across `write_sectors` so the slot buffer stays live.
                 inner.slots[slot_idx].pin_count += 1;
-                &*inner.slots[slot_idx].data
+                &inner.slots[slot_idx].data
             };
 
             // `Ok(Err(_))`: the device's failure; `Err(_)`: the block busy.

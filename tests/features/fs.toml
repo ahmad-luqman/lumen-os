@@ -692,7 +692,7 @@ milestone = "post-M10"
 tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::linux::exec::streaming_exec_keeps_sources_and_uses_sized_stack"]
 
 [[feature]]
-name = "M11 N1 block-level CoW snapshot store (#655): lumen-snap redirect-on-write layers, A/B crc32c layer table, merged read index, free-set rebuild, audit region, commit redo, N1 next-boot undo, clean shutdown mark, ext4 superblock base marker, SnapDevice request splitting and blk write isolation, per-volume snap gate (blocking depth-0, nested entry, killable waits, EBUSY drain timeout, closer serialization), FaultResult::Retry (direct, MADV_POPULATE, fault_in_writable, user copy), shared-mapping write-protect pass, reclaim skipping dirty pages while closed, StoreFull latch cause, boot pairing/fail-closed read-only mount, mksnapstore.py, and crash/clean/undo/commit recovery on the root ext4 volume"
+name = "M11 N1 block-level CoW snapshot store (#655): lumen-snap redirect-on-write layers, A/B crc32c layer table, merged read index, free-set rebuild, audit region, commit redo, Dropping boot recovery, clean shutdown mark, ext4 superblock base marker, SnapDevice request splitting and blk write isolation, per-volume snap gate (blocking depth-0, nested entry, killable waits, EBUSY drain timeout, closer serialization), FaultResult::Retry (direct, MADV_POPULATE, fault_in_writable, user copy), shared-mapping write-protect pass, reclaim skipping dirty pages while closed, StoreFull latch cause, boot pairing/fail-closed read-only mount, mksnapstore.py, and crash/clean/undo/commit recovery on the root ext4 volume"
 milestone = "M11"
 tests = [
     "cargo:lumen-snap",
@@ -711,12 +711,44 @@ tests = [
     "ktest:lumen_kernel::vfs::vfs_attach_store_forces_ro_on_missing_foreign_and_failing_stores",
     "ktest:lumen_kernel::vfs::ext4::ext4_reclaim_skips_dirty_pages_while_snap_gate_closed",
     "ktest:lumen_kernel::vfs::ext4::ext4_write_blocks_at_closed_snap_gate_and_resumes",
-    "ktest:lumen_kernel::vfs::ext4::ext4_undo_ro_skips_sync_flush_and_reclaim_without_tripping_latch",
     "ktest:lumen_kernel::vfs::ext4::ext4_store_full_trips_latch_with_store_full_cause",
     "ktest:lumen_kernel::shell::snap::snap_engine_io_errors_trip_device_latch_and_store_full_allows_undo",
+    "ktest:lumen_kernel::shell::snap::snap_step5_failure_recovers_via_boot_attach_undone",
     "ktest:lumen_kernel::mm::user_vm::snap_gate_fault_retry_and_every_caller_reruns",
     "ktest:lumen_kernel::mm::user_vm::snap_write_protect_shared_mapping_faults_into_new_layer",
     "ktest:lumen_kernel::blk::snap_device_splits_multi_and_partial_block_requests",
     "ktest:lumen_kernel::blk::blk_write_refuses_protected_store_and_base",
+    "scenario:test_fs::test_snapshot_survives_crash_and_commit",
+]
+
+[[feature]]
+name = "M11 N2 live `undo` (#658): live 8-step rollback (`undo`, `undo N`, `undo all`) with pre-commit ENOMEM handling, leaf-selective page-cache unmap preserving CoW private pages, BlockCache::invalidate_all, zero-alloc cache invalidation and ext4plus reload, unique per-volume i_generation across free and reallocation, inode revalidation by (in-use, file type, i_generation), stale inodes (ESTALE, SIGBUS, ENOENT for stale cwd while chdir away works), stale mount detach across MNT_NAMESPACES, detached inodes preserved, StoreFull latch reset restoring writability, FROZEN refusal (EROFS), and exact rootfs restore with open/mapped handles (`m11_undo`)"
+milestone = "M11"
+tests = [
+    "cargo:lumen-bcache",
+    "cargo:lumen-snap",
+    "cargo:lumen-vfs",
+    "harness:test_klog::test_snap_log_patterns_match_kernel_strings[*]",
+    "ktest:lumen_kernel::mm::user_vm::snap_undo_unmap_preserves_cow_private_pages_and_unmaps_cache_leaves",
+    "ktest:lumen_kernel::vfs::ext4::ext4_inode_generation_is_unique_across_free_and_reallocation",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_revalidates_unchanged_freed_and_reused_inodes",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_invalidation_unmaps_mapped_page",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_resets_store_full_and_restores_writability",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_enomem_before_commit_leaves_volume_intact",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_allocates_nothing_after_commit_point",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_step7_read_error_fails_closed_on_unrevalidated_inodes",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_reclaim_race_cannot_resurrect_skipped_inode",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_pinned_block_refuses_ebusy_before_discard",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_preserves_generation_counter_across_repeated_undos",
+    "ktest:lumen_kernel::vfs::ext4::ext4_corrupt_trip_after_store_full_escalates_and_refuses_undo",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_clean_has_journal_volume_succeeds",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_wakes_blocked_advisory_lock_waiters",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_fork_preserves_stale_private_cow_page",
+    "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_out_of_order_guard_drop_keeps_thread_active_until_last",
+    "ktest:lumen_kernel::shell::snap::snap_engine_io_errors_trip_device_latch_and_store_full_allows_undo",
+    "ktest:lumen_kernel::shell::snap::snap_step5_failure_recovers_via_boot_attach_undone",
+    "ktest:lumen_kernel::linux::exec::exec_holds_snap_gate_until_loaded_so_closer_waits",
+    "ktest:lumen_kernel::linux::exec::exec_dynamic_binary_and_error_paths_release_snap_gate_cleanly",
+    "scenario:test_fs::test_snapshot_restore_exact_on_rootfs",
     "scenario:test_fs::test_snapshot_survives_crash_and_commit",
 ]

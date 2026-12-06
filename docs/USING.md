@@ -317,8 +317,8 @@ The disk is attached read-write, so changes persist in
 `build/alpine-rootfs.ext4`. To start over with a fresh image, delete it and
 run `make rootfs` again.
 
-**Block-level volume snapshots** (`make run ROOTFS=1 SNAP=1`, #655): attaching
-a snapshot store lets you snapshot, commit, and undo the entire root ext4
+**Block-level volume snapshots** (`make run ROOTFS=1 SNAP=1`, #655, #658): attaching
+a snapshot store lets you snapshot, commit, and live-undo the entire root ext4
 volume while keeping the base disk frozen:
 
 ```text
@@ -326,8 +326,16 @@ snap [label]                       # take a snapshot and print its id (max 64 la
 snap status                        # store size and use, layer count, open layer blocks, clean mark
 snap list                          # snapshot id, state, parent, blocks, time, label
 snap commit                        # fold every layer into the base volume and empty the store
-undo [all | <id>]                  # schedule undo to latest, first (`all`), or snapshot <id> (N1: takes effect at next boot; volume goes read-only until reboot)
+undo [all | <id>]                  # roll the volume back live to latest, first (`all`), or snapshot <id> (restores immediately without reboot)
 ```
+
+`undo` keeps snapshot `<id>` intact, drops every snapshot above it, and empties
+the Open layer after `<id>`, so you can undo back to `<id>` again (and later
+snapshots are deleted). Clean `has_journal` volumes undo normally; a volume
+whose journal needs recovery mounts read-only and refuses `undo`. Running
+programs keep working: files that existed before the snapshot refresh to their
+pre-snapshot bytes, while open handles to files created after the snapshot
+answer `ESTALE` (and their mappings deliver `SIGBUS`).
 
 **Audit log** (#660, also requires the snapshot store):
 
@@ -341,8 +349,8 @@ audit verify HASH                  # also compare the current head against a 64-
 Refused `sandbox --net allow=...` connects generate `denied_connect` records,
 rate-limited with the sandbox WARN. Record times are nanoseconds since boot;
 sequence numbers continue across boots. Records live outside the volume
-snapshots and survive undo. Each sector append is flushed; the 16 MiB region holds 32,768
-records and never wraps. A full region or device failure refuses synchronous
+snapshots and survive live undo and reboot. Each sector append is flushed;
+the 16 MiB region holds 32,768 records and never wraps. A full region or device failure refuses synchronous
 appends, with one ERROR explaining the cause; a device failure latches until reboot
 and also makes the paired volume read-only. A lone invalid final slot followed only
 by zeros is ignored with a boot WARN. Verification accepts the preceding head, and
