@@ -81,8 +81,8 @@ if [[ -f "$STAGE/usr/local/lib/libm7.so" ]]; then
     PYTHONPATH="$ROOT/tools/harness" uv run --frozen --project "$ROOT" \
         python -m lumen_harness.rootfs "$STAGE/usr/local/lib/libm7.so" --rootfs-dir "$STAGE" --no-interp
 fi
-# S1's credential probe and X's X-ray probe are static; T's window probe below is dynamic musl.
-for bin in m11_cred m11_xray; do
+# S1's credential probe, X's X-ray probe, and N2's live-undo probe are static; T's window probe below is dynamic musl.
+for bin in m11_cred m11_xray m11_undo; do
     if [[ -f "$STAGE/usr/local/bin/$bin" ]]; then
         PYTHONPATH="$ROOT/tools/harness" uv run --frozen --project "$ROOT" \
             python -m lumen_harness.rootfs "$STAGE/usr/local/bin/$bin" --rootfs-dir "$STAGE" --no-interp

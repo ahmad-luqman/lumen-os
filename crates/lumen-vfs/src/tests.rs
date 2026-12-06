@@ -10939,3 +10939,451 @@ fn creation_rollback_error_preserves_initialization_error() {
     assert_eq!(open_inode(&env, None, b"/failed", OpenFlags(OpenFlags::O_CREAT), 0o755, 0).err(), Some(VfsError::Perm));
     assert_eq!(root.root.lookup(b"failed").err(), Some(VfsError::NoEnt));
 }
+
+#[test]
+fn stale_error_cache_invalidation_and_namespace_mount_detach() {
+    use crate::namespace::resolve::{CachedLookup, compute_cwd_path as ns_cwd, resolve_path};
+    use core::sync::atomic::AtomicBool;
+
+    assert_eq!(VfsError::Stale.to_errno(), 116);
+    assert_eq!(alloc::format!("{}", VfsError::Stale), "ESTALE (116)");
+
+    struct ToggleStaleInode {
+        inner: Arc<dyn VfsInode>,
+        stale: Arc<AtomicBool>,
+    }
+    impl VfsInode for ToggleStaleInode {
+        fn lock_id(&self) -> u64 {
+            self.inner.lock_id()
+        }
+        fn dev_id(&self) -> DevId {
+            self.inner.dev_id()
+        }
+        fn ino(&self) -> Ino {
+            self.inner.ino()
+        }
+        fn inode_type(&self) -> InodeType {
+            self.inner.inode_type()
+        }
+        fn open_count(&self) -> u32 {
+            self.inner.open_count()
+        }
+        fn inc_open_count(&self) {
+            self.inner.inc_open_count();
+        }
+        fn dec_open_count(&self) -> u32 {
+            self.inner.dec_open_count()
+        }
+        fn is_detached(&self) -> bool {
+            self.inner.is_detached()
+        }
+        fn is_stale(&self) -> bool {
+            self.stale.load(Ordering::Acquire)
+        }
+        fn stat(&self) -> Result<Metadata, VfsError> {
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
+            self.inner.stat()
+        }
+        fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
+            self.inner.lookup(name)
+        }
+        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.create(name, mode)
+        }
+        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.mkdir(name, mode)
+        }
+        fn mknod(&self, name: &[u8], t: InodeType, mode: u16, rdev: DevId) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.mknod(name, t, mode, rdev)
+        }
+        fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
+            self.inner.unlink(name)
+        }
+        fn rmdir(&self, name: &[u8]) -> Result<(), VfsError> {
+            self.inner.rmdir(name)
+        }
+        fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
+            self.inner.link(name, target)
+        }
+        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.symlink(name, target)
+        }
+        fn readlink(&self) -> Result<Vec<u8>, VfsError> {
+            self.inner.readlink()
+        }
+        fn rename(&self, o: &[u8], d: &Arc<dyn VfsInode>, n: &[u8], f: RenameFlags) -> Result<(), VfsError> {
+            self.inner.rename(o, d, n, f)
+        }
+        fn readdir(&self, c: u64, out: &mut Vec<DirEntry>, m: usize) -> Result<(), VfsError> {
+            self.inner.readdir(c, out, m)
+        }
+        fn truncate(&self, s: u64) -> Result<(), VfsError> {
+            self.inner.truncate(s)
+        }
+        fn set_mode(&self, m: u16) -> Result<(), VfsError> {
+            self.inner.set_mode(m)
+        }
+        fn set_owner(&self, u: Option<u32>, g: Option<u32>) -> Result<(), VfsError> {
+            self.inner.set_owner(u, g)
+        }
+        fn set_times(&self, a: SetTime, m: SetTime) -> Result<(), VfsError> {
+            self.inner.set_times(a, m)
+        }
+        fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, VfsError> {
+            self.inner.read_at(o, b)
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> Result<usize, VfsError> {
+            self.inner.write_at(o, b)
+        }
+        fn read_page(&self, p: u64, b: &mut [u8; 4096]) -> Result<usize, VfsError> {
+            self.inner.read_page(p, b)
+        }
+        fn write_page(&self, p: u64, b: &[u8]) -> Result<(), VfsError> {
+            self.inner.write_page(p, b)
+        }
+        fn sync(&self, d: bool) -> Result<(), VfsError> {
+            self.inner.sync(d)
+        }
+        fn with_locks_mut(&self, f: &mut dyn FnMut(&mut AdvisoryLocks)) -> Result<(), VfsError> {
+            self.inner.with_locks_mut(f)
+        }
+    }
+
+    // 1. Dentry/inode cache invalidation for one device evicts that device's
+    //    inodes and dentries (including cross-dev dentries targeting it) while
+    //    leaving other devices alone, and `entry_stale` evicts stale inodes.
+    let (env, root_fs_env) = setup_vfs();
+    let other_mp = mkdir_at(&env, None, b"/other", 0o755, 0).unwrap();
+    let other_fs = MemFs::new(DevId::TMPFS, "tmpfs", false);
+    env.mount(other_mp, "/other", other_fs.clone()).unwrap();
+    let (root_a, _) = open_inode(&env, None, b"/a", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).unwrap();
+    let (other_file, _) = open_inode(&env, None, b"/other/keep", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).unwrap();
+    // Insert a synthetic cross-device dentry under TMPFS pointing at a ROOT inode
+    // to pin DentryCache::invalidate_fs's target-dev check.
+    env.dentry_insert(
+        DevId::TMPFS,
+        other_fs.root_inode().ino(),
+        b"to_root",
+        crate::cache::DentryTarget { dev: DevId::ROOT, ino: root_a.ino() },
+    );
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_some());
+    assert!(env.dentry_lookup_inode(DevId::ROOT, root_fs_env.root_inode().ino(), b"a").0.is_some());
+    assert!(env.dentry_lookup_inode(DevId::TMPFS, other_fs.root_inode().ino(), b"to_root").0.is_some());
+    let dentries_before = env.dentry_count();
+    assert!(dentries_before >= 3);
+
+    let mut scratch_inv = env.prepare_fs_invalidation(DevId::ROOT).unwrap();
+    assert_eq!(env.invalidate_fs_caches_with(DevId::ROOT, &mut scratch_inv), 0);
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_none());
+    assert!(env.dentry_lookup_inode(DevId::ROOT, root_fs_env.root_inode().ino(), b"a").0.is_none());
+    assert!(env.dentry_lookup_inode(DevId::TMPFS, other_fs.root_inode().ino(), b"to_root").0.is_none());
+    // Only TMPFS->TMPFS (`keep`) remains in DentryCache: both ROOT->ROOT (`a`, `other`)
+    // and TMPFS->ROOT (`to_root`) were evicted.
+    assert_eq!(env.dentry_count(), 1);
+    assert!(env.inode_get(DevId::TMPFS, other_file.ino()).is_some());
+    assert!(env.dentry_lookup_inode(DevId::TMPFS, other_fs.root_inode().ino(), b"keep").0.is_some());
+
+    // `entry_stale` treats `is_stale() == true` as absent even without `evict_fs`.
+    // Also verify `get_or_insert` never caches or unifies a stale inode (kills V2).
+    let always_stale: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: root_a.clone(), stale: Arc::new(AtomicBool::new(true)) });
+    let ret_empty = env.inode_get_or_insert(always_stale.clone());
+    assert!(Arc::ptr_eq(&ret_empty, &always_stale));
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_none());
+    let toggle_flag = Arc::new(AtomicBool::new(false));
+    let toggle_inode: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: root_a.clone(), stale: Arc::clone(&toggle_flag) });
+    let _ = env.inode_get_or_insert(toggle_inode.clone());
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_some());
+    let ret_with_live = env.inode_get_or_insert(always_stale.clone());
+    assert!(Arc::ptr_eq(&ret_with_live, &always_stale));
+    assert!(Arc::ptr_eq(&env.inode_get(DevId::ROOT, root_a.ino()).unwrap(), &toggle_inode));
+    toggle_flag.store(true, Ordering::Release);
+    assert!(env.inode_get(DevId::ROOT, root_a.ino()).is_none());
+
+    // `evict_fs_into` overflow (kills V3 and V4): capacity 1 over 3 entries
+    // evicts 1, returns overflow = 2, and the remaining 2 stay in the map but
+    // are treated as stale on probe due to bumped `fs_evict_gen`.
+    {
+        let mut ic = crate::cache::InodeCache::new();
+        let dev = DevId::makedev(0, 77);
+        let ov_fs = MemFs::new(dev, "ov", false);
+        let f1 = ov_fs.root_inode().create(b"f1", 0o644).unwrap();
+        let f2 = ov_fs.root_inode().create(b"f2", 0o644).unwrap();
+        let f3 = ov_fs.root_inode().create(b"f3", 0o644).unwrap();
+        let mut rel = crate::cache::Released::new();
+        let _ = ic.get_or_insert(f1.clone(), &mut rel);
+        let _ = ic.get_or_insert(f2.clone(), &mut rel);
+        let _ = ic.get_or_insert(f3.clone(), &mut rel);
+        assert_eq!(ic.dev_entry_count(dev), 3);
+        let gen_before = ic.removal_gen();
+        ic.ensure_dev_evict_slot(dev).unwrap();
+        let mut evicted = Vec::with_capacity(1);
+        assert_eq!(ic.evict_fs_into(dev, &mut evicted), 2);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(ic.dev_entry_count(dev), 2);
+        // Subsequent freshness probes treat all 3 as evicted via bumped `fs_evict_gen`.
+        for f in [&f1, &f2, &f3] {
+            let mut r = crate::cache::Released::new();
+            assert!(ic.get_if_fresh(dev, f.ino(), gen_before, &mut r).is_none());
+        }
+        assert_eq!(ic.dev_entry_count(dev), 2);
+    }
+
+    // 2. Stale mountpoint + stale bind root + descendant mounts are detached across
+    //    two namespaces, uncovering the parent filesystem's directories and bumping
+    //    topology generation; healthy mounts and a stale namespace root stay attached;
+    //    stale dir cwd and stale non-dir path both yield ENOENT.
+    let root_fs = MemFs::new(DevId::makedev(0, 70), "root", false);
+    let sub_fs1 = MemFs::new(DevId::makedev(0, 71), "sub1", false);
+    let child_fs = MemFs::new(DevId::makedev(0, 73), "child", false);
+    let keep_fs = MemFs::new(DevId::makedev(0, 74), "keep", false);
+
+    let mp_raw = root_fs.root_inode().mkdir(b"stale_mp", 0o755).unwrap();
+    let bind_src_raw = root_fs.root_inode().mkdir(b"stale_bind", 0o755).unwrap();
+    let bind_dst_raw = root_fs.root_inode().mkdir(b"bind_dst", 0o755).unwrap();
+    let keep_mp_raw = root_fs.root_inode().mkdir(b"keep_mp", 0o755).unwrap();
+    let stale_file_raw = root_fs.root_inode().create(b"stale_file", 0o644).unwrap();
+    let _ = sub_fs1.root_inode().mkdir(b"nested", 0o755).unwrap();
+
+    let stale_mp_flag = Arc::new(AtomicBool::new(false));
+    let stale_bind_flag = Arc::new(AtomicBool::new(false));
+    let stale_file_flag = Arc::new(AtomicBool::new(false));
+
+    let stale_mp_node: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: mp_raw.clone(), stale: Arc::clone(&stale_mp_flag) });
+    let stale_bind_node: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: bind_src_raw, stale: Arc::clone(&stale_bind_flag) });
+    let stale_file_node: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: stale_file_raw, stale: Arc::clone(&stale_file_flag) });
+
+    let ns = MntNamespace::<TestLocks>::new(root_fs.clone(), 0).unwrap();
+    let ns_root = ns.root().unwrap();
+    let tables = VfsTables::<TestLocks>::new(|_, _| Ok(()), |_, _| Ok(()));
+    let lookup = CachedLookup { caches: &tables, real_access: false };
+
+    let mp_path = ns_root.mount().filesystem_path(stale_mp_node.clone()).unwrap();
+    let bind_src_path = ns_root.mount().filesystem_path(stale_bind_node.clone()).unwrap();
+    let bind_dst_path = ns_root.mount().filesystem_path(bind_dst_raw.clone()).unwrap();
+    let keep_mp_path = ns_root.mount().filesystem_path(keep_mp_raw).unwrap();
+    let stale_file_path = ns_root.mount().filesystem_path(stale_file_node).unwrap();
+
+    // Mount sub_fs1 at stale_mp, child_fs under sub_fs1/nested, bind stale_bind onto bind_dst, and keep_fs at keep_mp.
+    let m1 = ns.mount(&mp_path, sub_fs1, 0).unwrap();
+    let nested = resolve_path(&lookup, &ns_root, &m1, b"nested", ResolveFlags::default()).unwrap();
+    let m_child = ns.mount(&nested, child_fs, 0).unwrap();
+    let m_bind = ns.bind(&bind_src_path, &bind_dst_path, false, &lookup).unwrap();
+    let m_keep = ns.mount(&keep_mp_path, keep_fs, 0).unwrap();
+    assert_eq!(ns.mount_count(), 5);
+
+    // Clone into a second namespace so both hold the stale mounts.
+    let copy = ns.copy_mnt_ns(&ns_root, &ns_root).unwrap();
+    let ns2 = copy.namespace;
+    let ns2_root = copy.root;
+    assert_eq!(ns2.mount_count(), 5);
+
+    // Mark stale_mp, stale_bind, and stale_file stale.
+    stale_mp_flag.store(true, Ordering::Release);
+    stale_bind_flag.store(true, Ordering::Release);
+    stale_file_flag.store(true, Ordering::Release);
+    assert_eq!(ns_cwd(&lookup, &ns_root, &mp_path), Err(VfsError::NoEnt));
+    // Stale non-directory naming also returns ENOENT (kills V6/V7).
+    assert_eq!(crate::namespace::resolve::compute_path_name(&lookup, &ns_root, &stale_file_path), Err(VfsError::NoEnt));
+
+    // Bounded capacity-0 scratch must not allocate or panic; reports overflow.
+    // (Not tested here: mid-subtree overflow requiring concurrent mounts in
+    // another thread racing between `prepare_stale_detach` and step 7.)
+    let mut zero_scratch = StaleDetachScratch::try_with_capacity(0).unwrap();
+    let (det0, ov0) = ns.detach_stale_mounts_with(&mut zero_scratch);
+    assert_eq!(det0, 0);
+    assert!(ov0 >= 2);
+    assert_eq!(ns.mount_count(), 5);
+
+    let gen1_before = ns.generation();
+    let gen2_before = ns2.generation();
+    let mut scratch =
+        StaleDetachScratch::try_with_capacities(ns.mount_count(), ns.mount_count() + ns2.mount_count()).unwrap();
+    assert_eq!(ns.detach_stale_mounts_with(&mut scratch), (3, 0));
+    assert_eq!(ns2.detach_stale_mounts_with(&mut scratch), (3, 0));
+    assert_eq!(ns.mount_count(), 2);
+    assert_eq!(ns2.mount_count(), 2);
+    assert!(ns.generation() > gen1_before);
+    assert!(ns2.generation() > gen2_before);
+    assert!(ns.check_mnt(&ns_root).is_ok());
+    assert!(ns.check_mnt(&m_keep).is_ok());
+    assert!(ns.check_mnt(&m1).is_err());
+    assert!(ns.check_mnt(&m_child).is_err());
+    assert!(ns.check_mnt(&m_bind).is_err());
+
+    // What the detached mounts covered becomes visible again (kills V8/V9/V10).
+    let uncovered_mp = resolve_path(&lookup, &ns_root, &ns_root, b"stale_mp", ResolveFlags::default()).unwrap();
+    assert_eq!(uncovered_mp.mount().id(), ns_root.mount().id());
+    assert_eq!(uncovered_mp.inode().ino(), mp_raw.ino());
+    let uncovered_dst = resolve_path(&lookup, &ns_root, &ns_root, b"bind_dst", ResolveFlags::default()).unwrap();
+    assert_eq!(uncovered_dst.mount().id(), ns_root.mount().id());
+    assert_eq!(uncovered_dst.inode().ino(), bind_dst_raw.ino());
+    let uncovered_dst2 = resolve_path(&lookup, &ns2_root, &ns2_root, b"bind_dst", ResolveFlags::default()).unwrap();
+    assert_eq!(uncovered_dst2.mount().id(), ns2_root.mount().id());
+    assert_eq!(uncovered_dst2.inode().ino(), bind_dst_raw.ino());
+    // Mounting again on the uncovered mountpoint proves `tree.children` was cleaned (kills V10).
+    let remount_fs = MemFs::new(DevId::makedev(0, 74), "remount", false);
+    let remounted = ns.mount(&uncovered_dst, remount_fs, 0).unwrap();
+    assert_eq!(ns.mount_count(), 3);
+    ns.umount(&remounted, 0).unwrap();
+    assert_eq!(ns.mount_count(), 2);
+
+    // 3. A stale namespace root is NOT detached (Linux refuses to detach a root).
+    struct StaleRootFs {
+        inner: Arc<MemFs>,
+        root: Arc<dyn VfsInode>,
+    }
+    impl FileSystem for StaleRootFs {
+        fn dev_id(&self) -> DevId {
+            self.inner.dev_id()
+        }
+        fn name(&self) -> &'static str {
+            "stale-root"
+        }
+        fn root_inode(&self) -> Arc<dyn VfsInode> {
+            self.root.clone()
+        }
+        fn sync(&self) -> Result<(), VfsError> {
+            Ok(())
+        }
+        fn read_only(&self) -> bool {
+            false
+        }
+    }
+    let sr_fs_inner = MemFs::new(DevId::makedev(0, 75), "sr", false);
+    let sr_flag = Arc::new(AtomicBool::new(false));
+    let sr_root: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: sr_fs_inner.root_inode(), stale: Arc::clone(&sr_flag) });
+    let sr_ns = MntNamespace::<TestLocks>::new(Arc::new(StaleRootFs { inner: sr_fs_inner, root: sr_root }), 0).unwrap();
+    sr_flag.store(true, Ordering::Release);
+    assert_eq!(sr_ns.detach_stale_mounts_with(&mut scratch), (0, 0));
+    assert_eq!(sr_ns.mount_count(), 1);
+    assert!(sr_ns.root().is_ok());
+    drop(scratch);
+
+    // 4. Race recheck at `namespace/resolve.rs:389` (kills V17): a directory
+    //    that becomes stale BETWEEN `lookup.parent` (`lookup(b"..")`) and the
+    //    recheck must yield `ENOENT` (not `ESTALE` from `stat()`).
+    {
+        struct FlipOnDotDotInode {
+            inner: Arc<dyn VfsInode>,
+            stale: AtomicBool,
+        }
+        impl VfsInode for FlipOnDotDotInode {
+            fn lock_id(&self) -> u64 {
+                self.inner.lock_id()
+            }
+            fn dev_id(&self) -> DevId {
+                self.inner.dev_id()
+            }
+            fn ino(&self) -> Ino {
+                self.inner.ino()
+            }
+            fn inode_type(&self) -> InodeType {
+                self.inner.inode_type()
+            }
+            fn open_count(&self) -> u32 {
+                self.inner.open_count()
+            }
+            fn inc_open_count(&self) {
+                self.inner.inc_open_count();
+            }
+            fn dec_open_count(&self) -> u32 {
+                self.inner.dec_open_count()
+            }
+            fn is_detached(&self) -> bool {
+                self.inner.is_detached()
+            }
+            fn is_stale(&self) -> bool {
+                self.stale.load(Ordering::Acquire)
+            }
+            fn stat(&self) -> Result<Metadata, VfsError> {
+                if self.is_stale() {
+                    return Err(VfsError::Stale);
+                }
+                self.inner.stat()
+            }
+            fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+                let res = self.inner.lookup(name);
+                if name == b".." {
+                    self.stale.store(true, Ordering::Release);
+                }
+                res
+            }
+            fn create(&self, n: &[u8], m: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+                self.inner.create(n, m)
+            }
+            fn mkdir(&self, n: &[u8], m: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+                self.inner.mkdir(n, m)
+            }
+            fn mknod(&self, n: &[u8], t: InodeType, m: u16, r: DevId) -> Result<Arc<dyn VfsInode>, VfsError> {
+                self.inner.mknod(n, t, m, r)
+            }
+            fn unlink(&self, n: &[u8]) -> Result<(), VfsError> {
+                self.inner.unlink(n)
+            }
+            fn rmdir(&self, n: &[u8]) -> Result<(), VfsError> {
+                self.inner.rmdir(n)
+            }
+            fn link(&self, n: &[u8], t: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
+                self.inner.link(n, t)
+            }
+            fn symlink(&self, n: &[u8], t: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+                self.inner.symlink(n, t)
+            }
+            fn readlink(&self) -> Result<Vec<u8>, VfsError> {
+                self.inner.readlink()
+            }
+            fn rename(&self, o: &[u8], d: &Arc<dyn VfsInode>, n: &[u8], f: RenameFlags) -> Result<(), VfsError> {
+                self.inner.rename(o, d, n, f)
+            }
+            fn readdir(&self, c: u64, o: &mut Vec<DirEntry>, m: usize) -> Result<(), VfsError> {
+                self.inner.readdir(c, o, m)
+            }
+            fn truncate(&self, s: u64) -> Result<(), VfsError> {
+                self.inner.truncate(s)
+            }
+            fn set_mode(&self, m: u16) -> Result<(), VfsError> {
+                self.inner.set_mode(m)
+            }
+            fn set_owner(&self, u: Option<u32>, g: Option<u32>) -> Result<(), VfsError> {
+                self.inner.set_owner(u, g)
+            }
+            fn set_times(&self, a: SetTime, m: SetTime) -> Result<(), VfsError> {
+                self.inner.set_times(a, m)
+            }
+            fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, VfsError> {
+                self.inner.read_at(o, b)
+            }
+            fn write_at(&self, o: u64, b: &[u8]) -> Result<usize, VfsError> {
+                self.inner.write_at(o, b)
+            }
+            fn read_page(&self, p: u64, b: &mut [u8; 4096]) -> Result<usize, VfsError> {
+                self.inner.read_page(p, b)
+            }
+            fn write_page(&self, p: u64, b: &[u8]) -> Result<(), VfsError> {
+                self.inner.write_page(p, b)
+            }
+            fn sync(&self, d: bool) -> Result<(), VfsError> {
+                self.inner.sync(d)
+            }
+            fn with_locks_mut(&self, f: &mut dyn FnMut(&mut AdvisoryLocks)) -> Result<(), VfsError> {
+                self.inner.with_locks_mut(f)
+            }
+        }
+        let race_dir_raw = root_fs.root_inode().mkdir(b"race_dir", 0o755).unwrap();
+        let race_dir: Arc<dyn VfsInode> =
+            Arc::new(FlipOnDotDotInode { inner: race_dir_raw, stale: AtomicBool::new(false) });
+        let race_path = ns_root.mount().filesystem_path(race_dir).unwrap();
+        assert_eq!(ns_cwd(&lookup, &ns_root, &race_path), Err(VfsError::NoEnt));
+    }
+}

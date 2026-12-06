@@ -455,15 +455,20 @@ fn fork_map_error(err: MapError) -> UserVmError {
 }
 
 /// Snapshot sizes while Lock 1 keeps every mapped-file reference live.
-fn file_sizes(inner: &AddressSpaceInner) -> Result<BTreeMap<u64, u64>, UserVmError> {
+/// A stale backing inode (e.g. retired by live `undo`, #658) yields `None` so
+/// `fork_copy` succeeds and preserves existing private CoW leaves while
+/// non-resident pages keep faulting with `SIGBUS`.
+fn file_sizes(inner: &AddressSpaceInner) -> Result<BTreeMap<u64, Option<u64>>, UserVmError> {
     inner
         .mapped_files
         .iter()
-        .map(|(&id, file)| {
-            file.inode().stat().map(|stat| (id, stat.size)).map_err(|err| {
+        .map(|(&id, file)| match file.inode().stat() {
+            Ok(stat) => Ok((id, Some(stat.size))),
+            Err(VfsError::Stale) => Ok((id, None)),
+            Err(err) => {
                 log::error!(target: "mm", "fork stat failed for mapped file {id}: {err:?}");
-                UserVmError::OutOfMemory
-            })
+                Err(UserVmError::OutOfMemory)
+            }
         })
         .collect()
 }
@@ -582,7 +587,7 @@ fn fork_inherits(
     vma: &Vma,
     va: VirtAddr,
     leaf: &lumen_mm::paging::Mapping,
-    sizes: &BTreeMap<u64, u64>,
+    sizes: &BTreeMap<u64, Option<u64>>,
 ) -> bool {
     if leaf.shared || vma.flags.contains(VmaFlags::DONTFORK) {
         return false;
@@ -596,8 +601,8 @@ fn fork_inherits(
         }
     }
     if let Backing::File(fm) = vma.backing
-        && fm.offset + (va.as_u64() - vma.start)
-            >= *sizes.get(&fm.file_id).expect("every file VMA has a mapped_files entry and a size")
+        && let Some(size) = *sizes.get(&fm.file_id).expect("every file VMA has a mapped_files entry and a size")
+        && fm.offset + (va.as_u64() - vma.start) >= size
     {
         return false; // never inherit a private copy wholly past EOF
     }
@@ -857,6 +862,27 @@ impl Mappers {
         weaks.into_iter().filter_map(|w| w.upgrade()).collect()
     }
 
+    fn try_snapshot(&self) -> Result<Vec<Arc<AddressSpace>>, VfsError> {
+        let mut out: Vec<Arc<AddressSpace>> = Vec::new();
+        loop {
+            let need = self.spaces.lock().len();
+            if out.capacity() < need {
+                out.try_reserve_exact(need).map_err(|_| VfsError::NoMem)?;
+            }
+            let list = self.spaces.lock();
+            if list.len() <= out.capacity() {
+                // `Weak::upgrade` only increments strong counts (never drops
+                // under the SpinLock) and `out` already has capacity >= list.len().
+                for w in list.iter() {
+                    if let Some(space) = w.upgrade() {
+                        out.push(space);
+                    }
+                }
+                return Ok(out);
+            }
+        }
+    }
+
     /// True if no live address space currently maps this file.
     pub(crate) fn is_empty(&self) -> bool {
         self.spaces.lock().iter().all(|w| w.strong_count() == 0)
@@ -901,6 +927,28 @@ pub fn write_protect_file_mappings(inode: &dyn VfsInode) -> usize {
     let spaces = page_cache::page_cache_mappers(inode).map_or_else(Vec::new, Mappers::snapshot);
     let file_id = file_id_of(inode);
     spaces.into_iter().map(|space| space.write_protect_shared_file(file_id)).sum()
+}
+
+/// Unmap every page-cache-backed (`PTE_SHARED`) leaf of `inode` in every
+/// address space currently mapping it, leaving already-CoW'd private pages
+/// mapped (M11 N2, #658, `ARCHITECTURE.md` section 8).
+///
+/// Must be called by live `undo` (step 2) while holding `GateClosed`, with no
+/// VFS or address-space lock held and interrupts enabled. Returns `NoMem` if
+/// snapshot buffers cannot be allocated before the undo commit point; a `NoMem`
+/// on a later space may follow partial unmaps of earlier spaces (harmless: those
+/// leaves simply refault from the untouched page cache).
+pub fn invalidate_file_cache_mappings(inode: &dyn VfsInode) -> Result<usize, VfsError> {
+    let spaces = match page_cache::page_cache_mappers(inode) {
+        Some(mappers) => mappers.try_snapshot()?,
+        None => Vec::new(),
+    };
+    let file_id = file_id_of(inode);
+    let mut total = 0usize;
+    for space in spaces {
+        total += space.invalidate_file_cache_leaves(file_id)?;
+    }
+    Ok(total)
 }
 
 /// A file description as [`AddressSpace::mmap_file`] maps it: what the
@@ -1753,7 +1801,7 @@ impl AddressSpace {
         parent: &AddressSpaceInner,
         child: &Self,
         _copied: &mut AddressSpaceInner,
-        sizes: &BTreeMap<u64, u64>,
+        sizes: &BTreeMap<u64, Option<u64>>,
     ) -> Result<(), UserVmError> {
         let mut count = 0;
         let mut addr = USER_MIN;
@@ -1966,11 +2014,10 @@ impl AddressSpace {
                     let mut buffer = [0u8; PAGE_SIZE as usize];
                     for off in (0..len).step_by(buffer.len()) {
                         let count = (len - off).min(buffer.len());
-                        // Exception to ARCHITECTURE section 9's snap-gate rule (#655):
-                        // this read enters the ext4 snap gate while Lock 1 (`inner`) is
-                        // held. No deadlock with the write-protect pass is possible
-                        // because this fresh ELF-loading space is not yet on any
-                        // inode's `Mappers` list.
+                        // Nested ext4 snap-gate read (depth > 0, #658): exec
+                        // has held the volume's gate since `execve` /
+                        // `Image::parse` (before taking Lock 1), so this read
+                        // passes immediately without blocking on a closer.
                         image
                             .source
                             .read_exact((file_offset + off) as u64, &mut buffer[..count])
@@ -2382,6 +2429,74 @@ impl AddressSpace {
             })
             .collect();
         ranges.into_iter().map(|(start, end)| self.unmap_range_locked(&mut inner, start, end)).sum()
+    }
+
+    /// Unmap only page-cache-backed (`PTE_SHARED`, tracked in `pinned_pages`)
+    /// leaves of `file_id` in this address space, shooting down the TLB across
+    /// active CPUs before releasing their `WritableMap` guards and cache pins
+    /// (M11 N2, #658).
+    ///
+    /// Private CoW'd copies inside `MAP_PRIVATE` VMAs of `file_id` are not in
+    /// `pinned_pages` and stay mapped untouched.
+    pub fn invalidate_file_cache_leaves(&self, file_id: u64) -> Result<usize, VfsError> {
+        let mut inner = self.inner.lock();
+        if inner.torn_down {
+            return Ok(0);
+        }
+        let count: usize = inner
+            .vmas
+            .iter()
+            .filter_map(|vma| match vma.backing {
+                Backing::File(fm) if fm.file_id == file_id => Some((vma.start, vma.end)),
+                _ => None,
+            })
+            .map(|(start, end)| inner.pinned_pages.range(start..end).count())
+            .sum();
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut vas: Vec<u64> = Vec::new();
+        vas.try_reserve_exact(count).map_err(|_| VfsError::NoMem)?;
+        for (start, end) in inner.vmas.iter().filter_map(|vma| match vma.backing {
+            Backing::File(fm) if fm.file_id == file_id => Some((vma.start, vma.end)),
+            _ => None,
+        }) {
+            for (&va, _) in inner.pinned_pages.range(start..end) {
+                vas.push(va);
+            }
+        }
+        let mut leaves = 0usize;
+        let mut pending = PendingShoot::new();
+        let mut i = 0usize;
+        while i < vas.len() {
+            let run_start = vas[i];
+            let mut run_end = run_start + PAGE_SIZE;
+            i += 1;
+            while i < vas.len() && vas[i] == run_end {
+                run_end += PAGE_SIZE;
+                i += 1;
+            }
+            // SAFETY: `self.root` is owned by `self`, Lock 1 (`inner`) is held,
+            // and every page in `[run_start, run_end)` is in `inner.pinned_pages`
+            // (a `PTE_SHARED` page-cache leaf). All removed translations are
+            // retired by `pending.flush(self)` before dropping `writable_maps`
+            // and `pinned_pages` below.
+            unsafe {
+                self.unmap_leaves(run_start, run_end, |leaf| {
+                    debug_assert!(leaf.was_shared, "pinned_pages leaf at {} was not PTE_SHARED", leaf.va);
+                    leaves += 1;
+                    release_order::step(&leaf, release_order::Step::Cleared);
+                    note_shared_leaf(&inner.writable_maps, &leaf);
+                    pending.add(&leaf);
+                });
+            }
+        }
+        pending.flush(self);
+        for va in vas {
+            inner.writable_maps.remove(&va);
+            inner.pinned_pages.remove(&va);
+        }
+        Ok(leaves)
     }
 
     /// Write-protect every shared writable leaf of `file_id` in this address
@@ -3678,13 +3793,13 @@ fn file_page(
     let index = offset / PAGE_SIZE;
     let result = mmap_page(file.inode(), index);
     let err = match result {
-        Err(e) if !matches!(e, VfsError::NoMem | VfsError::Range | VfsError::Io) => e,
+        Err(e) if !matches!(e, VfsError::NoMem | VfsError::Range | VfsError::Io | VfsError::Stale) => e,
         other => {
             // Any other outcome ends this file's streak of warned failures.
             inner.fault_warned.take_if(|(id, _)| *id == fm.file_id);
             return other.map_err(|e| match e {
                 VfsError::NoMem => FaultResult::OutOfMemory,
-                _ => FaultResult::BusError, // `Range`, or `Io` (`ext4` logged it)
+                _ => FaultResult::BusError, // `Range`, `Stale`, or `Io` (`ext4` logged it)
             });
         }
     };
@@ -8934,6 +9049,86 @@ crate::ktest!(
 
         space.teardown();
         kassert_eq!(budget.charged(), 0);
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+crate::ktest!(
+    fn snap_undo_unmap_preserves_cow_private_pages_and_unmaps_cache_leaves() {
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        let mut data = alloc::vec![b'A'; 2 * PAGE_SIZE as usize];
+        data[PAGE_SIZE as usize..].fill(b'B');
+        let fixture = crate::linux::exec::ExecFixture::new("/tmp/n2-undo-unmap", &data)?;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+
+        // Map 2 pages MAP_PRIVATE (page 0 read-only cache leaf, page 1 CoW'd private copy)
+        // and 1 page MAP_SHARED (writable cache leaf).
+        let priv_va = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                2 * PAGE_SIZE,
+                RW,
+                file_vm_open(&fixture.inode)?,
+                0,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "mmap private")?;
+        let shared_va = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                RW,
+                file_vm_open(&fixture.inode)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "mmap shared")?;
+
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            let mut buf = [0u8; 4];
+            // Page 0 private: read fault -> stays page-cache-backed (`PTE_SHARED`).
+            kassert_eq!(copy_from_user(&mut buf, priv_va), Ok(()));
+            kassert_eq!(&buf, b"AAAA");
+            // Page 1 private: read then write -> CoW'd private anonymous copy.
+            kassert_eq!(copy_from_user(&mut buf, priv_va + PAGE_SIZE), Ok(()));
+            kassert_eq!(&buf, b"BBBB");
+            kassert_eq!(copy_to_user(priv_va + PAGE_SIZE, b"COW!"), Ok(()));
+            // Page 0 shared: writable page-cache leaf.
+            kassert_eq!(copy_to_user(shared_va, b"SHRD"), Ok(()));
+        }
+
+        let priv_p0_before = file_vm_leaf(&space, priv_va).ok_or("priv p0 before")?;
+        let priv_p1_before = file_vm_leaf(&space, priv_va + PAGE_SIZE).ok_or("priv p1 before")?;
+        let shared_p0_before = file_vm_leaf(&space, shared_va).ok_or("shared p0 before")?;
+        kassert!(!priv_p0_before.writable);
+        kassert!(priv_p1_before.writable);
+        kassert!(shared_p0_before.writable);
+        kassert_eq!(space.file_page_counts(), (2, 1));
+
+        // Leaf-selective undo unmap must remove the 2 page-cache leaves and spare the CoW'd page.
+        let unmapped = invalidate_file_cache_mappings(&*fixture.inode).map_err(|_| "invalidate cache")?;
+        kassert_eq!(unmapped, 2);
+        kassert_eq!(space.file_page_counts(), (0, 0));
+        kassert!(file_vm_leaf(&space, priv_va).is_none());
+        kassert!(file_vm_leaf(&space, shared_va).is_none());
+
+        // The CoW'd private page survived untouched on the exact same physical frame!
+        let priv_p1_after = file_vm_leaf(&space, priv_va + PAGE_SIZE).ok_or("CoW page must survive undo unmap")?;
+        kassert_eq!(priv_p1_after.phys, priv_p1_before.phys);
+        kassert!(priv_p1_after.writable);
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            let mut buf = [0u8; 4];
+            kassert_eq!(copy_from_user(&mut buf, priv_va + PAGE_SIZE), Ok(()));
+            kassert_eq!(&buf, b"COW!");
+        }
+
+        space.teardown();
         Ok(())
     }
 );

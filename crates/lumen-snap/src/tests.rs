@@ -18,7 +18,8 @@ use crate::format::{
     format_store, probe_header, read_base_marker, write_base_marker,
 };
 use crate::store::{
-    CommitReport, EmptyBase, OpenError, RecoveryReport, SnapEngine, SnapError, UndoTarget, read_newest_valid_table,
+    CommitReport, EmptyBase, OpenError, RecoveryReport, SnapEngine, SnapError, UndoReport, UndoTarget,
+    read_newest_valid_table,
 };
 
 const STORE_ID: [u8; 16] =
@@ -727,7 +728,7 @@ fn power_loss_at_every_flush_boundary_of_commit_and_newest_copy_wins() {
 }
 
 #[test]
-fn power_loss_at_every_flush_boundary_of_n1_undo_and_clean_mark() {
+fn power_loss_at_every_flush_boundary_of_live_undo_and_clean_mark() {
     let base = make_base(16, false);
     let store = make_store(256, 16, STORE_ID);
     let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
@@ -794,8 +795,13 @@ fn power_loss_at_every_flush_boundary_of_n1_undo_and_clean_mark() {
     }
     assert!(saw_crash_emptied && saw_clean_kept);
 
-    // 2. N1 schedule_undo(First) power loss at every flush boundary (0 = before flush, 1 = after flush).
-    for cut in 0..=1 {
+    // 2. N2 live_undo(First) power loss at every flush boundary:
+    //    cut 0 = before step 4 flush (pre-commit: volume stays at s2 after crash recovery);
+    //    cut 1 = after step 4 flush, before step 5 flush (post-commit: boot recovery sees
+    //            Dropping + undo_target and finishes undo to s1);
+    //    cut 2 = after step 5 flush (live undo finished; s1 is already durable & Open empty).
+    let mut commit_seq = None;
+    for cut in 0..=2 {
         let b = clone_mem_durable(&base);
         let s = clone_mem_durable(&store);
         let budget = CutBudget::new(usize::MAX);
@@ -805,31 +811,71 @@ fn power_loss_at_every_flush_boundary_of_n1_undo_and_clean_mark() {
         )
         .expect("open");
         budget.remaining.store(cut, Ordering::SeqCst);
-        let res = e.schedule_undo(UndoTarget::First);
-        if cut == 0 {
-            assert!(res.is_err());
-        } else {
-            assert_eq!(res, Ok(1));
-            // While undo is pending, snap/commit/undo/writes are refused with ReadOnly.
-            assert_eq!(e.take_snapshot("nope", 99), Err(SnapError::ReadOnly));
-            assert_eq!(e.commit_layers(), Err(SnapError::ReadOnly));
-            assert_eq!(e.schedule_undo(UndoTarget::Latest), Err(SnapError::ReadOnly));
-            assert_eq!(e.write_sectors(0, &[0u8; 512]), Err(SnapError::ReadOnly));
+        let res = e.live_undo(UndoTarget::First);
+        match cut {
+            0 => {
+                assert!(res.is_err());
+                assert_eq!(e.undo_pending(), None);
+            }
+            1 => {
+                // Step 4 durable (`Dropping` + `undo_target`), step 5 failed -> pending undo until reboot.
+                assert!(res.is_err());
+                assert_eq!(e.undo_pending(), Some(1));
+                assert_eq!(e.take_snapshot("nope", 99), Err(SnapError::ReadOnly));
+                assert_eq!(e.commit_layers(), Err(SnapError::ReadOnly));
+                assert_eq!(e.live_undo(UndoTarget::Latest), Err(SnapError::ReadOnly));
+                assert_eq!(e.write_sectors(0, &[0u8; 512]), Err(SnapError::ReadOnly));
+            }
+            2 => {
+                let rep = res.expect("live undo");
+                assert_eq!(rep.target_id, 1);
+                assert_eq!(rep.dropped_layers, 1);
+                assert!(rep.freed_blocks >= 2);
+                assert_eq!(e.undo_pending(), None);
+                assert_eq!(e.list_layers().len(), 1);
+                assert_eq!(e.status().used_blocks, 0);
+                assert_eq!(read_volume_blocks(&e, 16), expected_s1);
+            }
+            _ => unreachable!(),
         }
         drop(e);
         b.simulate_power_loss();
         s.simulate_power_loss();
 
+        // Pin the on-disk commit and final tables (kills S1 Dropping-mark and S3 seq+2 mutants).
+        let hdr = probe_header(&s).expect("probe hdr").expect("hdr");
+        let (durable_table, _) = crate::store::read_newest_valid_table(&s, &hdr).expect("durable table");
+        if cut == 1 {
+            assert_eq!(durable_table.undo_target, Some(1));
+            assert_eq!(durable_table.layers.len(), 2);
+            assert_eq!(durable_table.layers[0].state, LayerState::Sealed);
+            assert!(durable_table.layers[1..].iter().all(|l| l.state == LayerState::Dropping));
+            commit_seq = Some(durable_table.seq);
+        } else if cut == 2 {
+            assert_eq!(durable_table.undo_target, None);
+            assert_eq!(durable_table.seq, commit_seq.expect("cut 1 ran") + 1);
+        }
+
         let (rec, rep) = SnapEngine::open_and_recover(b, s).expect("recover");
         let got = read_volume_blocks(&rec, 16);
-        if cut == 0 {
-            assert_eq!(rep, RecoveryReport::CrashEmptiedOpen { snapshot_id: 2, dropped_blocks: 0 });
-            assert_eq!(got, expected_s2);
-        } else {
-            assert_eq!(rep, RecoveryReport::Undone { target_id: 1, dropped_layers: 1 });
-            assert_eq!(got, expected_s1);
-            assert_eq!(rec.list_layers().len(), 1);
-            assert_eq!(rec.status().used_blocks, 0);
+        match cut {
+            0 => {
+                assert_eq!(rep, RecoveryReport::CrashEmptiedOpen { snapshot_id: 2, dropped_blocks: 0 });
+                assert_eq!(got, expected_s2);
+            }
+            1 => {
+                assert_eq!(rep, RecoveryReport::Undone { target_id: 1, dropped_layers: 1 });
+                assert_eq!(got, expected_s1);
+                assert_eq!(rec.list_layers().len(), 1);
+                assert_eq!(rec.status().used_blocks, 0);
+            }
+            2 => {
+                assert_eq!(rep, RecoveryReport::CrashEmptiedOpen { snapshot_id: 1, dropped_blocks: 0 });
+                assert_eq!(got, expected_s1);
+                assert_eq!(rec.list_layers().len(), 1);
+                assert_eq!(rec.status().used_blocks, 0);
+            }
+            _ => unreachable!(),
         }
     }
 }
@@ -1039,7 +1085,7 @@ fn failed_commit_blocks_snap_undo_clean_writes_and_allows_retry() {
     assert!(eng.is_committing());
 
     // Probe (a): undo refused while Committing.
-    assert_eq!(eng.schedule_undo(UndoTarget::First), Err(SnapError::ReadOnly));
+    assert_eq!(eng.live_undo(UndoTarget::First), Err(SnapError::ReadOnly));
     // Probe (b): snap, can_take_snapshot, mark_clean, and writes all refused while Committing.
     assert_eq!(eng.can_take_snapshot(), Err(SnapError::ReadOnly));
     assert_eq!(eng.take_snapshot("s2", 20), Err(SnapError::ReadOnly));
@@ -1338,35 +1384,98 @@ fn undo_latest_and_middle_snapshot_preserve_lower_layers() {
     eng.mark_clean().expect("clean");
     drop(eng);
 
-    // 1. UndoTarget::Latest reverts to snapshot 3 (layers 1 & 2 intact, layer 3 emptied).
+    // 1. UndoTarget::Latest reverts live to snapshot 3 (layers 1 & 2 intact, layer 3 emptied,
+    //    and snapshot 3 can be written and undone to again).
     {
         let b = clone_mem_durable(&base);
         let s = clone_mem_durable(&store);
         let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
-        assert_eq!(e.schedule_undo(UndoTarget::Latest), Ok(3));
-        drop(e);
-        let (rec, rep) = SnapEngine::open_and_recover(b, s).expect("recover latest");
-        assert_eq!(rep, RecoveryReport::Undone { target_id: 3, dropped_layers: 0 });
-        assert_eq!(read_volume_blocks(&rec, 16), expected_s3);
+        let rep = e.live_undo(UndoTarget::Latest).expect("live undo latest");
+        assert_eq!(rep.target_id, 3);
+        assert_eq!(rep.dropped_layers, 0);
+        assert!(rep.freed_blocks >= 1);
+        assert_eq!(read_volume_blocks(&e, 16), expected_s3);
+        assert_eq!(e.list_layers().len(), 3);
+        // Write again into layer 3 and undo to snapshot 3 a second time.
+        e.write_sectors(5 * SECTORS_PER_BLOCK, &block_pattern(0x55, 5)).expect("rewrite l3");
+        let rep2 = e.live_undo(UndoTarget::Latest).expect("second undo latest");
+        assert_eq!(rep2, UndoReport { target_id: 3, dropped_layers: 0, freed_blocks: 1 });
+        assert_eq!(read_volume_blocks(&e, 16), expected_s3);
     }
 
-    // 2. UndoTarget::Id(2) (middle snapshot) reverts to snapshot 2 (layer 1 intact, layer 3 dropped).
+    // 2. UndoTarget::Id(2) (middle snapshot) reverts live to snapshot 2 (layer 1 intact, layer 3 dropped).
     {
         let b = clone_mem_durable(&base);
         let s = clone_mem_durable(&store);
         let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
-        assert_eq!(e.schedule_undo(UndoTarget::Id(2)), Ok(2));
+        assert_eq!(e.sealed_map_count(), 2);
+        let rep = e.live_undo(UndoTarget::Id(2)).expect("live undo mid");
+        assert_eq!(rep.target_id, 2);
+        assert_eq!(rep.dropped_layers, 1);
+        assert!(rep.freed_blocks >= 2);
+        assert_eq!(read_volume_blocks(&e, 16), expected_s2);
+        assert_eq!(e.list_layers().len(), 2);
+        // Sealed map for layer 2 (now Open) was pruned, keeping only layer 1 (kills S6).
+        assert_eq!(e.sealed_map_count(), 1);
         drop(e);
-        let (rec, rep) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("recover mid");
-        assert_eq!(rep, RecoveryReport::Undone { target_id: 2, dropped_layers: 1 });
-        assert_eq!(read_volume_blocks(&rec, 16), expected_s2);
-        assert_eq!(rec.list_layers().len(), 2);
-        drop(rec);
-        // Reopening a second time with no writes must NOT report Undone again
-        // (kills dropping `publish_table` inside `drop_above`).
+        // Reopening after live undo must NOT report Undone (table already finalized).
         let (rec2, rep2) = SnapEngine::open_and_recover(b, s).expect("reopen after undo");
         assert_eq!(rep2, RecoveryReport::CrashEmptiedOpen { snapshot_id: 2, dropped_blocks: 0 });
         assert_eq!(read_volume_blocks(&rec2, 16), expected_s2);
+    }
+
+    // 3. Unknown snapshot id returns NotFound without mutating layers or blocks.
+    {
+        let b = clone_mem_durable(&base);
+        let s = clone_mem_durable(&store);
+        let (mut e, _) = SnapEngine::open_and_recover(b, s).expect("open");
+        assert_eq!(e.live_undo(UndoTarget::Id(99)), Err(SnapError::NotFound));
+        assert_eq!(e.list_layers().len(), 3);
+    }
+
+    // 4. Read-only base refuses prepare_live_undo with SnapError::ReadOnly (kills S2).
+    {
+        let ro_base = Arc::new(MemBlockDevice::with_options(512, base.info().sector_count, true, true));
+        ro_base.seed(0, &base.durable_snapshot());
+        let s = clone_mem_durable(&store);
+        let (e, _) = SnapEngine::open_and_recover(ro_base, s).expect("open ro");
+        assert!(matches!(e.prepare_live_undo(UndoTarget::Latest), Err(SnapError::ReadOnly)));
+    }
+
+    // 5. PreparedUndo bound to (store_id, base_seq):
+    //    - Publishing TWICE between prepare and execute keeps the same A/B
+    //      slot while advancing `seq` by 2 (kills dropping the `base_seq` check).
+    //    - Two stores with EQUAL `seq` and EQUAL active slot (both took 1
+    //      snapshot from an empty store) refuse a foreign `PreparedUndo`
+    //      (kills dropping the `store_id` check).
+    {
+        let b = clone_mem_durable(&base);
+        let s = clone_mem_durable(&store);
+        let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
+        let stale_prep = e.prepare_live_undo(UndoTarget::Latest).expect("prep");
+        e.clear_clean_if_set().expect("advance seq +1");
+        e.mark_clean().expect("advance seq +2 (same slot)");
+        assert_eq!(e.check_prepared_undo(&stale_prep), Err(SnapError::ReadOnly));
+        s.clear_logs();
+        assert_eq!(e.execute_live_undo(stale_prep), Err(SnapError::ReadOnly));
+        assert!(s.write_log().is_empty());
+
+        let a_base = make_base(16, false);
+        let a_store = make_store(256, 16, [0x77; 16]);
+        let (mut a_eng, _) = SnapEngine::open_and_recover(a_base, a_store).expect("open a");
+        a_eng.take_snapshot_with_base_marker("a1", 10).expect("a1");
+
+        let b_base = make_base(16, false);
+        let b_store = make_store(256, 16, [0x99; 16]);
+        let (mut b_eng, _) = SnapEngine::open_and_recover(b_base, b_store.clone()).expect("open b");
+        b_eng.take_snapshot_with_base_marker("b1", 10).expect("b1");
+
+        // Both engines are at seq = 1, active_slot = B, differing only in store_id.
+        let foreign_prep = a_eng.prepare_live_undo(UndoTarget::Latest).expect("prep foreign");
+        assert_eq!(b_eng.check_prepared_undo(&foreign_prep), Err(SnapError::ReadOnly));
+        b_store.clear_logs();
+        assert_eq!(b_eng.execute_live_undo(foreign_prep), Err(SnapError::ReadOnly));
+        assert!(b_store.write_log().is_empty());
     }
 }
 
@@ -1803,16 +1912,24 @@ fn power_loss_at_every_flush_boundary_of_crash_undo_and_corrupt_recovery() {
         assert_eq!(rep2, RecoveryReport::CrashEmptiedOpen { snapshot_id: 1, dropped_blocks: 0 });
     }
 
-    // 2. Undo recovery power loss at every flush boundary (0, 1).
+    // 2. Undo recovery (crash after live_undo step 4 commit point) power loss at every flush boundary (0, 1).
     let base2 = make_base(16, false);
     let store2 = make_store(256, 16, STORE_ID);
     let expected_u1 = {
-        let (mut eng, _) = SnapEngine::open_and_recover(base2.clone(), store2.clone()).expect("open");
+        let budget = CutBudget::new(usize::MAX);
+        let (mut eng, _) = SnapEngine::open_and_recover(
+            CutDevice { inner: base2.clone(), budget: budget.clone() },
+            CutDevice { inner: store2.clone(), budget: budget.clone() },
+        )
+        .expect("open");
         eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
         let s1 = read_volume_blocks(&eng, 16);
         eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x71, 2)).expect("w2");
         eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
-        eng.schedule_undo(UndoTarget::First).expect("undo");
+        // Cut right after step 4's flush so `Dropping` + `undo_target = Some(1)` is durable.
+        budget.remaining.store(1, Ordering::SeqCst);
+        assert!(eng.live_undo(UndoTarget::First).is_err());
+        assert_eq!(eng.undo_pending(), Some(1));
         s1
     };
     for cut in 0..=1 {
@@ -1903,4 +2020,81 @@ fn golden_header_and_one_layer_table_vectors() {
     assert_eq!(u32::from_le_bytes(one_layer[64 + 16..64 + 20].try_into().unwrap()), 1); // map_len
     assert_eq!(&one_layer[64 + 36..64 + 40], b"boot");
     assert_eq!(u64::from_le_bytes(one_layer[7232..7240].try_into().unwrap()), 33); // map_pages[0] at 64 + 64*112
+}
+
+#[test]
+fn try_clone_preserves_undo_target_and_all_fields() {
+    let t = LayerTable {
+        seq: 42,
+        next_layer_id: 5,
+        clean: true,
+        undo_target: Some(3),
+        layers: vec![
+            LayerMeta {
+                id: 1,
+                parent: 0,
+                state: LayerState::Sealed,
+                created_sec: 100,
+                block_count: 2,
+                label: alloc::string::String::from("first"),
+                map_pages: vec![33, 34],
+            },
+            LayerMeta {
+                id: 3,
+                parent: 1,
+                state: LayerState::Dropping,
+                created_sec: 200,
+                block_count: 1,
+                label: alloc::string::String::from("target"),
+                map_pages: vec![35],
+            },
+        ],
+    };
+    assert_eq!(t.try_clone().expect("try_clone"), t.clone());
+}
+
+#[test]
+fn oom_during_merge_refuses_snapshot_commit_and_open_without_serving_stale_blocks() {
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
+
+    // Snapshot 1 -> write block 1 -> snapshot 2 -> write block 2 (Open).
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng.write_sectors(SECTORS_PER_BLOCK, &block_pattern(0x11, 1)).expect("write blk 1");
+    eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
+    eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x22, 2)).expect("write blk 2");
+    let before_blocks = read_volume_blocks(&eng, 16);
+
+    // 1. OOM during `take_snapshot` fails BEFORE publishing or moving open_map;
+    //    store writes are empty, layer list is unchanged, and reads are intact.
+    store.clear_logs();
+    crate::store::arm_merge_oom();
+    assert_eq!(eng.take_snapshot("s3", 30), Err(SnapError::NoMem));
+    assert!(store.write_log().is_empty(), "snapshot OOM must not publish");
+    assert_eq!(eng.list_layers().len(), 2);
+    assert_eq!(read_volume_blocks(&eng, 16), before_blocks);
+
+    // 2. OOM during `commit_layers` fails BEFORE `Committing` is durable;
+    //    store writes are empty, `!is_committing()`, and reads are intact.
+    store.clear_logs();
+    crate::store::arm_merge_oom();
+    assert_eq!(eng.commit_layers(), Err(SnapError::NoMem));
+    assert!(store.write_log().is_empty(), "commit OOM must not publish Committing");
+    assert!(!eng.is_committing());
+    assert_eq!(read_volume_blocks(&eng, 16), before_blocks);
+
+    // 3. OOM during `open_and_recover`'s `rebuild_index_and_free_pool` refuses
+    //    with `OpenError::Format(FormatError::NoMem)` instead of attaching with
+    //    an empty `sealed_merged`.
+    eng.mark_clean().expect("mark clean");
+    drop(eng);
+    crate::store::arm_merge_oom();
+    let res = SnapEngine::open_and_recover(base.clone(), store.clone());
+    assert!(matches!(res, Err(OpenError::Format(FormatError::NoMem))));
+
+    // Reopening normally succeeds and reads back the exact same blocks.
+    let (eng2, rep) = SnapEngine::open_and_recover(base, store).expect("clean reopen");
+    assert_eq!(rep, RecoveryReport::Clean);
+    assert_eq!(read_volume_blocks(&eng2, 16), before_blocks);
 }

@@ -110,6 +110,10 @@ pub enum Ext4Error {
 
     /// Cannot delete "." or ".." directory entries.
     DotEntry,
+
+    /// Lumen (#658): in-place reload failed because another handle shares the
+    /// underlying [`Ext4`] inner state (`Arc::get_mut` returned `None`).
+    ReloadShared,
 }
 
 impl Ext4Error {
@@ -160,6 +164,9 @@ impl Display for Ext4Error {
             Self::DotEntry => {
                 write!(f, "cannot delete \".\" or \"..\" directory entry")
             }
+            Self::ReloadShared => {
+                write!(f, "filesystem handle is shared during in-place reload")
+            }
         }
     }
 }
@@ -184,7 +191,8 @@ impl From<Ext4Error> for std::io::Error {
             | Ext4Error::UnsupportedOperation(_)
             | Ext4Error::PathTooLong
             | Ext4Error::TooManySymlinks
-            | Ext4Error::DotEntry => Self::other(e),
+            | Ext4Error::DotEntry
+            | Ext4Error::ReloadShared => Self::other(e),
 
             Ext4Error::FileTooLarge => FileTooLarge.into(),
             Ext4Error::Io(inner) => Self::other(inner),
@@ -223,6 +231,10 @@ impl Display for Corrupt {
 pub(crate) enum CorruptKind {
     /// Superblock magic is invalid.
     SuperblockMagic,
+
+    /// Lumen (#658): superblock geometry changed or an active recovery journal
+    /// appeared during in-place reload.
+    ReloadGeometryMismatch,
 
     /// Superblock checksum is invalid.
     SuperblockChecksum,
@@ -452,6 +464,12 @@ impl Display for CorruptKind {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::SuperblockMagic => write!(f, "invalid superblock magic"),
+            Self::ReloadGeometryMismatch => {
+                write!(
+                    f,
+                    "superblock geometry changed or recovery journal appeared during in-place reload"
+                )
+            }
             Self::SuperblockChecksum => {
                 write!(f, "invalid superblock checksum")
             }

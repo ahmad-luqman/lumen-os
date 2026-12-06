@@ -69,6 +69,8 @@ pub enum VfsError {
     Overflow,
     /// Operation not supported (`EOPNOTSUPP` = 95).
     OpNotSupp,
+    /// Stale file handle (`ESTALE` = 116; M11 N2 live `undo`, #658).
+    Stale,
 }
 
 impl VfsError {
@@ -107,6 +109,7 @@ impl VfsError {
             Self::Loop => 40,
             Self::Overflow => 75,
             Self::OpNotSupp => 95,
+            Self::Stale => 116,
         }
     }
 }
@@ -146,6 +149,7 @@ impl fmt::Display for VfsError {
             Self::Loop => "ELOOP",
             Self::Overflow => "EOVERFLOW",
             Self::OpNotSupp => "EOPNOTSUPP",
+            Self::Stale => "ESTALE",
         };
         write!(f, "{name} ({})", self.to_errno())
     }

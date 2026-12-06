@@ -47,8 +47,10 @@ pub use locks::{
     AdvisoryLocks, Deadlock, FlockKind, FlockOp, FlockOutcome, FlockSpec, LockContext, PosixLockType, PosixWaitGraph,
     RecordLockOutcome, WaitSearch, Waiter,
 };
-pub use mount::{MountInfo, MountTable, VfsCacheOps, VfsTables};
-pub use namespace::{MntNamespace, Mount, MountId, MountTree, MountUse, MountWriteGuard, NamespaceCopy, Path};
+pub use mount::{FsInvalidationScratch, MountInfo, MountTable, VfsCacheOps, VfsTables};
+pub use namespace::{
+    MntNamespace, Mount, MountId, MountTree, MountUse, MountWriteGuard, NamespaceCopy, Path, StaleDetachScratch,
+};
 pub use ops::{
     Opened, link_at, mkdir_at, mknod_at, open_inode, open_inode_guarded, open_inode_guarded_with_truncate_error,
     readlink_at, rename_at2, symlink_at, unlink_at,

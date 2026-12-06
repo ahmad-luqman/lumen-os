@@ -121,13 +121,16 @@ TERMWIN_PTY_EXITED_INFO = (
 TRACE_LINUX_ON_INFO = r"INFO  trace: linux tracing on \((?:all|pid (?P<pid>\d+))\)$"
 TRACE_LINUX_OFF_INFO = r"INFO  trace: linux tracing off$"
 
-# M11 N1 (#655): snapshot store lifecycle, recovery, and pairing lines.
+# M11 N1 (#655) / N2 (#658): snapshot store lifecycle, live undo, recovery, and pairing lines.
 SNAP_TAKEN_INFO = r"INFO  snap: snapshot (?P<id>\d+) taken \(label (?P<label>[^\n]*)\)$"
 SNAP_COMMITTED_INFO = r"INFO  snap: committed (?P<layers>\d+) layer\(s\), (?P<blocks>\d+) blocks$"
 SNAP_CLEAN_ATTACHED_INFO = (
     r"INFO  snap: attached clean snapshot store blk(?P<store>\d+) to blk(?P<base>\d+)$"
 )
-SNAP_UNDO_PENDING_INFO = r"INFO  snap: undo to snapshot (?P<id>\d+) takes effect at the next boot$"
+SNAP_UNDO_INFO = (
+    r"INFO  snap: undo to snapshot (?P<id>\d+): dropped (?P<layers>\d+) layer\(s\), "
+    r"(?P<blocks>\d+) blocks; (?P<stale>\d+) stale inode\(s\)$"
+)
 SNAP_UNDO_COMPLETED_INFO = (
     r"INFO  snap: boot recovery completed undo to snapshot (?P<id>\d+) "
     r"\(dropped (?P<dropped>\d+) layer\(s\)\)$"

@@ -1417,29 +1417,45 @@ pub fn current_fatal_pending() -> bool {
     with_current(Thread::fatal_pending).unwrap_or(false)
 }
 
-fn find_snap_gate_slot(t: &Thread, gate_id: u64) -> Option<(&AtomicU64, u32)> {
+/// Bit 15 of a thread's `snap_gates` slot: set iff the thread's `0 -> 1` entry
+/// on that gate incremented `SnapGate::active` (clear for a closer's depth-1
+/// token and any nested guards taken under it).
+const SNAP_GATE_COUNTED_BIT: u64 = 1 << 15;
+const SNAP_GATE_DEPTH_MASK: u64 = 0x7fff;
+
+fn find_snap_gate_slot(t: &Thread, gate_id: u64) -> Option<(&AtomicU64, u32, bool)> {
     for slot in &t.snap_gates {
         let v = slot.load(Ordering::Relaxed);
         if v != 0 && (v >> 16) == gate_id {
-            return Some((slot, (v & 0xffff) as u32));
+            return Some((slot, (v & SNAP_GATE_DEPTH_MASK) as u32, (v & SNAP_GATE_COUNTED_BIT) != 0));
         }
     }
     None
 }
 
+/// Lock-free current thread id (`u64::MAX` before the scheduler runs on this CPU).
+pub(crate) fn current_thread_id() -> u64 {
+    with_current(|t| t.id).unwrap_or(u64::MAX)
+}
+
 /// Current thread's nesting depth on snap gate `gate_id` (`0` before the
 /// scheduler starts or when not inside `gate_id`).
 pub(crate) fn snap_gate_depth(gate_id: u64) -> u32 {
-    with_current(|t| find_snap_gate_slot(t, gate_id).map_or(0, |(_, d)| d)).unwrap_or(0)
+    with_current(|t| find_snap_gate_slot(t, gate_id).map_or(0, |(_, d, _)| d)).unwrap_or(0)
 }
 
 /// Increment the current thread's nesting depth on snap gate `gate_id` and
-/// return the new depth.
-pub(crate) fn inc_snap_gate_depth(gate_id: u64) -> u32 {
+/// return the new depth. When entering at depth `0`, `counted` records whether
+/// this thread incremented `SnapGate::active` (true for normal entrants, false
+/// for a closer's [`GateClosed`] token). Nested entries (`depth > 0`) preserve
+/// the slot's existing `counted` bit.
+pub(crate) fn inc_snap_gate_depth(gate_id: u64, counted: bool) -> u32 {
     with_current(|t| {
-        if let Some((slot, d)) = find_snap_gate_slot(t, gate_id) {
-            assert!(d < u16::MAX as u32, "snap gate nesting depth overflow");
-            slot.store((gate_id << 16) | u64::from(d + 1), Ordering::Relaxed);
+        if let Some((slot, d, slot_counted)) = find_snap_gate_slot(t, gate_id) {
+            assert!(d < SNAP_GATE_DEPTH_MASK as u32, "snap gate nesting depth overflow");
+            debug_assert!(!counted, "counted snap gate entry at depth {d} > 0");
+            let flags = if slot_counted { SNAP_GATE_COUNTED_BIT } else { 0 };
+            slot.store((gate_id << 16) | flags | u64::from(d + 1), Ordering::Relaxed);
             return d + 1;
         }
         let slot = t
@@ -1447,29 +1463,30 @@ pub(crate) fn inc_snap_gate_depth(gate_id: u64) -> u32 {
             .iter()
             .find(|s| s.load(Ordering::Relaxed) == 0)
             .expect("thread nested in more than 4 distinct snap gates simultaneously");
-        slot.store((gate_id << 16) | 1, Ordering::Relaxed);
+        let flags = if counted { SNAP_GATE_COUNTED_BIT } else { 0 };
+        slot.store((gate_id << 16) | flags | 1, Ordering::Relaxed);
         1
     })
     .unwrap_or(1)
 }
 
 /// Decrement the current thread's nesting depth on snap gate `gate_id` and
-/// return the remaining depth.
-pub(crate) fn dec_snap_gate_depth(gate_id: u64) -> u32 {
+/// return `(remaining_depth, was_counted)`.
+pub(crate) fn dec_snap_gate_depth(gate_id: u64) -> (u32, bool) {
     with_current(|t| {
-        let Some((slot, d)) = find_snap_gate_slot(t, gate_id) else {
-            debug_assert!(false, "dec_snap_gate_depth called with depth 0 for gate {gate_id}");
-            return 0;
+        let Some((slot, d, counted)) = find_snap_gate_slot(t, gate_id) else {
+            panic!("dec_snap_gate_depth called with depth 0 for gate {gate_id}");
         };
-        debug_assert!(d > 0, "snap gate depth underflow");
+        assert!(d > 0, "snap gate depth underflow");
         if d <= 1 {
             slot.store(0, Ordering::Relaxed);
-            return 0;
+            return (0, counted);
         }
-        slot.store((gate_id << 16) | u64::from(d - 1), Ordering::Relaxed);
-        d - 1
+        let flags = if counted { SNAP_GATE_COUNTED_BIT } else { 0 };
+        slot.store((gate_id << 16) | flags | u64::from(d - 1), Ordering::Relaxed);
+        (d - 1, counted)
     })
-    .unwrap_or(0)
+    .unwrap_or((0, true))
 }
 
 /// `f` on the running thread, lock-free (`None` before this CPU's threads
