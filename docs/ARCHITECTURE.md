@@ -10144,16 +10144,30 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     printed on the console with each line prefixed `[agent N] ` and control
     characters escaped. The agent runs in a new session with no controlling
     tty, so it can't read the console, write to it raw, or take it.
-  - `agent stop N` kills it.
+  - `agent stop N` (and agent exit) kills every live process carrying the
+    session's unique sandbox UID (including descendants that called `setsid`),
+    repeated until none remain before appending `session_end` and releasing the
+    active slot; `launch_agent` refuses while any process of an earlier agent's
+    UID is alive.
 - **C2 implementation bounds (#661):** one agent is active at a time against
   the shared `/srv/agent` workspace; `agent undo` addresses the most recent
   session, whose step mapping is retained in memory until the next launch or
-  reboot. The kernel shell has no environment: it reads root-owned, root-only
-  `/etc/lumen-agent.env` before pivoting and passes its `ANTHROPIC_API_KEY` and
-  optional `ANTHROPIC_MODEL` entries as Node environment variables. The file
-  itself is outside the sandbox mounts. The private `AgentControl` file uses
-  existing sockfs read/write plumbing (no bind, connect, rights or listen), so
-  the existing `openat` socket rule supplies the required procfs `ENXIO`.
+  reboot. Sandbox ids restart each boot, so the persistent audit log's `agent`
+  field is unique only within a boot. The kernel shell has no environment: it
+  reads root-owned `/etc/lumen-agent.env` with no group or other access
+  (`mode & 0o077 == 0`) before pivoting and passes its `ANTHROPIC_API_KEY` and
+  optional `ANTHROPIC_MODEL` entries into Node's environment. The file itself
+  is outside the sandbox mounts, `dumpable` stays 0 so Node's
+  `/proc/<pid>/environ` remains root-only, and `agent.mjs` strips `ANTHROPIC_*`
+  before spawning `run` children. The private `AgentControl` file uses existing
+  sockfs read/write plumbing (no bind, connect, rights or listen), so the
+  existing `openat` socket rule supplies the required procfs `ENXIO`.
+  - **Lumen departs** from POSIX stream-socket semantics on fd 3: replies are
+    per-thread; a blocking read with no reply answers `EAGAIN` and `send`
+    ignores `O_NONBLOCK`; `MSG_PEEK` answers `EOPNOTSUPP`; `fionread` and
+    `poll` report readability only for the calling thread's reply; a dead owner
+    mid-line is pruned so it cannot wedge the channel. Node's synchronous use
+    is unaffected.
 - **What `agent` passes to `sandbox`:**
   - a new uid;
   - the agent workspace `/srv/agent` as the read-write root, with `/bin`,
@@ -10179,16 +10193,19 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
       agent's promise, and the kernel can't enforce it. What the kernel
       guarantees is that every snapshot and grant is logged, in order.
   - **`{"op":"grant","kind":"net","peer":"A:P"}`** asks for more authority.
-    - The kernel parses `peer` to one exact IPv4 address and port, or answers
-      `ok:false`.
+    - The kernel parses `peer` to one exact routable IPv4 address and nonzero
+      port (unspecified, broadcast, multicast and loopback addresses are
+      refused, for `--api` as well), or answers `ok:false`.
     - It prints the prompt on the console and appends `grant_request`:
       `agent N asks to connect to A:P (request N.R). Answer: agent allow N.R A:P | agent deny N.R`.
     - `agent allow` must repeat the peer; a mismatch is refused. So a
       lookalike prompt naming the real request with another peer can't get
       a grant for the wrong peer.
-    - It waits for the user's answer, appends `grant` or `deny`, and replies.
-    - On allow, the kernel replaces the sandbox's policy with a superset
-      (S3).
+    - It waits for the user's answer, appends `grant` or `deny` (an interrupted
+      wait appends `deny` with `reason interrupted`), and replies.
+    - On allow, the kernel builds a typed superset `NetPolicy` (`NetPolicy::with`),
+      verifies the superset before appending `grant`, and replaces the sandbox's
+      policy (S3).
     - The agent can't answer its own prompt. The command runs in the kernel
       shell, and the agent's output is a prefixed pipe, not the console's
       input.
@@ -10213,14 +10230,15 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
 - **The mock:** the harness runs a mock Messages API at `10.0.2.100:P`
   (`tools/harness/lumen_harness/mock_claude.py`). C2 extends `NetFixture`
   with a handler-backed HTTPS service on its own port, since 443 serves
-  only files today (`netfix.py:155`).
+  only files today (`_Server`/`_Connection` in `netfix.py`).
 - **Trust:** it uses netfix's per-run CA, which `prepare_image` installs into
   the image's trust store. No CA is committed. C2 adds `IP:10.0.2.100` to
-  the server certificate's SAN (`netfix.py:431`), since the sandbox has no
+  the server certificate's SAN (`NetFixture._certificates`), since the sandbox has no
   `/etc/hosts` for the `*.lumen.test` names.
 - **Clock:** the guest clock comes from the RTC, which QEMU sets from the
   host, so the run's certificate is valid.
-- **The agent's config:** it runs with `NODE_EXTRA_CA_CERTS` set to that CA.
+- **The agent's config:** it runs with `NODE_EXTRA_CA_CERTS` pointing at the
+  system bundle `/etc/ssl/certs/ca-certificates.crt`.
   `agent --api` sets `ANTHROPIC_BASE_URL` and the default allow.
 - **The mock's script:**
   1. a `tool_use` writing `hello.txt`;
@@ -10234,16 +10252,22 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
 - `INFO  agent: agent N step K: TOOL (snapshot M)`
 - `INFO  agent: agent N asks to connect to A:P (request N.R)`
 - `INFO  agent: agent N: request N.R allowed|denied by the user`
-- `INFO  agent: agent N done: STATUS`
+- `INFO  agent: agent N done: STATUS` (where `STATUS` is `end_turn` on a
+  clean `done` request, `exited` on exit/stop after a successful `session_end`
+  append, or `audit_failed` if the exit `session_end` append failed)
 
 **Locks.**
-- `AgentControl`'s request lock is a whole-call `SleepMutex` at level 0, like
-  a pipe's. A `busy` flag, set under it, keeps one request in flight; a
-  second request (another thread, or a child before exec) answers
-  `ok:false`.
-- It is **released before** `snap` and before the prompt wait. The request
-  handler then holds nothing while the gate closes or the user answers.
-- The prompt wait is interruptible, by `agent stop` or the agent's exit.
+- `AgentControl::state` is a level-0 `SleepMutex` held only around framing/parse
+  and the reply write (and `read`/`fionread`), never across `snap`,
+  `audit::append` or the prompt wait. `busy` and `owner`, updated under it,
+  keep one request in flight; a second concurrent writer receives an `ok:false`
+  busy reply (a third arriving while that rejection reply is unread receives
+  `EBUSY`). `poll` reads only per-owner atomics.
+- It is **released before** `snap`, `audit::append` and the prompt wait. The
+  request handler then holds no session or control lock while the gate closes,
+  audit flushes, or the user answers.
+- The prompt wait uses `wait_killable`: it is interrupted by `agent stop`,
+  agent exit (fatal signal) or control-fd release, not by handled signals.
 
 **Tests.**
 - **Exit criterion:** the heavy feature `agent-heavy`, made of
@@ -14569,8 +14593,18 @@ locks, and M9's socket and epoll locks, obeys a strict acyclic total
 order: a lock may be taken while holding only locks above it.
 
 S1's `sandbox::LAUNCH` is an outer sleeping lock, held until the child
-publishes credentials. Its out/error spinlock slots move results only,
-with allocation and drops outside. `unix_gc::USER_INFLIGHT` is a sleeping
+publishes credentials (and tracking live C2 agent UIDs so a new agent cannot
+start while an earlier agent's process still lives). Its out/error spinlock
+slots move results only, with allocation and drops outside. C2's sleeping locks
+are `agent::START` and `agent::CURRENT`, with strict order `agent::START` →
+`sandbox::LAUNCH` and `agent::START` → `agent::CURRENT` (never held across
+each other in reverse), plus the `Session::{steps, pending, pin}` sleeping
+leaves (which take nothing under them; `answer` drops `pending` before
+`wake_all`). `AgentControl::state` sits at Lock 0 (held only around
+framing/parse, reply writes and reads, never nested with another Lock 0;
+`busy` keeps one request in flight; `poll` reads atomics only). `audit::append`,
+`snap` and the prompt wait run with none of `START`, `CURRENT`, `Session`
+leaves or `AgentControl::state` held. `unix_gc::USER_INFLIGHT` is a sleeping
 leaf acquired before socket/queue locks; per-user counter atomics are
 then updated under `UNIX_INFLIGHT` without allocation or blocking.
 `process::UID_TASKS` is another sleeping leaf, acquired only with no
@@ -14618,7 +14652,9 @@ charges with atomics and drops retired snapshots after both guards.
     InetSocket's send or receive lock (one call's whole send or receive,
     every chunk, released across a blocking wait as a pipe's is; Linux's
     lock_sock), a unix connection's StreamPair, a unix
-    socket's DgramQueue or a Listener (sections 7 and 10)
+    socket's DgramQueue or a Listener (sections 7 and 10), or C2's
+    `AgentControl::state` (held only around framing/parse, reply write and
+    read; released before `snap`, `audit::append` and the prompt wait)
  0a. Procfs `ReadSequence` (SleepMutex), per open file description: after
     Lock 0's `OpenFile::pos` or a pipe's Lock 0, before Lock 1. Positional
     reads take it without pos. Held across read/readv and copy-out; generation

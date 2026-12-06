@@ -44,7 +44,7 @@ milestone = "M11"
 tests = ["cargo:lumen-shell"]
 
 [[feature]]
-name = "Agent control isolation, framing and fail-closed snapshots (#661)"
+name = "Agent control isolation, framing, grants, teardown and fail-closed snapshots (#661)"
 milestone = "M11"
 tests = [
     "ktest:lumen_kernel::linux::process::agent::tests::agent_control_framing_and_4k_limit",
@@ -54,6 +54,20 @@ tests = [
     "ktest:lumen_kernel::linux::process::agent::tests::agent_null_stdin_session_and_no_console",
     "ktest:lumen_kernel::linux::process::agent::tests::agent_second_concurrent_request_is_refused",
     "ktest:lumen_kernel::linux::process::agent::tests::agent_grant_requires_repeated_peer_and_one_answer",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_grant_allow_widens_and_keeps_peers_across_grants",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_grant_wait_interrupts_on_stop_exit_release_not_nonfatal",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_setsid_descendant_is_killed_by_stop_and_exit",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_one_active_session_at_a_time",
+]
+
+[[feature]]
+name = "Agent JS loop, pinned SDK fetch, mock API and heavy-shard gating (#661)"
+milestone = "M11"
+tests = [
+    "harness:test_agent_program::*",
+    "harness:test_agent_sdk::*",
+    "harness:test_mock_claude::*",
+    "harness:test_ci_config::test_agent_shard_and_missing_image_fail_closed_in_ci[*]",
 ]
 
 [[feature]]

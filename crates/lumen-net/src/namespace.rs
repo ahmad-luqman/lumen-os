@@ -90,6 +90,18 @@ impl NetPolicy {
         Ok(Self { peers })
     }
 
+    /// Return a new policy containing every existing grant plus `peer`.
+    pub fn with(&self, peer: Peer) -> Result<Self, NetError> {
+        if peer.ports.is_empty() {
+            return Err(NetError::Inval);
+        }
+        let mut peers = Vec::new();
+        peers.try_reserve(self.peers.len() + 1).map_err(|_| NetError::NoMem)?;
+        peers.extend(self.peers.iter().cloned());
+        peers.push(peer);
+        Ok(Self { peers })
+    }
+
     /// Match a peer after IPv4-mapped normalization. Boot-local addresses
     /// require an exact host rule, even when a broader prefix includes them.
     pub fn allows(&self, peer: IpEndpoint, proto: Protocol, boot_local: bool) -> bool {

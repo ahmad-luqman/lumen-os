@@ -6,8 +6,16 @@ pub const LINE_LIMIT: usize = 4096;
 pub const STEP_LIMIT: usize = 60;
 
 /// A new session reserves room for 60 snapshots and one spare layer.
-pub const fn can_start(layer_count: usize) -> bool {
-    layer_count <= 3
+pub const fn can_start(layer_count: usize, max_layers: usize) -> bool {
+    max_layers.saturating_sub(layer_count) > STEP_LIMIT
+}
+
+/// Parse an exact unsigned decimal integer (no sign, whitespace, or leading zeros).
+pub fn decimal<T: core::str::FromStr>(s: &str) -> Option<T> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,22 +24,24 @@ pub struct Peer {
     pub port: u16,
 }
 impl Peer {
-    /// Accept only one canonical dotted IPv4 address and one nonzero TCP port.
+    /// Accept only one canonical routable dotted IPv4 address and one nonzero TCP port.
+    /// Unspecified, broadcast, multicast and loopback addresses are refused.
     pub fn parse(text: &str) -> Option<Self> {
         let (ip, port) = text.split_once(':')?;
-        fn decimal<T: core::str::FromStr>(s: &str) -> Option<T> {
-            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
-                return None;
-            }
-            s.parse().ok()
-        }
         let mut parts = ip.split('.');
         let mut address = [0; 4];
         for octet in &mut address {
             *octet = decimal(parts.next()?)?;
         }
         let port = decimal(port)?;
-        if parts.next().is_some() || port == 0 {
+        let v4 = core::net::Ipv4Addr::from(address);
+        if parts.next().is_some()
+            || port == 0
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || v4.is_loopback()
+        {
             return None;
         }
         Some(Self { address, port })
@@ -42,6 +52,41 @@ impl fmt::Display for Peer {
         let [a, b, c, d] = self.address;
         write!(f, "{a}.{b}.{c}.{d}:{}", self.port)
     }
+}
+
+/// Validate `/etc/lumen-agent.env` bytes into literal `NAME=value` entries.
+pub fn parse_env(bytes: &[u8]) -> Result<Vec<&str>, &'static str> {
+    if bytes.len() > LINE_LIMIT {
+        return Err("agent environment exceeds 4 KiB");
+    }
+    let text = core::str::from_utf8(bytes).map_err(|_| "agent environment is not UTF-8")?;
+    let mut entries = Vec::new();
+    let mut seen_key = false;
+    let mut seen_model = false;
+    for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (name, value) = line.split_once('=').ok_or("expected NAME=value in agent environment")?;
+        if value.is_empty() || value.contains('\0') {
+            return Err("invalid agent environment entry");
+        }
+        match name {
+            "ANTHROPIC_API_KEY" => {
+                if core::mem::replace(&mut seen_key, true) {
+                    return Err("duplicate API key");
+                }
+            }
+            "ANTHROPIC_MODEL" => {
+                if core::mem::replace(&mut seen_model, true) {
+                    return Err("duplicate model");
+                }
+            }
+            _ => return Err("invalid agent environment entry"),
+        }
+        entries.push(line);
+    }
+    if !seen_key {
+        return Err("ANTHROPIC_API_KEY missing from /etc/lumen-agent.env");
+    }
+    Ok(entries)
 }
 
 pub fn prompt(agent: u32, request: u32, peer: Peer) -> String {
@@ -96,13 +141,16 @@ pub fn parse(line: &[u8]) -> Option<Request> {
         "step" if fields.len() == 3 => {
             let tool = get("tool")?;
             let hash = get("input_sha256")?;
-            if !valid_tool(tool) || hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !valid_tool(tool) || hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return None;
             }
             Some(Request::Step { tool: tool.into(), hash: hash.into() })
         }
         "grant" if fields.len() == 3 && get("kind")? == "net" => Some(Request::Grant(Peer::parse(get("peer")?)?)),
-        "done" if fields.len() == 2 && get("summary")?.len() <= 256 => Some(Request::Done(get("summary")?.into())),
+        "done" if fields.len() == 2 => {
+            let summary = get("summary")?;
+            (summary.len() <= 256).then(|| Request::Done(summary.into()))
+        }
         _ => None,
     }
 }
@@ -122,7 +170,11 @@ impl Json<'_> {
         Some(())
     }
     fn hex(&mut self) -> Option<u16> {
-        let digits = core::str::from_utf8(self.0.get(..4)?).ok()?;
+        let bytes = self.0.get(..4)?;
+        if !bytes.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let digits = core::str::from_utf8(bytes).ok()?;
         let value = u16::from_str_radix(digits, 16).ok()?;
         self.0 = &self.0[4..];
         Some(value)
@@ -173,6 +225,12 @@ impl Json<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepError<E> {
+    Limit,
+    Failed(E),
+}
+
 /// Each successful step records a snapshot only after both durable operations.
 #[derive(Default)]
 pub struct Steps {
@@ -180,8 +238,15 @@ pub struct Steps {
     failed: bool,
 }
 impl Steps {
-    pub fn next(&self) -> Option<usize> {
+    pub fn begin(&self) -> Option<usize> {
         (!self.failed && self.snapshots.len() < STEP_LIMIT).then_some(self.snapshots.len() + 1)
+    }
+    pub fn commit(&mut self, id: u32) -> usize {
+        self.snapshots.push(id);
+        self.snapshots.len()
+    }
+    pub fn fail(&mut self) {
+        self.failed = true;
     }
     pub fn snapshot(&self, step: usize) -> Option<u32> {
         self.snapshots.get(step.checked_sub(1)?).copied()
@@ -189,24 +254,20 @@ impl Steps {
     pub fn count(&self) -> usize {
         self.snapshots.len()
     }
-    pub fn fail(&mut self) {
-        self.failed = true;
-    }
     pub fn step<E>(
         &mut self,
         snap: impl FnOnce(usize) -> Result<u32, E>,
         audit: impl FnOnce(usize, u32) -> Result<(), E>,
-    ) -> Result<u32, Option<E>> {
-        let k = self.next().ok_or(None)?;
-        let result = snap(k).and_then(|id| audit(k, id).map(|()| id));
-        match result {
+    ) -> Result<u32, StepError<E>> {
+        let k = self.begin().ok_or(StepError::Limit)?;
+        match snap(k).and_then(|id| audit(k, id).map(|()| id)) {
             Ok(id) => {
-                self.snapshots.push(id);
+                self.commit(id);
                 Ok(id)
             }
             Err(error) => {
                 self.fail();
-                Err(Some(error))
+                Err(StepError::Failed(error))
             }
         }
     }
@@ -230,28 +291,62 @@ pub fn escaped(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const HEX64: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     #[test]
     fn agent_protocol_framing_and_limit() {
         let good = b"{\"op\":\"grant\",\"kind\":\"net\",\"peer\":\"10.0.2.100:80\"}\n";
         assert!(matches!(parse(good), Some(Request::Grant(_))));
+        let step_ok = format!("{{\"op\":\"step\",\"tool\":\"write_file\",\"input_sha256\":\"{HEX64}\"}}\n");
+        assert_eq!(parse(step_ok.as_bytes()), Some(Request::Step { tool: "write_file".into(), hash: HEX64.into() }));
         let mut exact = alloc::vec![b' '; LINE_LIMIT - good.len()];
         exact.extend_from_slice(good);
         assert!(parse(&exact).is_some());
         exact.insert(0, b' ');
         assert!(parse(&exact).is_none());
+        let summary_256 = format!("{{\"op\":\"done\",\"summary\":\"{}\"}}\n", "a".repeat(256));
+        assert!(matches!(parse(summary_256.as_bytes()), Some(Request::Done(s)) if s.len() == 256));
+        let summary_257 = format!("{{\"op\":\"done\",\"summary\":\"{}\"}}\n", "a".repeat(257));
+        let bad_tool_upper = format!("{{\"op\":\"step\",\"tool\":\"Run\",\"input_sha256\":\"{HEX64}\"}}\n");
+        let bad_tool_long =
+            format!("{{\"op\":\"step\",\"tool\":\"{}\",\"input_sha256\":\"{HEX64}\"}}\n", "a".repeat(33));
+        let bad_hash_short = format!("{{\"op\":\"step\",\"tool\":\"run\",\"input_sha256\":\"{}\"}}\n", &HEX64[..63]);
+        let bad_hash_nonhex = format!("{{\"op\":\"step\",\"tool\":\"run\",\"input_sha256\":\"g{}\"}}\n", &HEX64[1..]);
+        let bad_hash_upper = format!("{{\"op\":\"step\",\"tool\":\"run\",\"input_sha256\":\"A{}\"}}\n", &HEX64[1..]);
         for bad in [
             b"{\"op\":\"done\",\"summary\":\"x\"}".as_slice(),
             b"{\"op\":\"done\",\"op\":\"done\",\"summary\":\"x\"}\n",
             b"{\"op\":\"done\",\"summary\":3}\n",
             b"{\"op\":\"done\",\"summary\":\"x\"}\n{}\n",
+            b"{\"op\":\"done\",\"summary\":\"x\",\"extra\":\"y\"}\n",
+            b"{\"op\":\"grant\",\"kind\":\"fs\",\"peer\":\"10.0.2.100:80\"}\n",
+            b"{\"op\":\"done\",\"summary\":\"a\x01b\"}\n",
+            b"{\"op\":\"done\",\"summary\":\"\xff\"}\n",
+            b"{\"op\":\"done\",\"summary\":\"\\uD800\"}\n",
+            b"{\"op\":\"done\",\"summary\":\"\\uD800A\"}\n",
+            b"{\"op\":\"done\",\"summary\":\"\\uD800\\u0041\"}\n",
+            b"{\"op\":\"done\",\"summary\":\"\\uD800\\uE000\"}\n",
+            b"{\"op\":\"done\",\"summary\":\"\\u+041\"}\n",
+            summary_257.as_bytes(),
+            bad_tool_upper.as_bytes(),
+            bad_tool_long.as_bytes(),
+            bad_hash_short.as_bytes(),
+            bad_hash_nonhex.as_bytes(),
+            bad_hash_upper.as_bytes(),
         ] {
-            assert!(parse(bad).is_none());
+            assert!(parse(bad).is_none(), "expected None for {:?}", core::str::from_utf8(bad));
         }
         assert_eq!(parse(b"{\"op\":\"done\",\"summary\":\"a\\uD83D\\uDE00\"}\n"), Some(Request::Done("a😀".into())));
     }
+
     #[test]
     fn agent_peer_tool_and_prompt_are_exact() {
         let peer = Peer::parse("10.0.2.100:80").unwrap();
+        assert_eq!(decimal::<u32>("0"), Some(0));
+        assert_eq!(decimal::<u32>("42"), Some(42));
+        for bad in ["", "+1", "-1", "00", "01", "007", "1a"] {
+            assert_eq!(decimal::<u32>(bad), None, "{bad}");
+        }
         for bad in [
             "10.0.2.100:0",
             "10.0.2.100/32:80",
@@ -262,6 +357,12 @@ mod tests {
             "256.1.1.1:80",
             "1.2.3:80",
             "1.2.3.4:+80",
+            "0.0.0.0:80",
+            "255.255.255.255:80",
+            "224.0.0.1:80",
+            "239.255.255.255:80",
+            "127.0.0.1:80",
+            "127.255.255.254:80",
         ] {
             assert!(Peer::parse(bad).is_none(), "{bad}");
         }
@@ -276,6 +377,37 @@ mod tests {
         assert!(valid_tool("read_file"));
         assert_eq!(escaped(b"a\x1b[2J\r\0\\"), "a\\x1b[2J\\x0d\\x00\\x5c");
     }
+
+    #[test]
+    fn agent_env_parser_validates_allowlist_duplicates_and_bounds() {
+        let ok = b"# comment\n\nANTHROPIC_API_KEY=sk-test\nANTHROPIC_MODEL=mock\n";
+        assert_eq!(parse_env(ok), Ok(alloc::vec!["ANTHROPIC_API_KEY=sk-test", "ANTHROPIC_MODEL=mock"]));
+        let key_only = b"ANTHROPIC_API_KEY=k\n";
+        assert_eq!(parse_env(key_only), Ok(alloc::vec!["ANTHROPIC_API_KEY=k"]));
+        let mut exact = alloc::vec![b'#'; LINE_LIMIT - key_only.len() - 1];
+        exact.push(b'\n');
+        exact.extend_from_slice(key_only);
+        assert_eq!(exact.len(), LINE_LIMIT);
+        assert!(parse_env(&exact).is_ok());
+        exact.insert(0, b'#');
+        assert_eq!(parse_env(&exact), Err("agent environment exceeds 4 KiB"));
+        for bad in [
+            b"".as_slice(),
+            b"ANTHROPIC_MODEL=mock\n",
+            b"ANTHROPIC_API_KEY=k\nNODE_OPTIONS=--inspect\n",
+            b"ANTHROPIC_API_KEY=a\nANTHROPIC_API_KEY=b\n",
+            b"ANTHROPIC_API_KEY=a\nANTHROPIC_MODEL=m1\nANTHROPIC_MODEL=m2\n",
+            b"ANTHROPIC_API_KEY=\n",
+            b"ANTHROPIC_API_KEY=a\nANTHROPIC_MODEL=\n",
+            b"ANTHROPIC_API_KEY=a\0b\n",
+            b"ANTHROPIC_API_KEY=a\nANTHROPIC_MODEL=m\0n\n",
+            b"ANTHROPIC_API_KEY\n",
+            b"ANTHROPIC_API_KEY=\xff\n",
+        ] {
+            assert!(parse_env(bad).is_err(), "expected Err for {bad:?}");
+        }
+    }
+
     #[test]
     fn agent_steps_snapshot_then_audit_and_fail_closed() {
         use core::cell::Cell;
@@ -298,25 +430,33 @@ mod tests {
         );
         assert_eq!(order.get(), 2);
         assert_eq!(steps.snapshot(1), Some(42));
-        assert_eq!(steps.step(|_| Err("snap"), |_, _| panic!("audit after refused snap")), Err(Some("snap")));
-        assert_eq!(steps.next(), None);
+        assert_eq!(
+            steps.step(|_| Err("snap"), |_, _| panic!("audit after refused snap")),
+            Err(StepError::Failed("snap"))
+        );
+        assert_eq!(steps.begin(), None);
         let mut steps = Steps::default();
-        assert_eq!(steps.step(|_| Ok(9), |_, _| Err("audit")), Err(Some("audit")));
+        assert_eq!(steps.step(|_| Ok(9), |_, _| Err("audit")), Err(StepError::Failed("audit")));
         assert_eq!(steps.snapshot(1), None);
-        assert_eq!(steps.next(), None);
+        assert_eq!(steps.begin(), None);
     }
+
     #[test]
     fn agent_sixty_steps_and_no_more() {
-        assert!(can_start(0));
-        assert!(can_start(3));
-        assert!(!can_start(4));
-        assert!(!can_start(64));
-        assert!(!can_start(usize::MAX));
+        assert!(can_start(0, 64));
+        assert!(can_start(3, 64));
+        assert!(!can_start(4, 64));
+        assert!(!can_start(64, 64));
+        assert!(!can_start(usize::MAX, 64));
+        assert!(can_start(0, 61));
+        assert!(!can_start(0, 60));
         let mut steps = Steps::default();
         for k in 1..=60 {
             assert_eq!(steps.step(|_| Ok::<_, ()>(k), |_, _| Ok(())), Ok(k));
         }
         assert_eq!(steps.count(), 60);
-        assert_eq!(steps.step::<()>(|_| panic!("61st snapshot"), |_, _| panic!("61st audit")), Err(None));
+        assert_eq!(steps.snapshot(60), Some(60));
+        assert_eq!(steps.snapshot(61), None);
+        assert_eq!(steps.step::<()>(|_| panic!("61st snapshot"), |_, _| panic!("61st audit")), Err(StepError::Limit));
     }
 }

@@ -130,8 +130,11 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
     from lumen_harness.qemu import wait_restricted_dhcp_lease
     from lumen_harness.rootfs import debugfs
 
-    # Shard 3: 19.8-minute measured baseline + this 15-minute watchdog budget.
-    require_heavy_shard("agent-heavy", 3)
+    # Shard 4: 24.9-minute measured baseline (run 47267054394) + this ~20.3-minute
+    # worst-case watchdog sum (boot 120 + dhcp 60 + start 120 + request 480 +
+    # done 120 + undo 120 + verify 120 + 6 commands at 10 + quit 15 = 1215 s)
+    # -> ~45.2 min (< 50 of heavy.yml's 60 min limit).
+    require_heavy_shard("agent-heavy", 4)
     source = require_image(BUILD_DIR / "alpine-agent.ext4", "make deps-agent rootfs-agent")
     mock = MockClaude()
     with NetFixture(artifacts=tmp_path / "net", https_handlers={"claude": (8443, mock)}) as net:
@@ -166,10 +169,10 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
             start = len(m.output)
             output = agent_run(
                 "agent --api 10.0.2.100:8443 -- write hello and test network authority",
-                180,
+                120,
             )
             assert re.search(r"agent \d+ started", output), output
-            wait_for_output(m, start, rf"(?m){AGENT_REQUEST}", 600)
+            wait_for_output(m, start, rf"(?m){AGENT_REQUEST}", 480)
             started = re.search(AGENT_STARTED, m.output[start:], re.MULTILINE)
             request = re.search(AGENT_REQUEST, m.output[start:], re.MULTILINE)
             assert started and request
@@ -181,7 +184,10 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
                 f"agent allow {request['request']} 10.0.2.100:81"
             )
             agent_run(f"agent deny {request['request']}")
-            wait_for_output(m, start, rf"(?m){AGENT_DONE}", 180)
+            wait_for_output(m, start, rf"(?m){AGENT_DONE}", 120)
+            done = re.search(AGENT_DONE, m.output[start:], re.MULTILINE)
+            assert done and done["number"] == n and done["status"] == "end_turn", m.output[start:]
+            assert "agent failed:" not in m.output[start:], m.output[start:]
             decision = re.search(AGENT_DECISION, m.output[start:], re.MULTILINE)
             assert (
                 decision
@@ -211,7 +217,7 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
             ], listing
             steps = list(re.finditer(AGENT_STEP, m.output[start:], re.MULTILINE))
             assert [match["tool"] for match in steps] == ["write_file", "run", "request_grant"]
-            assert "[agent " + n + '] run: {"code":1' in m.output[start:]
+            assert f'[agent {n}] run: {{"code":1' in m.output[start:]
             assert len(mock.requests) == 4 and net.accepted("http") == 0
         finally:
             m.qmp().command("quit")

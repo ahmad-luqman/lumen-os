@@ -179,6 +179,10 @@ impl ProcTable {
     pub(super) fn lookup_thread(&self, tid: u32) -> Option<Arc<UserThread>> {
         self.threads.get(&tid).cloned()
     }
+
+    pub(super) fn thread_exists(&self, tid: u32) -> bool {
+        self.threads.get(&tid).is_some_and(|t| !t.is_exiting())
+    }
     pub(super) fn active_pids(&self) -> Vec<u32> {
         self.procs.keys().copied().filter(|&pid| pid != INIT_PID).collect()
     }
@@ -784,6 +788,35 @@ impl ProcTable {
                 && self.tree.sid(pid) == Some(sid)
                 && !matches!(self.tree.state(pid), Some(ProcState::Zombie(_)))
         })
+    }
+
+    /// Send `signal` to every live (non-zombie) process whose real, effective,
+    /// saved or filesystem UID equals `uid` under one `PROCS` hold.
+    /// Returns the number of live processes signaled.
+    pub(super) fn signal_uid(&mut self, uid: u32, signal: Signal) -> usize {
+        let info = SigInfo::new(signal, general::SI_KERNEL as i32);
+        let mut count = 0;
+        let mut notified: Vec<(u32, lumen_proc::StateChange, lumen_proc::WaitStatus)> = Vec::new();
+        for (&pid, process) in &self.procs {
+            if pid == INIT_PID || matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
+                continue;
+            }
+            if !process.has_uid(uid) {
+                continue;
+            }
+            count += 1;
+            let mut state = process.signal.lock();
+            let (_result, change) =
+                Self::send_locked(&mut self.tree, process, &mut state, None, info, SenderClass::SiUser, None);
+            drop(state);
+            if let Some((change, status)) = change {
+                notified.push((pid, change, status));
+            }
+        }
+        for (pid, change, status) in notified {
+            self.notify_change(pid, change, status);
+        }
+        count
     }
 
     /// Send `signal` to every live (non-zombie) process in session `sid` under

@@ -1224,6 +1224,12 @@ impl Process {
         self.creds.lock().value.clone()
     }
 
+    pub(crate) fn has_uid(&self, uid: u32) -> bool {
+        let creds = self.creds.lock();
+        let u = creds.value.uids();
+        [u.real, u.effective, u.saved, u.fs].contains(&uid)
+    }
+
     /// Linux v6.12 `kernel/cred.c:commit_creds`, with process-wide credentials.
     /// Computation and allocation happen outside the leaf; failed comparisons
     /// retry the entire transition so concurrent changes cannot be lost.
@@ -2445,6 +2451,10 @@ pub fn lookup_thread(tid: u32) -> Option<Arc<UserThread>> {
     PROCS.lock().lookup_thread(tid)
 }
 
+pub(crate) fn thread_exists(tid: u32) -> bool {
+    PROCS.lock().thread_exists(tid)
+}
+
 /// Collect items into a pre-reserved `Vec` without allocating inside `walk`.
 ///
 /// `walk` pushes up to `out.capacity()` items and returns `None` if all fit or
@@ -2690,6 +2700,12 @@ pub(crate) fn tty_signal(target: i32, signal: Signal) {
 /// Whether session `sid` has any live (non-zombie) member process.
 pub(crate) fn session_has_live_members(sid: u32) -> bool {
     PROCS.lock().session_has_live_members(sid)
+}
+
+/// Send `signal` to every live process carrying `uid` as its real, effective,
+/// saved or filesystem UID under one `PROCS` hold. Returns the count signaled.
+pub(crate) fn signal_uid(uid: u32, signal: Signal) -> usize {
+    PROCS.lock().signal_uid(uid, signal)
 }
 
 /// Send `signal` to every live process in session `sid` under one `PROCS` hold

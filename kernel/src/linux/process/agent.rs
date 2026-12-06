@@ -15,16 +15,62 @@ use crate::{
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use lumen_audit::SyncKind;
+use lumen_net::{
+    IpAddress,
+    namespace::{IpPrefix, NetPolicy, Peer as NetPeer, Protocol},
+};
 use lumen_shell::agent::{self as protocol, LINE_LIMIT, Peer, Request, Steps};
-use lumen_sockabi::{Family, OptVal, SockAddr, SockOpt};
+use lumen_sockabi::{Family, MSG_PEEK, OptVal, SockAddr, SockOpt};
 use lumen_vfs::{AccessMode, FdTable, OpenFlags, OpenGuard, PollGuard, PollMask, PollWaker, Pollable};
 
 static CURRENT: SleepMutex<Option<Arc<Session>>> = SleepMutex::new(None);
 static START: SleepMutex<()> = SleepMutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(1);
+
+const DEFAULT_MEMORY_PAGES: u64 = 512 * 1024 * 1024 / 4096;
+const BUSY_REPLY: &[u8] = b"{\"ok\":false,\"error\":\"request busy\"}\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decision {
+    Waiting,
+    Allow,
+    Deny,
+}
+
+struct Pending {
+    r: u32,
+    peer: Peer,
+    decision: Decision,
+}
+
+fn net_peer(peer: Peer) -> Result<NetPeer, &'static str> {
+    let addr = IpAddress::Ipv4(peer.address.into());
+    let net = IpPrefix::new(addr, 32).map_err(|_| "peer policy")?;
+    Ok(NetPeer { net, ports: peer.port..=peer.port, proto: Protocol::Tcp })
+}
+
+fn widen_policy(ns: &NetNs, peer: Peer) -> Result<Arc<NetPolicy>, &'static str> {
+    let rule = net_peer(peer)?;
+    let next = match ns.policy() {
+        Some(current) => current.with(rule).map_err(|_| "peer policy")?,
+        None => NetPolicy::new(alloc::vec![rule]).map_err(|_| "peer policy")?,
+    };
+    Ok(Arc::new(next))
+}
+
+fn kill_uid(uid: u32) {
+    debug_assert!(process::try_current_thread().is_none_or(|t| !t.process().has_uid(uid)));
+    loop {
+        let signaled = process::signal_uid(uid, lumen_signal::Signal::KILL);
+        if signaled == 0 && !sandbox::uid_in_use(uid) {
+            break;
+        }
+        sched::yield_now();
+    }
+}
 
 pub(crate) struct Session {
     number: u32,
@@ -32,20 +78,46 @@ pub(crate) struct Session {
     pub(crate) uid: u32,
     pub(crate) ns: Arc<NetNs>,
     place: Place,
-    policy: SleepMutex<String>,
     steps: SleepMutex<Steps>,
-    pending: SleepMutex<Option<(u32, Peer)>>,
+    pending: SleepMutex<Option<Pending>>,
     request: AtomicU32,
-    decision: AtomicU8,
+    answered: AtomicBool,
     wait: WaitQueue,
     cancelled: AtomicBool,
     ended: AtomicBool,
+    end_recorded: AtomicBool,
     active: AtomicBool,
     pid: AtomicU32,
+    /// Keeps the agent's root PID from being recycled while the session is referenced.
     pin: SleepMutex<Option<lumen_proc::PidRef>>,
     started_logged: AtomicBool,
 }
 impl Session {
+    fn new(number: u32, sandbox: u32, uid: u32, ns: Arc<NetNs>, place: Place) -> Arc<Self> {
+        Arc::new(Self {
+            number,
+            sandbox,
+            uid,
+            ns,
+            place,
+            steps: SleepMutex::new(Steps::default()),
+            pending: SleepMutex::new(None),
+            request: AtomicU32::new(0),
+            answered: AtomicBool::new(false),
+            wait: WaitQueue::new(),
+            cancelled: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            end_recorded: AtomicBool::new(false),
+            active: AtomicBool::new(true),
+            pid: AtomicU32::new(0),
+            pin: SleepMutex::new(None),
+            started_logged: AtomicBool::new(false),
+        })
+    }
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.wait.wake_all();
+    }
     fn print(&self, text: &str) {
         match self.place {
             Place::Anywhere => {
@@ -60,24 +132,37 @@ impl Session {
     fn audit(&self, kind: SyncKind, body: &str) -> Result<(), &'static str> {
         crate::audit::append(kind, self.sandbox, body.as_bytes()).map(|_| ()).map_err(|_| "audit append failed")
     }
-    pub(crate) fn started(&self, pid: u32) -> Result<(), String> {
+    pub(crate) fn attach_pid(&self, pid: u32) {
         *self.pin.lock() = process::retain_pid(pid);
         self.pid.store(pid, Ordering::Release);
+    }
+    pub(crate) fn started(&self, pid: u32) -> Result<(), String> {
+        if self.pid.load(Ordering::Acquire) == 0 {
+            self.attach_pid(pid);
+        }
         self.audit(SyncKind::SessionStart, &format!("agent {}", self.number)).map_err(String::from)?;
         self.started_logged.store(true, Ordering::Release);
         log::info!(target: "agent", "agent {} started (pid {pid}, uid {}, sandbox {})", self.number, self.uid, self.sandbox);
         Ok(())
     }
     pub(crate) fn exited(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.wait.wake_all();
-        if self.started_logged.load(Ordering::Acquire) && !self.ended.swap(true, Ordering::AcqRel) {
-            let status = if self.audit(SyncKind::SessionEnd, "exited").is_ok() { "exited" } else { "audit_failed" };
-            log::info!(target: "agent", "agent {} done: {status}", self.number);
+        self.cancel();
+        // Kill every live process carrying this session's unique sandbox UID
+        // (including descendants that called setsid) before appending session_end,
+        // so a hung audit store cannot keep them alive.
+        kill_uid(self.uid);
+        if self.started_logged.load(Ordering::Acquire) {
+            if !self.ended.swap(true, Ordering::AcqRel) {
+                let status = if self.audit(SyncKind::SessionEnd, "exited").is_ok() { "exited" } else { "audit_failed" };
+                log::info!(target: "agent", "agent {} done: {status}", self.number);
+                self.end_recorded.store(true, Ordering::Release);
+            }
+            if self.end_recorded.load(Ordering::Acquire) {
+                self.active.store(false, Ordering::Release);
+            }
+        } else {
+            self.active.store(false, Ordering::Release);
         }
-        // Descendants cannot keep the output pipe, authority or a prompt alive.
-        process::signal_session(self.pid.load(Ordering::Acquire), lumen_signal::Signal::KILL);
-        self.active.store(false, Ordering::Release);
     }
     fn handle(&self, request: Request) -> Result<String, &'static str> {
         if self.cancelled.load(Ordering::Acquire) || self.ended.load(Ordering::Acquire) {
@@ -92,43 +177,76 @@ impl Session {
                 },
                 |k, id| self.audit(SyncKind::Step, &format!("step {k} tool {tool} input_sha256 {hash} snapshot {id}")),
             ),
-            Request::Grant(peer) => {
-                let r = self
-                    .request
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| r.checked_add(1))
-                    .map_err(|_| "request ids exhausted")?
-                    + 1;
-                self.decision.store(0, Ordering::Release);
-                self.audit(SyncKind::GrantRequest, &format!("request {}.{r} peer {peer}", self.number))?;
-                *self.pending.lock() = Some((r, peer));
-                log::info!(target: "agent", "agent {} asks to connect to {peer} (request {}.{r})", self.number, self.number);
-                self.print(&protocol::prompt(self.number, r, peer));
-                let wake = self.wait.wait_interruptible(None, || {
-                    self.decision.load(Ordering::Acquire) != 0 || self.cancelled.load(Ordering::Acquire)
-                });
-                self.pending.lock().take();
-                if wake == sched::Wake::Interrupted || self.cancelled.load(Ordering::Acquire) {
-                    return Err("grant interrupted");
-                }
-                let allow = self.decision.load(Ordering::Acquire) == 1;
-                let kind = if allow { SyncKind::Grant } else { SyncKind::Deny };
-                self.audit(kind, &format!("request {}.{r} peer {peer}", self.number))?;
-                if allow {
-                    let rules = format!("{},{peer}/tcp", self.policy.lock().as_str());
-                    let policy = rules.parse().map_err(|_| "peer policy")?;
-                    self.ns.widen(Arc::new(policy)).map_err(|_| "policy replacement refused")?;
-                    *self.policy.lock() = rules;
-                }
-                log::info!(target: "agent", "agent {}: request {}.{r} {} by the user", self.number, self.number, if allow { "allowed" } else { "denied" });
-                Ok(format!("{{\"ok\":true,\"granted\":{allow}}}\n"))
-            }
+            Request::Grant(peer) => self.grant(peer),
             Request::Done(summary) => {
-                self.audit(SyncKind::SessionEnd, &summary)?;
-                self.ended.store(true, Ordering::Release);
+                if self.ended.swap(true, Ordering::AcqRel) {
+                    return Err("session ended");
+                }
+                let result = self.audit(SyncKind::SessionEnd, &summary);
+                self.end_recorded.store(true, Ordering::Release);
+                if let Err(error) = result {
+                    self.cancel();
+                    return Err(error);
+                }
                 log::info!(target: "agent", "agent {} done: end_turn", self.number);
                 Ok(String::from("{\"ok\":true}\n"))
             }
         }
+    }
+    fn grant(&self, peer: Peer) -> Result<String, &'static str> {
+        self.grant_with(peer, |kind, body| self.audit(kind, body))
+    }
+    fn grant_with(
+        &self,
+        peer: Peer,
+        mut audit: impl FnMut(SyncKind, &str) -> Result<(), &'static str>,
+    ) -> Result<String, &'static str> {
+        let r = self
+            .request
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| r.checked_add(1))
+            .map_err(|_| "request ids exhausted")?
+            + 1;
+        audit(SyncKind::GrantRequest, &format!("request {}.{r} peer {peer}", self.number))?;
+        {
+            let mut pending = self.pending.lock();
+            self.answered.store(false, Ordering::Release);
+            *pending = Some(Pending { r, peer, decision: Decision::Waiting });
+        }
+        log::info!(target: "agent", "agent {} asks to connect to {peer} (request {}.{r})", self.number, self.number);
+        self.print(&protocol::prompt(self.number, r, peer));
+        let wake = self
+            .wait
+            .wait_killable(None, || self.answered.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire));
+        let decision = self.pending.lock().take().map_or(Decision::Waiting, |p| p.decision);
+        if wake == sched::Wake::Interrupted || self.cancelled.load(Ordering::Acquire) {
+            let _ = audit(SyncKind::Deny, &format!("request {}.{r} peer {peer} reason interrupted", self.number));
+            return Err("grant interrupted");
+        }
+        let allow = match decision {
+            Decision::Allow => true,
+            Decision::Deny => false,
+            Decision::Waiting => {
+                let _ = audit(SyncKind::Deny, &format!("request {}.{r} peer {peer} reason interrupted", self.number));
+                return Err("grant interrupted");
+            }
+        };
+        let widened = if allow {
+            let next = widen_policy(&self.ns, peer)?;
+            // Confirm the superset check before appending `grant` to the audit log.
+            if self.ns.policy().as_ref().is_some_and(|before| !next.is_superset_of(before)) {
+                return Err("policy replacement refused");
+            }
+            Some(next)
+        } else {
+            None
+        };
+        let kind = if allow { SyncKind::Grant } else { SyncKind::Deny };
+        audit(kind, &format!("request {}.{r} peer {peer}", self.number))?;
+        if let Some(policy) = widened {
+            self.ns.widen(policy).map_err(|_| "policy replacement refused")?;
+        }
+        log::info!(target: "agent", "agent {}: request {}.{r} {} by the user", self.number, self.number, if allow { "allowed" } else { "denied" });
+        Ok(format!("{{\"ok\":true,\"granted\":{allow}}}\n"))
     }
     fn step_with(
         &self,
@@ -137,27 +255,35 @@ impl Session {
         audit: impl FnOnce(usize, u32) -> Result<(), &'static str>,
     ) -> Result<String, &'static str> {
         // The control file's busy flag owns this transaction. Release all
-        // request/session locks before closing a gate or waiting on audit.
-        let mut steps = core::mem::take(&mut *self.steps.lock());
-        let result = steps.step(snap, audit);
-        let k = steps.count();
-        *self.steps.lock() = steps;
-        let id = result.map_err(|e| e.unwrap_or("step limit reached"))?;
-        log::info!(target: "agent", "agent {} step {k}: {tool} (snapshot {id})", self.number);
-        Ok(format!("{{\"ok\":true,\"snapshot\":{id}}}\n"))
+        // request/session locks before closing a gate or waiting on audit,
+        // keeping earlier step mappings visible to a concurrent `agent undo`.
+        let k = self.steps.lock().begin().ok_or("step limit reached")?;
+        match snap(k).and_then(|id| audit(k, id).map(|()| id)) {
+            Ok(id) => {
+                self.steps.lock().commit(id);
+                log::info!(target: "agent", "agent {} step {k}: {tool} (snapshot {id})", self.number);
+                Ok(format!("{{\"ok\":true,\"snapshot\":{id}}}\n"))
+            }
+            Err(error) => {
+                self.steps.lock().fail();
+                Err(error)
+            }
+        }
     }
     fn answer(&self, r: u32, peer: Option<Peer>) -> Result<(), &'static str> {
-        let pending = self.pending.lock();
-        let (wanted, expected) = pending.as_ref().ok_or("no pending request")?;
-        if *wanted != r {
+        let mut pending = self.pending.lock();
+        let entry = pending.as_mut().ok_or("no pending request")?;
+        if entry.r != r {
             return Err("no such request");
         }
-        if peer.is_some_and(|p| p != *expected) {
+        if peer.is_some_and(|p| p != entry.peer) {
             return Err("peer does not match request");
         }
-        self.decision
-            .compare_exchange(0, if peer.is_some() { 1 } else { 2 }, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "request already answered")?;
+        if entry.decision != Decision::Waiting {
+            return Err("request already answered");
+        }
+        entry.decision = if peer.is_some() { Decision::Allow } else { Decision::Deny };
+        self.answered.store(true, Ordering::Release);
         drop(pending);
         self.wait.wake_all();
         Ok(())
@@ -169,7 +295,7 @@ struct Channel {
     input: Vec<u8>,
     busy: bool,
     reply: Vec<u8>,
-    rejected: Option<(u32, Vec<u8>)>,
+    rejected: Option<(u32, &'static [u8])>,
 }
 /// A private socket-backed file: existing sockfs refuses procfs reopen with
 /// ENXIO, and generic read/write and readv/writev share the same framing.
@@ -177,11 +303,20 @@ pub(crate) struct AgentControl {
     session: Arc<Session>,
     state: SleepMutex<Channel>,
     poll: crate::vfs::KernelPollHead,
-    readable: AtomicBool,
+    reply_owner: AtomicU32,
+    rejected_owner: AtomicU32,
 }
 
 /// Install the private control descriptor at fd 3 with close-on-exec set.
 /// The caller must have loaded the initial agent image already.
+///
+/// **Lumen departs** from POSIX stream-socket semantics on fd 3:
+/// - replies are per-thread (`owner` tid for the active request, `rejected` tid
+///   for a concurrent caller's busy refusal);
+/// - a blocking read with no reply for the calling thread returns `EAGAIN`, and
+///   `send` ignores `O_NONBLOCK` (Node uses synchronous write-then-read RPC);
+/// - `MSG_PEEK` returns `EOPNOTSUPP`;
+/// - `fionread` and `poll` report readability only for the calling thread's reply.
 pub(crate) fn install_control(session: Arc<Session>) -> Result<(), u32> {
     let slot = process::reserve_current_fd().map_err(|e| e.to_errno())?;
     if slot.fd() != 3 {
@@ -204,100 +339,152 @@ impl AgentControl {
                 rejected: None,
             }),
             poll: crate::vfs::KernelPollHead::new(),
-            readable: AtomicBool::new(false),
+            reply_owner: AtomicU32::new(0),
+            rejected_owner: AtomicU32::new(0),
         })
     }
-    fn write(&self, tid: u32, bytes: &[u8]) -> Result<usize, u32> {
-        self.write_with(tid, bytes, |request| self.session.handle(request))
+    fn sync_readable(&self, state: &Channel) {
+        self.reply_owner.store(if state.reply.is_empty() { 0 } else { state.owner.unwrap_or(0) }, Ordering::Release);
+        self.rejected_owner.store(state.rejected.map_or(0, |(owner, _)| owner), Ordering::Release);
     }
+    fn prune_dead_owner(state: &mut Channel, alive: impl Fn(u32) -> bool) {
+        if state.rejected.is_some_and(|(owner, _)| !alive(owner)) {
+            state.rejected = None;
+        }
+        if state.owner.is_some_and(|owner| !alive(owner)) && (!state.busy || !state.reply.is_empty()) {
+            state.owner = None;
+            state.input.clear();
+            state.reply.clear();
+            state.busy = false;
+        }
+    }
+    fn write(&self, tid: u32, bytes: &[u8]) -> Result<usize, u32> {
+        self.write_chunk(tid, Some(bytes), bytes.len(), process::thread_exists, |request| self.session.handle(request))
+    }
+    fn write_overlong(&self, tid: u32, len: usize) -> Result<usize, u32> {
+        self.write_chunk(tid, None, len, process::thread_exists, |request| self.session.handle(request))
+    }
+    #[cfg(feature = "ktest")]
     fn write_with(
         &self,
         tid: u32,
         bytes: &[u8],
         handle: impl FnOnce(Request) -> Result<String, &'static str>,
     ) -> Result<usize, u32> {
-        if bytes.is_empty() {
+        self.write_chunk(tid, Some(bytes), bytes.len(), |_| true, handle)
+    }
+    fn write_chunk(
+        &self,
+        tid: u32,
+        bytes: Option<&[u8]>,
+        len: usize,
+        alive: impl Fn(u32) -> bool,
+        handle: impl FnOnce(Request) -> Result<String, &'static str>,
+    ) -> Result<usize, u32> {
+        if len == 0 {
             return Ok(0);
         }
         let request = {
             let mut state = self.state.lock();
+            Self::prune_dead_owner(&mut state, alive);
             if state.busy || state.owner.is_some_and(|owner| owner != tid) {
                 if state.rejected.is_some() {
+                    self.sync_readable(&state);
                     return Err(errno::EBUSY);
                 }
-                state.rejected = Some((tid, b"{\"ok\":false,\"error\":\"request busy\"}\n".to_vec()));
-                self.readable.store(true, Ordering::Release);
+                state.rejected = Some((tid, BUSY_REPLY));
+                self.sync_readable(&state);
                 drop(state);
                 self.poll.notify(PollMask::IN);
-                return Ok(bytes.len());
+                return Ok(len);
             }
             state.owner = Some(tid);
-            if state.input.len() + bytes.len() > LINE_LIMIT
-                || bytes.iter().position(|&b| b == b'\n').is_some_and(|p| p + 1 != bytes.len())
-            {
-                state.input.clear();
-                state.busy = true;
-                None
-            } else {
-                state.input.extend_from_slice(bytes);
-                if bytes.last() != Some(&b'\n') {
-                    return Ok(bytes.len());
+            match bytes {
+                None => {
+                    state.input.clear();
+                    state.busy = true;
+                    None
                 }
-                state.busy = true;
-                let request = protocol::parse(&state.input);
-                state.input.clear();
-                request
+                Some(bytes)
+                    if state.input.len() + bytes.len() > LINE_LIMIT
+                        || bytes.iter().position(|&b| b == b'\n').is_some_and(|p| p + 1 != bytes.len()) =>
+                {
+                    state.input.clear();
+                    state.busy = true;
+                    None
+                }
+                Some(bytes) => {
+                    state.input.extend_from_slice(bytes);
+                    if bytes.last() != Some(&b'\n') {
+                        self.sync_readable(&state);
+                        return Ok(len);
+                    }
+                    state.busy = true;
+                    let request = protocol::parse(&state.input);
+                    state.input.clear();
+                    request
+                }
             }
         };
         let reply = request.ok_or("invalid request").and_then(handle);
         let reply = match reply {
             Ok(reply) => reply,
             Err(reason) => {
-                self.session.cancelled.store(true, Ordering::Release);
+                self.session.cancel();
                 format!("{{\"ok\":false,\"error\":\"{reason}\"}}\n")
             }
         };
         {
             let mut state = self.state.lock();
             state.reply = reply.into_bytes();
-            self.readable.store(true, Ordering::Release);
+            self.sync_readable(&state);
         }
         self.poll.notify(PollMask::IN);
-        Ok(bytes.len())
+        Ok(len)
     }
-    fn read(&self, tid: u32, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
+    fn read_with(&self, tid: u32, io: &mut RecvIo<'_>, alive: impl Fn(u32) -> bool) -> Result<RecvDone, u32> {
+        if io.flags & MSG_PEEK != 0 {
+            return Err(errno::EOPNOTSUPP);
+        }
         let mut state = self.state.lock();
-        let rejected = state.rejected.as_ref().is_some_and(|(owner, _)| *owner == tid);
-        let reply = if rejected {
-            &mut state.rejected.as_mut().unwrap().1
+        Self::prune_dead_owner(&mut state, alive);
+        let n = if let Some((owner, reply)) = state.rejected.as_mut()
+            && *owner == tid
+        {
+            let n = io.iov.copy_to_user(0, reply)?;
+            *reply = &reply[n..];
+            if reply.is_empty() {
+                state.rejected = None;
+            }
+            n
         } else {
-            if state.owner != Some(tid) {
+            if state.owner != Some(tid) || state.reply.is_empty() {
+                self.sync_readable(&state);
                 return Err(errno::EAGAIN);
             }
-            &mut state.reply
-        };
-        if reply.is_empty() {
-            return Err(errno::EAGAIN);
-        }
-        let n = io.iov.copy_to_user(0, reply)?;
-        reply.drain(..n);
-        if reply.is_empty() {
-            if rejected {
-                state.rejected = None;
-            } else {
+            let n = io.iov.copy_to_user(0, &state.reply)?;
+            state.reply.drain(..n);
+            if state.reply.is_empty() {
                 state.busy = false;
                 state.owner = None;
             }
-        }
-        self.readable.store(!state.reply.is_empty() || state.rejected.is_some(), Ordering::Release);
+            n
+        };
+        self.sync_readable(&state);
         Ok(RecvDone::bytes(n))
+    }
+    fn read(&self, tid: u32, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
+        self.read_with(tid, io, process::thread_exists)
     }
 }
 impl Pollable for AgentControl {
     fn poll(&self, _: AccessMode, waker: Option<&Arc<dyn PollWaker>>) -> (PollMask, Option<PollGuard>) {
         // Poll callbacks must never take the request's sleeping lock.
         let guard = waker.map(|w| self.poll.subscribe(w.clone()));
-        let mask = PollMask::OUT | if self.readable.load(Ordering::Acquire) { PollMask::IN } else { PollMask::EMPTY };
+        let tid = process::try_current_thread().map_or(0, |t| t.tid());
+        let readable = tid != 0
+            && (self.reply_owner.load(Ordering::Acquire) == tid || self.rejected_owner.load(Ordering::Acquire) == tid);
+        let mask = PollMask::OUT | if readable { PollMask::IN } else { PollMask::EMPTY };
         (mask, guard)
     }
 }
@@ -317,8 +504,7 @@ impl SockOps for AgentControl {
         }
         let n = io.iov.total_len();
         if n > LINE_LIMIT {
-            // A bounded overlong sentinel exercises the same fail-closed framing path.
-            return self.write(process::current_thread().tid(), &[b'x'; LINE_LIMIT + 1]).map(|_| n);
+            return self.write_overlong(process::current_thread().tid(), n);
         }
         let mut bytes = [0; LINE_LIMIT];
         io.iov.copy_from_user(0, &mut bytes[..n])?;
@@ -358,11 +544,17 @@ impl SockOps for AgentControl {
         Err(errno::EOPNOTSUPP)
     }
     fn fionread(&self) -> Result<usize, u32> {
-        Ok(self.state.lock().reply.len())
+        let tid = process::current_thread().tid();
+        let state = self.state.lock();
+        if let Some((owner, reply)) = state.rejected
+            && owner == tid
+        {
+            return Ok(reply.len());
+        }
+        Ok(if state.owner == Some(tid) { state.reply.len() } else { 0 })
     }
     fn release(&self) {
-        self.session.cancelled.store(true, Ordering::Release);
-        self.session.wait.wake_all();
+        self.session.cancel();
     }
 }
 
@@ -382,10 +574,12 @@ impl Stdio {
 }
 
 pub(crate) fn drain(session: Arc<Session>, reader: KernelFile) {
+    let pipe = reader.pipe().expect("agent output pipe");
+    let emit = |line: &[u8]| session.print(&format!("[agent {}] {}", session.number, protocol::escaped(line)));
     let mut line = Vec::new();
     loop {
         let mut chunk = [0; 512];
-        let n = match reader.pipe().expect("agent output pipe").read_with(chunk.len(), false, |off, bytes| {
+        let n = match pipe.read_with(chunk.len(), false, |off, bytes| {
             chunk[off..off + bytes.len()].copy_from_slice(bytes);
             bytes.len()
         }) {
@@ -397,7 +591,7 @@ pub(crate) fn drain(session: Arc<Session>, reader: KernelFile) {
         }
         for &byte in &chunk[..n] {
             if byte == b'\n' || line.len() == 512 {
-                session.print(&format!("[agent {}] {}", session.number, protocol::escaped(&line)));
+                emit(&line);
                 line.clear();
             }
             if byte != b'\n' {
@@ -406,9 +600,8 @@ pub(crate) fn drain(session: Arc<Session>, reader: KernelFile) {
         }
     }
     if !line.is_empty() {
-        session.print(&format!("[agent {}] {}", session.number, protocol::escaped(&line)));
+        emit(&line);
     }
-    drop(reader);
 }
 
 fn selected() -> Result<Arc<Session>, &'static str> {
@@ -416,7 +609,7 @@ fn selected() -> Result<Arc<Session>, &'static str> {
 }
 fn request_id(s: &str) -> Option<(u32, u32)> {
     let (n, r) = s.split_once('.')?;
-    Some((n.parse().ok()?, r.parse().ok()?))
+    Some((protocol::decimal(n)?, protocol::decimal(r)?))
 }
 
 #[cfg_attr(feature = "ktest", allow(dead_code))]
@@ -430,68 +623,100 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
 }
 fn command_inner(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
     match args {
-        [op, n] if op == "stop" => {
-            let s = selected()?;
-            if n.parse::<u32>().ok() != Some(s.number) {
-                return Err("no such agent".into());
-            }
-            s.cancelled.store(true, Ordering::Release);
-            s.wait.wake_all();
-            process::signal_session(s.pid.load(Ordering::Acquire), lumen_signal::Signal::KILL);
-            return Ok(());
-        }
-        [op, id] | [op, id, _] if op == "allow" || op == "deny" => {
-            let s = selected()?;
-            let (n, r) = request_id(id).ok_or("expected N.R")?;
-            if n != s.number {
-                return Err("no such agent".into());
-            }
-            let peer = if op == "allow" {
-                Some(Peer::parse(args.get(2).ok_or("repeat the peer")?).ok_or("invalid peer")?)
-            } else {
-                if args.len() != 2 {
-                    return Err("deny takes N.R only".into());
-                }
-                None
-            };
-            s.answer(r, peer)?;
-            return Ok(());
-        }
-        [op, ..] if op == "undo" => {
-            let s = selected()?;
-            s.print("agent undo restores the whole volume, including changes by other processes");
-            let steps = s.steps.lock();
-            let k = match &args[1..] {
-                [] => steps.count(),
-                [x] if x == "all" => 1,
-                [x] => x.parse().map_err(|_| "expected step K or all")?,
-                _ => return Err("expected undo [K|all]".into()),
-            };
-            let id = steps.snapshot(k).ok_or("no such step")?;
-            drop(steps);
-            // Preflight appends before changing the volume; completion is logged after undo.
-            crate::audit::head()
-                .map_err(|_| "audit unavailable")?
-                .1
-                .map_or(Ok(()), |_| Err("audit refuses appends"))?;
-            crate::shell::snap::live_undo(lumen_snap::UndoTarget::Id(id))?;
-            s.audit(SyncKind::Undo, &format!("step {k} snapshot {id}"))?;
-            let _ = writeln!(ctx.out, "agent: restored step {k} (snapshot {id}; whole volume)");
-            return Ok(());
-        }
-        _ => {}
+        [op, n] if op == "stop" => stop(n),
+        [op, id] | [op, id, _] if op == "allow" || op == "deny" => answer_cmd(op, id, args.get(2)),
+        [op, rest @ ..] if op == "undo" => undo(ctx, rest),
+        _ => start(ctx, args),
     }
+}
+
+fn stop(n: &str) -> Result<(), String> {
+    let s = selected()?;
+    if protocol::decimal::<u32>(n) != Some(s.number) {
+        return Err("no such agent".into());
+    }
+    s.exited();
+    while s.active.load(Ordering::Acquire) {
+        sched::yield_now();
+    }
+    Ok(())
+}
+
+fn answer_cmd(op: &str, id: &str, peer_arg: Option<&String>) -> Result<(), String> {
+    let s = selected()?;
+    let (n, r) = request_id(id).ok_or("expected N.R")?;
+    if n != s.number {
+        return Err("no such agent".into());
+    }
+    let peer = if op == "allow" {
+        Some(Peer::parse(peer_arg.ok_or("repeat the peer")?).ok_or("invalid peer")?)
+    } else {
+        if peer_arg.is_some() {
+            return Err("deny takes N.R only".into());
+        }
+        None
+    };
+    s.answer(r, peer)?;
+    Ok(())
+}
+
+fn undo(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
+    let _ = writeln!(ctx.out, "agent undo restores the whole volume, including changes by other processes");
+    let s = selected()?;
+    let steps = s.steps.lock();
+    let k = match args {
+        [] => steps.count(),
+        [x] if x == "all" => 1,
+        [x] => protocol::decimal(x).ok_or("expected step K or all")?,
+        _ => return Err("expected undo [K|all]".into()),
+    };
+    let id = steps.snapshot(k).ok_or("no such step")?;
+    drop(steps);
+    // Preflight appends before changing the volume; completion is logged after undo.
+    if crate::audit::head().map_err(|_| "audit unavailable")?.1.is_some() {
+        return Err("audit refuses appends".into());
+    }
+    crate::shell::snap::live_undo(lumen_snap::UndoTarget::Id(id))?;
+    s.audit(SyncKind::Undo, &format!("step {k} snapshot {id}"))?;
+    let _ = writeln!(ctx.out, "agent: restored step {k} (snapshot {id}; whole volume)");
+    Ok(())
+}
+
+fn start(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
+    let number = start_with(ctx.out.place(), args, |place, api, memory, task| {
+        let fs = crate::vfs::root_ext4().ok_or("no ext4 root")?;
+        let snap = fs.snap_device().ok_or("no snapshot store")?;
+        if !protocol::can_start(snap.status().layer_count, lumen_snap::format::MAX_LAYERS) {
+            return Err("requires at least 61 free layers".into());
+        }
+        if matches!(place, Place::Window(_)) {
+            return Err("use serial or a virtual terminal".into());
+        }
+        let (sandbox, uid) = sandbox::agent_identity()?;
+        let policy = NetPolicy::new(alloc::vec![net_peer(api)?]).map_err(|_| "invalid api peer")?;
+        let ns = NetNs::new(u64::from(sandbox), Some(Arc::new(policy))).map_err(|_| "network namespace allocation")?;
+        let s = Session::new(NEXT.fetch_add(1, Ordering::Relaxed), sandbox, uid, ns, place);
+        sandbox::launch_agent(s.clone(), api, memory, task)?;
+        Ok(s)
+    })?;
+    let _ = writeln!(ctx.out, "agent {number} started");
+    Ok(())
+}
+
+fn start_with(
+    place: Place,
+    args: &[String],
+    launch: impl FnOnce(Place, Peer, u64, String) -> Result<Arc<Session>, String>,
+) -> Result<u32, String> {
     let mut api = None;
-    let mut memory = 512 * 1024 * 1024 / 4096;
-    let mut memory_seen = false;
+    let mut memory: Option<u64> = None;
     let mut i = 0;
     while args.get(i).is_some_and(|s| s != "--") {
         let value = args.get(i + 1).ok_or("missing option value")?;
         match args[i].as_str() {
             "--api" if api.is_none() => api = Some(Peer::parse(value).ok_or("expected exact IPv4:port")?),
-            "--mem" if !memory_seen => {
-                memory = sandbox::memory_limit(value).ok_or("invalid memory size")?;
-                memory_seen = true;
+            "--mem" if memory.is_none() => {
+                memory = Some(sandbox::memory_limit(value).ok_or("invalid memory size")?);
             }
             _ => return Err("expected --api A:P [--mem SIZE] -- task".into()),
         }
@@ -501,47 +726,16 @@ fn command_inner(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
     if args.get(i).is_none() || args.len() == i + 1 {
         return Err("missing task".into());
     }
+    let memory = memory.unwrap_or(DEFAULT_MEMORY_PAGES);
     let _start = START.lock();
     if CURRENT.lock().as_ref().is_some_and(|s| s.active.load(Ordering::Acquire)) {
         return Err("an agent is already active".into());
     }
-    let fs = crate::vfs::root_ext4().ok_or("no ext4 root")?;
-    let snap = fs.snap_device().ok_or("no snapshot store")?;
-    if !protocol::can_start(snap.status().layer_count) {
-        return Err("requires at least 61 free layers".into());
-    }
-    let place = ctx.out.place();
-    if matches!(place, Place::Window(_)) {
-        return Err("use serial or a virtual terminal".into());
-    }
-    let (sandbox, uid) = sandbox::agent_identity()?;
-    let policy = format!("{api}/tcp").parse().map_err(|_| "invalid api peer")?;
-    let ns = NetNs::new(u64::from(sandbox), Some(Arc::new(policy))).map_err(|_| "network namespace allocation")?;
-    let s = Arc::new(Session {
-        number: NEXT.fetch_add(1, Ordering::Relaxed),
-        sandbox,
-        uid,
-        ns,
-        place,
-        policy: SleepMutex::new(format!("{api}/tcp")),
-        steps: SleepMutex::new(Steps::default()),
-        pending: SleepMutex::new(None),
-        request: AtomicU32::new(0),
-        decision: AtomicU8::new(0),
-        wait: WaitQueue::new(),
-        cancelled: AtomicBool::new(false),
-        ended: AtomicBool::new(false),
-        active: AtomicBool::new(true),
-        pid: AtomicU32::new(0),
-        pin: SleepMutex::new(None),
-        started_logged: AtomicBool::new(false),
-    });
-    sandbox::launch_agent(s.clone(), api, memory, args[i + 1..].join(" "))?;
+    let s = launch(place, api, memory, args[i + 1..].join(" "))?;
     let number = s.number;
     let retired = CURRENT.lock().replace(s);
     drop(retired);
-    let _ = writeln!(ctx.out, "agent {number} started");
-    Ok(())
+    Ok(number)
 }
 
 #[cfg(feature = "ktest")]
@@ -549,36 +743,79 @@ mod tests {
     use super::*;
     use crate::net::sock::UserIovec;
     use crate::{kassert, kassert_eq};
+    use lumen_net::IpEndpoint;
+
     fn session() -> Arc<Session> {
-        Arc::new(Session {
-            number: 1,
-            sandbox: 123,
-            uid: 100123,
-            ns: NetNs::initial(),
-            place: Place::Anywhere,
-            policy: SleepMutex::new(String::from("10.0.2.100:8443/tcp")),
-            steps: SleepMutex::new(Steps::default()),
-            pending: SleepMutex::new(None),
-            request: AtomicU32::new(0),
-            decision: AtomicU8::new(0),
-            wait: WaitQueue::new(),
-            cancelled: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
-            active: AtomicBool::new(true),
-            pid: AtomicU32::new(0),
-            pin: SleepMutex::new(None),
-            started_logged: AtomicBool::new(false),
-        })
+        Session::new(1, 123, 100123, NetNs::initial(), Place::Anywhere)
     }
-    fn reply(control: &AgentControl, tid: u32) -> Result<String, &'static str> {
+    fn session_with_ns(api: Peer) -> Result<Arc<Session>, &'static str> {
+        let policy = NetPolicy::new(alloc::vec![net_peer(api)?]).map_err(|_| "api policy")?;
+        let ns = NetNs::new(123, Some(Arc::new(policy))).map_err(|_| "net ns")?;
+        Ok(Session::new(1, 123, 100123, ns, Place::Anywhere))
+    }
+    fn reply_with(control: &AgentControl, tid: u32, alive: impl Fn(u32) -> bool) -> Result<String, &'static str> {
         let mut bytes = [0; LINE_LIMIT];
         let n = control
-            .read(tid, &mut RecvIo { iov: UserIovec::from_kernel_output(&mut bytes), flags: 0, nonblock: false })
+            .read_with(
+                tid,
+                &mut RecvIo { iov: UserIovec::from_kernel_output(&mut bytes), flags: 0, nonblock: false },
+                alive,
+            )
             .map_err(|_| "reply read")?
             .bytes;
         String::from_utf8(bytes[..n].to_vec()).map_err(|_| "reply UTF8")
     }
+    fn reply(control: &AgentControl, tid: u32) -> Result<String, &'static str> {
+        reply_with(control, tid, |_| true)
+    }
     const STEP: &[u8] = b"{\"op\":\"step\",\"tool\":\"write_file\",\"input_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}\n";
+
+    struct ClearCurrent;
+    impl Drop for ClearCurrent {
+        fn drop(&mut self) {
+            drop(CURRENT.lock().take());
+        }
+    }
+
+    fn spawn_setsid_holder(
+        uid: u32,
+        ready: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        queue: Arc<WaitQueue>,
+        woke_slot: Arc<crate::sync::SpinLock<Option<sched::Wake>>>,
+    ) -> Result<sched::JoinHandle, &'static str> {
+        use lumen_vm::Prot;
+        let space = Arc::new(crate::mm::user_vm::AddressSpace::new_with_budget(None).map_err(|_| "address space")?);
+        if space
+            .map_eager_with_bytes(process::KTEST_USER_VA, process::KTEST_USER_LEN, Prot::READ | Prot::WRITE, &[])
+            .is_err()
+        {
+            space.teardown();
+            return Err("map user");
+        }
+        let Ok(stdio) = Stdio::open() else {
+            space.teardown();
+            return Err("stdio");
+        };
+        let spawned =
+            sched::spawn_user_pinned_on(crate::arch::cpu_index(), "setsid-child", Arc::clone(&space), move || {
+                let registered = process::RegisteredProcess::register(stdio);
+                let p = process::current_process();
+                let creds = lumen_cred::Creds::sandbox(uid, uid, 0).expect("sandbox creds");
+                p.update_creds(|_| Ok((creds.clone(), ()))).expect("apply uid");
+                ready.store(true, Ordering::Release);
+                let wake = queue.wait_killable(None, || stop.load(Ordering::Acquire));
+                *woke_slot.lock() = Some(wake);
+                drop(registered);
+            });
+        match spawned {
+            Ok(h) => Ok(h),
+            Err(_) => {
+                space.teardown();
+                Err("spawn setsid child")
+            }
+        }
+    }
 
     crate::ktest!(
         fn agent_control_framing_and_4k_limit() {
@@ -590,15 +827,67 @@ mod tests {
                 Ok("{\"ok\":true}\n".into())
             })
             .map_err(|_| "complete")?;
+            // MSG_PEEK must be refused without consuming the reply.
+            let mut peek_buf = [0; 64];
+            let peek_res = c.read_with(
+                1,
+                &mut RecvIo { iov: UserIovec::from_kernel_output(&mut peek_buf), flags: MSG_PEEK, nonblock: false },
+                |_| true,
+            );
+            kassert_eq!(peek_res.err(), Some(errno::EOPNOTSUPP));
             kassert_eq!(reply(&c, 1)?, "{\"ok\":true}\n");
-            let mut exact = alloc::vec![b' ';LINE_LIMIT-STEP.len()];
+            // Exact 4 KiB request succeeds.
+            let mut exact = alloc::vec![b' '; LINE_LIMIT - STEP.len()];
             exact.extend_from_slice(STEP);
             c.write_with(1, &exact, |_| Ok("{\"ok\":true}\n".into())).map_err(|_| "exact")?;
             kassert_eq!(reply(&c, 1)?, "{\"ok\":true}\n");
+            // Split writes totaling > 4 KiB (4000 + 200) must fail closed without dispatching.
+            let c_split = AgentControl::new(session());
+            let chunk1 = alloc::vec![b' '; 4000];
+            let chunk2 = alloc::vec![b' '; 200];
+            kassert_eq!(c_split.write_with(1, &chunk1, |_| panic!("split chunk1 dispatched")), Ok(4000));
+            kassert_eq!(c_split.write_with(1, &chunk2, |_| panic!("split overlong dispatched")), Ok(200));
+            kassert!(reply(&c_split, 1)?.contains("\"ok\":false"));
+            kassert!(c_split.session.cancelled.load(Ordering::Acquire));
+            // Single overlong write fails closed.
             exact.insert(0, b' ');
             c.write_with(1, &exact, |_| panic!("overlong dispatched")).map_err(|_| "overlong")?;
             kassert!(reply(&c, 1)?.contains("\"ok\":false"));
             kassert!(c.session.cancelled.load(Ordering::Acquire));
+            // A dead owner mid-line must not wedge the channel for the next thread.
+            let c_dead = AgentControl::new(session());
+            kassert_eq!(c_dead.write_chunk(10, Some(&STEP[..5]), 5, |_| true, |_| panic!("dead partial")), Ok(5));
+            kassert_eq!(
+                c_dead.write_chunk(11, Some(STEP), STEP.len(), |tid| tid != 10, |_| Ok("{\"ok\":true}\n".into())),
+                Ok(STEP.len())
+            );
+            kassert_eq!(reply_with(&c_dead, 11, |tid| tid != 10)?, "{\"ok\":true}\n");
+            // Overlong SockOps::send path (5000 bytes) fails closed via write_overlong.
+            process::in_test_process(|_| {
+                let c_send = AgentControl::new(session());
+                let spans = [
+                    crate::net::sock::UserSpan { base: process::KTEST_USER_VA, len: 2500 },
+                    crate::net::sock::UserSpan { base: process::KTEST_USER_VA, len: 2500 },
+                ];
+                let mut io = SendIo {
+                    iov: UserIovec::new(&spans),
+                    to: None,
+                    flags: 0,
+                    nonblock: false,
+                    named: false,
+                    rights: Vec::new(),
+                    creds: None,
+                    under_pipe_lock: false,
+                };
+                kassert_eq!(c_send.send(&mut io), Ok(5000));
+                kassert!(c_send.session.cancelled.load(Ordering::Acquire));
+                let mut out = [0u8; 64];
+                let mut rio = RecvIo { iov: UserIovec::from_kernel_output(&mut out), flags: 0, nonblock: false };
+                let n = c_send.recv(&mut rio).map_err(|_| "overlong recv")?.bytes;
+                let text = core::str::from_utf8(&out[..n]).map_err(|_| "overlong utf8")?;
+                kassert!(text.contains("\"ok\":false"));
+                Ok(())
+            })??;
             Ok(())
         }
     );
@@ -629,7 +918,11 @@ mod tests {
             c.write_with(1, STEP, |_| {
                 c.session.step_with(
                     "write_file",
-                    |_| {
+                    |k| {
+                        kassert_eq!(k, 2);
+                        // Earlier step mapping stays visible while step 2 is in flight.
+                        kassert_eq!(c.session.steps.lock().count(), 1);
+                        kassert_eq!(c.session.steps.lock().snapshot(1), Some(1));
                         crate::shell::snap::take_snapshot_on(&fixture.fs, &fixture.snap, "agent 1 step 2")
                             .map_err(|_| "snap")
                     },
@@ -665,7 +958,7 @@ mod tests {
             .map_err(|_| "write")?;
             kassert!(reply(&c, 1)?.contains("snapshot refused"));
             kassert_eq!(fixture.snap.status().layer_count, 64);
-            c.write(1, STEP).map_err(|_| "retry")?;
+            c.write_with(1, STEP, |r| c.session.handle(r)).map_err(|_| "retry")?;
             kassert!(reply(&c, 1)?.contains("session ended"));
             Ok(())
         }
@@ -768,13 +1061,282 @@ mod tests {
         fn agent_grant_requires_repeated_peer_and_one_answer() {
             let s = session();
             let peer = Peer::parse("10.0.2.100:80").unwrap();
-            *s.pending.lock() = Some((2, peer));
+            *s.pending.lock() = Some(Pending { r: 2, peer, decision: Decision::Waiting });
             kassert!(s.answer(2, Peer::parse("10.0.2.100:81")).is_err());
-            kassert_eq!(s.decision.load(Ordering::Acquire), 0);
+            kassert_eq!(s.pending.lock().as_ref().map(|p| p.decision), Some(Decision::Waiting));
             kassert!(s.answer(1, Some(peer)).is_err());
             kassert_eq!(s.answer(2, Some(peer)), Ok(()));
-            kassert_eq!(s.decision.load(Ordering::Acquire), 1);
+            kassert_eq!(s.pending.lock().as_ref().map(|p| p.decision), Some(Decision::Allow));
             kassert!(s.answer(2, None).is_err());
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
+        fn agent_grant_allow_widens_and_keeps_peers_across_grants() {
+            let api = Peer::parse("10.0.2.100:8443").unwrap();
+            let peer1 = Peer::parse("10.0.2.100:80").unwrap();
+            let peer2 = Peer::parse("10.0.2.100:443").unwrap();
+            let ep = |p: Peer| IpEndpoint::new(IpAddress::Ipv4(p.address.into()), p.port);
+            let s = session_with_ns(api)?;
+            kassert!(s.ns.allows(ep(api), Protocol::Tcp, None));
+            kassert!(!s.ns.allows(ep(peer1), Protocol::Tcp, None));
+            kassert!(!s.ns.allows(ep(peer2), Protocol::Tcp, None));
+
+            let records: Arc<SleepMutex<Vec<(SyncKind, String)>>> = Arc::new(SleepMutex::new(Vec::new()));
+            let out1: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
+                Arc::new(crate::sync::SpinLock::new(None));
+            let s1 = s.clone();
+            let r1 = records.clone();
+            let o1 = out1.clone();
+            let w1 = sched::spawn("ag-grant-1", move || {
+                let res = s1.grant_with(peer1, |k, b| {
+                    r1.lock().push((k, String::from(b)));
+                    Ok(())
+                });
+                *o1.lock() = Some(res);
+            })
+            .map_err(|_| "grant1 worker")?;
+            while !s.wait.has_blocked_waiter(w1.thread()) {
+                sched::yield_now();
+            }
+            kassert_eq!(s.answer(1, Some(peer1)), Ok(()));
+            sched::join_bounded(w1)?;
+            kassert_eq!(out1.lock().take(), Some(Ok(String::from("{\"ok\":true,\"granted\":true}\n"))));
+            kassert!(s.ns.allows(ep(api), Protocol::Tcp, None));
+            kassert!(s.ns.allows(ep(peer1), Protocol::Tcp, None));
+            kassert!(!s.ns.allows(ep(peer2), Protocol::Tcp, None));
+
+            // A second grant in the same session must stay blocked until answered,
+            // and keep both the API peer and the first granted peer.
+            let out2: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
+                Arc::new(crate::sync::SpinLock::new(None));
+            let s2 = s.clone();
+            let r2 = records.clone();
+            let o2 = out2.clone();
+            let w2 = sched::spawn("ag-grant-2", move || {
+                let res = s2.grant_with(peer2, |k, b| {
+                    r2.lock().push((k, String::from(b)));
+                    Ok(())
+                });
+                *o2.lock() = Some(res);
+            })
+            .map_err(|_| "grant2 worker")?;
+            while !s.wait.has_blocked_waiter(w2.thread()) {
+                if out2.lock().is_some() {
+                    break;
+                }
+                sched::yield_now();
+            }
+            kassert!(s.wait.has_blocked_waiter(w2.thread()));
+            kassert!(out2.lock().is_none());
+            kassert_eq!(s.answer(2, Some(peer2)), Ok(()));
+            sched::join_bounded(w2)?;
+            kassert_eq!(out2.lock().take(), Some(Ok(String::from("{\"ok\":true,\"granted\":true}\n"))));
+            kassert!(s.ns.allows(ep(api), Protocol::Tcp, None));
+            kassert!(s.ns.allows(ep(peer1), Protocol::Tcp, None));
+            kassert!(s.ns.allows(ep(peer2), Protocol::Tcp, None));
+            let kinds: Vec<SyncKind> = records.lock().iter().map(|(k, _)| *k).collect();
+            kassert_eq!(
+                kinds,
+                alloc::vec![SyncKind::GrantRequest, SyncKind::Grant, SyncKind::GrantRequest, SyncKind::Grant]
+            );
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
+        fn agent_grant_wait_interrupts_on_stop_exit_release_not_nonfatal() {
+            let _guard = ClearCurrent;
+            let api = Peer::parse("10.0.2.100:8443").unwrap();
+            let peer = Peer::parse("10.0.2.100:80").unwrap();
+
+            // 1) Non-fatal kick must not end the wait; `agent stop` ends it with
+            //    Err("grant interrupted") and appends `deny` with reason interrupted.
+            {
+                let s = session_with_ns(api)?;
+                *CURRENT.lock() = Some(s.clone());
+                let records: Arc<SleepMutex<Vec<(SyncKind, String)>>> = Arc::new(SleepMutex::new(Vec::new()));
+                let out: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
+                    Arc::new(crate::sync::SpinLock::new(None));
+                let sw = s.clone();
+                let rw = records.clone();
+                let ow = out.clone();
+                let worker = sched::spawn("ag-grant-stop", move || {
+                    let res = sw.grant_with(peer, |k, b| {
+                        rw.lock().push((k, String::from(b)));
+                        Ok(())
+                    });
+                    *ow.lock() = Some(res);
+                })
+                .map_err(|_| "stop worker")?;
+                while !s.wait.has_blocked_waiter(worker.thread()) {
+                    sched::yield_now();
+                }
+                worker.thread().set_sigpending();
+                sched::kick(worker.thread());
+                crate::time::sleep(5_000_000);
+                kassert!(s.wait.has_blocked_waiter(worker.thread()));
+                kassert!(out.lock().is_none());
+
+                stop("1").map_err(|_| "stop 1")?;
+                sched::join_bounded(worker)?;
+                kassert_eq!(out.lock().take(), Some(Err("grant interrupted")));
+                kassert!(s.answer(1, Some(peer)).is_err());
+                let log = records.lock();
+                kassert_eq!(log.len(), 2);
+                kassert_eq!(log[0].0, SyncKind::GrantRequest);
+                kassert_eq!(log[1].0, SyncKind::Deny);
+                kassert!(log[1].1.contains("reason interrupted"));
+            }
+
+            // 2) `exited()` ends a blocked wait with Err.
+            {
+                let s = session_with_ns(api)?;
+                let out: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
+                    Arc::new(crate::sync::SpinLock::new(None));
+                let sw = s.clone();
+                let ow = out.clone();
+                let worker = sched::spawn("ag-grant-exit", move || {
+                    let res = sw.grant_with(peer, |_, _| Ok(()));
+                    *ow.lock() = Some(res);
+                })
+                .map_err(|_| "exit worker")?;
+                while !s.wait.has_blocked_waiter(worker.thread()) {
+                    sched::yield_now();
+                }
+                s.exited();
+                sched::join_bounded(worker)?;
+                kassert_eq!(out.lock().take(), Some(Err("grant interrupted")));
+            }
+
+            // 3) `AgentControl::release()` ends a blocked wait with Err.
+            {
+                let s = session_with_ns(api)?;
+                let ctrl = AgentControl::new(s.clone());
+                let out: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
+                    Arc::new(crate::sync::SpinLock::new(None));
+                let sw = s.clone();
+                let ow = out.clone();
+                let worker = sched::spawn("ag-grant-rel", move || {
+                    let res = sw.grant_with(peer, |_, _| Ok(()));
+                    *ow.lock() = Some(res);
+                })
+                .map_err(|_| "rel worker")?;
+                while !s.wait.has_blocked_waiter(worker.thread()) {
+                    sched::yield_now();
+                }
+                ctrl.release();
+                sched::join_bounded(worker)?;
+                kassert_eq!(out.lock().take(), Some(Err("grant interrupted")));
+            }
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
+        fn agent_setsid_descendant_is_killed_by_stop_and_exit() {
+            let _guard = ClearCurrent;
+            let (sandbox_id, uid) = sandbox::agent_identity().map_err(|_| "identity")?;
+            let api = Peer::parse("10.0.2.100:8443").unwrap();
+
+            // 1) A child in its own session (like `setsid sleep 1000 &`) carrying
+            //    the agent's sandbox UID must be killed by `agent stop`, and
+            //    while it lives an earlier-UID launch check must refuse a new agent.
+            // Record `uid` as the launched agent's UID before spawning its descendant.
+            sandbox::check_and_record_agent_uid_for_test(uid, true).map_err(|_| "record earlier uid")?;
+            let ready = Arc::new(AtomicBool::new(false));
+            let fallback_stop = Arc::new(AtomicBool::new(false));
+            let queue = Arc::new(WaitQueue::new());
+            let woke = Arc::new(crate::sync::SpinLock::new(None));
+            let child = spawn_setsid_holder(uid, ready.clone(), fallback_stop.clone(), queue.clone(), woke.clone())?;
+            while !ready.load(Ordering::Acquire) {
+                sched::yield_now();
+            }
+            let check = (|| {
+                kassert!(sandbox::uid_in_use(uid));
+                let (_, next_uid) = sandbox::agent_identity().map_err(|_| "next identity")?;
+                // A brand-new agent UID must be refused while the earlier agent's descendant lives.
+                kassert_eq!(
+                    sandbox::check_and_record_agent_uid_for_test(next_uid, false),
+                    Err(String::from("an earlier agent process is still alive"))
+                );
+                let s = Session::new(1, sandbox_id, uid, NetNs::initial(), Place::Anywhere);
+                *CURRENT.lock() = Some(s.clone());
+                stop("1").map_err(|_| "stop")?;
+                kassert!(!sandbox::uid_in_use(uid));
+                // Once the descendant is gone, a new agent can start.
+                kassert!(sandbox::check_and_record_agent_uid_for_test(next_uid, false).is_ok());
+                let args: Vec<String> =
+                    ["--api", "10.0.2.100:8443", "--", "task"].into_iter().map(String::from).collect();
+                let num = start_with(Place::Anywhere, &args, |place, api_peer, _, _| {
+                    if api_peer != api {
+                        return Err(String::from("api mismatch"));
+                    }
+                    Ok(Session::new(2, sandbox_id + 1, next_uid, NetNs::initial(), place))
+                })
+                .map_err(|_| "restart after stop")?;
+                kassert_eq!(num, 2);
+                Ok(())
+            })();
+            fallback_stop.store(true, Ordering::Release);
+            queue.wake_all();
+            sched::join_bounded(child)?;
+            check?;
+            kassert_eq!(woke.lock().take(), Some(sched::Wake::Interrupted));
+
+            // 2) `exited()` kills a setsid descendant too.
+            let ready2 = Arc::new(AtomicBool::new(false));
+            let fallback2 = Arc::new(AtomicBool::new(false));
+            let queue2 = Arc::new(WaitQueue::new());
+            let woke2 = Arc::new(crate::sync::SpinLock::new(None));
+            let child2 = spawn_setsid_holder(uid, ready2.clone(), fallback2.clone(), queue2.clone(), woke2.clone())?;
+            while !ready2.load(Ordering::Acquire) {
+                sched::yield_now();
+            }
+            let check2 = (|| {
+                kassert!(sandbox::uid_in_use(uid));
+                let s = Session::new(3, sandbox_id, uid, NetNs::initial(), Place::Anywhere);
+                s.exited();
+                kassert!(!sandbox::uid_in_use(uid));
+                kassert!(!s.active.load(Ordering::Acquire));
+                Ok(())
+            })();
+            fallback2.store(true, Ordering::Release);
+            queue2.wake_all();
+            sched::join_bounded(child2)?;
+            check2?;
+            kassert_eq!(woke2.lock().take(), Some(sched::Wake::Interrupted));
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
+        fn agent_one_active_session_at_a_time() {
+            let _guard = ClearCurrent;
+            let args: Vec<String> = ["--api", "10.0.2.100:8443", "--", "task"].into_iter().map(String::from).collect();
+            let mut next_num = 10u32;
+            let s1 = Session::new(next_num, 500, 100500, NetNs::initial(), Place::Anywhere);
+            let s1_ref = s1.clone();
+            let first = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s1));
+            kassert_eq!(first, Ok(10));
+            // A second start while active must be refused with its text.
+            let second = start_with(Place::Anywhere, &args, |_, _, _, _| panic!("launched second active agent"));
+            kassert_eq!(second, Err(String::from("an agent is already active")));
+            // After exit, a new start succeeds.
+            s1_ref.exited();
+            next_num += 1;
+            let s2 = Session::new(next_num, 501, 100501, NetNs::initial(), Place::Anywhere);
+            let third = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s2));
+            kassert_eq!(third, Ok(11));
+            // While active again, refused; after `agent stop`, a new start succeeds.
+            let fourth = start_with(Place::Anywhere, &args, |_, _, _, _| panic!("launched while s2 active"));
+            kassert_eq!(fourth, Err(String::from("an agent is already active")));
+            stop("11").map_err(|_| "stop 11")?;
+            next_num += 1;
+            let s3 = Session::new(next_num, 502, 100502, NetNs::initial(), Place::Anywhere);
+            let fifth = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s3));
+            kassert_eq!(fifth, Ok(12));
             Ok(())
         }
     );

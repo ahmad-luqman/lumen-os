@@ -17,7 +17,6 @@ trap 'chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"' EXIT
 stage_alpine
 install -d -m 0755 "$STAGE/opt" "$STAGE/usr/lib/lumen-agent" "$STAGE/srv/agent"
 lumen_py runtime-sources.py stage "$STAGE/opt/m10"
-install -d -m 0755 "$STAGE/usr/lib/lumen-agent/node_modules/@anthropic-ai/sdk"
 python3 "$ROOT/tools/lumen-agent/fetch.py" stage "$STAGE/usr/lib/lumen-agent/node_modules/@anthropic-ai/sdk"
 install -m 0444 "$ROOT/tools/lumen-agent/agent.mjs" "$STAGE/usr/lib/lumen-agent/agent.mjs"
 chmod -R a-w "$STAGE/usr/lib/lumen-agent"

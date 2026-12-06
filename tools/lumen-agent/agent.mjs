@@ -40,8 +40,12 @@ const tools = [
 
 function run(command) {
   return new Promise((resolve, reject) => {
-    // fd 3 is also CLOEXEC in the kernel. No control descriptor is passed here.
-    const child = spawn('/bin/sh', ['-c', command], { stdio: ['ignore', 'pipe', 'pipe'] });
+    // fd 3 is also CLOEXEC in the kernel. No control descriptor or ANTHROPIC_*
+    // environment variables are passed to model-chosen shell commands.
+    const child = spawn('/bin/sh', ['-c', command], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { PATH: process.env.PATH ?? '/usr/local/bin:/bin:/usr/bin', HOME: '/' },
+    });
     let output = '';
     for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => {
       output = (output + chunk.toString()).slice(-16384);
@@ -76,7 +80,7 @@ async function main() {
   const messages = [{ role: 'user', content: process.argv.slice(2).join(' ') }];
   for (;;) {
     const message = await client.messages.create({
-      model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514',
+      model: process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5',
       max_tokens: 1024, tools, messages, stream: false,
     });
     messages.push({ role: 'assistant', content: message.content });

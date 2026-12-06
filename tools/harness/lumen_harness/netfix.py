@@ -170,11 +170,16 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         log: logging.Logger,
         errors: list[str],
         handler: Callable | None = None,
+        names: str | None = None,
     ):
         self.service, self.web, self.tls = service, web, tls
         self.handler = handler
         self.log, self.errors = log, errors
-        self.names = "/".join(name for name, port in SERVICE_PORTS.items() if port == service.port)
+        self.names = (
+            names
+            if names is not None
+            else "/".join(name for name, port in SERVICE_PORTS.items() if port == service.port)
+        )
         self.connections = itertools.count(1)
         self.stopping = False
         self.active: set[socket.socket] = set()
@@ -317,10 +322,12 @@ class NetFixture:
         self.artifacts = artifacts
         self.handlers = dict(https_handlers or {})
         self.ports = dict(SERVICE_PORTS)
-        for name, (port, _handler) in self.handlers.items():
+        self._by_port: dict[int, tuple[str, Callable]] = {}
+        for name, (port, handler) in self.handlers.items():
             if name in self.ports or port in self.ports.values() or not 1 <= port <= 65535:
                 raise ValueError("handler service needs a unique name and port")
             self.ports[name] = port
+            self._by_port[port] = (name, handler)
         self.errors: list[str] = []
         self._lock_packages = tuple(_alpine().parse_lock(self.lockfile.read_text()).packages)
         self.versions: Mapping[str, str] = MappingProxyType(
@@ -368,14 +375,7 @@ class NetFixture:
             for service in self.services:
                 web = None if service.port == SERVICE_PORTS["echo"] else self.web
                 context = tls if service.port == SERVICE_PORTS["https"] else None
-                custom = next(
-                    (
-                        (name, handler)
-                        for name, (port, handler) in self.handlers.items()
-                        if port == service.port
-                    ),
-                    None,
-                )
+                custom = self._by_port.get(service.port)
                 server = _Server(
                     service,
                     web,
@@ -383,9 +383,8 @@ class NetFixture:
                     self.log,
                     self.errors,
                     custom[1] if custom else None,
+                    custom[0] if custom else None,
                 )
-                if custom:
-                    server.names = custom[0]
                 try:
                     server.worker.start()
                 except BaseException:

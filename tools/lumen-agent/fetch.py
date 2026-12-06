@@ -30,6 +30,10 @@ def pin():
     return name, version, digest
 
 
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def unpack(archive, destination, version):
     """Extract regular package files only; reject traversal and link members."""
     destination.mkdir(parents=True, exist_ok=True)
@@ -45,13 +49,12 @@ def unpack(archive, destination, version):
                 raise ValueError(f"SDK archive non-file: {member.name}")
             path = destination.joinpath(*parts[1:])
             path.parent.mkdir(parents=True, exist_ok=True)
-            directory = path.parent
-            while directory != destination:
-                directory.chmod(0o755)
-                directory = directory.parent
             with source.extractfile(member) as stream:
                 path.write_bytes(stream.read())
             path.chmod(0o644)
+    for directory in destination.rglob("*"):
+        if directory.is_dir():
+            directory.chmod(0o755)
     package = json.loads((destination / "package.json").read_text())
     if package["name"] != "@anthropic-ai/sdk" or package["version"] != version:
         raise ValueError("SDK package identity disagrees with lock")
@@ -63,7 +66,7 @@ def stage(destination):
     """Verify tarball bytes again before offline image extraction."""
     _, version, digest = pin()
     archive = ROOT / f"build/deps/agent/sdk-{version}.tgz"
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+    if sha256(archive) != digest:
         raise ValueError("cached SDK sha256 disagrees with sdk.lock")
     unpack(archive, destination, version)
 
@@ -73,15 +76,16 @@ def main():
     destination = ROOT / "build/deps/agent"
     destination.mkdir(parents=True, exist_ok=True)
     archive = destination / f"sdk-{version}.tgz"
-    valid = archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+    valid = archive.is_file() and sha256(archive) == digest
     with tempfile.TemporaryDirectory(prefix=".agent-", dir=destination) as temporary:
-        stage = Path(temporary)
+        scratch = Path(temporary)
         if not valid:
             urls = [
                 f"https://registry.npmjs.org/@anthropic-ai/sdk/-/sdk-{version}.tgz",
                 f"{os.environ.get('LUMEN_AGENT_MIRROR', MIRROR)}/{digest}.tgz",
             ]
             for url in urls:
+                download = scratch / "download"
                 result = subprocess.run(
                     [
                         "curl",
@@ -91,26 +95,17 @@ def main():
                         "--max-time",
                         "120",
                         "-o",
-                        str(stage / "download"),
+                        str(download),
                         url,
                     ],
                     check=False,
                 )
-                if (
-                    result.returncode == 0
-                    and hashlib.sha256((stage / "download").read_bytes()).hexdigest() == digest
-                ):
-                    (stage / "download").replace(archive)
+                if result.returncode == 0 and download.is_file() and sha256(download) == digest:
+                    download.replace(archive)
                     break
             else:
                 raise RuntimeError(f"no source supplied sdk-{version}.tgz with sha256 {digest}")
-        package = stage / "sdk"
-        unpack(archive, package, version)
-        installed = destination / "node_modules/@anthropic-ai/sdk"
-        installed.parent.mkdir(parents=True, exist_ok=True)
-        if installed.exists():
-            shutil.rmtree(installed)
-        package.replace(installed)
+        unpack(archive, scratch / "sdk", version)
         shutil.copyfile(LOCK, destination / ".lock")
     print(f"deps-agent: verified @anthropic-ai/sdk {version} {digest}")
 

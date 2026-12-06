@@ -44,6 +44,8 @@ on:
       - 'tools/harness/lumen_harness/mock_claude.py'
       - 'tools/harness/lumen_harness/netfix.py'
       - 'kernel/src/linux/process/agent.rs'
+      - 'kernel/src/linux/sandbox.rs'
+      - 'kernel/src/shell/commands.rs'
       - 'crates/lumen-shell/src/agent.rs'
   schedule:
     - cron: '23 3 * * *'
@@ -116,6 +118,8 @@ jobs:
                   "tools/harness/lumen_harness/mock_claude.py",
                   "tools/harness/lumen_harness/netfix.py",
                   "kernel/src/linux/process/agent.rs",
+                  "kernel/src/linux/sandbox.rs",
+                  "kernel/src/shell/commands.rs",
                   "crates/lumen-shell/src/agent.rs",
                   "tools/harness/lumen_harness/gvisor.py",
                   "tools/harness/lumen_harness/gvisor_guest.py",
@@ -267,25 +271,25 @@ jobs:
           key: ${{ steps.runtime-packages.outputs.cache-primary-key }}
       - name: Build the M10 runtime image
         run: make rootfs-runtimes
-      # C2 runs once, on shard 3; the other shards skip before requiring its image.
+      # C2 runs once, on shard 4; the other shards skip before requiring its image.
       - name: Restore M11 agent SDK
-        if: matrix.shard == 3
+        if: matrix.shard == 4
         id: agent-sdk
         uses: actions/cache/restore@v6
         with:
           path: build/deps/agent
           key: agent-sdk-${{ runner.os }}-${{ hashFiles('tools/lumen-agent/sdk.lock', 'tools/lumen-agent/fetch.py') }}
       - name: Fetch and verify pinned M11 agent SDK
-        if: matrix.shard == 3
+        if: matrix.shard == 4
         run: make deps-agent
       - name: Save verified M11 agent SDK before building
-        if: matrix.shard == 3 && steps.agent-sdk.outputs.cache-hit != 'true'
+        if: matrix.shard == 4 && steps.agent-sdk.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: build/deps/agent
           key: ${{ steps.agent-sdk.outputs.cache-primary-key }}
       - name: Build the M11 agent image
-        if: matrix.shard == 3
+        if: matrix.shard == 4
         run: make rootfs-agent
       - name: Heavy QEMU scenarios
         id: scenarios

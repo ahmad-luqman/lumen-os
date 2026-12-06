@@ -4,6 +4,23 @@ import http.server
 import json
 import threading
 
+SCRIPT = (
+    ("write_file", {"path": "hello.txt", "content": "hello from Claude\n"}),
+    ("run", {"command": "wget http://10.0.2.100:80/"}),
+    ("request_grant", {"peer": "10.0.2.100:80"}),
+)
+
+_RESULT_CHECKS = {
+    1: (lambda value: value == "written", "write did not succeed"),
+    2: (
+        lambda value: (
+            value.get("code") not in (None, 0) and "Permission denied" in value.get("output", "")
+        ),
+        "wget was not denied",
+    ),
+    3: (lambda value: value == {"granted": False}, "grant was not denied"),
+}
+
 
 class MockClaude:
     """A per-scenario handler factory; no credentials or model output leave the host."""
@@ -13,7 +30,7 @@ class MockClaude:
         self.lock = threading.Lock()
 
     def __call__(self, request, address, server):
-        script = self
+        mock = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -36,7 +53,7 @@ class MockClaude:
                     if not 0 < length <= 65536:
                         raise ValueError("body limit")
                     payload = json.loads(self.rfile.read(length))
-                    response = script.message(payload)
+                    response = mock.message(payload)
                 except (ValueError, KeyError, TypeError) as error:
                     return self.reply(
                         400,
@@ -72,52 +89,43 @@ class MockClaude:
             step = len(self.requests)
             if len(messages) != 1 + 2 * step or messages[-1]["role"] != "user":
                 raise ValueError("missing conversation history")
+            if step > len(SCRIPT):
+                raise ValueError("script already ended")
             if step:
                 result = messages[-1]["content"][0]
                 if result["type"] != "tool_result" or result["tool_use_id"] != f"tool_{step}":
                     raise ValueError("wrong tool result")
                 value = json.loads(result["content"])
-                if step == 1 and value != "written":
-                    raise ValueError("write did not succeed")
-                if step == 2 and (
-                    value.get("code") in (None, 0)
-                    or "Permission denied" not in value.get("output", "")
-                ):
-                    raise ValueError("wget was not denied")
-                if step == 3 and value != {"granted": False}:
-                    raise ValueError("grant was not denied")
-            script = [
-                ("write_file", {"path": "hello.txt", "content": "hello from Claude\n"}),
-                ("run", {"command": "wget http://10.0.2.100:80/"}),
-                ("request_grant", {"peer": "10.0.2.100:80"}),
-            ]
-            if step > 3:
-                raise ValueError("script already ended")
+                predicate, message = _RESULT_CHECKS[step]
+                if not predicate(value):
+                    raise ValueError(message)
             self.requests.append(payload)
-            content = (
-                [
+            if step < len(SCRIPT):
+                tool_name, tool_input = SCRIPT[step]
+                content = [
                     {
                         "type": "tool_use",
                         "id": f"tool_{step + 1}",
-                        "name": script[step][0],
-                        "input": script[step][1],
+                        "name": tool_name,
+                        "input": tool_input,
                     }
                 ]
-                if step < 3
-                else [
+                stop_reason = "tool_use"
+            else:
+                content = [
                     {
                         "type": "text",
                         "text": "Wrote hello.txt; wget failed and the network grant was denied.",
                     }
                 ]
-            )
+                stop_reason = "end_turn"
             return {
                 "id": f"msg_{step + 1}",
                 "type": "message",
                 "role": "assistant",
                 "model": payload["model"],
                 "content": content,
-                "stop_reason": "tool_use" if step < 3 else "end_turn",
+                "stop_reason": stop_reason,
                 "stop_sequence": None,
                 "usage": {"input_tokens": 1, "output_tokens": 1},
             }

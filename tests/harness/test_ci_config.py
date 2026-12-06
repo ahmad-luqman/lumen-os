@@ -590,6 +590,8 @@ def assert_heavy_workflow(workflow):
         "tools/harness/lumen_harness/mock_claude.py",
         "tools/harness/lumen_harness/netfix.py",
         "kernel/src/linux/process/agent.rs",
+        "kernel/src/linux/sandbox.rs",
+        "kernel/src/shell/commands.rs",
         "crates/lumen-shell/src/agent.rs",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
@@ -676,9 +678,9 @@ def assert_heavy_workflow(workflow):
     assert "path: build/deps/agent" in agent_restore
     assert "hashFiles('tools/lumen-agent/sdk.lock', 'tools/lumen-agent/fetch.py')" in agent_restore
     for step in (agent_restore, agent_fetch, agent_build):
-        assert re.search(r"^        if: matrix.shard == 3$", step, re.MULTILINE)
+        assert re.search(r"^        if: matrix.shard == 4$", step, re.MULTILINE)
     assert re.search(r"^        run: make deps-agent$", agent_fetch, re.MULTILINE)
-    assert "if: matrix.shard == 3 && steps.agent-sdk.outputs.cache-hit != 'true'" in agent_save
+    assert "if: matrix.shard == 4 && steps.agent-sdk.outputs.cache-hit != 'true'" in agent_save
     assert "uses: actions/cache/save@v6" in agent_save
     assert "path: build/deps/agent" in agent_save
     assert "key: ${{ steps.agent-sdk.outputs.cache-primary-key }}" in agent_save
@@ -739,7 +741,7 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
         ("run: make rootfs-runtimes", "run: make rootfs-runtimes || true"),
         ("run: make deps-agent", "run: make deps-agent || true"),
         ("run: make rootfs-agent", "run: make rootfs-agent || true"),
-        ("if: matrix.shard == 3", "if: matrix.shard == 2"),
+        ("if: matrix.shard == 4", "if: matrix.shard == 2"),
         ("      - 'tools/lumen-agent/**'\n", ""),
         ("status --check --tier heavy", "status --check --tier heavy || true"),
         ("          sudo udevadm settle\n", ""),
@@ -1003,6 +1005,8 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tools/harness/lumen_harness/mock_claude.py", "+pass\n", True),
         ("tools/harness/lumen_harness/netfix.py", "+pass\n", True),
         ("kernel/src/linux/process/agent.rs", "+// change\n", True),
+        ("kernel/src/linux/sandbox.rs", "+// change\n", True),
+        ("kernel/src/shell/commands.rs", "+// change\n", True),
         ("crates/lumen-shell/src/agent.rs", "+// change\n", True),
         ("tools/runtimes/cpp/main.cpp", "+int x;\n", True),
         ("tools/alpine-runtimes.lock", "+pkg\n", True),
@@ -1698,14 +1702,14 @@ def test_agent_shard_and_missing_image_fail_closed_in_ci(tmp_path, monkeypatch, 
         raise AssertionError("agent fixture setup reached without an image")
 
     monkeypatch.setattr(netfix, "NetFixture", unexpected_fixture)
-    owner = shard in (None, "3/4")
+    owner = shard in (None, "4/4")
     expected = pytest.fail.Exception if owner and ci else pytest.skip.Exception
     message = (
         "alpine-agent.ext4 is missing: run `make deps-agent rootfs-agent` first"
         if owner and ci
         else "no build/alpine-agent.ext4"
         if owner
-        else "agent-heavy runs on heavy shard 3/4"
+        else "agent-heavy runs on heavy shard 4/4"
     )
     with pytest.raises(expected, match=re.escape(message)):
         mod.test_userspace_agent_undo_and_capability_denial(None, tmp_path)

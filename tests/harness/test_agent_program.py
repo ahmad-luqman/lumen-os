@@ -5,9 +5,40 @@ import os
 import shutil
 import socket
 import subprocess
+from contextlib import contextmanager
 
 import pytest
 from lumen_harness import REPO_ROOT
+
+
+@contextmanager
+def _channel():
+    parent, child = socket.socketpair()
+    try:
+        yield parent, child
+    finally:
+        parent.close()
+        child.close()
+
+
+def _stage_agent(tmp_path, sdk_index):
+    script = tmp_path / "agent.mjs"
+    shutil.copyfile(REPO_ROOT / "tools/lumen-agent/agent.mjs", script)
+    sdk = tmp_path / "node_modules/@anthropic-ai/sdk"
+    sdk.mkdir(parents=True)
+    (sdk / "package.json").write_text('{"type":"module","exports":"./index.mjs"}')
+    (sdk / "index.mjs").write_text(sdk_index)
+    # Node's spawn maps the inherited socket into the child's fd 3. Python's
+    # parent descriptors stay untouched, including pytest's own fd 3.
+    wrapper = tmp_path / "launch.mjs"
+    wrapper.write_text("""
+import {spawn} from 'node:child_process';
+const child = spawn(process.execPath, [process.argv[2], 'task'], {
+  stdio: ['ignore', 'inherit', 'inherit', Number(process.env.CONTROL_FD)]
+});
+child.on('exit', code => { process.exitCode = code; });
+""")
+    return wrapper, script
 
 
 @pytest.mark.parametrize("allow_step", [True, False])
@@ -15,12 +46,9 @@ def test_agent_program_waits_for_step_reply(tmp_path, allow_step):
     node = shutil.which("node")
     if not node:
         pytest.skip("host node unavailable; guest Node is covered by agent-heavy")
-    script = tmp_path / "agent.mjs"
-    shutil.copyfile(REPO_ROOT / "tools/lumen-agent/agent.mjs", script)
-    sdk = tmp_path / "node_modules/@anthropic-ai/sdk"
-    sdk.mkdir(parents=True)
-    (sdk / "package.json").write_text('{"type":"module","exports":"./index.mjs"}')
-    (sdk / "index.mjs").write_text("""
+    wrapper, script = _stage_agent(
+        tmp_path,
+        """
 export default class Anthropic {
   constructor(options) {
     if (options.maxRetries !== 0) throw Error('unexpected retries');
@@ -35,17 +63,8 @@ export default class Anthropic {
     }};
   }
 }
-""")
-    # Node's spawn maps the inherited socket into the child's fd 3. Python's
-    # parent descriptors stay untouched, including pytest's own fd 3.
-    wrapper = tmp_path / "launch.mjs"
-    wrapper.write_text("""
-import {spawn} from 'node:child_process';
-const child = spawn(process.execPath, [process.argv[2], 'task'], {
-  stdio: ['ignore', 'inherit', 'inherit', Number(process.env.CONTROL_FD)]
-});
-child.on('exit', code => { process.exitCode = code; });
-""")
+""",
+    )
     with _channel() as (parent, child):
         process = subprocess.Popen(
             [node, str(wrapper), str(script)],
@@ -83,16 +102,59 @@ child.on('exit', code => { process.exitCode = code; });
                 process.communicate(timeout=10)
 
 
-def _channel():
-    from contextlib import contextmanager
-
-    @contextmanager
-    def pair():
-        parent, child = socket.socketpair()
+def test_agent_program_strips_anthropic_env_from_run_children(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("host node unavailable; guest Node is covered by agent-heavy")
+    wrapper, script = _stage_agent(
+        tmp_path,
+        """
+export default class Anthropic {
+  constructor() {
+    let n = 0;
+    this.messages = { create: async (request) => {
+      if (n++ === 0) return { stop_reason: 'tool_use', content: [
+        {type:'tool_use', id:'env_check', name:'run', input:{command:'env'}}] };
+      const result = JSON.parse(request.messages.at(-1).content[0].content);
+      if (result.code !== 0) throw Error('env failed: ' + JSON.stringify(result));
+      if (result.output.includes('ANTHROPIC_')) throw Error('leaked env: ' + result.output);
+      if (!result.output.includes('HOME=/')) throw Error('missing HOME: ' + result.output);
+      return {stop_reason:'end_turn',content:[]};
+    }};
+  }
+}
+""",
+    )
+    with _channel() as (parent, child):
+        process = subprocess.Popen(
+            [node, str(wrapper), str(script)],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "CONTROL_FD": str(child.fileno()),
+                "ANTHROPIC_API_KEY": "sk-secret-do-not-leak",
+                "ANTHROPIC_MODEL": "mock",
+                "ANTHROPIC_BASE_URL": "https://10.0.2.100:8443",
+            },
+            pass_fds=(child.fileno(),),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        child.close()
+        parent.settimeout(10)
+        stream = parent.makefile("rb")
         try:
-            yield parent, child
+            request = json.loads(stream.readline())
+            assert request["op"] == "step" and request["tool"] == "run"
+            parent.sendall(b'{"ok":true,"snapshot":1}\n')
+            assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
+            parent.sendall(b'{"ok":true}\n')
+            stdout, stderr = process.communicate(timeout=10)
+            assert process.returncode == 0, (stdout, stderr)
+            assert b"sk-secret-do-not-leak" not in stdout
+            assert b"ANTHROPIC_" not in stdout
         finally:
-            parent.close()
-            child.close()
-
-    return pair()
+            stream.close()
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=10)

@@ -594,7 +594,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   PTY descriptions retain their original mount across endpoint attachment;
   the last mount of a device evicts its global inode/dentry cache entries.
   `linux/sandbox.rs` builds private roots and restricted binds before dropping
-  credentials; `tools/linux-m11/m11_escape.c` and `test_sandbox.py` exercise
+  credentials (shared `uid_in_use` and `load_initial` helpers also serve C2's
+  `launch_agent` and `agent_identity`, #661); `tools/linux-m11/m11_escape.c`
+  and `test_sandbox.py` exercise
   the resulting filesystem boundary and the busybox namespace commands.
   `mount_namespace_fork_inherits_private_tree_and_paths` checks both private
   and shared `FsState` inheritance from a copied namespace.
@@ -1096,7 +1098,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   rejects boot-port binds, checks sends and received datagrams;
   `unix.rs` keys abstract names by namespace and type. `Process::net_ns`,
   NEWNET clone/unshare/setns, and procfs net nsfs inodes retain namespace
-  identity. `sandbox.rs` parses `--net` and `--mem`; `tools/linux-m11/m11_net.c`
+  identity. `sandbox.rs` parses `--net` and `--mem` and hosts C2's `agent_identity` /
+  `launch_agent` (#661); `tools/linux-m11/m11_net.c`
   and `m11_mem.c` drive the S3 rows in `tests/scenarios/test_sandbox.py`.
   `net/` (M9; ARCHITECTURE sections 7, 8 and 10): `net/mod.rs` (`net::init`,
   called at boot after `linux::init`, #472/#474) and
@@ -1546,6 +1549,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `MemBlockDevice::simulate_power_loss` at every flush boundary). Host tool
   `tools/mksnapstore.py` (with `--dump`) creates and inspects sparse stores;
   `kernel/src/shell/snap.rs` owns `snap` (`status`, `list`, `commit`) and live `undo`
+  (with `pub(crate)` `take_snapshot`, `take_snapshot_on` and `live_undo` helpers
+  used by C2's `agent`, #661)
   (`Ext4FileSystem::live_undo` in `vfs/ext4.rs`, `PageCache::discard_all` in
   `vfs/page_cache.rs`, leaf-selective `invalidate_file_cache_mappings` in
   `mm/user_vm.rs`, and `prepare_stale_detach`/`detach_stale_mounts_with` in
@@ -1982,8 +1987,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   bytes to keys, a key press to the line editor's key (`Key::from_press`,
   shared by text mode and terminal windows, and `Key::from_term_key` over its
   `lumen-term` dependency, #652), `Key::Closed`/`Event::Closed`
-  (a closed console's input) and `Key::interrupts` (Ctrl-C or Closed: what
-  commands polling for a key stop on) (host-tested).
+  (a closed console's input), `Key::interrupts` (Ctrl-C or Closed: what
+  commands polling for a key stop on), and `agent` (#661: C2's bounded NDJSON
+  control protocol, exact routable `Peer`/decimal parsing, `/etc/lumen-agent.env`
+  validation, prompt formatting, output escaping, and two-phase `Steps` /
+  `StepError` counter) (host-tested).
 - `crates/lumen-acpi`: ACPI table parser: RSDP, XSDT/RSDT, MADT, HPET, MCFG,
   FADT (PM1 control blocks) and the DSDT's `_S5_` by byte search
   (host-tested on handcrafted tables).
@@ -2142,7 +2150,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   for CPU-free Ethernet injection tests: UDP is dropped; TCP outside guestfwd
   is reset), `netfix.py` (#453: `NetFixture`,
   HTTP/HTTPS/TCP echo on private Unix sockets, `SERVICE_PORTS` names the ports
-  (repo shares HTTPS), `net.socket(name)` looks up a socket, `net.versions`
+  (repo shares HTTPS), `https_handlers` registers additional named handler-backed
+  HTTPS ports (#661), `net.socket(name)` looks up a socket, `net.versions`
   exposes pinned lockfile package versions from `__init__` and `package_member`
   reads verified files from the package cache (#487), and `net.services`
   composes with a scenario's `Devices`;
@@ -2153,7 +2162,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   timestamp/PID and service connection IDs correlate events; both logs copied
   to optional artifacts on teardown (late relay output may be lost); unexpected
   service errors fail or annotate an existing body exception;
-  per-run CA and signed apk index from sha256-checked, hard-linked packages
+  per-run CA (with `IP:10.0.2.100` in `_certificates` SAN, #661) and signed apk
+  index from sha256-checked, hard-linked packages
   (read-only symlink fallback for cross-filesystem/protected caches);
   `prepare_image` replaces CAfile bundles and all inherited CApath entries with
   the run CA (PEM plus a new-style OpenSSL subject-hash link); all fixture
@@ -2740,31 +2750,43 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   its own rows).
 
 - M11 C2 (#661): `kernel/src/linux/process/agent.rs` owns the `agent` shell
-  command, one active background session, escaped/prefixed output drain,
-  socket-backed `AgentControl` fd 3, bounded NDJSON requests, durable step
-  snapshots, peer-confirmed console grants, interruptible decisions and
-  session-scoped whole-volume undo. `linux/sandbox.rs::launch_agent` reuses
-  `setup_mounts`, allocates a sandbox uid/network/memory budget, creates a
-  session without a controlling tty and installs CLOEXEC fd 3 after loading
-  node. `Stdio::agent` gives it only null stdin and an output pipe.
+  command, one active background session, UID-wide teardown of `setsid`
+  descendants (`process::signal_uid`), escaped/prefixed output drain,
+  socket-backed `AgentControl` fd 3 (per-thread replies, `MSG_PEEK`
+  `EOPNOTSUPP`, dead-owner pruning), bounded NDJSON requests, two-phase durable
+  step snapshots, peer-confirmed console grants (`wait_killable`, typed
+  `NetPolicy::with` superset widening), and session-scoped whole-volume undo.
+  `linux/sandbox.rs::launch_agent` reuses `setup_mounts`, `uid_in_use` and
+  `load_initial`, refuses while any earlier agent UID is live, validates
+  `/etc/lumen-agent.env` via `lumen_shell::agent::parse_env`, keeps `dumpable`
+  at 0, creates a session without a controlling tty and installs CLOEXEC fd 3
+  after loading node. `Stdio::agent` gives it only null stdin and an output pipe.
   `crates/lumen-shell/src/agent.rs` owns the dependency-free protocol parser,
-  exact IPv4 peers, tool validation, prompt text, output escaping and the
-  snapshot-before-audit step counter; its host tests exercise failures and
-  the 60-step limit. Adjacent kernel tests cover framing, real snapshots,
-  refused snapshots, concurrent requests, exec/procfs and terminal isolation.
-- `tools/lumen-agent/` (#661) holds the SDK-based `agent.mjs`, `sdk.lock`,
-  verified registry/mirror fetch (`fetch.py`, `make deps-agent`) and deterministic
-  runtime-closure image staging (`mkrootfs.sh`, `make rootfs-agent`). The image
-  installs `/usr/lib/lumen-agent` read-only and stages `/srv/agent`.
+  exact routable IPv4 peers and `decimal`, `parse_env`, tool validation, prompt
+  text, output escaping and the snapshot-before-audit `Steps` / `StepError`
+  counter; its host tests exercise parser bounds, env validation, failures and
+  the 60-step limit. Adjacent kernel tests cover framing/split-4K/overlong
+  `send`/`MSG_PEEK`/dead-owner recovery, real snapshots, refused snapshots,
+  concurrent requests, exec/procfs, terminal isolation, grant allow/multi-grant
+  widening, killable grant interruption (stop/exit/release vs non-fatal kick),
+  `setsid` descendant teardown, and the one-active-agent gate.
+- `tools/lumen-agent/` (#661) holds the SDK-based `agent.mjs` (stripping
+  `ANTHROPIC_*` from `run` child environments, default model `claude-sonnet-5-5`),
+  `sdk.lock`, verified registry/mirror fetch (`fetch.py`, `make deps-agent`) and
+  deterministic runtime-closure image staging (`mkrootfs.sh`, `make rootfs-agent`).
+  The image installs `/usr/lib/lumen-agent` read-only and stages `/srv/agent`.
   `tools/harness/lumen_harness/mock_claude.py` owns the four-step Messages script;
   `netfix.py` supplies additional named handler-backed HTTPS ports and an IP SAN.
   `tests/harness/test_mock_claude.py` exercises that service through IP-verified
   TLS and rejects missing/incorrect tool results. `test_agent_sdk.py` checks
-  archive extraction, dependency/identity rejection and cache SHA-256 validation;
+  archive extraction, traversal/link/dependency/identity rejection, cache
+  SHA-256 validation, and offline mirror fallback/error paths;
   `test_agent_program.py` drives the real JS loop with an SDK test double and
-  confirms a refused step cannot execute its write tool. `tests/scenarios/test_agent.py`
-  adds `test_userspace_agent_undo_and_capability_denial`, the `agent-heavy` gate
-  in `tests/features/agent.toml` (shard 3; 15-minute additional watchdog budget).
+  confirms a refused step cannot execute its write tool and `run` children see
+  no `ANTHROPIC_*` env vars. `tests/scenarios/test_agent.py` adds
+  `test_userspace_agent_undo_and_capability_denial` (placed on heavy shard 4;
+  ~20.3-minute worst-case watchdog sum), registered as the `agent-heavy` gate
+  in `tests/features/agent.toml` alongside the C2 host, ktest and harness rows.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
-  shard 3; `tests/harness/test_ci_config.py` covers its input filters, build
+  shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
