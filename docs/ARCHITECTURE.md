@@ -10029,10 +10029,14 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     uncommitted slot. An anchor still detects the missing tail.
   - Committed earlier slots are never rewritten. Interior damage, data
     after a bad slot, or a validly hashed record with the wrong chain links
-    refuses appends. Device errors latch until reboot. The first failure
-    (including a full region) logs one ERROR naming its cause and sequence.
+    refuses appends until the store is reformatted, which also discards the log.
+    Device errors latch until reboot. The first failure (including a full
+    region) logs one ERROR naming its cause and sequence; boot read errors
+    name the first sequence of the failed batch ("reading from seq N").
     Audit write/flush failures also trip the paired volume's Device latch,
-    after releasing 7a, because CoW writes share the store.
+    after releasing 7a, because CoW writes share the store. Boot read failures
+    latch appends only. A store without flush support refuses appends at open
+    ("store has no flush; appends refused") without tripping the volume.
   - The region holds 32,768 records. When full, appends fail, and C2 then
     stops the agent: it fails closed.
   - Each append is flushed before its caller continues.
@@ -10050,17 +10054,18 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     flushed append and gets its result, so C2 can fail closed.
   - **`denied_connect`** is fire-and-forget. A full ring drops it and counts
     the drop in the first successfully enqueued record after the loss.
-    If that append fails, its count is restored to the pending count.
+    If that append fails, its count is restored to the pending count, and a
+    failed `denied_connect` counts as one more drop.
 - **The API:**
   - `append(kind: SyncKind, agent, body) -> Result<Head, Error>` accepts
     the seven synchronous kinds. It sleeps on a WaitQueue for room and
-    completion; no filesystem or network lock may be held.
+    completion, with no lock below Lock 0 held (Lock 0/00 at most).
   - `queue_denied_connect(agent, body)` is fire-and-forget and may run under
     9b. Oversized formatted denials are truncated; other refused enqueues
     count as drops. Neither producer allocates ring or payload storage;
     synchronous waiting may allocate WaitQueue storage.
-  - `Error`: `Unavailable`, internal `QueueFull`, `Format(lumen_audit::Error)`,
-    and `Device(BlockError)`. Format errors are `PayloadTooLong`,
+  - `Error`: `Unavailable`, internal `QueueFull`, `NoFlush`, `Full { capacity }`,
+    `Format(lumen_audit::Error)`, and `Device(BlockError)`. Format errors are `PayloadTooLong`,
     `InvalidRecord`, `Corrupt { seq }`, `AnchorMismatch`, and `Full`.
     Synchronous callers wait through QueueFull rather than returning it.
   - `verify(anchor: Option<Hash>) -> Result<Head, Error>` checks the current
@@ -10071,8 +10076,9 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
   `grant=4`, `deny=5`, `denied_connect=6`, `undo=7`, `session_end=8`.
 - **Shell:** `audit` shows the last 16 records, `audit head` shows the head
   and any append refusal, and `audit verify [HASH]` verifies the chain.
-- **Locks.** The Log SleepMutex is taken with no filesystem/network lock
-  held, above N1's 7a; I/O takes one Lock 8 at a time. The queue is a 10c
+- **Locks.** The Log SleepMutex is taken with no lock below Lock 0 held
+  (Lock 0/00 at most), never under Locks 1–9b, and precedes 7 and 7a;
+  I/O takes one Lock 8 at a time. The queue is a 10c
   leaf; wakeups run after releasing it, and wait predicates read only
   atomics. SERVICE is published once through an atomic pointer.
 - **Tests:**
@@ -10182,7 +10188,9 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     steps reached. The kernel replies `{"ok":false,"error":…}`, and the agent
     exits. A hung store device also hangs a synchronous audit caller;
     this wait is uninterruptible and has no timeout. C2 supplies the
-    sandbox id in every audit record's `agent` field.
+    sandbox id in every audit record's `agent` field. `audit verify` holds the
+    log mutex across the entire region read, so synchronous appends wait;
+    denied connects beyond the 256 queued entries are dropped and counted.
 - **Who may snapshot:** only the kernel, on a step request; or the user,
   with `snap` and `agent undo`. A sandboxed process has no other path to the
   store.
@@ -14626,8 +14634,9 @@ charges with atomics and drops retired snapshots after both guards.
     allocator only sets the atomic LOW_MEM flag
  6. Ext4 / Tmpfs filesystem lock (SleepMutex)
  6a. audit::Service::log (SleepMutex; C1, #660): serializes recovery,
-    verification, bounded reads and the writer. Taken with no filesystem or
-    network lock held; precedes 7 and 7a (and may allocate before taking 7a).
+    verification, bounded reads and the writer. Taken with no lock below Lock 0
+    held (Lock 0/00 at most), never under Locks 1–9b; precedes 7 and 7a
+    (and may allocate before taking 7a).
  7. BlockCache lock (SleepMutex)
  7a. SnapDevice::state (SleepMutex; M11, N1, #655): the snapshot layer table,
     block maps, merged index and store allocator, and C1's audit region

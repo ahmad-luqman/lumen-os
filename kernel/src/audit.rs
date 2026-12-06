@@ -16,6 +16,8 @@ const QUEUE_SIZE: usize = 256;
 pub enum Error {
     Unavailable,
     QueueFull,
+    NoFlush,
+    Full { capacity: u64 },
     Format(lumen_audit::Error),
     Device(BlockError),
 }
@@ -26,8 +28,10 @@ impl core::fmt::Display for Error {
         match self {
             Self::Unavailable => f.write_str("no snapshot store attached"),
             Self::QueueFull => f.write_str("queue full"),
-            Self::Device(_) => f.write_str("device error"),
-            Self::Format(Format::Full) => write!(f, "region full ({} records)", lumen_audit::CAPACITY),
+            Self::NoFlush => f.write_str("store has no flush; appends refused"),
+            Self::Full { capacity } => write!(f, "region full ({capacity} records)"),
+            Self::Device(error) => write!(f, "device error ({error:?})"),
+            Self::Format(Format::Full) => f.write_str("region full"),
             Self::Format(Format::Corrupt { seq }) => write!(f, "corrupt seq {seq}"),
             Self::Format(Format::AnchorMismatch) => f.write_str("head mismatch"),
             Self::Format(Format::InvalidRecord) => f.write_str("invalid record"),
@@ -54,17 +58,23 @@ struct Request {
     agent: u32,
     len: usize,
     payload: [u8; MAX_PAYLOAD],
-    synchronous: bool,
 }
 
 impl Request {
-    fn new(kind: Kind, agent: u32, payload: &[u8], synchronous: bool) -> Result<Self, Error> {
+    fn new(kind: Kind, agent: u32, payload: &[u8]) -> Result<Self, Error> {
         if payload.len() > MAX_BODY {
             return Err(lumen_audit::Error::PayloadTooLong.into());
         }
-        let mut request = Self { time: 0, kind, agent, len: 8 + payload.len(), payload: [0; MAX_PAYLOAD], synchronous };
+        let mut request = Self { time: 0, kind, agent, len: 8 + payload.len(), payload: [0; MAX_PAYLOAD] };
         request.payload[8..8 + payload.len()].copy_from_slice(payload);
         Ok(request)
+    }
+    fn synchronous(&self) -> bool {
+        self.kind != Kind::DeniedConnect
+    }
+
+    fn dropped(&self) -> u64 {
+        u64::from_le_bytes(self.payload[..8].try_into().unwrap())
     }
 }
 
@@ -90,7 +100,7 @@ impl Ring {
 
     fn enqueue(&mut self, mut request: Request) -> Result<usize, Error> {
         let Some(index) = self.slots.iter().position(|slot| matches!(slot, Slot::Free)) else {
-            if !request.synchronous {
+            if !request.synchronous() {
                 self.dropped = self.dropped.saturating_add(1);
             }
             return Err(Error::QueueFull);
@@ -119,23 +129,26 @@ struct Log {
 }
 
 impl Log {
-    fn open(device: Arc<SnapDevice>) -> Result<Self, Error> {
+    fn open(device: Arc<SnapDevice>) -> Self {
         let capacity = lumen_audit::capacity(device.audit_region().1 * lumen_snap::SECTORS_PER_BLOCK);
         let mut log = Self { device, head: Head::default(), failed: None, capacity };
         match log.scan() {
             Ok(scan) => {
                 log.head = scan.head;
                 if let Err(error) = scan.verify(None) {
-                    log.fail(error.into(), log.head.seq + 1);
+                    log.fail(error.into(), format_args!("at seq {}", log.head.seq + 1));
                 } else if let Some(seq) = scan.torn_sequence() {
                     log::warn!(target: "audit", "torn slot {seq} ignored");
                 }
             }
             Err((error, seq)) => {
-                log.fail(error, seq);
+                log.fail(error, format_args!("reading from seq {seq}"));
             }
         }
-        Ok(log)
+        if log.failed.is_none() && !log.device.audit_flush_supported() {
+            log.fail(Error::NoFlush, format_args!(""));
+        }
+        log
     }
 
     fn scan(&self) -> Result<Scan, (Error, u64)> {
@@ -156,10 +169,15 @@ impl Log {
     }
 
     /// Set the append refusal once, retaining the original cause.
-    fn fail(&mut self, error: Error, seq: u64) -> Error {
+    fn fail(&mut self, error: Error, location: core::fmt::Arguments<'_>) -> Error {
         if self.failed.is_none() {
             self.failed = Some(error);
-            log::error!(target: "audit", "appends disabled: {error} at seq {seq}");
+            match error {
+                Error::Format(lumen_audit::Error::Corrupt { .. }) | Error::NoFlush => {
+                    log::error!(target: "audit", "appends disabled: {error}");
+                }
+                _ => log::error!(target: "audit", "appends disabled: {error} {location}"),
+            }
         }
         self.failed.unwrap()
     }
@@ -170,12 +188,16 @@ impl Log {
         }
         let record = self
             .head
-            .build_within(self.capacity, request.time, request.agent, request.kind, &request.payload[..request.len])
-            .map_err(|e| self.fail(e.into(), self.head.seq + 1))?;
+            .build(self.capacity, request.time, request.agent, request.kind, &request.payload[..request.len])
+            .map_err(|e| {
+                let error =
+                    if e == lumen_audit::Error::Full { Error::Full { capacity: self.capacity } } else { e.into() };
+                self.fail(error, format_args!("at seq {}", self.head.seq + 1))
+            })?;
         if let Err(error) = self.device.write_audit_sector(self.head.seq, &record.encode()) {
             // The sector may be durable despite a failed flush: do not reuse it
             // until recovery on reboot determines the committed prefix.
-            return Err(self.fail(error.into(), self.head.seq + 1));
+            return Err(self.fail(error.into(), format_args!("at seq {}", self.head.seq + 1)));
         }
         self.head.accept(&record)?;
         log::info!(target: "audit", "record {} head {}", self.head.seq, Hex(self.head.hash));
@@ -197,7 +219,7 @@ impl Log {
     }
 }
 
-/// The log control mutex is taken with no filesystem/network lock held and
+/// The log control mutex is taken with no lock below Lock 0 held (Lock 0/00 at most) and
 /// precedes BlockCache (7) and N1's Lock 7a. The queue lock is a 10c leaf and is never held over I/O or waking.
 struct Service {
     ring: SpinLock<Ring>,
@@ -210,15 +232,15 @@ struct Service {
 }
 
 impl Service {
-    fn new(device: Arc<SnapDevice>) -> Result<Self, Error> {
-        Ok(Self {
+    fn new(device: Arc<SnapDevice>) -> Self {
+        Self {
             ring: SpinLock::new(Ring::new()),
             pending: AtomicUsize::new(0),
             wake: WaitQueue::new(),
             changed: WaitQueue::new(),
             generation: AtomicU64::new(0),
-            log: SleepMutex::new(Log::open(device)?),
-        })
+            log: SleepMutex::new(Log::open(device)),
+        }
     }
 
     fn enqueue(&self, request: Request) -> Result<usize, Error> {
@@ -248,13 +270,13 @@ impl Service {
         {
             let mut ring = self.ring.lock();
             if result.is_err() {
-                let dropped = u64::from_le_bytes(request.payload[..8].try_into().unwrap());
+                let dropped = request.dropped();
                 ring.dropped = ring.dropped.saturating_add(dropped);
-                if !request.synchronous {
+                if !request.synchronous() {
                     ring.dropped = ring.dropped.saturating_add(1);
                 }
             }
-            ring.slots[index] = if request.synchronous { Slot::Done(result) } else { Slot::Free };
+            ring.slots[index] = if request.synchronous() { Slot::Done(result) } else { Slot::Free };
             self.generation.fetch_add(1, Ordering::Release);
         }
         self.changed.wake_all();
@@ -262,13 +284,11 @@ impl Service {
     }
 
     fn append(&self, kind: SyncKind, agent: u32, payload: &[u8]) -> Result<Head, Error> {
-        let request = Request::new(kind.into(), agent, payload, true)?;
+        let request = Request::new(kind.into(), agent, payload)?;
         let index = loop {
             let generation = self.generation.load(Ordering::Acquire);
             match self.enqueue(request) {
-                Err(Error::QueueFull) => {
-                    self.changed.wait_until(|| self.generation.load(Ordering::Acquire) != generation)
-                }
+                Err(Error::QueueFull) => self.wait_for_change(generation),
                 result => break result?,
             }
         };
@@ -289,12 +309,16 @@ impl Service {
                 self.changed.wake_all();
                 return result;
             }
-            self.changed.wait_until(|| self.generation.load(Ordering::Acquire) != generation);
+            self.wait_for_change(generation);
         }
     }
 
+    fn wait_for_change(&self, generation: u64) {
+        self.changed.wait_until(|| self.generation.load(Ordering::Acquire) != generation);
+    }
+
     fn queue_denied_connect(&self, agent: u32, payload: &[u8]) {
-        match Request::new(Kind::DeniedConnect, agent, payload, false) {
+        match Request::new(Kind::DeniedConnect, agent, payload) {
             Ok(request) => {
                 let _ = self.enqueue(request);
             }
@@ -308,19 +332,12 @@ impl Service {
 
 // Published once at boot; allocation and thread creation precede publication.
 static SERVICE: AtomicPtr<Service> = AtomicPtr::new(core::ptr::null_mut());
-static UNAVAILABLE_DROPS: AtomicU64 = AtomicU64::new(0);
 
 pub fn init() {
     let Some(device) = crate::vfs::root_ext4().and_then(|fs| fs.snap_device().cloned()) else {
         return;
     };
-    let service: &'static Service = match Service::new(device) {
-        Ok(service) => Box::leak(Box::new(service)),
-        Err(error) => {
-            log::error!(target: "audit", "cannot recover log: {error:?}");
-            return;
-        }
-    };
+    let service: &'static Service = Box::leak(Box::new(Service::new(device)));
     if let Err(error) = sched::spawn("audit", move || {
         loop {
             service.wake.wait_until(|| service.pending.load(Ordering::Acquire) != 0);
@@ -349,31 +366,19 @@ fn service() -> Result<&'static Service, Error> {
     unsafe { SERVICE.load(Ordering::Acquire).as_ref() }.ok_or(Error::Unavailable)
 }
 
-fn producer_service() -> Result<&'static Service, Error> {
-    let service = service()?;
-    let lost = UNAVAILABLE_DROPS.swap(0, Ordering::AcqRel);
-    if lost != 0 {
-        let mut ring = service.ring.lock();
-        ring.dropped = ring.dropped.saturating_add(lost);
-    }
-    Ok(service)
-}
-
 /// Append a synchronous kind and wait for its flushed result. Producer payloads
 /// may contain up to 392 bytes; the first eight on-disk payload bytes count drops.
 /// Call with no lock below Lock 0 held.
 #[cfg_attr(not(feature = "ktest"), expect(dead_code, reason = "C2 synchronous producers"))]
 pub fn append(kind: SyncKind, agent: u32, payload: &[u8]) -> Result<Head, Error> {
-    producer_service()?.append(kind, agent, payload)
+    service()?.append(kind, agent, payload)
 }
 
 /// Queue a rate-limited denied connect without allocating or waiting. May run
 /// under network Lock 9b; losses are counted in the next successful enqueue.
 pub fn queue_denied_connect(agent: u32, payload: &[u8]) {
-    if let Ok(service) = producer_service() {
+    if let Ok(service) = service() {
         service.queue_denied_connect(agent, payload);
-    } else {
-        let _ = UNAVAILABLE_DROPS.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(1)));
     }
 }
 
@@ -448,16 +453,28 @@ struct TestStore {
 
 #[cfg(feature = "ktest")]
 fn test_store(audit_blocks: u64) -> Result<TestStore, &'static str> {
+    test_store_with_flush(audit_blocks, true)
+}
+
+#[cfg(feature = "ktest")]
+fn test_store_with_flush(audit_blocks: u64, flush: bool) -> Result<TestStore, &'static str> {
     use lumen_bcache::{BlockDevice, MemBlockDevice};
     let base = Arc::new(MemBlockDevice::new(512, 64));
     base.seed(1024 + 56, &0xef53u16.to_le_bytes());
     let blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 8 + audit_blocks;
-    let store = Arc::new(MemBlockDevice::new(512, blocks * 8));
+    let store = Arc::new(MemBlockDevice::with_options(512, blocks * 8, false, flush));
     lumen_snap::format_store(&*store, [66; 16], audit_blocks).map_err(|_| "format")?;
     let (device, _) =
         SnapDevice::open_and_recover(base.clone() as Arc<dyn BlockDevice>, store.clone() as Arc<dyn BlockDevice>)
             .map_err(|_| "open")?;
     Ok(TestStore { base, store, device })
+}
+
+#[cfg(feature = "ktest")]
+fn record_at(device: &SnapDevice, seq: u64) -> Result<Record, &'static str> {
+    let mut sector = [0; 512];
+    device.read_audit_sectors(seq - 1, &mut sector).map_err(|_| "read record")?;
+    Record::decode(&sector).map_err(|_| "decode record")?.ok_or("empty record")
 }
 
 #[cfg(feature = "ktest")]
@@ -488,7 +505,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_bcache::BlockDevice;
         let TestStore { base, store, device } = test_store(1)?;
-        let service = Arc::new(Service::new(device.clone()).map_err(|_| "service")?);
+        let service = Arc::new(Service::new(device.clone()));
         store.clear_logs();
         with_test_worker(service.clone(), |service| {
             let first = service.append(SyncKind::SessionStart, 4, b"before").map_err(|_| "first")?;
@@ -506,7 +523,7 @@ crate::ktest!(
         let (reopened, _) =
             SnapDevice::open_and_recover(base as Arc<dyn BlockDevice>, store.clone() as Arc<dyn BlockDevice>)
                 .map_err(|_| "reopen")?;
-        let service = Arc::new(Service::new(reopened).map_err(|_| "recover")?);
+        let service = Arc::new(Service::new(reopened));
         kassert_eq!(service.log.lock().head, first);
         with_test_worker(service.clone(), |service| {
             let second = service.append(SyncKind::SessionEnd, 4, b"after").map_err(|_| "second")?;
@@ -515,9 +532,7 @@ crate::ktest!(
             Ok(())
         })?;
         store.simulate_power_loss();
-        let mut sector = [0; 512];
-        service.log.lock().device.read_audit_sectors(1, &mut sector).map_err(|_| "read")?;
-        kassert_eq!(Record::decode(&sector).map_err(|_| "decode")?.ok_or("record")?.prev(), first.hash);
+        kassert_eq!(record_at(&service.log.lock().device, 2)?.prev(), first.hash);
         Ok(())
     }
 );
@@ -526,13 +541,12 @@ crate::ktest!(
     fn audit_queue_fifo_and_full_ring_drop_count() {
         use crate::{kassert, kassert_eq};
         let TestStore { device, .. } = test_store(33)?;
-        let service = Service::new(device).map_err(|_| "service")?;
+        let service = Service::new(device);
         let capacity = service.ring.lock().fifo.capacity();
         // Alternate synchronous and asynchronous requests through the same FIFO.
         for n in 0..QUEUE_SIZE {
             let kind = if n % 2 == 0 { Kind::Step } else { Kind::DeniedConnect };
-            let mut request =
-                Request::new(kind, n as u32, &(n as u32).to_le_bytes(), n % 2 == 0).map_err(|_| "request")?;
+            let mut request = Request::new(kind, n as u32, &(n as u32).to_le_bytes()).map_err(|_| "request")?;
             // An enqueue must replace this synthetic pre-lock timestamp.
             request.time = u64::MAX;
             kassert_eq!(service.enqueue(request), Ok(n));
@@ -542,9 +556,7 @@ crate::ktest!(
         kassert_eq!(service.ring.lock().dropped, 2);
         for n in 0..QUEUE_SIZE {
             kassert!(service.drain_one());
-            let mut bytes = [0; 512];
-            service.log.lock().device.read_audit_sectors(n as u64, &mut bytes).map_err(|_| "read")?;
-            let record = Record::decode(&bytes).map_err(|_| "decode")?.ok_or("empty")?;
+            let record = record_at(&service.log.lock().device, n as u64 + 1)?;
             kassert_eq!(record.seq(), n as u64 + 1);
             kassert!(record.time() != u64::MAX);
             kassert_eq!(record.agent(), n as u32);
@@ -574,23 +586,23 @@ crate::ktest!(
     fn audit_append_fails_closed_on_full_region_and_device_errors() {
         use crate::kassert_eq;
         let TestStore { store, device, .. } = test_store(1)?;
-        let service = Arc::new(Service::new(device).map_err(|_| "service")?);
+        let service = Arc::new(Service::new(device));
         with_test_worker(service.clone(), |service| {
             for seq in 1..=8 {
                 kassert_eq!(service.append(SyncKind::Step, 1, b"x").map_err(|_| "append")?.seq, seq);
             }
             store.clear_logs();
-            kassert_eq!(service.append(SyncKind::Undo, 1, b"full"), Err(Error::Format(lumen_audit::Error::Full)));
+            kassert_eq!(service.append(SyncKind::Undo, 1, b"full"), Err(Error::Full { capacity: 8 }));
             kassert_eq!(store.write_log().len(), 0);
             kassert_eq!(service.log.lock().head.seq, 8);
-            kassert_eq!(service.log.lock().failed, Some(Error::Format(lumen_audit::Error::Full)));
-            kassert_eq!(service.append(SyncKind::Step, 1, b"still full"), Err(Error::Format(lumen_audit::Error::Full)));
+            kassert_eq!(service.log.lock().failed, Some(Error::Full { capacity: 8 }));
+            kassert_eq!(service.append(SyncKind::Step, 1, b"still full"), Err(Error::Full { capacity: 8 }));
             kassert_eq!(store.write_log().len(), 0);
             Ok(())
         })?;
         for flush in [false, true] {
             let TestStore { store, device, .. } = test_store(1)?;
-            let service = Arc::new(Service::new(device).map_err(|_| "service")?);
+            let service = Arc::new(Service::new(device));
             with_test_worker(service.clone(), |service| {
                 service.append(SyncKind::Step, 1, b"good").map_err(|_| "good")?;
                 let head = service.log.lock().head;
@@ -609,11 +621,22 @@ crate::ktest!(
         }
         let TestStore { store, device, .. } = test_store(1)?;
         store.inject_read_error(BlockError::Io);
-        let service = Arc::new(Service::new(device).map_err(|_| "failed recovery service")?);
+        let service = Arc::new(Service::new(device));
         store.clear_logs();
         with_test_worker(service, |service| {
             kassert_eq!(service.append(SyncKind::Step, 0, b"boot failure"), Err(Error::Device(BlockError::Io)));
             kassert_eq!(store.write_log().len(), 0);
+            Ok(())
+        })?;
+        let TestStore { store, device, .. } = test_store_with_flush(1, false)?;
+        let service = Arc::new(Service::new(device));
+        kassert_eq!(service.log.lock().failed, Some(Error::NoFlush));
+        kassert_eq!(alloc::format!("{}", Error::NoFlush), "store has no flush; appends refused");
+        store.clear_logs();
+        with_test_worker(service, |service| {
+            kassert_eq!(service.append(SyncKind::Step, 0, b"no flush"), Err(Error::NoFlush));
+            kassert_eq!(store.write_log().len(), 0);
+            kassert_eq!(store.flush_calls(), 0);
             Ok(())
         })?;
         if self::service().is_err() {
@@ -661,7 +684,7 @@ crate::ktest!(
         let (device, _) =
             SnapDevice::open_and_recover(base as Arc<dyn BlockDevice>, gate.clone() as Arc<dyn BlockDevice>)
                 .map_err(|_| "open gated store")?;
-        let service = Arc::new(Service::new(device).map_err(|_| "service")?);
+        let service = Arc::new(Service::new(device));
         let output = Arc::new(SpinLock::new(None));
         let returned = Arc::new(AtomicBool::new(false));
         let caller_service = service.clone();
@@ -711,13 +734,11 @@ crate::ktest!(
     fn audit_synchronous_kinds_payload_limit_and_torn_tail() {
         use crate::{kassert, kassert_eq};
         let TestStore { store, device, .. } = test_store(1)?;
-        let service = Arc::new(Service::new(device.clone()).map_err(|_| "service")?);
+        let service = Arc::new(Service::new(device.clone()));
         with_test_worker(service.clone(), |service| {
             for kind in SyncKind::ALL {
                 let head = service.append(kind, 42, Kind::from(kind).as_str().as_bytes()).map_err(|_| "kind")?;
-                let mut bytes = [0; 512];
-                device.read_audit_sectors(head.seq - 1, &mut bytes).map_err(|_| "read")?;
-                let record = Record::decode(&bytes).map_err(|_| "decode")?.ok_or("empty")?;
+                let record = record_at(&device, head.seq)?;
                 kassert_eq!(record.kind(), Kind::from(kind));
                 kassert_eq!(record.body(), Kind::from(kind).as_str().as_bytes());
             }
@@ -734,7 +755,7 @@ crate::ktest!(
         drop(service);
         let offset = (device.audit_region().0 * 4096 + 7 * 512 + 24) as usize;
         store.seed(offset, &[0xff]);
-        let service = Arc::new(Service::new(device).map_err(|_| "recover torn")?);
+        let service = Arc::new(Service::new(device));
         kassert_eq!(service.log.lock().head.seq, 7);
         kassert_eq!(service.log.lock().failed, None);
         kassert_eq!(service.log.lock().scan().map_err(|_| "scan")?.verify(None).map_err(|_| "verify torn")?.seq, 7);
@@ -754,7 +775,7 @@ crate::ktest!(
     fn audit_sync_append_sleeps_when_ring_full() {
         use crate::{kassert, kassert_eq};
         let TestStore { device, .. } = test_store(33)?;
-        let service = Arc::new(Service::new(device).map_err(|_| "service")?);
+        let service = Arc::new(Service::new(device));
         for n in 0..QUEUE_SIZE {
             service.queue_denied_connect(n as u32, b"queued");
         }
@@ -798,7 +819,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use core::fmt::Write;
         let TestStore { store, device, .. } = test_store(1)?;
-        let service = Service::new(device).map_err(|_| "service")?;
+        let service = Service::new(device);
         let mut text = Text { bytes: [0; MAX_BODY], len: 0 };
         write!(text, "{}tail", "x".repeat(MAX_BODY + 20)).map_err(|_| "format")?;
         kassert_eq!(text.len, MAX_BODY);
@@ -864,6 +885,41 @@ crate::ktest!(
             store.clear_logs();
             kassert_eq!(fs.root_inode().create(b"after-audit-failure", 0o644).err(), Some(VfsError::RoFs));
             kassert!(store.write_log().is_empty());
+        }
+        {
+            use crate::vfs::ext4::ktest_util::{prepare_store_full_fixtures, snap_ext4_on, trip_store_full};
+            use crate::vfs::ext4::{LiveUndoError, RefuseReason};
+            let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+            let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+            base.seed(0, &img);
+            drop(img);
+            let blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 12 + 1;
+            let store = Arc::new(MemBlockDevice::new(512, blocks * 8));
+            lumen_snap::format_store(&*store, [68; 16], 1).map_err(|_| "format full store")?;
+            let (device, fs, _root) = snap_ext4_on(
+                base as Arc<dyn BlockDevice>,
+                store.clone() as Arc<dyn BlockDevice>,
+                4,
+                |cache| Arc::new(SleepMutex::new(cache)),
+                238,
+                true,
+            )?;
+            let fixtures = prepare_store_full_fixtures(&fs, 12)?;
+            device.take_snapshot("audit-full", 0).map_err(|_| "snapshot")?;
+            trip_store_full(&fs, &device, &fixtures, 12)?;
+            let service = Arc::new(Service::new(device.clone()));
+            with_test_worker(service, |service| {
+                kassert_eq!(service.append(SyncKind::Step, 7, b"pool full").map_err(|_| "audit while full")?.seq, 1);
+                kassert_eq!(fs.trip_cause(), Some(TripCause::StoreFull));
+                store.inject_write_error(BlockError::Io);
+                kassert_eq!(service.append(SyncKind::Step, 7, b"device failed"), Err(Error::Device(BlockError::Io)));
+                kassert_eq!(fs.trip_cause(), Some(TripCause::Device));
+                kassert!(matches!(
+                    fs.live_undo(&device, lumen_snap::UndoTarget::Latest),
+                    Err(LiveUndoError::Refused(RefuseReason::ReadOnly))
+                ));
+                Ok(())
+            })?;
         }
         // The weak volume association must not retain a mounted filesystem,
         // its cache, or the store after the last owner is dropped.

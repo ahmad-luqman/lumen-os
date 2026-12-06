@@ -350,11 +350,14 @@ Refused `sandbox --net allow=...` connects generate `denied_connect` records,
 rate-limited with the sandbox WARN. Record times are nanoseconds since boot;
 sequence numbers continue across boots. Records live outside the volume
 snapshots and survive live undo and reboot. Each sector append is flushed;
-the 16 MiB region holds 32,768 records and never wraps. A full region or device failure refuses synchronous
-appends, with one ERROR explaining the cause; a device failure latches until reboot
-and also makes the paired volume read-only. A lone invalid final slot followed only
+the 16 MiB region holds 32,768 records and never wraps. A full region or device
+failure refuses appends of all kinds, with one ERROR explaining the cause.
+A write/flush failure latches until reboot and makes the paired volume read-only;
+a boot read failure latches appends only. A store without flush support refuses
+appends without making the volume read-only. A lone invalid final slot followed only
 by zeros is ignored with a boot WARN. Verification accepts the preceding head, and
-the next append reuses that uncommitted slot. Interior damage still refuses appends;
+the next append reuses that uncommitted slot. Interior damage refuses appends until
+the store is reformatted, which also discards the log;
 `audit head` labels the refusal rather than presenting that prefix as healthy.
 Without a saved head, verification detects corruption but cannot detect a
 validly rewritten or removed tail. `audit verify HASH` compares the current head:
@@ -364,7 +367,9 @@ can imitate serial log lines. The payload's first eight bytes are an
 authenticated little-endian queue-drop count (shown separately); kernel
 producers have 392 bytes for their event data. A full queue drops denied
 connects and includes their count in the first record successfully enqueued after
-the losses. Oversized formatted denials are truncated to fit. The agent field is
+the losses. A failed append restores its carried drop count; a failed
+`denied_connect` adds one more drop. Oversized formatted denials are truncated to fit.
+The agent field is
 the sandbox id (0 outside a sandbox), saturated to u32::MAX on overflow.
 
 Create or inspect a store image on the host with `tools/mksnapstore.py <path>`

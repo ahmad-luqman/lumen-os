@@ -331,9 +331,9 @@ impl LatchedCache {
     /// blocks and invalidated dirty cached blocks (M11 N2, #658).
     ///
     /// Returns `Ok(())` if the latch was not `StoreFull` or was reset cleanly;
-    /// returns `Err` (and freezes the latch as `Device`) if a dirty block was
-    /// unexpectedly still resident in `BlockCache`.
-    /// Caller must hold `GateClosed` so no other operation is in flight.
+    /// Returns `Err` with writeback frozen if dirty blocks remain or the audit
+    /// worker escalated the latch while writeback was being resumed.
+    /// Caller must hold `GateClosed`; the audit worker can still trip outside the gate.
     fn reset_store_full(&self) -> Result<(), BlockError> {
         if *self.trip_cause.lock() != Some(TripCause::StoreFull) {
             return Ok(());
@@ -350,7 +350,11 @@ impl LatchedCache {
         {
             let mut cause = self.trip_cause.lock();
             if *cause != Some(TripCause::StoreFull) {
-                return Ok(());
+                // The audit worker bypasses the snap gate and may have escalated
+                // to Device before resume_writeback. Never leave its cache thawed.
+                drop(cause);
+                self.inner.freeze();
+                return Err(BlockError::Io);
             }
             *cause = None;
             self.tripper.store(NO_THREAD, Ordering::SeqCst);
@@ -6628,6 +6632,8 @@ pub(crate) mod ktest_util {
     ///   `ext4_unlink_whose_failed_write_ext4plus_retried_returns_eio`,
     ///   `ext4_a_failed_write_in_a_block_allocation_preserves_eio`).
     pub struct FaultCache {
+        /// One-shot audit-worker trip just before resuming cache writeback (#660).
+        pub audit_trip_before_resume: crate::sync::SpinLock<alloc::sync::Weak<Ext4FileSystem>>,
         inner: SleepMutex<BlockCache<MemBlkDev>>,
         pub(in crate::vfs) dev: MemBlkDev,
         /// Optional raw bytes captured just before an injected read error.
@@ -6915,6 +6921,10 @@ pub(crate) mod ktest_util {
         }
 
         fn resume_writeback(&self) -> Result<(), BlockError> {
+            let volume = core::mem::take(&mut *self.audit_trip_before_resume.lock()).upgrade();
+            if let Some(volume) = volume {
+                volume.trip_device("audit");
+            }
             self.injected.store(false, Ordering::Release);
             self.inner.lock().resume_writeback()
         }
@@ -6959,6 +6969,7 @@ pub(crate) mod ktest_util {
     pub fn mount(img: Vec<u8>, minor: u32) -> Result<Mnt, &'static str> {
         let dev = MemBlkDev::new(img, false);
         let cache = Arc::new(FaultCache {
+            audit_trip_before_resume: crate::sync::SpinLock::new(alloc::sync::Weak::new()),
             inner: SleepMutex::new(BlockCache::new(dev.clone(), 64).map_err(|_| "bcache")?),
             dev,
             read_failure_snapshot: SleepMutex::new(None),
@@ -13800,6 +13811,27 @@ crate::ktest!(
 
         child.teardown();
         parent.teardown();
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_audit_trip_during_store_full_reset_refreezes_writeback() {
+        use crate::{kassert, kassert_eq};
+        let m = ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(64), 239)?;
+        m.fs.sync().map_err(|_| "sync")?;
+        let _closed = m.fs.shared.gate.close().map_err(|_| "close gate")?;
+        let latch = &m.fs.shared.cache;
+        latch.trip(TripCause::StoreFull);
+        latch.settle();
+        latch.invalidate_all().map_err(|_| "invalidate")?;
+        // Deterministically inject the out-of-gate audit trip between the first
+        // cause check and resume_writeback, without a clock or scheduling race.
+        *m.cache.audit_trip_before_resume.lock() = Arc::downgrade(&m.fs);
+        kassert_eq!(latch.reset_store_full(), Err(BlockError::Io));
+        kassert_eq!(m.fs.trip_cause(), Some(TripCause::Device));
+        kassert!(m.cache.frozen());
+        kassert!(m.fs.read_only());
         Ok(())
     }
 );

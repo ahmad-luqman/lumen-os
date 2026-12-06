@@ -238,9 +238,10 @@ def test_in_kernel_tests_pass(boot):
 def check_audit_log_lines(out):
     """Each first audit refusal logs once, even when a caller retries (#660)."""
     assert Counter(re.findall(klog.AUDIT_DISABLED_ERROR, out, re.MULTILINE)) == {
-        ("region full (32768 records)", "9"): 1,
-        ("device error", "2"): 3,  # write, flush, and asynchronous flush failure
-        ("device error", "1"): 1,  # boot read failure
+        ("region full (8 records)", "at seq", "9"): 1,
+        ("device error (Io)", "at seq", "2"): 4,  # write, flush, async flush, StoreFull escalation
+        ("device error (Io)", "reading from seq", "1"): 1,  # batch start, not failing slot
+        ("store has no flush; appends refused", "", ""): 1,
     }
     assert re.findall(klog.AUDIT_TORN_WARN, out, re.MULTILINE) == ["8"]
 
@@ -506,6 +507,7 @@ VFS_EXACT_LINES = {
     rf"WARN  vfs: ext4 on {_DEV}: mounting read-only: the journal needs recovery \(ro_compat 0x[0-9a-f]+\)": 1,
     # #660: direct audit write, flush, and bounds-shaped device errors.
     klog.AUDIT_VOLUME_DEVICE_ERROR: 3,
+    klog.AUDIT_STORE_FULL_DEVICE_ERROR: 2,
 }
 
 

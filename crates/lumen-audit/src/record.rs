@@ -5,12 +5,12 @@ use crate::sha256;
 pub const SECTOR_SIZE: usize = 512;
 pub const MAX_PAYLOAD: usize = 400;
 pub const MAX_BODY: usize = MAX_PAYLOAD - 8;
+pub const CAPACITY: u64 = 32_768;
 
 /// Number of usable sector slots, capped by the audit format limit.
 pub const fn capacity(region_sectors: u64) -> u64 {
     if region_sectors < CAPACITY { region_sectors } else { CAPACITY }
 }
-pub const CAPACITY: u64 = 32_768;
 pub type Hash = [u8; 32];
 pub type Sector = [u8; SECTOR_SIZE];
 
@@ -235,11 +235,7 @@ pub struct Head {
 }
 
 impl Head {
-    pub fn build(&self, time: u64, agent: u32, kind: Kind, payload: &[u8]) -> Result<Record, Error> {
-        self.build_within(CAPACITY, time, agent, kind, payload)
-    }
-
-    pub fn build_within(
+    pub fn build(
         &self,
         region_sectors: u64,
         time: u64,

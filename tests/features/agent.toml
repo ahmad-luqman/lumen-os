@@ -28,3 +28,8 @@ tests = ["scenario:test_agent::test_audit_survives_undo_and_detects_tamper"]
 name = "Audit shell reports unavailable store by subcommand (#660)"
 milestone = "M11"
 tests = ["scenario:test_agent::test_audit_without_store_has_readable_subcommand_errors"]
+
+[[feature]]
+name = "Audit failure during live-undo latch reset keeps writeback frozen (#660)"
+milestone = "M11"
+tests = ["ktest:lumen_kernel::vfs::ext4::ext4_audit_trip_during_store_full_reset_refreezes_writeback"]

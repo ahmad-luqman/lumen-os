@@ -29,10 +29,12 @@ def test_audit_survives_undo_and_detects_tamper(boot, tmp_path):
             allow=SANDBOX_NET_DENIED,
         )
         assert "sandbox: exit=1" in output, output
-        assert re.search(SANDBOX_NET_DENIED, machine.output[start:], re.MULTILINE)
+        denied = re.search(SANDBOX_NET_DENIED, machine.output[start:], re.MULTILINE)
+        assert denied
         # Fire-and-forget producer: wait for the worker's durable completion,
         # not a host sleep or a timing assumption about the shell exit.
         wait_for_output(machine, start, rf"(?m){AUDIT_RECORD_INFO}", 60)
+        return int(denied["number"])
 
     def head(machine):
         output = run(machine, "audit head")
@@ -46,16 +48,18 @@ def test_audit_survives_undo_and_detects_tamper(boot, tmp_path):
         machine.close()
 
     m = start()
-    deny(m)
+    first_agent = deny(m)
     assert "snap: snapshot 1 taken" in run(m, "snap audit-baseline")
     assert run(m, "vfstest write /audit-undo.txt discarded") == "wrote 9\n"
     assert run(m, "vfstest fsync /audit-undo.txt") == "fsync: ok\n"
-    deny(m)
+    second_agent = deny(m)
     seq, anchor = head(m)
     assert seq == 2
     assert re.findall(AUDIT_RECORD_INFO, m.output, re.MULTILINE)[-1] == (str(seq), anchor)
     listing = run(m, "audit")
     assert listing.count("kind denied_connect") == 2, listing
+    for agent in (first_agent, second_agent):
+        assert f"agent {agent} kind denied_connect" in listing, listing
     assert listing.count("peer 10.0.2.100:80/tcp") == 2, listing
     assert all(len(line) <= 160 for line in listing.splitlines())
     expected = f"audit: verified {seq} head {anchor}\n"
@@ -71,11 +75,8 @@ def test_audit_survives_undo_and_detects_tamper(boot, tmp_path):
         assert run(machine, "audit verify nope") == "audit verify: expected 64 hexadecimal digits\n"
 
     undo = run(m, "undo", 120)
-    assert "undo" in undo and "snapshot 1" in undo and "failed" not in undo, undo
-    # N1 defers undo until boot; N2 completes it live. Always check after boot,
-    # and also check immediately when the command has completed a live undo.
-    if "next boot" not in undo:
-        assert_intact(m)
+    assert undo.startswith("undo: restored snapshot 1 "), undo
+    assert_intact(m)
     stop(m)
 
     m = start(reboot=True)
@@ -101,7 +102,7 @@ def test_audit_survives_undo_and_detects_tamper(boot, tmp_path):
     m = start(reboot=True)
     assert run(m, "audit verify", 120) == "audit verify: corrupt seq 1\n"
     assert run(m, f"audit verify {anchor}", 120) == "audit verify: corrupt seq 1\n"
-    assert re.findall(AUDIT_DISABLED_ERROR, m.output, re.MULTILINE) == [("corrupt seq 1", "1")]
+    assert re.findall(AUDIT_DISABLED_ERROR, m.output, re.MULTILINE) == [("corrupt seq 1", "", "")]
     assert run(m, "audit head") == (f"audit: head 0 {'0' * 64} (appends refused: corrupt seq 1)\n")
 
 

@@ -361,9 +361,18 @@ SANDBOX_OOM_KILL = (
 AUDIT_RECORD_INFO = r"INFO  audit: record (?P<seq>\d+) head (?P<head>[0-9a-f]{64})$"
 
 AUDIT_TORN_WARN = r"WARN  audit: torn slot (?P<seq>\d+) ignored$"
-AUDIT_DISABLED_ERROR = r"ERROR audit: appends disabled: (?P<cause>[^\n]+) at seq (?P<seq>\d+)$"
+AUDIT_DISABLED_ERROR = (
+    r"ERROR audit: appends disabled: (?P<cause>[^\n]+?)"
+    r"(?: (?P<location>at seq|reading from seq) (?P<seq>\d+))?$"
+)
 
 AUDIT_VOLUME_DEVICE_ERROR = (
     r"ERROR vfs: ext4 DevId\(\d+\): audit failed writing to the device \([^()]+\); "
+    r"the volume is read-only until reboot \(errors=remount-ro\); run e2fsck -f"
+)
+
+# An audit worker failure can escalate the volume's recoverable StoreFull latch.
+AUDIT_STORE_FULL_DEVICE_ERROR = (
+    r"ERROR vfs: ext4 DevId\(\d+\): escalated from snapshot store full: device write failed; "
     r"the volume is read-only until reboot \(errors=remount-ro\); run e2fsck -f"
 )

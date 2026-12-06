@@ -93,7 +93,7 @@ fn chain(n: usize) -> Vec<[u8; 512]> {
     let mut head = Head::default();
     (0..n)
         .map(|i| {
-            let record = head.build(100 + i as u64, 7, Kind::ALL[i % 8], &envelope(b"action")).unwrap();
+            let record = head.build(CAPACITY, 100 + i as u64, 7, Kind::ALL[i % 8], &envelope(b"action")).unwrap();
             head.accept(&record).unwrap();
             record.encode()
         })
@@ -133,7 +133,7 @@ fn framing_body_zero_392_and_payload_400_401_bytes() {
         assert_eq!(record.hash(), sha256(&input));
         assert!(bytes[88 + len..].iter().all(|b| *b == 0));
     }
-    assert_eq!(Head::default().build(0, 0, Kind::Step, &[0; 401]), Err(Error::PayloadTooLong));
+    assert_eq!(Head::default().build(CAPACITY, 0, 0, Kind::Step, &[0; 401]), Err(Error::PayloadTooLong));
     let mut malformed = chain(1)[0];
     malformed[22..24].copy_from_slice(&401u16.to_le_bytes());
     assert_eq!(Record::decode(&malformed), Err(Error::InvalidRecord));
@@ -173,7 +173,7 @@ fn rewritten_tail_requires_anchor() {
     let mut sectors = chain(3);
     let anchor = verify(sectors.clone(), None).unwrap().hash;
     let before = verify(sectors[..2].iter().copied(), None).unwrap();
-    sectors[2] = before.build(999, 9, Kind::Deny, &envelope(b"rewritten")).unwrap().encode();
+    sectors[2] = before.build(CAPACITY, 999, 9, Kind::Deny, &envelope(b"rewritten")).unwrap().encode();
     assert_eq!(verify(sectors.clone(), None).unwrap().seq, 3);
     assert_eq!(verify(sectors, Some(anchor)), Err(Error::AnchorMismatch));
 }
@@ -187,6 +187,12 @@ fn valid_hash_cannot_hide_wrong_sequence_or_previous_hash() {
         Record::new(2, 0, 0, Kind::Step, &envelope(b""), [9; 32]).unwrap(),
     ] {
         assert_eq!(verify([first, record.encode()], None), Err(Error::Corrupt { seq: 2 }));
+        let mut scan = Scan::default();
+        for sector in [first, record.encode(), chain(2)[1]] {
+            scan.push(&sector);
+        }
+        assert_eq!(scan.verify(None), Err(Error::Corrupt { seq: 2 }));
+        assert_eq!(scan.head.seq, 1);
     }
 }
 
@@ -220,11 +226,11 @@ fn zero_slots_are_empty_but_interior_holes_are_corruption() {
 fn region_full_at_32768() {
     let mut head = Head::default();
     for seq in 1..=CAPACITY {
-        let record = head.build(seq, 0, Kind::Step, &envelope(b"")).unwrap();
+        let record = head.build(CAPACITY, seq, 0, Kind::Step, &envelope(b"")).unwrap();
         head.accept(&record).unwrap();
     }
     assert_eq!(head.seq, 32_768);
-    assert_eq!(head.build(0, 0, Kind::Step, &envelope(b"")), Err(Error::Full));
+    assert_eq!(head.build(CAPACITY, 0, 0, Kind::Step, &envelope(b"")), Err(Error::Full));
 }
 
 #[test]
@@ -308,10 +314,30 @@ fn capacity_is_bounded_by_region_and_format() {
     {
         assert_eq!(super::capacity(region), expected);
         let head = Head { seq: expected, hash: [0; 32] };
-        assert_eq!(head.build_within(region, 0, 0, Kind::Step, &[0; 8]), Err(Error::Full));
+        assert_eq!(head.build(region, 0, 0, Kind::Step, &[0; 8]), Err(Error::Full));
         if expected != 0 {
             let head = Head { seq: expected - 1, hash: [0; 32] };
-            assert_eq!(head.build_within(region, 0, 0, Kind::Step, &[0; 8]).unwrap().seq(), expected);
+            assert_eq!(head.build(region, 0, 0, Kind::Step, &[0; 8]).unwrap().seq(), expected);
         }
     }
+}
+
+#[test]
+fn zero_slot_ends_scan_before_correctly_linked_genesis() {
+    assert_eq!(verify([[0; 512], chain(1)[0]], None), Err(Error::Corrupt { seq: 1 }));
+}
+
+#[test]
+fn nonzero_tail_after_zero_slot_is_corruption() {
+    let mut garbage = [0; 512];
+    garbage[100] = 1;
+    assert_eq!(verify([chain(1)[0], [0; 512], garbage], None), Err(Error::Corrupt { seq: 2 }));
+}
+
+#[test]
+fn decode_error_ends_scan_before_correctly_linked_record() {
+    let sectors = chain(2);
+    let mut bad = sectors[1];
+    bad[300] ^= 1;
+    assert_eq!(verify([sectors[0], bad, sectors[1]], None), Err(Error::Corrupt { seq: 2 }));
 }

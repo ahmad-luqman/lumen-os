@@ -176,7 +176,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   typed `append(SyncKind, …)`/`queue_denied_connect`,
   `head`/`records_last`/`verify`, sleeping completion/space waits with atomic
   predicates, set-once SERVICE publication, torn-tail recovery and eight
-  durability/queue/failure ktests (#660 round 1).
+  durability/queue/failure ktests (#660 rounds 1–2), including no-flush refusal
+  and StoreFull-to-Device escalation. `ext4_audit_trip_during_store_full_reset_refreezes_writeback`
+  injects an audit trip during live undo's latch reset.
   `SnapDevice::bind_volume` associates the weak mounted volume so audit
   write/flush failures trip its Device latch after releasing 7a; ext4 mount
   registers that reference.
@@ -1514,7 +1516,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   exercises abc and 448-bit hashes for the ktest ELF's codegen audit.
   #660: `record.rs` owns explicit `Kind` codes, `SyncKind`, canonical 512-byte `Record` encoding/decoding,
   `Head` chain building, `Scan` recovery/verification (including gaps and torn
-  tails), `verify`, `Hex` and strict `parse_hash`. Host tests cover every kind,
+  tails), `verify`, `Hex` and strict `parse_hash`. `Head::build` takes the region
+  capacity. Scan tests pin data after zeros, decode failures and broken links.
+  Host tests cover every kind,
   the 8-byte drop envelope (`dropped`/`body`, `MAX_BODY=392`), private
   validated records, region capacity bounds, every field, padding, tampering, truncation/rewrite
   with and without anchors, and the 32,768-record limit.
@@ -1529,6 +1533,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and 90% caps, request splitting, in-place Open-layer rewrites, `take_snapshot`,
   #660 `read_audit_sectors`/`write_audit_sector` (bounded
   batch reads and direct 512-byte writes, flushed under `SnapDevice` Lock 7a, independent of volume undo;
+  `audit_flush_supported` refuses unsupported durability without a volume trip;
   `audit_io_failed` distinguishes actual I/O failures from invalid slots for the volume latch),
   redo-safe `commit_layers`/`commit_with_base_marker`, N2 pre-allocated live undo
   (`prepare_live_undo`/`check_prepared_undo`/`execute_live_undo`, `#[cfg(test)] live_undo`,

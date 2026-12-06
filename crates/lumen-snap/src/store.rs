@@ -534,12 +534,16 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         self.store.read_sectors(self.audit_lba(slot)?, bytes)
     }
 
+    /// Whether the store can durably flush audit appends.
+    pub fn audit_flush_supported(&self) -> bool {
+        self.store.info().flush_supported
+    }
+
     /// Write exactly one audit sector and flush the store before returning.
-    /// Audit writes remain available while an undo is pending on the volume.
+    /// Audit writes are not gated by `undo_pending`.
     pub fn write_audit_sector(&mut self, slot: u64, bytes: &[u8; SECTOR_SIZE]) -> Result<(), BlockError> {
         let lba = self.audit_lba(slot)?;
         if !self.store.info().flush_supported {
-            self.audit_io_failed = true;
             return Err(BlockError::Io);
         }
         let result = self.store.write_sectors(lba, bytes).and_then(|()| self.store.flush());

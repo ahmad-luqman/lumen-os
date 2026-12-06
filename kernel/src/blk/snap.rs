@@ -78,6 +78,11 @@ impl SnapDevice {
         self.state.lock().audit_region()
     }
 
+    /// Whether the store can durably flush audit appends.
+    pub fn audit_flush_supported(&self) -> bool {
+        self.state.lock().audit_flush_supported()
+    }
+
     /// Associate the mounted volume so direct audit failures also stop CoW writeback.
     pub(crate) fn bind_volume(&self, volume: &Arc<Ext4FileSystem>) {
         *self.volume.lock() = Arc::downgrade(volume);

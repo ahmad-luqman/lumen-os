@@ -2061,7 +2061,7 @@ fn audit_sector_io_is_bounded_direct_flushed_and_independent_of_undo() {
     assert_eq!(after_undo, batch);
     drop(engine);
     store.simulate_power_loss();
-    let (mut reopened, report) = SnapEngine::open_and_recover(base, store.clone()).unwrap();
+    let (mut reopened, report) = SnapEngine::open_and_recover(base.clone(), store.clone()).unwrap();
     assert_eq!(report, RecoveryReport::CrashEmptiedOpen { snapshot_id: 1, dropped_blocks: 0 });
     assert_eq!(read_volume_blocks(&reopened, 8), original);
     let mut bytes = [0; 512];
@@ -2072,6 +2072,9 @@ fn audit_sector_io_is_bounded_direct_flushed_and_independent_of_undo() {
     store.inject_write_error(BlockError::Io);
     assert_eq!(reopened.write_audit_sector(1, &[1; 512]), Err(BlockError::Io));
     assert!(reopened.audit_io_failed());
+    drop(reopened);
+    let (mut reopened, _) = SnapEngine::open_and_recover(base, store.clone()).unwrap();
+    assert!(!reopened.audit_io_failed());
     store.inject_flush_error(BlockError::Io);
     assert_eq!(reopened.write_audit_sector(1, &[1; 512]), Err(BlockError::Io));
     assert!(reopened.audit_io_failed());
@@ -2086,7 +2089,9 @@ fn audit_store_without_flush_support_refuses_before_writing() {
     format_store(&*store, STORE_ID, 2).unwrap();
     let (mut engine, _) = SnapEngine::open_and_recover(base, store.clone()).unwrap();
     store.clear_logs();
+    assert!(!engine.audit_flush_supported());
     assert_eq!(engine.write_audit_sector(0, &[0x55; 512]), Err(BlockError::Io));
+    assert!(!engine.audit_io_failed());
     assert!(store.write_log().is_empty());
     assert_eq!(store.flush_calls(), 0);
 }

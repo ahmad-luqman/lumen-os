@@ -5,48 +5,48 @@ use crate::audit::{self, Error};
 use alloc::string::String;
 use lumen_audit::{Hex, parse_hash};
 
+const PAYLOAD_COLUMNS: usize = 160 - "  payload: ".len();
+
 fn failure(ctx: &mut Ctx<'_>, command: &str, error: Error) {
     ctx.fail(format_args!("{command}: {error}"));
 }
 
 pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     match args {
-        [] => {
-            match audit::records_last(16) {
-                Ok(records) => {
-                    if records.is_empty() {
-                        let _ = writeln!(ctx.out, "audit: empty");
-                    }
-                    for record in records {
-                        let _ = writeln!(
-                            ctx.out,
-                            "record {} time {} agent {} kind {} dropped {}",
-                            record.seq(),
-                            record.time(),
-                            record.agent(),
-                            record.kind().as_str(),
-                            record.dropped()
-                        );
-                        // Count escaped columns, retaining as much readable text
-                        // per line as possible without exceeding 160 columns.
-                        let mut payload = record.body();
-                        while !payload.is_empty() {
-                            let mut width = 0;
-                            let count = payload
-                                .iter()
-                                .take_while(|byte| {
-                                    width += core::ascii::escape_default(**byte).len();
-                                    width <= 149
-                                })
-                                .count();
-                            let _ = writeln!(ctx.out, "  payload: {}", payload[..count].escape_ascii());
-                            payload = &payload[count..];
-                        }
+        [] => match audit::records_last(16) {
+            Ok(records) => {
+                if records.is_empty() {
+                    let _ = writeln!(ctx.out, "audit: empty");
+                }
+                for record in records {
+                    let _ = writeln!(
+                        ctx.out,
+                        "record {} time {} agent {} kind {} dropped {}",
+                        record.seq(),
+                        record.time(),
+                        record.agent(),
+                        record.kind().as_str(),
+                        record.dropped()
+                    );
+                    // Count escaped columns, retaining as much readable text
+                    // per line as possible without exceeding 160 columns.
+                    let mut payload = record.body();
+                    while !payload.is_empty() {
+                        let mut width = 0;
+                        let count = payload
+                            .iter()
+                            .take_while(|byte| {
+                                width += core::ascii::escape_default(**byte).len();
+                                width <= PAYLOAD_COLUMNS
+                            })
+                            .count();
+                        let _ = writeln!(ctx.out, "  payload: {}", payload[..count].escape_ascii());
+                        payload = &payload[count..];
                     }
                 }
-                Err(e) => failure(ctx, "audit", e),
             }
-        }
+            Err(e) => failure(ctx, "audit", e),
+        },
         [sub] if sub == "head" => match audit::head() {
             Ok((head, failed)) => {
                 let _ = write!(ctx.out, "audit: head {} {}", head.seq, Hex(head.hash));
