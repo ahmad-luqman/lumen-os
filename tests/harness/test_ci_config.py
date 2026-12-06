@@ -590,9 +590,12 @@ def assert_heavy_workflow(workflow):
         "tools/harness/lumen_harness/mock_claude.py",
         "tools/harness/lumen_harness/netfix.py",
         "kernel/src/linux/process/agent.rs",
+        "kernel/src/linux/process/table.rs",
+        "kernel/src/linux/process.rs",
         "kernel/src/linux/sandbox.rs",
         "kernel/src/shell/commands.rs",
         "crates/lumen-shell/src/agent.rs",
+        "crates/lumen-net/src/namespace.rs",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
@@ -1005,9 +1008,12 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tools/harness/lumen_harness/mock_claude.py", "+pass\n", True),
         ("tools/harness/lumen_harness/netfix.py", "+pass\n", True),
         ("kernel/src/linux/process/agent.rs", "+// change\n", True),
+        ("kernel/src/linux/process/table.rs", "+// change\n", True),
+        ("kernel/src/linux/process.rs", "+// change\n", True),
         ("kernel/src/linux/sandbox.rs", "+// change\n", True),
         ("kernel/src/shell/commands.rs", "+// change\n", True),
         ("crates/lumen-shell/src/agent.rs", "+// change\n", True),
+        ("crates/lumen-net/src/namespace.rs", "+// change\n", True),
         ("tools/runtimes/cpp/main.cpp", "+int x;\n", True),
         ("tools/alpine-runtimes.lock", "+pkg\n", True),
         ("tools/alpine-runtimes.txt", "+g++\n", True),
@@ -1043,7 +1049,6 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
             "@@ -50,1 +50,1 @@ def test_screenshot_matches_screendump(boot, artifacts):\n+    pass\n",
             False,
         ),
-        ("kernel/src/linux/process.rs", "+// change\n", False),
         ("kernel/src/tty.rs", "+// change\n", False),
         ("crates/lumen-wm/src/wm.rs", "+// change\n", False),
         ("pyproject.toml", "+line-length = 99\n", False),

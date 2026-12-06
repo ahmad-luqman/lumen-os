@@ -32,6 +32,8 @@ static NEXT: AtomicU32 = AtomicU32::new(1);
 
 const DEFAULT_MEMORY_PAGES: u64 = 512 * 1024 * 1024 / 4096;
 const BUSY_REPLY: &[u8] = b"{\"ok\":false,\"error\":\"request busy\"}\n";
+const WAIT_SLEEP_NS: u64 = 1_000_000;
+const KILL_WARN_ROUNDS: u32 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Decision {
@@ -63,12 +65,19 @@ fn widen_policy(ns: &NetNs, peer: Peer) -> Result<Arc<NetPolicy>, &'static str> 
 
 fn kill_uid(uid: u32) {
     debug_assert!(process::try_current_thread().is_none_or(|t| !t.process().has_uid(uid)));
+    let mut rounds: u32 = 0;
+    let mut warned = false;
     loop {
         let signaled = process::signal_uid(uid, lumen_signal::Signal::KILL);
         if signaled == 0 && !sandbox::uid_in_use(uid) {
             break;
         }
-        sched::yield_now();
+        rounds = rounds.saturating_add(1);
+        if !warned && rounds == KILL_WARN_ROUNDS {
+            log::warn!(target: "agent", "agent teardown for uid {uid} is still waiting for processes to exit");
+            warned = true;
+        }
+        crate::time::sleep(WAIT_SLEEP_NS);
     }
 }
 
@@ -87,9 +96,6 @@ pub(crate) struct Session {
     ended: AtomicBool,
     end_recorded: AtomicBool,
     active: AtomicBool,
-    pid: AtomicU32,
-    /// Keeps the agent's root PID from being recycled while the session is referenced.
-    pin: SleepMutex<Option<lumen_proc::PidRef>>,
     started_logged: AtomicBool,
 }
 impl Session {
@@ -109,8 +115,6 @@ impl Session {
             ended: AtomicBool::new(false),
             end_recorded: AtomicBool::new(false),
             active: AtomicBool::new(true),
-            pid: AtomicU32::new(0),
-            pin: SleepMutex::new(None),
             started_logged: AtomicBool::new(false),
         })
     }
@@ -132,14 +136,7 @@ impl Session {
     fn audit(&self, kind: SyncKind, body: &str) -> Result<(), &'static str> {
         crate::audit::append(kind, self.sandbox, body.as_bytes()).map(|_| ()).map_err(|_| "audit append failed")
     }
-    pub(crate) fn attach_pid(&self, pid: u32) {
-        *self.pin.lock() = process::retain_pid(pid);
-        self.pid.store(pid, Ordering::Release);
-    }
     pub(crate) fn started(&self, pid: u32) -> Result<(), String> {
-        if self.pid.load(Ordering::Acquire) == 0 {
-            self.attach_pid(pid);
-        }
         self.audit(SyncKind::SessionStart, &format!("agent {}", self.number)).map_err(String::from)?;
         self.started_logged.store(true, Ordering::Release);
         log::info!(target: "agent", "agent {} started (pid {pid}, uid {}, sandbox {})", self.number, self.uid, self.sandbox);
@@ -151,18 +148,33 @@ impl Session {
         // (including descendants that called setsid) before appending session_end,
         // so a hung audit store cannot keep them alive.
         kill_uid(self.uid);
-        if self.started_logged.load(Ordering::Acquire) {
-            if !self.ended.swap(true, Ordering::AcqRel) {
-                let status = if self.audit(SyncKind::SessionEnd, "exited").is_ok() { "exited" } else { "audit_failed" };
-                log::info!(target: "agent", "agent {} done: {status}", self.number);
-                self.end_recorded.store(true, Ordering::Release);
-            }
-            if self.end_recorded.load(Ordering::Acquire) {
-                self.active.store(false, Ordering::Release);
-            }
-        } else {
+        let started = self.started_logged.load(Ordering::Acquire);
+        if started && !self.ended.swap(true, Ordering::AcqRel) {
+            let status = if self.audit(SyncKind::SessionEnd, "exited").is_ok() { "exited" } else { "audit_failed" };
+            log::info!(target: "agent", "agent {} done: {status}", self.number);
+            self.end_recorded.store(true, Ordering::Release);
+        }
+        if !started || self.end_recorded.load(Ordering::Acquire) {
             self.active.store(false, Ordering::Release);
         }
+    }
+    fn done_with(
+        &self,
+        summary: &str,
+        audit: impl FnOnce(SyncKind, &str) -> Result<(), &'static str>,
+    ) -> Result<String, &'static str> {
+        if self.ended.swap(true, Ordering::AcqRel) {
+            return Err("session ended");
+        }
+        let result = audit(SyncKind::SessionEnd, &format!("end_turn {summary}"));
+        self.end_recorded.store(true, Ordering::Release);
+        if let Err(error) = result {
+            log::info!(target: "agent", "agent {} done: audit_failed", self.number);
+            self.cancel();
+            return Err(error);
+        }
+        log::info!(target: "agent", "agent {} done: end_turn", self.number);
+        Ok(String::from("{\"ok\":true}\n"))
     }
     fn handle(&self, request: Request) -> Result<String, &'static str> {
         if self.cancelled.load(Ordering::Acquire) || self.ended.load(Ordering::Acquire) {
@@ -178,19 +190,7 @@ impl Session {
                 |k, id| self.audit(SyncKind::Step, &format!("step {k} tool {tool} input_sha256 {hash} snapshot {id}")),
             ),
             Request::Grant(peer) => self.grant(peer),
-            Request::Done(summary) => {
-                if self.ended.swap(true, Ordering::AcqRel) {
-                    return Err("session ended");
-                }
-                let result = self.audit(SyncKind::SessionEnd, &summary);
-                self.end_recorded.store(true, Ordering::Release);
-                if let Err(error) = result {
-                    self.cancel();
-                    return Err(error);
-                }
-                log::info!(target: "agent", "agent {} done: end_turn", self.number);
-                Ok(String::from("{\"ok\":true}\n"))
-            }
+            Request::Done(summary) => self.done_with(&summary, |k, b| self.audit(k, b)),
         }
     }
     fn grant(&self, peer: Peer) -> Result<String, &'static str> {
@@ -218,25 +218,49 @@ impl Session {
             .wait
             .wait_killable(None, || self.answered.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire));
         let decision = self.pending.lock().take().map_or(Decision::Waiting, |p| p.decision);
-        if wake == sched::Wake::Interrupted || self.cancelled.load(Ordering::Acquire) {
-            let _ = audit(SyncKind::Deny, &format!("request {}.{r} peer {peer} reason interrupted", self.number));
-            return Err("grant interrupted");
-        }
+        let interrupted = wake == sched::Wake::Interrupted || self.cancelled.load(Ordering::Acquire);
         let allow = match decision {
-            Decision::Allow => true,
-            Decision::Deny => false,
-            Decision::Waiting => {
-                let _ = audit(SyncKind::Deny, &format!("request {}.{r} peer {peer} reason interrupted", self.number));
+            Decision::Allow if !interrupted => true,
+            Decision::Deny if !interrupted => false,
+            _ => {
+                if let Err(err) =
+                    audit(SyncKind::Deny, &format!("request {}.{r} peer {peer} reason interrupted", self.number))
+                {
+                    log::warn!(
+                        target: "agent",
+                        "agent {}: failed to audit interrupted deny for request {}.{r}: {err}",
+                        self.number,
+                        self.number
+                    );
+                }
                 return Err("grant interrupted");
             }
         };
         let widened = if allow {
-            let next = widen_policy(&self.ns, peer)?;
-            // Confirm the superset check before appending `grant` to the audit log.
-            if self.ns.policy().as_ref().is_some_and(|before| !next.is_superset_of(before)) {
-                return Err("policy replacement refused");
+            let next = widen_policy(&self.ns, peer).and_then(|next| {
+                // Confirm the superset check before appending `grant` to the audit log.
+                if self.ns.policy().as_ref().is_some_and(|before| !next.is_superset_of(before)) {
+                    Err("policy replacement refused")
+                } else {
+                    Ok(next)
+                }
+            });
+            match next {
+                Ok(next) => Some(next),
+                Err(err) => {
+                    if let Err(aerr) =
+                        audit(SyncKind::Deny, &format!("request {}.{r} peer {peer} reason policy", self.number))
+                    {
+                        log::warn!(
+                            target: "agent",
+                            "agent {}: failed to audit policy deny for request {}.{r}: {aerr}",
+                            self.number,
+                            self.number
+                        );
+                    }
+                    return Err(err);
+                }
             }
-            Some(next)
         } else {
             None
         };
@@ -399,16 +423,11 @@ impl AgentControl {
                 return Ok(len);
             }
             state.owner = Some(tid);
-            match bytes {
+            match bytes.filter(|b| {
+                state.input.len() + b.len() <= LINE_LIMIT
+                    && b.iter().position(|&c| c == b'\n').is_none_or(|p| p + 1 == b.len())
+            }) {
                 None => {
-                    state.input.clear();
-                    state.busy = true;
-                    None
-                }
-                Some(bytes)
-                    if state.input.len() + bytes.len() > LINE_LIMIT
-                        || bytes.iter().position(|&b| b == b'\n').is_some_and(|p| p + 1 != bytes.len()) =>
-                {
                     state.input.clear();
                     state.busy = true;
                     None
@@ -575,8 +594,7 @@ impl Stdio {
 
 pub(crate) fn drain(session: Arc<Session>, reader: KernelFile) {
     let pipe = reader.pipe().expect("agent output pipe");
-    let emit = |line: &[u8]| session.print(&format!("[agent {}] {}", session.number, protocol::escaped(line)));
-    let mut line = Vec::new();
+    let mut lines = protocol::OutputLines::new(session.number);
     loop {
         let mut chunk = [0; 512];
         let n = match pipe.read_with(chunk.len(), false, |off, bytes| {
@@ -589,19 +607,9 @@ pub(crate) fn drain(session: Arc<Session>, reader: KernelFile) {
         if n == 0 {
             break;
         }
-        for &byte in &chunk[..n] {
-            if byte == b'\n' || line.len() == 512 {
-                emit(&line);
-                line.clear();
-            }
-            if byte != b'\n' {
-                line.push(byte);
-            }
-        }
+        lines.push(&chunk[..n], |line| session.print(&line));
     }
-    if !line.is_empty() {
-        emit(&line);
-    }
+    lines.finish(|line| session.print(&line));
 }
 
 fn selected() -> Result<Arc<Session>, &'static str> {
@@ -621,10 +629,20 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         ctx.fail(format_args!("agent: {reason}"));
     }
 }
-fn command_inner(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
+fn command_no_ctx(args: &[String]) -> Option<Result<(), String>> {
     match args {
-        [op, n] if op == "stop" => stop(n),
-        [op, id] | [op, id, _] if op == "allow" || op == "deny" => answer_cmd(op, id, args.get(2)),
+        [op, n] if op == "stop" => Some(stop(n)),
+        [op, ..] if op == "stop" => Some(Err("expected agent stop N".into())),
+        [op, id] | [op, id, _] if op == "allow" || op == "deny" => Some(answer_cmd(op, id, args.get(2))),
+        [op, ..] if op == "allow" || op == "deny" => Some(Err("expected agent allow N.R A:P | agent deny N.R".into())),
+        _ => None,
+    }
+}
+fn command_inner(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
+    if let Some(result) = command_no_ctx(args) {
+        return result;
+    }
+    match args {
         [op, rest @ ..] if op == "undo" => undo(ctx, rest),
         _ => start(ctx, args),
     }
@@ -635,9 +653,12 @@ fn stop(n: &str) -> Result<(), String> {
     if protocol::decimal::<u32>(n) != Some(s.number) {
         return Err("no such agent".into());
     }
+    if !s.active.load(Ordering::Acquire) {
+        return Err(format!("agent {} is not running", s.number));
+    }
     s.exited();
     while s.active.load(Ordering::Acquire) {
-        sched::yield_now();
+        crate::time::sleep(WAIT_SLEEP_NS);
     }
     Ok(())
 }
@@ -663,15 +684,10 @@ fn answer_cmd(op: &str, id: &str, peer_arg: Option<&String>) -> Result<(), Strin
 fn undo(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
     let _ = writeln!(ctx.out, "agent undo restores the whole volume, including changes by other processes");
     let s = selected()?;
-    let steps = s.steps.lock();
-    let k = match args {
-        [] => steps.count(),
-        [x] if x == "all" => 1,
-        [x] => protocol::decimal(x).ok_or("expected step K or all")?,
-        _ => return Err("expected undo [K|all]".into()),
+    let (k, id) = {
+        let steps = s.steps.lock();
+        protocol::select_undo(args, &steps)?
     };
-    let id = steps.snapshot(k).ok_or("no such step")?;
-    drop(steps);
     // Preflight appends before changing the volume; completion is logged after undo.
     if crate::audit::head().map_err(|_| "audit unavailable")?.1.is_some() {
         return Err("audit refuses appends".into());
@@ -723,7 +739,7 @@ fn start_with(
         i += 2;
     }
     let api = api.ok_or("expected --api A:P [--mem SIZE] -- task")?;
-    if args.get(i).is_none() || args.len() == i + 1 {
+    if args.len() <= i + 1 {
         return Err("missing task".into());
     }
     let memory = memory.unwrap_or(DEFAULT_MEMORY_PAGES);
@@ -777,44 +793,60 @@ mod tests {
         }
     }
 
+    type GrantOut = Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>>;
+    type AuditLog = Arc<SleepMutex<Vec<(SyncKind, String)>>>;
+
+    fn spawn_grant(
+        name: &'static str,
+        s: &Arc<Session>,
+        peer: Peer,
+        records: Option<&AuditLog>,
+    ) -> Result<(sched::JoinHandle, GrantOut), &'static str> {
+        let out: GrantOut = Arc::new(crate::sync::SpinLock::new(None));
+        let sw = s.clone();
+        let ow = out.clone();
+        let rw = records.cloned();
+        let worker = sched::spawn(name, move || {
+            let res = sw.grant_with(peer, |k, b| {
+                if let Some(ref log) = rw {
+                    log.lock().push((k, String::from(b)));
+                }
+                Ok(())
+            });
+            *ow.lock() = Some(res);
+        })
+        .map_err(|_| "grant worker")?;
+        while !s.wait.has_blocked_waiter(worker.thread()) {
+            if out.lock().is_some() {
+                break;
+            }
+            sched::yield_now();
+        }
+        Ok((worker, out))
+    }
+
     fn spawn_setsid_holder(
+        parent_pid: u32,
         uid: u32,
         ready: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         queue: Arc<WaitQueue>,
         woke_slot: Arc<crate::sync::SpinLock<Option<sched::Wake>>>,
-    ) -> Result<sched::JoinHandle, &'static str> {
-        use lumen_vm::Prot;
+    ) -> Result<(u32, sched::JoinHandle), &'static str> {
         let space = Arc::new(crate::mm::user_vm::AddressSpace::new_with_budget(None).map_err(|_| "address space")?);
-        if space
-            .map_eager_with_bytes(process::KTEST_USER_VA, process::KTEST_USER_LEN, Prot::READ | Prot::WRITE, &[])
-            .is_err()
-        {
-            space.teardown();
-            return Err("map user");
-        }
-        let Ok(stdio) = Stdio::open() else {
-            space.teardown();
-            return Err("stdio");
-        };
-        let spawned =
-            sched::spawn_user_pinned_on(crate::arch::cpu_index(), "setsid-child", Arc::clone(&space), move || {
-                let registered = process::RegisteredProcess::register(stdio);
-                let p = process::current_process();
-                let creds = lumen_cred::Creds::sandbox(uid, uid, 0).expect("sandbox creds");
-                p.update_creds(|_| Ok((creds.clone(), ()))).expect("apply uid");
-                ready.store(true, Ordering::Release);
-                let wake = queue.wait_killable(None, || stop.load(Ordering::Acquire));
-                *woke_slot.lock() = Some(wake);
-                drop(registered);
-            });
-        match spawned {
-            Ok(h) => Ok(h),
-            Err(_) => {
-                space.teardown();
-                Err("spawn setsid child")
-            }
-        }
+        let (child_pid, handle) = process::oom_test_child(Arc::clone(&space), move || {
+            let p = process::current_process();
+            let sid = process::setsid().expect("child setsid");
+            assert_ne!(sid, parent_pid);
+            assert_eq!(sid, p.pid());
+            let creds = lumen_cred::Creds::sandbox(uid, uid, 0).expect("sandbox creds");
+            p.update_creds(|_| Ok((creds.clone(), ()))).expect("apply uid");
+            ready.store(true, Ordering::Release);
+            let wake = queue.wait_killable(None, || stop.load(Ordering::Acquire));
+            *woke_slot.lock() = Some(wake);
+        })?;
+        space.drop_user();
+        Ok((child_pid, handle))
     }
 
     crate::ktest!(
@@ -857,11 +889,64 @@ mod tests {
             // A dead owner mid-line must not wedge the channel for the next thread.
             let c_dead = AgentControl::new(session());
             kassert_eq!(c_dead.write_chunk(10, Some(&STEP[..5]), 5, |_| true, |_| panic!("dead partial")), Ok(5));
+            // While owner 10 is alive mid-line, thread 11 is refused and owner 10 can still complete.
+            kassert_eq!(
+                c_dead.write_chunk(11, Some(STEP), STEP.len(), |_| true, |_| panic!("stole live partial")),
+                Ok(STEP.len())
+            );
+            kassert!(reply(&c_dead, 11)?.contains("request busy"));
+            kassert_eq!(
+                c_dead.write_chunk(10, Some(&STEP[5..]), STEP.len() - 5, |_| true, |_| Ok("{\"ok\":true}\n".into())),
+                Ok(STEP.len() - 5)
+            );
+            kassert_eq!(reply(&c_dead, 10)?, "{\"ok\":true}\n");
+            // Once owner 10 dies mid-line, thread 11 prunes it and proceeds.
+            kassert_eq!(c_dead.write_chunk(10, Some(&STEP[..5]), 5, |_| true, |_| panic!("dead partial 2")), Ok(5));
             kassert_eq!(
                 c_dead.write_chunk(11, Some(STEP), STEP.len(), |tid| tid != 10, |_| Ok("{\"ok\":true}\n".into())),
                 Ok(STEP.len())
             );
             kassert_eq!(reply_with(&c_dead, 11, |tid| tid != 10)?, "{\"ok\":true}\n");
+            // A dead owner whose request is still in flight (busy, empty reply) must NOT be pruned.
+            let c_inflight = AgentControl::new(session());
+            let arrived = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let cw = c_inflight.clone();
+            let aw = arrived.clone();
+            let rw = release.clone();
+            let worker = sched::spawn("agent-inflight", move || {
+                cw.write_chunk(
+                    10,
+                    Some(STEP),
+                    STEP.len(),
+                    |_| true,
+                    |_| {
+                        aw.store(true, Ordering::Release);
+                        while !rw.load(Ordering::Acquire) {
+                            sched::yield_now();
+                        }
+                        Ok("{\"ok\":true}\n".into())
+                    },
+                )
+                .expect("inflight write");
+            })
+            .map_err(|_| "inflight worker")?;
+            while !arrived.load(Ordering::Acquire) {
+                sched::yield_now();
+            }
+            let res = c_inflight.write_chunk(
+                11,
+                Some(STEP),
+                STEP.len(),
+                |tid| tid != 10,
+                |_| panic!("pruned inflight busy owner"),
+            );
+            let busy_reply = reply_with(&c_inflight, 11, |tid| tid != 10);
+            release.store(true, Ordering::Release);
+            sched::join_bounded(worker)?;
+            kassert_eq!(res, Ok(STEP.len()));
+            kassert!(busy_reply?.contains("request busy"));
+            kassert_eq!(reply(&c_inflight, 10)?, "{\"ok\":true}\n");
             // Overlong SockOps::send path (5000 bytes) fails closed via write_overlong.
             process::in_test_process(|_| {
                 let c_send = AgentControl::new(session());
@@ -1023,37 +1108,76 @@ mod tests {
 
     crate::ktest!(
         fn agent_second_concurrent_request_is_refused() {
-            let c = AgentControl::new(session());
-            let child = c.clone();
-            let arrived = Arc::new(AtomicBool::new(false));
-            let entered = arrived.clone();
-            let release = Arc::new(AtomicBool::new(false));
-            let go = release.clone();
-            let worker = sched::spawn("agent-request", move || {
-                child
-                    .write_with(1, STEP, |_| {
-                        entered.store(true, Ordering::Release);
-                        while !go.load(Ordering::Acquire) {
-                            sched::yield_now();
-                        }
-                        Ok("{\"ok\":true}\n".into())
-                    })
-                    .expect("first write");
-            })
-            .map_err(|_| "worker")?;
-            while !arrived.load(Ordering::Acquire) {
-                sched::yield_now();
-            }
-            let result = c.write_with(2, STEP, |_| panic!("second dispatched"));
-            let denied = reply(&c, 2);
-            let pending = c.state.lock().reply.is_empty();
-            release.store(true, Ordering::Release);
-            sched::join_bounded(worker)?;
-            kassert_eq!(result, Ok(STEP.len()));
-            kassert!(denied?.contains("request busy"));
-            kassert!(pending);
-            kassert_eq!(reply(&c, 1)?, "{\"ok\":true}\n");
-            Ok(())
+            process::in_test_process(|_| {
+                let tid = process::current_thread().tid();
+                let other = tid.wrapping_add(1);
+                let third = tid.wrapping_add(2);
+                let c = AgentControl::new(session());
+                let child = c.clone();
+                let arrived = Arc::new(AtomicBool::new(false));
+                let entered = arrived.clone();
+                let release = Arc::new(AtomicBool::new(false));
+                let go = release.clone();
+                let worker = sched::spawn("agent-request", move || {
+                    child
+                        .write_with(other, STEP, |_| {
+                            entered.store(true, Ordering::Release);
+                            while !go.load(Ordering::Acquire) {
+                                sched::yield_now();
+                            }
+                            Ok("{\"ok\":true}\n".into())
+                        })
+                        .expect("first write");
+                })
+                .map_err(|_| "worker")?;
+                while !arrived.load(Ordering::Acquire) {
+                    sched::yield_now();
+                }
+                // Before tid is rejected: nothing readable for tid.
+                kassert_eq!(c.fionread(), Ok(0));
+                kassert!(!c.poll(AccessMode::ReadWrite, None).0.contains(PollMask::IN));
+                // tid gets a rejected reply, readable only for tid; a third writer gets EBUSY.
+                let result = c.write_with(tid, STEP, |_| panic!("second dispatched"));
+                let third_res = c.write_with(third, STEP, |_| panic!("third dispatched"));
+                let rej_fionread = c.fionread();
+                let rej_ready = c.poll(AccessMode::ReadWrite, None).0.contains(PollMask::IN);
+                let denied = reply(&c, tid);
+                let after_rej_fionread = c.fionread();
+                let after_rej_ready = c.poll(AccessMode::ReadWrite, None).0.contains(PollMask::IN);
+                // Another tid holding the rejected slot must not make `tid` readable.
+                let other_rej = c.write_with(third, STEP, |_| panic!("third after drain dispatched"));
+                let foreign_rej_fionread = c.fionread();
+                let foreign_rej_ready = c.poll(AccessMode::ReadWrite, None).0.contains(PollMask::IN);
+                let third_denied = reply(&c, third);
+                let pending = c.state.lock().reply.is_empty();
+                release.store(true, Ordering::Release);
+                sched::join_bounded(worker)?;
+                kassert_eq!(result, Ok(STEP.len()));
+                kassert_eq!(third_res, Err(errno::EBUSY));
+                kassert_eq!(rej_fionread, Ok(BUSY_REPLY.len()));
+                kassert!(rej_ready);
+                kassert!(denied?.contains("request busy"));
+                kassert_eq!(after_rej_fionread, Ok(0));
+                kassert!(!after_rej_ready);
+                kassert_eq!(other_rej, Ok(STEP.len()));
+                kassert_eq!(foreign_rej_fionread, Ok(0));
+                kassert!(!foreign_rej_ready);
+                kassert!(third_denied?.contains("request busy"));
+                kassert!(pending);
+                // `other`'s reply is ready, so `tid` (a different thread) must still see 0 / not-ready.
+                kassert_eq!(c.fionread(), Ok(0));
+                kassert!(!c.poll(AccessMode::ReadWrite, None).0.contains(PollMask::IN));
+                kassert_eq!(reply(&c, other)?, "{\"ok\":true}\n");
+                // When `tid` itself owns the reply, `fionread` returns its length and `poll` reports IN.
+                let ok_reply = "{\"ok\":true}\n";
+                c.write_with(tid, STEP, |_| Ok(String::from(ok_reply))).map_err(|_| "owner write")?;
+                kassert_eq!(c.fionread(), Ok(ok_reply.len()));
+                kassert!(c.poll(AccessMode::ReadWrite, None).0.contains(PollMask::IN));
+                kassert_eq!(reply(&c, tid)?, ok_reply);
+                kassert_eq!(c.fionread(), Ok(0));
+                kassert!(!c.poll(AccessMode::ReadWrite, None).0.contains(PollMask::IN));
+                Ok(())
+            })?
         }
     );
 
@@ -1083,23 +1207,8 @@ mod tests {
             kassert!(!s.ns.allows(ep(peer1), Protocol::Tcp, None));
             kassert!(!s.ns.allows(ep(peer2), Protocol::Tcp, None));
 
-            let records: Arc<SleepMutex<Vec<(SyncKind, String)>>> = Arc::new(SleepMutex::new(Vec::new()));
-            let out1: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
-                Arc::new(crate::sync::SpinLock::new(None));
-            let s1 = s.clone();
-            let r1 = records.clone();
-            let o1 = out1.clone();
-            let w1 = sched::spawn("ag-grant-1", move || {
-                let res = s1.grant_with(peer1, |k, b| {
-                    r1.lock().push((k, String::from(b)));
-                    Ok(())
-                });
-                *o1.lock() = Some(res);
-            })
-            .map_err(|_| "grant1 worker")?;
-            while !s.wait.has_blocked_waiter(w1.thread()) {
-                sched::yield_now();
-            }
+            let records: AuditLog = Arc::new(SleepMutex::new(Vec::new()));
+            let (w1, out1) = spawn_grant("ag-grant-1", &s, peer1, Some(&records))?;
             kassert_eq!(s.answer(1, Some(peer1)), Ok(()));
             sched::join_bounded(w1)?;
             kassert_eq!(out1.lock().take(), Some(Ok(String::from("{\"ok\":true,\"granted\":true}\n"))));
@@ -1109,25 +1218,7 @@ mod tests {
 
             // A second grant in the same session must stay blocked until answered,
             // and keep both the API peer and the first granted peer.
-            let out2: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
-                Arc::new(crate::sync::SpinLock::new(None));
-            let s2 = s.clone();
-            let r2 = records.clone();
-            let o2 = out2.clone();
-            let w2 = sched::spawn("ag-grant-2", move || {
-                let res = s2.grant_with(peer2, |k, b| {
-                    r2.lock().push((k, String::from(b)));
-                    Ok(())
-                });
-                *o2.lock() = Some(res);
-            })
-            .map_err(|_| "grant2 worker")?;
-            while !s.wait.has_blocked_waiter(w2.thread()) {
-                if out2.lock().is_some() {
-                    break;
-                }
-                sched::yield_now();
-            }
+            let (w2, out2) = spawn_grant("ag-grant-2", &s, peer2, Some(&records))?;
             kassert!(s.wait.has_blocked_waiter(w2.thread()));
             kassert!(out2.lock().is_none());
             kassert_eq!(s.answer(2, Some(peer2)), Ok(()));
@@ -1156,23 +1247,8 @@ mod tests {
             {
                 let s = session_with_ns(api)?;
                 *CURRENT.lock() = Some(s.clone());
-                let records: Arc<SleepMutex<Vec<(SyncKind, String)>>> = Arc::new(SleepMutex::new(Vec::new()));
-                let out: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
-                    Arc::new(crate::sync::SpinLock::new(None));
-                let sw = s.clone();
-                let rw = records.clone();
-                let ow = out.clone();
-                let worker = sched::spawn("ag-grant-stop", move || {
-                    let res = sw.grant_with(peer, |k, b| {
-                        rw.lock().push((k, String::from(b)));
-                        Ok(())
-                    });
-                    *ow.lock() = Some(res);
-                })
-                .map_err(|_| "stop worker")?;
-                while !s.wait.has_blocked_waiter(worker.thread()) {
-                    sched::yield_now();
-                }
+                let records: AuditLog = Arc::new(SleepMutex::new(Vec::new()));
+                let (worker, out) = spawn_grant("ag-grant-stop", &s, peer, Some(&records))?;
                 worker.thread().set_sigpending();
                 sched::kick(worker.thread());
                 crate::time::sleep(5_000_000);
@@ -1193,18 +1269,7 @@ mod tests {
             // 2) `exited()` ends a blocked wait with Err.
             {
                 let s = session_with_ns(api)?;
-                let out: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
-                    Arc::new(crate::sync::SpinLock::new(None));
-                let sw = s.clone();
-                let ow = out.clone();
-                let worker = sched::spawn("ag-grant-exit", move || {
-                    let res = sw.grant_with(peer, |_, _| Ok(()));
-                    *ow.lock() = Some(res);
-                })
-                .map_err(|_| "exit worker")?;
-                while !s.wait.has_blocked_waiter(worker.thread()) {
-                    sched::yield_now();
-                }
+                let (worker, out) = spawn_grant("ag-grant-exit", &s, peer, None)?;
                 s.exited();
                 sched::join_bounded(worker)?;
                 kassert_eq!(out.lock().take(), Some(Err("grant interrupted")));
@@ -1214,18 +1279,7 @@ mod tests {
             {
                 let s = session_with_ns(api)?;
                 let ctrl = AgentControl::new(s.clone());
-                let out: Arc<crate::sync::SpinLock<Option<Result<String, &'static str>>>> =
-                    Arc::new(crate::sync::SpinLock::new(None));
-                let sw = s.clone();
-                let ow = out.clone();
-                let worker = sched::spawn("ag-grant-rel", move || {
-                    let res = sw.grant_with(peer, |_, _| Ok(()));
-                    *ow.lock() = Some(res);
-                })
-                .map_err(|_| "rel worker")?;
-                while !s.wait.has_blocked_waiter(worker.thread()) {
-                    sched::yield_now();
-                }
+                let (worker, out) = spawn_grant("ag-grant-rel", &s, peer, None)?;
                 ctrl.release();
                 sched::join_bounded(worker)?;
                 kassert_eq!(out.lock().take(), Some(Err("grant interrupted")));
@@ -1237,77 +1291,92 @@ mod tests {
     crate::ktest!(
         fn agent_setsid_descendant_is_killed_by_stop_and_exit() {
             let _guard = ClearCurrent;
-            let (sandbox_id, uid) = sandbox::agent_identity().map_err(|_| "identity")?;
-            let api = Peer::parse("10.0.2.100:8443").unwrap();
+            process::in_test_process(|parent_pid| {
+                let (sandbox_id, uid) = sandbox::agent_identity().map_err(|_| "identity")?;
+                let api = Peer::parse("10.0.2.100:8443").unwrap();
 
-            // 1) A child in its own session (like `setsid sleep 1000 &`) carrying
-            //    the agent's sandbox UID must be killed by `agent stop`, and
-            //    while it lives an earlier-UID launch check must refuse a new agent.
-            // Record `uid` as the launched agent's UID before spawning its descendant.
-            sandbox::check_and_record_agent_uid_for_test(uid, true).map_err(|_| "record earlier uid")?;
-            let ready = Arc::new(AtomicBool::new(false));
-            let fallback_stop = Arc::new(AtomicBool::new(false));
-            let queue = Arc::new(WaitQueue::new());
-            let woke = Arc::new(crate::sync::SpinLock::new(None));
-            let child = spawn_setsid_holder(uid, ready.clone(), fallback_stop.clone(), queue.clone(), woke.clone())?;
-            while !ready.load(Ordering::Acquire) {
-                sched::yield_now();
-            }
-            let check = (|| {
-                kassert!(sandbox::uid_in_use(uid));
-                let (_, next_uid) = sandbox::agent_identity().map_err(|_| "next identity")?;
-                // A brand-new agent UID must be refused while the earlier agent's descendant lives.
-                kassert_eq!(
-                    sandbox::check_and_record_agent_uid_for_test(next_uid, false),
-                    Err(String::from("an earlier agent process is still alive"))
-                );
-                let s = Session::new(1, sandbox_id, uid, NetNs::initial(), Place::Anywhere);
-                *CURRENT.lock() = Some(s.clone());
-                stop("1").map_err(|_| "stop")?;
-                kassert!(!sandbox::uid_in_use(uid));
-                // Once the descendant is gone, a new agent can start.
-                kassert!(sandbox::check_and_record_agent_uid_for_test(next_uid, false).is_ok());
-                let args: Vec<String> =
-                    ["--api", "10.0.2.100:8443", "--", "task"].into_iter().map(String::from).collect();
-                let num = start_with(Place::Anywhere, &args, |place, api_peer, _, _| {
-                    if api_peer != api {
-                        return Err(String::from("api mismatch"));
-                    }
-                    Ok(Session::new(2, sandbox_id + 1, next_uid, NetNs::initial(), place))
-                })
-                .map_err(|_| "restart after stop")?;
-                kassert_eq!(num, 2);
-                Ok(())
-            })();
-            fallback_stop.store(true, Ordering::Release);
-            queue.wake_all();
-            sched::join_bounded(child)?;
-            check?;
-            kassert_eq!(woke.lock().take(), Some(sched::Wake::Interrupted));
+                // 1) A child that genuinely called `setsid()` carrying the agent's
+                //    sandbox UID must be killed by `agent stop`, and while it lives
+                //    an earlier-UID launch check must refuse a new agent.
+                sandbox::check_and_record_agent_uid_for_test(uid, true).map_err(|_| "record earlier uid")?;
+                let ready = Arc::new(AtomicBool::new(false));
+                let fallback_stop = Arc::new(AtomicBool::new(false));
+                let queue = Arc::new(WaitQueue::new());
+                let woke = Arc::new(crate::sync::SpinLock::new(None));
+                let (child_pid, child) = spawn_setsid_holder(
+                    parent_pid,
+                    uid,
+                    ready.clone(),
+                    fallback_stop.clone(),
+                    queue.clone(),
+                    woke.clone(),
+                )?;
+                while !ready.load(Ordering::Acquire) {
+                    sched::yield_now();
+                }
+                let check = (|| {
+                    kassert!(sandbox::uid_in_use(uid));
+                    let (_, next_uid) = sandbox::agent_identity().map_err(|_| "next identity")?;
+                    // A brand-new agent UID must be refused while the earlier agent's descendant lives.
+                    kassert_eq!(
+                        sandbox::check_and_record_agent_uid_for_test(next_uid, false),
+                        Err(String::from("an earlier agent process is still alive"))
+                    );
+                    let s = Session::new(1, sandbox_id, uid, NetNs::initial(), Place::Anywhere);
+                    *CURRENT.lock() = Some(s.clone());
+                    stop("1").map_err(|_| "stop")?;
+                    kassert!(!sandbox::uid_in_use(uid));
+                    // Once the descendant is gone, a new agent can start.
+                    kassert!(sandbox::check_and_record_agent_uid_for_test(next_uid, false).is_ok());
+                    let args: Vec<String> =
+                        ["--api", "10.0.2.100:8443", "--", "task"].into_iter().map(String::from).collect();
+                    let num = start_with(Place::Anywhere, &args, |place, api_peer, _, _| {
+                        if api_peer != api {
+                            return Err(String::from("api mismatch"));
+                        }
+                        Ok(Session::new(2, sandbox_id + 1, next_uid, NetNs::initial(), place))
+                    })
+                    .map_err(|_| "restart after stop")?;
+                    kassert_eq!(num, 2);
+                    Ok(())
+                })();
+                fallback_stop.store(true, Ordering::Release);
+                queue.wake_all();
+                let _ = process::ktest_reap(child_pid, child)?;
+                check?;
+                kassert_eq!(woke.lock().take(), Some(sched::Wake::Interrupted));
 
-            // 2) `exited()` kills a setsid descendant too.
-            let ready2 = Arc::new(AtomicBool::new(false));
-            let fallback2 = Arc::new(AtomicBool::new(false));
-            let queue2 = Arc::new(WaitQueue::new());
-            let woke2 = Arc::new(crate::sync::SpinLock::new(None));
-            let child2 = spawn_setsid_holder(uid, ready2.clone(), fallback2.clone(), queue2.clone(), woke2.clone())?;
-            while !ready2.load(Ordering::Acquire) {
-                sched::yield_now();
-            }
-            let check2 = (|| {
-                kassert!(sandbox::uid_in_use(uid));
-                let s = Session::new(3, sandbox_id, uid, NetNs::initial(), Place::Anywhere);
-                s.exited();
-                kassert!(!sandbox::uid_in_use(uid));
-                kassert!(!s.active.load(Ordering::Acquire));
+                // 2) `exited()` kills a setsid descendant too.
+                let ready2 = Arc::new(AtomicBool::new(false));
+                let fallback2 = Arc::new(AtomicBool::new(false));
+                let queue2 = Arc::new(WaitQueue::new());
+                let woke2 = Arc::new(crate::sync::SpinLock::new(None));
+                let (child2_pid, child2) = spawn_setsid_holder(
+                    parent_pid,
+                    uid,
+                    ready2.clone(),
+                    fallback2.clone(),
+                    queue2.clone(),
+                    woke2.clone(),
+                )?;
+                while !ready2.load(Ordering::Acquire) {
+                    sched::yield_now();
+                }
+                let check2 = (|| {
+                    kassert!(sandbox::uid_in_use(uid));
+                    let s = Session::new(3, sandbox_id, uid, NetNs::initial(), Place::Anywhere);
+                    s.exited();
+                    kassert!(!sandbox::uid_in_use(uid));
+                    kassert!(!s.active.load(Ordering::Acquire));
+                    Ok(())
+                })();
+                fallback2.store(true, Ordering::Release);
+                queue2.wake_all();
+                let _ = process::ktest_reap(child2_pid, child2)?;
+                check2?;
+                kassert_eq!(woke2.lock().take(), Some(sched::Wake::Interrupted));
                 Ok(())
-            })();
-            fallback2.store(true, Ordering::Release);
-            queue2.wake_all();
-            sched::join_bounded(child2)?;
-            check2?;
-            kassert_eq!(woke2.lock().take(), Some(sched::Wake::Interrupted));
-            Ok(())
+            })?
         }
     );
 
@@ -1315,8 +1384,7 @@ mod tests {
         fn agent_one_active_session_at_a_time() {
             let _guard = ClearCurrent;
             let args: Vec<String> = ["--api", "10.0.2.100:8443", "--", "task"].into_iter().map(String::from).collect();
-            let mut next_num = 10u32;
-            let s1 = Session::new(next_num, 500, 100500, NetNs::initial(), Place::Anywhere);
+            let s1 = Session::new(10, 500, 100500, NetNs::initial(), Place::Anywhere);
             let s1_ref = s1.clone();
             let first = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s1));
             kassert_eq!(first, Ok(10));
@@ -1325,18 +1393,81 @@ mod tests {
             kassert_eq!(second, Err(String::from("an agent is already active")));
             // After exit, a new start succeeds.
             s1_ref.exited();
-            next_num += 1;
-            let s2 = Session::new(next_num, 501, 100501, NetNs::initial(), Place::Anywhere);
+            let s2 = Session::new(11, 501, 100501, NetNs::initial(), Place::Anywhere);
             let third = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s2));
             kassert_eq!(third, Ok(11));
             // While active again, refused; after `agent stop`, a new start succeeds.
             let fourth = start_with(Place::Anywhere, &args, |_, _, _, _| panic!("launched while s2 active"));
             kassert_eq!(fourth, Err(String::from("an agent is already active")));
             stop("11").map_err(|_| "stop 11")?;
-            next_num += 1;
-            let s3 = Session::new(next_num, 502, 100502, NetNs::initial(), Place::Anywhere);
+            let s3 = Session::new(12, 502, 100502, NetNs::initial(), Place::Anywhere);
             let fifth = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s3));
             kassert_eq!(fifth, Ok(12));
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
+        fn agent_active_clears_after_started_done_or_exit() {
+            let _guard = ClearCurrent;
+            let args: Vec<String> = ["--api", "10.0.2.100:8443", "--", "task"].into_iter().map(String::from).collect();
+
+            // Clean `done` prefixes `end_turn ` so an agent cannot forge `exited`.
+            let s_done = session();
+            let mut recorded: Option<(SyncKind, String)> = None;
+            kassert_eq!(
+                s_done.done_with("exited", |k, b| {
+                    recorded = Some((k, String::from(b)));
+                    Ok(())
+                }),
+                Ok(String::from("{\"ok\":true}\n"))
+            );
+            kassert_eq!(recorded, Some((SyncKind::SessionEnd, String::from("end_turn exited"))));
+            kassert_eq!(s_done.done_with("again", |_, _| Ok(())), Err("session ended"));
+
+            // Started session finishing via `Done`: second `Done` answered "session ended",
+            // `exited()` clears `active`, `stop` reports not running, and `start_with` succeeds.
+            let s1 = Session::new(20, 600, 100600, NetNs::initial(), Place::Anywhere);
+            let s1_ref = s1.clone();
+            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s1)), Ok(20));
+            s1_ref.started_logged.store(true, Ordering::Release);
+            let _ = s1_ref.handle(Request::Done(String::from("end_turn")));
+            kassert_eq!(s1_ref.handle(Request::Done(String::from("again"))), Err("session ended"));
+            s1_ref.exited();
+            kassert!(!s1_ref.active.load(Ordering::Acquire));
+            kassert_eq!(stop("20"), Err(String::from("agent 20 is not running")));
+            let s2 = Session::new(21, 601, 100601, NetNs::initial(), Place::Anywhere);
+            let s2_ref = s2.clone();
+            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s2)), Ok(21));
+
+            // Started session exiting without `Done`: `exited()` clears `active` and `start_with` succeeds.
+            s2_ref.started_logged.store(true, Ordering::Release);
+            s2_ref.exited();
+            kassert!(!s2_ref.active.load(Ordering::Acquire));
+            kassert_eq!(stop("21"), Err(String::from("agent 21 is not running")));
+            let s3 = Session::new(22, 602, 100602, NetNs::initial(), Place::Anywhere);
+            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s3)), Ok(22));
+
+            // Wrong-arity `stop`/`allow`/`deny` print their own usage.
+            let vec_of = |items: &[&str]| items.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
+            kassert_eq!(command_no_ctx(&vec_of(&["stop"])), Some(Err(String::from("expected agent stop N"))));
+            kassert_eq!(command_no_ctx(&vec_of(&["stop", "1", "2"])), Some(Err(String::from("expected agent stop N"))));
+            kassert_eq!(
+                command_no_ctx(&vec_of(&["allow"])),
+                Some(Err(String::from("expected agent allow N.R A:P | agent deny N.R")))
+            );
+            kassert_eq!(
+                command_no_ctx(&vec_of(&["allow", "1.1", "10.0.2.100:80", "extra"])),
+                Some(Err(String::from("expected agent allow N.R A:P | agent deny N.R")))
+            );
+            kassert_eq!(
+                command_no_ctx(&vec_of(&["deny"])),
+                Some(Err(String::from("expected agent allow N.R A:P | agent deny N.R")))
+            );
+            kassert_eq!(
+                command_no_ctx(&vec_of(&["deny", "1.1", "a", "b"])),
+                Some(Err(String::from("expected agent allow N.R A:P | agent deny N.R")))
+            );
             Ok(())
         }
     );

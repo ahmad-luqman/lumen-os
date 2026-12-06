@@ -1,5 +1,6 @@
 """Exercise the actual JS loop and fd-3 ordering with an offline SDK test double."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -19,6 +20,30 @@ def _channel():
     finally:
         parent.close()
         child.close()
+
+
+@contextmanager
+def _launch(node, wrapper, script, tmp_path, extra_env=None):
+    with _channel() as (parent, child):
+        env = {**os.environ, "CONTROL_FD": str(child.fileno()), **(extra_env or {})}
+        process = subprocess.Popen(
+            [node, str(wrapper), str(script)],
+            cwd=tmp_path,
+            env=env,
+            pass_fds=(child.fileno(),),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        child.close()
+        parent.settimeout(10)
+        stream = parent.makefile("rb")
+        try:
+            yield process, parent, stream
+        finally:
+            stream.close()
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=10)
 
 
 def _stage_agent(tmp_path, sdk_index):
@@ -65,41 +90,24 @@ export default class Anthropic {
 }
 """,
     )
-    with _channel() as (parent, child):
-        process = subprocess.Popen(
-            [node, str(wrapper), str(script)],
-            cwd=tmp_path,
-            env={**os.environ, "CONTROL_FD": str(child.fileno())},
-            pass_fds=(child.fileno(),),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+    expected_hash = hashlib.sha256(b'{"path":"hello.txt","content":"hello"}').hexdigest()
+    with _launch(node, wrapper, script, tmp_path) as (process, parent, stream):
+        request = json.loads(stream.readline())
+        assert request == {"op": "step", "tool": "write_file", "input_sha256": expected_hash}
+        assert not (tmp_path / "hello.txt").exists()
+        parent.sendall(
+            json.dumps({"ok": allow_step, "snapshot": 7, "error": "snapshot refused"}).encode()
+            + b"\n"
         )
-        child.close()
-        parent.settimeout(10)
-        stream = parent.makefile("rb")
-        try:
-            request = json.loads(stream.readline())
-            assert request["op"] == "step" and request["tool"] == "write_file"
-            assert len(request["input_sha256"]) == 64
+        if allow_step:
+            assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
+            assert (tmp_path / "hello.txt").read_text() == "hello"
+            parent.sendall(b'{"ok":true}\n')
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == (0 if allow_step else 1), (stdout, stderr)
+        if not allow_step:
             assert not (tmp_path / "hello.txt").exists()
-            parent.sendall(
-                json.dumps({"ok": allow_step, "snapshot": 7, "error": "snapshot refused"}).encode()
-                + b"\n"
-            )
-            if allow_step:
-                assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
-                assert (tmp_path / "hello.txt").read_text() == "hello"
-                parent.sendall(b'{"ok":true}\n')
-            stdout, stderr = process.communicate(timeout=10)
-            assert process.returncode == (0 if allow_step else 1), (stdout, stderr)
-            if not allow_step:
-                assert not (tmp_path / "hello.txt").exists()
-                assert b"control refused" in stderr
-        finally:
-            stream.close()
-            if process.poll() is None:
-                process.kill()
-                process.communicate(timeout=10)
+            assert b"control refused" in stderr
 
 
 def test_agent_program_strips_anthropic_env_from_run_children(tmp_path):
@@ -125,36 +133,63 @@ export default class Anthropic {
 }
 """,
     )
-    with _channel() as (parent, child):
-        process = subprocess.Popen(
-            [node, str(wrapper), str(script)],
-            cwd=tmp_path,
-            env={
-                **os.environ,
-                "CONTROL_FD": str(child.fileno()),
-                "ANTHROPIC_API_KEY": "sk-secret-do-not-leak",
-                "ANTHROPIC_MODEL": "mock",
-                "ANTHROPIC_BASE_URL": "https://10.0.2.100:8443",
-            },
-            pass_fds=(child.fileno(),),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        child.close()
-        parent.settimeout(10)
-        stream = parent.makefile("rb")
-        try:
-            request = json.loads(stream.readline())
-            assert request["op"] == "step" and request["tool"] == "run"
-            parent.sendall(b'{"ok":true,"snapshot":1}\n')
-            assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
-            parent.sendall(b'{"ok":true}\n')
-            stdout, stderr = process.communicate(timeout=10)
-            assert process.returncode == 0, (stdout, stderr)
-            assert b"sk-secret-do-not-leak" not in stdout
-            assert b"ANTHROPIC_" not in stdout
-        finally:
-            stream.close()
-            if process.poll() is None:
-                process.kill()
-                process.communicate(timeout=10)
+    extra_env = {
+        "ANTHROPIC_API_KEY": "sk-secret-do-not-leak",
+        "ANTHROPIC_MODEL": "mock",
+        "ANTHROPIC_BASE_URL": "https://10.0.2.100:8443",
+    }
+    with _launch(node, wrapper, script, tmp_path, extra_env) as (process, parent, stream):
+        request = json.loads(stream.readline())
+        assert request["op"] == "step" and request["tool"] == "run"
+        parent.sendall(b'{"ok":true,"snapshot":1}\n')
+        assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
+        parent.sendall(b'{"ok":true}\n')
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 0, (stdout, stderr)
+        assert b"sk-secret-do-not-leak" not in stdout
+        assert b"ANTHROPIC_" not in stdout
+
+
+def test_agent_program_unknown_tool_skips_step_and_grant_forwards_reply(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("host node unavailable; guest Node is covered by agent-heavy")
+    wrapper, script = _stage_agent(
+        tmp_path,
+        """
+export default class Anthropic {
+  constructor() {
+    let n = 0;
+    this.messages = { create: async (request) => {
+      if (n === 0) {
+        n++;
+        return { stop_reason: 'tool_use', content: [
+          {type:'tool_use', id:'bad', name:'bogus_tool', input:{x:1}}] };
+      }
+      if (n === 1) {
+        n++;
+        const r = JSON.parse(request.messages.at(-1).content[0].content);
+        if (r.error !== 'unknown tool') throw Error('expected unknown tool: ' + JSON.stringify(r));
+        return { stop_reason: 'tool_use', content: [
+          {type:'tool_use', id:'g1', name:'request_grant', input:{peer:'10.0.2.100:80'}}] };
+      }
+      const r = JSON.parse(request.messages.at(-1).content[0].content);
+      if (r.granted !== true) throw Error('expected granted:true: ' + JSON.stringify(r));
+      return {stop_reason:'end_turn',content:[]};
+    }};
+  }
+}
+""",
+    )
+    with _launch(node, wrapper, script, tmp_path) as (process, parent, stream):
+        # Unknown tool must NOT send a step; first fd-3 message is the grant tool's step.
+        step_req = json.loads(stream.readline())
+        assert step_req["op"] == "step" and step_req["tool"] == "request_grant"
+        parent.sendall(b'{"ok":true,"snapshot":1}\n')
+        grant_req = json.loads(stream.readline())
+        assert grant_req == {"op": "grant", "kind": "net", "peer": "10.0.2.100:80"}
+        parent.sendall(b'{"ok":true,"granted":true}\n')
+        assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
+        parent.sendall(b'{"ok":true}\n')
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 0, (stdout, stderr)

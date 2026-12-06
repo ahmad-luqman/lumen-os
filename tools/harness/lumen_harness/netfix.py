@@ -175,10 +175,8 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.service, self.web, self.tls = service, web, tls
         self.handler = handler
         self.log, self.errors = log, errors
-        self.names = (
-            names
-            if names is not None
-            else "/".join(name for name, port in SERVICE_PORTS.items() if port == service.port)
+        self.names = names or "/".join(
+            name for name, port in SERVICE_PORTS.items() if port == service.port
         )
         self.connections = itertools.count(1)
         self.stopping = False
@@ -320,10 +318,10 @@ class NetFixture:
         self.lockfile = lock or REPO_ROOT / "tools/alpine-packages.lock"
         self.packages = packages or BUILD_DIR / "deps/alpine-packages"
         self.artifacts = artifacts
-        self.handlers = dict(https_handlers or {})
+        handlers = dict(https_handlers or {})
         self.ports = dict(SERVICE_PORTS)
         self._by_port: dict[int, tuple[str, Callable]] = {}
-        for name, (port, handler) in self.handlers.items():
+        for name, (port, handler) in handlers.items():
             if name in self.ports or port in self.ports.values() or not 1 <= port <= 65535:
                 raise ValueError("handler service needs a unique name and port")
             self.ports[name] = port
@@ -374,16 +372,16 @@ class NetFixture:
             )
             for service in self.services:
                 web = None if service.port == SERVICE_PORTS["echo"] else self.web
-                context = tls if service.port == SERVICE_PORTS["https"] else None
-                custom = self._by_port.get(service.port)
+                name, handler = self._by_port.get(service.port, (None, None))
+                context = tls if handler or service.port == SERVICE_PORTS["https"] else None
                 server = _Server(
                     service,
                     web,
-                    tls if custom else context,
+                    context,
                     self.log,
                     self.errors,
-                    custom[1] if custom else None,
-                    custom[0] if custom else None,
+                    handler,
+                    name,
                 )
                 try:
                     server.worker.start()

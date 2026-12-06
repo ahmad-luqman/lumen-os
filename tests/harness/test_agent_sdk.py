@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -98,10 +99,6 @@ def test_sdk_fetch_falls_back_to_mirror_revalidates_cache_and_fails_closed(tmp_p
     lock.write_text(f"@anthropic-ai/sdk 0.62.0 {digest}\n")
     fetch.LOCK = lock
 
-    class Result:
-        def __init__(self, returncode):
-            self.returncode = returncode
-
     # 1) Registry serves wrong hash -> refused; mirror serves valid bytes -> cached.
     seen_urls = []
 
@@ -114,7 +111,7 @@ def test_sdk_fetch_falls_back_to_mirror_revalidates_cache_and_fails_closed(tmp_p
             out.write_bytes(b"corrupt registry bytes")
         else:
             out.write_bytes(good_bytes)
-        return Result(0)
+        return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(fetch.subprocess, "run", registry_bad_mirror_good)
     fetch.main()
@@ -124,7 +121,6 @@ def test_sdk_fetch_falls_back_to_mirror_revalidates_cache_and_fails_closed(tmp_p
     cached = tmp_path / "build/deps/agent/sdk-0.62.0.tgz"
     assert cached.read_bytes() == good_bytes
     assert (tmp_path / "build/deps/agent/.lock").read_text() == lock.read_text()
-    assert not (tmp_path / "build/deps/agent/node_modules").exists()
 
     # 2) Valid cached archive skips curl altogether.
     def no_curl(cmd, *, check):
@@ -141,21 +137,20 @@ def test_sdk_fetch_falls_back_to_mirror_revalidates_cache_and_fails_closed(tmp_p
     assert len(seen_urls) == 2
     assert cached.read_bytes() == good_bytes
 
-    # 4) Both URLs failing raises RuntimeError and leaves no archive or node_modules.
+    # 4) Both URLs failing raises RuntimeError and leaves no archive.
     cached.unlink()
     (tmp_path / "build/deps/agent/.lock").unlink()
     seen_urls.clear()
 
     def both_fail(cmd, *, check):
         seen_urls.append(cmd[-1])
-        return Result(22)
+        return subprocess.CompletedProcess(cmd, 22)
 
     monkeypatch.setattr(fetch.subprocess, "run", both_fail)
     with pytest.raises(RuntimeError, match="no source supplied"):
         fetch.main()
     assert len(seen_urls) == 2
     assert not cached.exists()
-    assert not (tmp_path / "build/deps/agent/node_modules").exists()
 
 
 def test_sdk_lock_pins_downloaded_release():

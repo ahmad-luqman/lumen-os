@@ -58,6 +58,8 @@ tests = [
     "ktest:lumen_kernel::linux::process::agent::tests::agent_grant_wait_interrupts_on_stop_exit_release_not_nonfatal",
     "ktest:lumen_kernel::linux::process::agent::tests::agent_setsid_descendant_is_killed_by_stop_and_exit",
     "ktest:lumen_kernel::linux::process::agent::tests::agent_one_active_session_at_a_time",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_active_clears_after_started_done_or_exit",
+    "ktest:lumen_kernel::linux::sandbox::sandbox_agent_env_metadata_requires_root_and_private_mode",
 ]
 
 [[feature]]

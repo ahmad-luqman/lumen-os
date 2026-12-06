@@ -14,7 +14,10 @@ _RESULT_CHECKS = {
     1: (lambda value: value == "written", "write did not succeed"),
     2: (
         lambda value: (
-            value.get("code") not in (None, 0) and "Permission denied" in value.get("output", "")
+            isinstance(value, dict)
+            and value.get("code") not in (None, 0)
+            and isinstance(value.get("output"), str)
+            and "Permission denied" in value["output"]
         ),
         "wget was not denied",
     ),
@@ -77,6 +80,8 @@ class MockClaude:
     def message(self, payload):
         if payload.get("stream", False):
             raise ValueError("mock requires non-streaming Messages")
+        if payload["model"] != "mock":
+            raise ValueError("model from /etc/lumen-agent.env")
         if {tool["name"] for tool in payload["tools"]} != {
             "read_file",
             "write_file",
@@ -93,7 +98,11 @@ class MockClaude:
                 raise ValueError("script already ended")
             if step:
                 result = messages[-1]["content"][0]
-                if result["type"] != "tool_result" or result["tool_use_id"] != f"tool_{step}":
+                if (
+                    not isinstance(result, dict)
+                    or result.get("type") != "tool_result"
+                    or result.get("tool_use_id") != f"tool_{step}"
+                ):
                     raise ValueError("wrong tool result")
                 value = json.loads(result["content"])
                 predicate, message = _RESULT_CHECKS[step]

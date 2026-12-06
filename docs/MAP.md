@@ -1549,8 +1549,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `MemBlockDevice::simulate_power_loss` at every flush boundary). Host tool
   `tools/mksnapstore.py` (with `--dump`) creates and inspects sparse stores;
   `kernel/src/shell/snap.rs` owns `snap` (`status`, `list`, `commit`) and live `undo`
-  (with `pub(crate)` `take_snapshot`, `take_snapshot_on` and `live_undo` helpers
-  used by C2's `agent`, #661)
+  (exposed via `pub(crate) mod snap` for C2's `agent`, #661, with ktest-only
+  `take_snapshot_on`)
   (`Ext4FileSystem::live_undo` in `vfs/ext4.rs`, `PageCache::discard_all` in
   `vfs/page_cache.rs`, leaf-selective `invalidate_file_cache_mappings` in
   `mm/user_vm.rs`, and `prepare_stale_detach`/`detach_stale_mounts_with` in
@@ -1990,8 +1990,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (a closed console's input), `Key::interrupts` (Ctrl-C or Closed: what
   commands polling for a key stop on), and `agent` (#661: C2's bounded NDJSON
   control protocol, exact routable `Peer`/decimal parsing, `/etc/lumen-agent.env`
-  validation, prompt formatting, output escaping, and two-phase `Steps` /
-  `StepError` counter) (host-tested).
+  validation, prompt formatting, `OutputLines` output escaping/splitting,
+  `select_undo`, and two-phase `Steps` counter) (host-tested).
 - `crates/lumen-acpi`: ACPI table parser: RSDP, XSDT/RSDT, MADT, HPET, MCFG,
   FADT (PM1 control blocks) and the DSDT's `_S5_` by byte search
   (host-tested on handcrafted tables).
@@ -2751,41 +2751,50 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 
 - M11 C2 (#661): `kernel/src/linux/process/agent.rs` owns the `agent` shell
   command, one active background session, UID-wide teardown of `setsid`
-  descendants (`process::signal_uid`), escaped/prefixed output drain,
-  socket-backed `AgentControl` fd 3 (per-thread replies, `MSG_PEEK`
+  descendants (`process::signal_uid`, sharing `ProcTable::signal_matching` with
+  `signal_session` over a pre-reserved `notified` buffer), escaped/prefixed
+  output drain (`lumen_shell::agent::OutputLines`), socket-backed
+  `AgentControl` fd 3 (per-thread replies and `poll`/`fionread`, `MSG_PEEK`
   `EOPNOTSUPP`, dead-owner pruning), bounded NDJSON requests, two-phase durable
   step snapshots, peer-confirmed console grants (`wait_killable`, typed
   `NetPolicy::with` superset widening), and session-scoped whole-volume undo.
   `linux/sandbox.rs::launch_agent` reuses `setup_mounts`, `uid_in_use` and
   `load_initial`, refuses while any earlier agent UID is live, validates
-  `/etc/lumen-agent.env` via `lumen_shell::agent::parse_env`, keeps `dumpable`
-  at 0, creates a session without a controlling tty and installs CLOEXEC fd 3
-  after loading node. `Stdio::agent` gives it only null stdin and an output pipe.
+  `/etc/lumen-agent.env` via `check_env_metadata` and
+  `lumen_shell::agent::parse_env`, keeps `dumpable` at 0, creates a session
+  without a controlling tty and installs CLOEXEC fd 3 after loading node.
+  `Stdio::agent` gives it only null stdin and an output pipe.
   `crates/lumen-shell/src/agent.rs` owns the dependency-free protocol parser,
   exact routable IPv4 peers and `decimal`, `parse_env`, tool validation, prompt
-  text, output escaping and the snapshot-before-audit `Steps` / `StepError`
-  counter; its host tests exercise parser bounds, env validation, failures and
-  the 60-step limit. Adjacent kernel tests cover framing/split-4K/overlong
-  `send`/`MSG_PEEK`/dead-owner recovery, real snapshots, refused snapshots,
-  concurrent requests, exec/procfs, terminal isolation, grant allow/multi-grant
-  widening, killable grant interruption (stop/exit/release vs non-fatal kick),
-  `setsid` descendant teardown, and the one-active-agent gate.
+  text, `OutputLines` escaping/splitting, `select_undo`, and the two-phase
+  `Steps` counter (`begin`/`commit`/`fail`; kernel snapshot-before-audit
+  ordering is pinned by `agent_step_reply_follows_snapshot`); its host tests
+  exercise parser bounds, env validation, output splitting, undo selection,
+  failures and the 60-step limit. Adjacent kernel tests cover framing/split-4K/
+  overlong `send`/`MSG_PEEK`/dead-owner recovery (preserving in-flight busy
+  owners), real snapshots, refused snapshots, concurrent requests with
+  per-thread `poll`/`fionread`, exec/procfs, terminal isolation, grant allow/
+  multi-grant widening, killable grant interruption (stop/exit/release vs
+  non-fatal kick), real `setsid` descendant teardown, one-active-agent gate,
+  `active` clearing after started `done`/exit, and env-file metadata checks.
 - `tools/lumen-agent/` (#661) holds the SDK-based `agent.mjs` (stripping
-  `ANTHROPIC_*` from `run` child environments, default model `claude-sonnet-5-5`),
-  `sdk.lock`, verified registry/mirror fetch (`fetch.py`, `make deps-agent`) and
-  deterministic runtime-closure image staging (`mkrootfs.sh`, `make rootfs-agent`).
+  `ANTHROPIC_*` from `run` child environments, answering unknown tools locally
+  without a step, default model `claude-sonnet-5-5`), `sdk.lock`, verified
+  registry/mirror fetch (`fetch.py`, `make deps-agent`) and deterministic
+  runtime-closure image staging (`mkrootfs.sh`, `make rootfs-agent`).
   The image installs `/usr/lib/lumen-agent` read-only and stages `/srv/agent`.
   `tools/harness/lumen_harness/mock_claude.py` owns the four-step Messages script;
   `netfix.py` supplies additional named handler-backed HTTPS ports and an IP SAN.
   `tests/harness/test_mock_claude.py` exercises that service through IP-verified
-  TLS and rejects missing/incorrect tool results. `test_agent_sdk.py` checks
-  archive extraction, traversal/link/dependency/identity rejection, cache
-  SHA-256 validation, and offline mirror fallback/error paths;
-  `test_agent_program.py` drives the real JS loop with an SDK test double and
-  confirms a refused step cannot execute its write tool and `run` children see
-  no `ANTHROPIC_*` env vars. `tests/scenarios/test_agent.py` adds
-  `test_userspace_agent_undo_and_capability_denial` (placed on heavy shard 4;
-  ~20.3-minute worst-case watchdog sum), registered as the `agent-heavy` gate
+  TLS and rejects missing/incorrect tool results, wrong model/stream/tools/ids,
+  and non-dict results. `test_agent_sdk.py` checks archive extraction,
+  traversal/link/dependency/identity rejection, cache SHA-256 validation, and
+  offline mirror fallback/error paths; `test_agent_program.py` drives the real
+  JS loop with an SDK test double and confirms a refused step cannot execute
+  its write tool, `run` children see no `ANTHROPIC_*` env vars, unknown tools
+  skip `step`, and `request_grant` forwards the reply. `tests/scenarios/test_agent.py`
+  adds `test_userspace_agent_undo_and_capability_denial` (placed on heavy shard
+  4; ~20.3-minute worst-case watchdog sum), registered as the `agent-heavy` gate
   in `tests/features/agent.toml` alongside the C2 host, ktest and harness rows.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build

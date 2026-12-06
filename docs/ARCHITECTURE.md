@@ -10147,21 +10147,26 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
   - `agent stop N` (and agent exit) kills every live process carrying the
     session's unique sandbox UID (including descendants that called `setsid`),
     repeated until none remain before appending `session_end` and releasing the
-    active slot; `launch_agent` refuses while any process of an earlier agent's
-    UID is alive.
+    active slot; `agent stop` is synchronous and waits until the agent leaves a
+    hung audit append; `launch_agent` refuses while any process of an earlier
+    agent's UID is alive.
 - **C2 implementation bounds (#661):** one agent is active at a time against
-  the shared `/srv/agent` workspace; `agent undo` addresses the most recent
-  session, whose step mapping is retained in memory until the next launch or
-  reboot. Sandbox ids restart each boot, so the persistent audit log's `agent`
-  field is unique only within a boot. The kernel shell has no environment: it
-  reads root-owned `/etc/lumen-agent.env` with no group or other access
-  (`mode & 0o077 == 0`) before pivoting and passes its `ANTHROPIC_API_KEY` and
-  optional `ANTHROPIC_MODEL` entries into Node's environment. The file itself
-  is outside the sandbox mounts, `dumpable` stays 0 so Node's
-  `/proc/<pid>/environ` remains root-only, and `agent.mjs` strips `ANTHROPIC_*`
-  before spawning `run` children. The private `AgentControl` file uses existing
-  sockfs read/write plumbing (no bind, connect, rights or listen), so the
-  existing `openat` socket rule supplies the required procfs `ENXIO`.
+  the shared `/srv/agent` workspace; each session has its own uid, so a later
+  agent can read but not change or delete files an earlier agent created (the
+  user can, and `agent undo` restores them). `agent undo` addresses the most
+  recent session, whose step mapping is retained in memory until the next
+  launch or reboot. Sandbox ids restart each boot, so the persistent audit
+  log's `agent` field is unique only within a boot. The kernel shell has no
+  environment: it reads root-owned `/etc/lumen-agent.env` with no group or
+  other access (`mode & 0o077 == 0`) before pivoting and passes its
+  `ANTHROPIC_API_KEY` and optional `ANTHROPIC_MODEL` entries into Node's
+  environment. The file itself is outside the sandbox mounts, `agent.mjs`
+  strips `ANTHROPIC_*` before spawning `run` children, and Lumen has no
+  `/proc/<pid>/environ`, `mem` or ptrace, so the key is reachable only inside
+  Node; `dumpable` stays 0 so Node's other `/proc/<pid>` entries remain
+  root-owned. The private `AgentControl` file uses existing sockfs read/write
+  plumbing (no bind, connect, rights or listen), so the existing `openat`
+  socket rule supplies the required procfs `ENXIO`.
   - **Lumen departs** from POSIX stream-socket semantics on fd 3: replies are
     per-thread; a blocking read with no reply answers `EAGAIN` and `send`
     ignores `O_NONBLOCK`; `MSG_PEEK` answers `EOPNOTSUPP`; `fionread` and
@@ -10204,25 +10209,31 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     - It waits for the user's answer, appends `grant` or `deny` (an interrupted
       wait appends `deny` with `reason interrupted`), and replies.
     - On allow, the kernel builds a typed superset `NetPolicy` (`NetPolicy::with`),
-      verifies the superset before appending `grant`, and replaces the sandbox's
+      verifies the superset before appending `grant` (any policy failure appends
+      `deny` with `reason policy` before failing), and replaces the sandbox's
       policy (S3).
     - The agent can't answer its own prompt. The command runs in the kernel
       shell, and the agent's output is a prefixed pipe, not the console's
       input.
-  - **`{"op":"done","summary":…}`** appends `session_end`.
-  - **Failures fail closed:** a refused `snap`, a failed audit append, or 60
-    steps reached. The kernel replies `{"ok":false,"error":…}`, and the agent
-    exits. A hung store device also hangs a synchronous audit caller;
-    this wait is uninterruptible and has no timeout. C2 supplies the
-    sandbox id in every audit record's `agent` field. `audit verify` holds the
-    log mutex across the entire region read, so synchronous appends wait;
-    denied connects beyond the 256 queued entries are dropped and counted.
+  - **`{"op":"done","summary":…}`** appends `session_end` with body
+    `end_turn <summary>` (so an agent cannot forge an `exited` record).
+  - **Failures fail closed:** a refused `snap`, a failed audit append, 60
+    steps reached, or any invalid request. Every `ok:false` reply cancels and
+    ends the session (`agent.mjs` answers an unknown tool name locally with
+    `{error: 'unknown tool'}` without sending a `step`), and the agent exits. A
+    hung store device also hangs a synchronous audit caller; this wait is
+    uninterruptible and has no timeout. C2 supplies the sandbox id in every
+    audit record's `agent` field. `audit verify` holds the log mutex across the
+    entire region read, so synchronous appends wait; denied connects beyond the
+    256 queued entries are dropped and counted.
 - **Who may snapshot:** only the kernel, on a step request; or the user,
   with `snap` and `agent undo`. A sandboxed process has no other path to the
   store.
 - **Undo:**
-  - `agent undo [K|all]` undoes to step K's snapshot, or the session's
-    first, through N2's `undo`, and appends an `undo` record.
+  - `agent undo [K|all]` restores the volume as it was *before* step K ran
+    (`all` restores before step 1; no argument restores before the latest step,
+    undoing only the last tool), through N2's `undo`, and appends an `undo`
+    record.
   - Undo is whole-volume, and `agent undo` always says so: block layers
     don't record which paths changed.
 
@@ -10254,7 +10265,8 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
 - `INFO  agent: agent N: request N.R allowed|denied by the user`
 - `INFO  agent: agent N done: STATUS` (where `STATUS` is `end_turn` on a
   clean `done` request, `exited` on exit/stop after a successful `session_end`
-  append, or `audit_failed` if the exit `session_end` append failed)
+  append, or `audit_failed` if either `done` or exit's `session_end` append
+  failed)
 
 **Locks.**
 - `AgentControl::state` is a level-0 `SleepMutex` held only around framing/parse
@@ -10275,20 +10287,39 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
   It runs on the agent image with `Devices(snapstore=…)`, runs the mock script above,
   and checks:
   - `hello.txt` exists after step 1;
-  - the grant prompt appears, and `agent deny N.R` answers it;
+  - the grant prompt (`Answer: agent allow N.R A:P | agent deny N.R`) appears,
+    a wrong-peer `agent allow` is refused, and `agent deny N.R` answers it;
   - `wget` failed, and the agent reports it;
+  - the session finishes with `agent N done: end_turn`;
   - `agent undo all` removes `hello.txt`;
   - `audit verify` passes, and `audit` lists the kinds in this order:
     `session_start`, `step`, `step`, `denied_connect` (one or more), `step`,
     `grant_request`, `deny`, `session_end`, `undo`. (`request_grant` is a
     tool, so a `step` precedes its `grant_request`.)
 - **Ktests:**
-  - the control channel's framing and its 4 KiB limit;
-  - the step reply comes only after the snapshot;
+  - the control channel's framing, 4 KiB limit (including split writes and
+    overlong `send`), `MSG_PEEK`, and dead-owner pruning (keeping an in-flight
+    busy owner intact);
+  - the step reply comes only after the snapshot (with earlier step mappings
+    visible mid-step);
   - fail-closed on a refused `snap`;
   - fd 3 doesn't survive an exec, and `/proc/<pid>/fd/3` can't reopen it;
   - the agent can't read or take the console (stdin, session, `TIOCSCTTY`);
-  - a second concurrent request is refused.
+  - a second concurrent request is refused (with `EBUSY` for a third writer and
+    per-thread `poll`/`fionread` readiness);
+  - grant peer confirmation, allow widening across multiple grants, and
+    killable wait interruption on `stop`/exit/`release` (not non-fatal kicks);
+  - `setsid` descendant teardown on `stop` and exit (plus launch refusal while
+    an earlier UID lives);
+  - one active session at a time, `active` cleared after started `done` or
+    exit (plus `end_turn ` prefix and subcommand arity checks), and env-file
+    root/private-mode metadata validation.
+- **Host and harness tests:** `lumen_shell::agent` protocol/peer/`parse_env`/
+  `OutputLines`/`select_undo`/`Steps` tests, `test_agent_program.py` (step
+  ordering, `run` env stripping, unknown tool without step, grant forwarding),
+  `test_agent_sdk.py` (offline archive checks, mirror fallback and cache
+  revalidation), `test_mock_claude.py` (IP-verified TLS and oracle checks), and
+  `test_ci_config.py` (heavy-shard gating and trigger paths).
 
 ##### Lock order changes (section 9)
 
@@ -14598,13 +14629,15 @@ start while an earlier agent's process still lives). Its out/error spinlock
 slots move results only, with allocation and drops outside. C2's sleeping locks
 are `agent::START` and `agent::CURRENT`, with strict order `agent::START` →
 `sandbox::LAUNCH` and `agent::START` → `agent::CURRENT` (never held across
-each other in reverse), plus the `Session::{steps, pending, pin}` sleeping
-leaves (which take nothing under them; `answer` drops `pending` before
+each other in reverse), plus the `Session::{steps, pending}` sleeping
+leaves (allocate only, take no other lock; `answer` drops `pending` before
 `wake_all`). `AgentControl::state` sits at Lock 0 (held only around
 framing/parse, reply writes and reads, never nested with another Lock 0;
 `busy` keeps one request in flight; `poll` reads atomics only). `audit::append`,
 `snap` and the prompt wait run with none of `START`, `CURRENT`, `Session`
-leaves or `AgentControl::state` held. `unix_gc::USER_INFLIGHT` is a sleeping
+leaves or `AgentControl::state` held on the appending thread; `START` and
+`LAUNCH` stay held while the launching shell waits for the child's
+`session_start` append, so a hung store blocks `sandbox` and `agent` too. `unix_gc::USER_INFLIGHT` is a sleeping
 leaf acquired before socket/queue locks; per-user counter atomics are
 then updated under `UNIX_INFLIGHT` without allocation or blocking.
 `process::UID_TASKS` is another sleeping leaf, acquired only with no

@@ -2702,17 +2702,37 @@ pub(crate) fn session_has_live_members(sid: u32) -> bool {
     PROCS.lock().session_has_live_members(sid)
 }
 
+/// Reserve `notified` capacity outside `PROCS` before signaling matching
+/// processes, so nothing allocates or frees under the `PROCS` spinlock.
+fn reserve_and_signal(
+    mut run: impl FnMut(&mut table::ProcTable, &mut Vec<(u32, lumen_proc::StateChange, lumen_proc::WaitStatus)>) -> usize,
+) -> usize {
+    let mut notified = Vec::new();
+    loop {
+        let needed = {
+            let mut table = PROCS.lock();
+            let len = table.proc_count();
+            if notified.capacity() < len {
+                len
+            } else {
+                return run(&mut table, &mut notified);
+            }
+        };
+        notified.reserve(needed.saturating_sub(notified.len()));
+    }
+}
+
 /// Send `signal` to every live process carrying `uid` as its real, effective,
 /// saved or filesystem UID under one `PROCS` hold. Returns the count signaled.
 pub(crate) fn signal_uid(uid: u32, signal: Signal) -> usize {
-    PROCS.lock().signal_uid(uid, signal)
+    reserve_and_signal(|table, notified| table.signal_uid(uid, signal, notified))
 }
 
 /// Send `signal` to every live process in session `sid` under one `PROCS` hold
 /// (used when a PTY terminal window closes and session members outlive the 2 s
 /// SIGHUP grace). Returns the number of live members signaled.
 pub(crate) fn signal_session(sid: u32, signal: Signal) -> usize {
-    PROCS.lock().signal_session(sid, signal)
+    reserve_and_signal(|table, notified| table.signal_session(sid, signal, notified))
 }
 
 /// Move `pid` (0: caller) into process group `pgid` (0: target's pid).

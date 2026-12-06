@@ -55,7 +55,10 @@ function run(command) {
   });
 }
 
+const toolNames = new Set(tools.map(t => t.name));
+
 async function execute(tool) {
+  if (!toolNames.has(tool.name)) return { error: 'unknown tool' };
   // A protocol failure is fatal, never converted to an ordinary tool result.
   control({ op: 'step', tool: tool.name,
     input_sha256: createHash('sha256').update(JSON.stringify(tool.input)).digest('hex') });
@@ -68,7 +71,6 @@ async function execute(tool) {
       case 'read_file': return (await readFile(tool.input.path, 'utf8')).slice(0, 16384);
       case 'write_file': await writeFile(tool.input.path, tool.input.content); return 'written';
       case 'run': return await run(tool.input.command);
-      default: throw new Error('unknown tool');
     }
   } catch (error) {
     return { error: String(error.message) };

@@ -63,9 +63,13 @@ pub fn parse_env(bytes: &[u8]) -> Result<Vec<&str>, &'static str> {
     let mut entries = Vec::new();
     let mut seen_key = false;
     let mut seen_model = false;
-    for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
         let (name, value) = line.split_once('=').ok_or("expected NAME=value in agent environment")?;
-        if value.is_empty() || value.contains('\0') {
+        if value.is_empty() || value.bytes().any(|b| b.is_ascii_control()) {
             return Err("invalid agent environment entry");
         }
         match name {
@@ -225,12 +229,6 @@ impl Json<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepError<E> {
-    Limit,
-    Failed(E),
-}
-
 /// Each successful step records a snapshot only after both durable operations.
 #[derive(Default)]
 pub struct Steps {
@@ -241,9 +239,8 @@ impl Steps {
     pub fn begin(&self) -> Option<usize> {
         (!self.failed && self.snapshots.len() < STEP_LIMIT).then_some(self.snapshots.len() + 1)
     }
-    pub fn commit(&mut self, id: u32) -> usize {
+    pub fn commit(&mut self, id: u32) {
         self.snapshots.push(id);
-        self.snapshots.len()
     }
     pub fn fail(&mut self) {
         self.failed = true;
@@ -254,24 +251,21 @@ impl Steps {
     pub fn count(&self) -> usize {
         self.snapshots.len()
     }
-    pub fn step<E>(
-        &mut self,
-        snap: impl FnOnce(usize) -> Result<u32, E>,
-        audit: impl FnOnce(usize, u32) -> Result<(), E>,
-    ) -> Result<u32, StepError<E>> {
-        let k = self.begin().ok_or(StepError::Limit)?;
-        match snap(k).and_then(|id| audit(k, id).map(|()| id)) {
-            Ok(id) => {
-                self.commit(id);
-                Ok(id)
-            }
-            Err(error) => {
-                self.fail();
-                Err(StepError::Failed(error))
-            }
-        }
-    }
 }
+
+/// Resolve `agent undo [K|all]` arguments against committed steps into `(K, snapshot_id)`.
+pub fn select_undo<S: AsRef<str>>(args: &[S], steps: &Steps) -> Result<(usize, u32), &'static str> {
+    let k = match args {
+        [] => steps.count(),
+        [x] if x.as_ref() == "all" => 1,
+        [x] => decimal(x.as_ref()).ok_or("expected step K or all")?,
+        _ => return Err("expected undo [K|all]"),
+    };
+    let id = steps.snapshot(k).ok_or("no such step")?;
+    Ok((k, id))
+}
+
+pub const OUTPUT_LINE_LIMIT: usize = 512;
 
 /// Escape every non-ASCII-printable byte, including terminal controls and
 /// Unicode direction controls, so agent output cannot forge console input.
@@ -286,6 +280,38 @@ pub fn escaped(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Split raw agent stdout/stderr bytes into prefixed, escaped console lines
+/// bounded to `OUTPUT_LINE_LIMIT` raw bytes per line.
+pub struct OutputLines {
+    agent: u32,
+    line: Vec<u8>,
+}
+impl OutputLines {
+    pub fn new(agent: u32) -> Self {
+        Self { agent, line: Vec::new() }
+    }
+    pub fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(String)) {
+        for &byte in bytes {
+            if byte == b'\n' || self.line.len() == OUTPUT_LINE_LIMIT {
+                emit(self.format_line());
+                self.line.clear();
+            }
+            if byte != b'\n' {
+                self.line.push(byte);
+            }
+        }
+    }
+    pub fn finish(&mut self, mut emit: impl FnMut(String)) {
+        if !self.line.is_empty() {
+            emit(self.format_line());
+            self.line.clear();
+        }
+    }
+    fn format_line(&self) -> String {
+        format!("[agent {}] {}", self.agent, escaped(&self.line))
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +350,7 @@ mod tests {
             b"{\"op\":\"done\",\"summary\":\"\xff\"}\n",
             b"{\"op\":\"done\",\"summary\":\"\\uD800\"}\n",
             b"{\"op\":\"done\",\"summary\":\"\\uD800A\"}\n",
+            b"{\"op\":\"done\",\"summary\":\"\\uD800DC00\"}\n",
             b"{\"op\":\"done\",\"summary\":\"\\uD800\\u0041\"}\n",
             b"{\"op\":\"done\",\"summary\":\"\\uD800\\uE000\"}\n",
             b"{\"op\":\"done\",\"summary\":\"\\u+041\"}\n",
@@ -337,6 +364,10 @@ mod tests {
             assert!(parse(bad).is_none(), "expected None for {:?}", core::str::from_utf8(bad));
         }
         assert_eq!(parse(b"{\"op\":\"done\",\"summary\":\"a\\uD83D\\uDE00\"}\n"), Some(Request::Done("a😀".into())));
+        assert_eq!(
+            parse(b"{\"op\":\"done\",\"summary\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"}\n"),
+            Some(Request::Done("\"\\/\x08\x0c\n\r\t".into()))
+        );
     }
 
     #[test]
@@ -356,6 +387,7 @@ mod tests {
             "localhost:80",
             "256.1.1.1:80",
             "1.2.3:80",
+            "1.2.3.4.5:80",
             "1.2.3.4:+80",
             "0.0.0.0:80",
             "255.255.255.255:80",
@@ -375,12 +407,31 @@ mod tests {
             assert!(!valid_tool(bad));
         }
         assert!(valid_tool("read_file"));
-        assert_eq!(escaped(b"a\x1b[2J\r\0\\"), "a\\x1b[2J\\x0d\\x00\\x5c");
+        assert_eq!(escaped(b"a\x1b[2J\r\0\\\x7f\x9b\xe2\x80\xae"), "a\\x1b[2J\\x0d\\x00\\x5c\\x7f\\x9b\\xe2\\x80\\xae");
+    }
+
+    #[test]
+    fn agent_output_lines_escapes_splits_at_512_and_flushes_tail() {
+        let mut lines = OutputLines::new(3);
+        let mut out = Vec::new();
+        lines.push(b"a\x1b[2J\n", |s| out.push(s));
+        let long = alloc::vec![b'x'; 600];
+        lines.push(&long, |s| out.push(s));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], "[agent 3] a\\x1b[2J");
+        assert_eq!(out[1], format!("[agent 3] {}", "x".repeat(512)));
+        lines.push(b"\x9b\xe2\x80\xae", |s| out.push(s));
+        lines.finish(|s| out.push(s));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2], format!("[agent 3] {}\\x9b\\xe2\\x80\\xae", "x".repeat(88)));
+        // Empty finish emits nothing.
+        lines.finish(|s| out.push(s));
+        assert_eq!(out.len(), 3);
     }
 
     #[test]
     fn agent_env_parser_validates_allowlist_duplicates_and_bounds() {
-        let ok = b"# comment\n\nANTHROPIC_API_KEY=sk-test\nANTHROPIC_MODEL=mock\n";
+        let ok = b"   \t \n  # indented comment\n# comment\n\nANTHROPIC_API_KEY=sk-test\nANTHROPIC_MODEL=mock\n";
         assert_eq!(parse_env(ok), Ok(alloc::vec!["ANTHROPIC_API_KEY=sk-test", "ANTHROPIC_MODEL=mock"]));
         let key_only = b"ANTHROPIC_API_KEY=k\n";
         assert_eq!(parse_env(key_only), Ok(alloc::vec!["ANTHROPIC_API_KEY=k"]));
@@ -400,6 +451,9 @@ mod tests {
             b"ANTHROPIC_API_KEY=\n",
             b"ANTHROPIC_API_KEY=a\nANTHROPIC_MODEL=\n",
             b"ANTHROPIC_API_KEY=a\0b\n",
+            b"ANTHROPIC_API_KEY=k\r",
+            b"ANTHROPIC_API_KEY=k\x1b\n",
+            b"ANTHROPIC_API_KEY=k\x7f\n",
             b"ANTHROPIC_API_KEY=a\nANTHROPIC_MODEL=m\0n\n",
             b"ANTHROPIC_API_KEY\n",
             b"ANTHROPIC_API_KEY=\xff\n",
@@ -409,36 +463,34 @@ mod tests {
     }
 
     #[test]
-    fn agent_steps_snapshot_then_audit_and_fail_closed() {
-        use core::cell::Cell;
-        let order = Cell::new(0);
+    fn agent_steps_begin_commit_fail_and_undo_selection() {
         let mut steps = Steps::default();
-        assert_eq!(
-            steps.step(
-                |k| {
-                    assert_eq!(k, 1);
-                    order.set(1);
-                    Ok::<_, ()>(42)
-                },
-                |k, id| {
-                    assert_eq!((k, id, order.get()), (1, 42, 1));
-                    order.set(2);
-                    Ok(())
-                }
-            ),
-            Ok(42)
-        );
-        assert_eq!(order.get(), 2);
-        assert_eq!(steps.snapshot(1), Some(42));
-        assert_eq!(
-            steps.step(|_| Err("snap"), |_, _| panic!("audit after refused snap")),
-            Err(StepError::Failed("snap"))
-        );
-        assert_eq!(steps.begin(), None);
-        let mut steps = Steps::default();
-        assert_eq!(steps.step(|_| Ok(9), |_, _| Err("audit")), Err(StepError::Failed("audit")));
+        assert_eq!(select_undo::<&str>(&[], &steps), Err("no such step"));
+        assert_eq!(select_undo(&["all"], &steps), Err("no such step"));
+        // begin does not push or advance until commit.
+        assert_eq!(steps.begin(), Some(1));
+        assert_eq!(steps.count(), 0);
         assert_eq!(steps.snapshot(1), None);
+        assert_eq!(steps.begin(), Some(1));
+        steps.commit(10);
+        steps.commit(20);
+        steps.commit(30);
+        assert_eq!(steps.count(), 3);
+        assert_eq!(steps.begin(), Some(4));
+        assert_eq!(select_undo::<&str>(&[], &steps), Ok((3, 30)));
+        assert_eq!(select_undo(&["all"], &steps), Ok((1, 10)));
+        assert_eq!(select_undo(&["1"], &steps), Ok((1, 10)));
+        assert_eq!(select_undo(&["2"], &steps), Ok((2, 20)));
+        assert_eq!(select_undo(&["3"], &steps), Ok((3, 30)));
+        assert_eq!(select_undo(&["0"], &steps), Err("no such step"));
+        assert_eq!(select_undo(&["4"], &steps), Err("no such step"));
+        assert_eq!(select_undo(&["02"], &steps), Err("expected step K or all"));
+        assert_eq!(select_undo(&["1", "2"], &steps), Err("expected undo [K|all]"));
+        // fail latches permanently while keeping committed snapshots visible for undo.
+        steps.fail();
         assert_eq!(steps.begin(), None);
+        assert_eq!(steps.snapshot(2), Some(20));
+        assert_eq!(select_undo::<&str>(&[], &steps), Ok((3, 30)));
     }
 
     #[test]
@@ -452,11 +504,12 @@ mod tests {
         assert!(!can_start(0, 60));
         let mut steps = Steps::default();
         for k in 1..=60 {
-            assert_eq!(steps.step(|_| Ok::<_, ()>(k), |_, _| Ok(())), Ok(k));
+            assert_eq!(steps.begin(), Some(k));
+            steps.commit(k as u32);
         }
         assert_eq!(steps.count(), 60);
         assert_eq!(steps.snapshot(60), Some(60));
         assert_eq!(steps.snapshot(61), None);
-        assert_eq!(steps.step::<()>(|_| panic!("61st snapshot"), |_, _| panic!("61st audit")), Err(StepError::Limit));
+        assert_eq!(steps.begin(), None);
     }
 }

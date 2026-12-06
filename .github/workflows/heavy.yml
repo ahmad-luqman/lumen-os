@@ -44,9 +44,12 @@ on:
       - 'tools/harness/lumen_harness/mock_claude.py'
       - 'tools/harness/lumen_harness/netfix.py'
       - 'kernel/src/linux/process/agent.rs'
+      - 'kernel/src/linux/process/table.rs'
+      - 'kernel/src/linux/process.rs'
       - 'kernel/src/linux/sandbox.rs'
       - 'kernel/src/shell/commands.rs'
       - 'crates/lumen-shell/src/agent.rs'
+      - 'crates/lumen-net/src/namespace.rs'
   schedule:
     - cron: '23 3 * * *'
 
@@ -118,9 +121,12 @@ jobs:
                   "tools/harness/lumen_harness/mock_claude.py",
                   "tools/harness/lumen_harness/netfix.py",
                   "kernel/src/linux/process/agent.rs",
+                  "kernel/src/linux/process/table.rs",
+                  "kernel/src/linux/process.rs",
                   "kernel/src/linux/sandbox.rs",
                   "kernel/src/shell/commands.rs",
                   "crates/lumen-shell/src/agent.rs",
+                  "crates/lumen-net/src/namespace.rs",
                   "tools/harness/lumen_harness/gvisor.py",
                   "tools/harness/lumen_harness/gvisor_guest.py",
                   "tools/mkrootfs-gvisor.sh",

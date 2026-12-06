@@ -172,12 +172,21 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
                 120,
             )
             assert re.search(r"agent \d+ started", output), output
-            wait_for_output(m, start, rf"(?m){AGENT_REQUEST}", 480)
+            wait_for_output(
+                m,
+                start,
+                r"Answer: agent allow \d+\.\d+ 10\.0\.2\.100:80 \| agent deny \d+\.\d+",
+                480,
+            )
             started = re.search(AGENT_STARTED, m.output[start:], re.MULTILINE)
             request = re.search(AGENT_REQUEST, m.output[start:], re.MULTILINE)
             assert started and request
             n, sandbox = started["number"], started["sandbox"]
             assert request["number"] == n and request["peer"] == "10.0.2.100:80"
+            assert (
+                f"Answer: agent allow {request['request']} 10.0.2.100:80"
+                f" | agent deny {request['request']}" in m.output[start:]
+            ), m.output[start:]
             assert "NoEnt" not in agent_run("vfstest stat /srv/agent/hello.txt")
             assert "hello from Claude" in agent_run("vfstest cat /srv/agent/hello.txt")
             assert "peer does not match" in agent_run(
