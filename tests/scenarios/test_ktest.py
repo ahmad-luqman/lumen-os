@@ -505,9 +505,9 @@ VFS_EXACT_LINES = {
         r"\(ro_compat 0x[0-9a-f]+, s_flags 0x0\)"
     ): 1,
     rf"WARN  vfs: ext4 on {_DEV}: mounting read-only: the journal needs recovery \(ro_compat 0x[0-9a-f]+\)": 1,
-    # #660: direct audit write, flush, and bounds-shaped device errors.
-    klog.AUDIT_VOLUME_DEVICE_ERROR: 3,
-    klog.AUDIT_STORE_FULL_DEVICE_ERROR: 2,
+    # #660: audit write/flush errors, including deterministic live-undo races.
+    klog.AUDIT_VOLUME_DEVICE_ERROR: 6,
+    klog.AUDIT_STORE_FULL_DEVICE_ERROR: 3,
 }
 
 

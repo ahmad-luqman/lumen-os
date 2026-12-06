@@ -178,7 +178,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   predicates, set-once SERVICE publication, torn-tail recovery and eight
   durability/queue/failure ktests (#660 rounds 1–2), including no-flush refusal
   and StoreFull-to-Device escalation. `ext4_audit_trip_during_store_full_reset_refreezes_writeback`
-  injects an audit trip during live undo's latch reset.
+  injects an audit trip during live undo's latch reset. The adjacent
+  `ext4_audit_failure_before_undo_commit_refuses_without_writes` and
+  `ext4_audit_failure_after_undo_commit_reports_frozen` pin the audit-failure
+  admission check under 7a and fatal-latch completion check (#660).
   `SnapDevice::bind_volume` associates the weak mounted volume so audit
   write/flush failures trip its Device latch after releasing 7a; ext4 mount
   registers that reference.

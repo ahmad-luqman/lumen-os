@@ -821,7 +821,10 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     }
 
     fn check_undo_allowed(&self) -> Result<(), SnapError> {
-        if self.table.undo_target.is_some() || self.is_committing() || self.base_info.read_only {
+        // This is rechecked by execute_live_undo under the same engine lock as
+        // audit writes, immediately before publishing the undo commit table.
+        if self.audit_io_failed || self.table.undo_target.is_some() || self.is_committing() || self.base_info.read_only
+        {
             return Err(SnapError::ReadOnly);
         }
         Ok(())

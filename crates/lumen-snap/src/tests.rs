@@ -2172,3 +2172,31 @@ fn oom_during_merge_refuses_snapshot_commit_and_open_without_serving_stale_block
     assert_eq!(rep, RecoveryReport::Clean);
     assert_eq!(read_volume_blocks(&eng2, 16), before_blocks);
 }
+
+#[test]
+fn audit_failure_refuses_prepared_undo_before_table_write() {
+    for flush in [false, true] {
+        let base = make_base(8, false);
+        let store = make_store(64, 2, STORE_ID);
+        let (mut engine, _) = SnapEngine::open_and_recover(base, store.clone()).unwrap();
+        engine.take_snapshot_with_base_marker("audit-race", 0).unwrap();
+        engine.write_sectors(SECTORS_PER_BLOCK, &[0x33; 512]).unwrap();
+        let prepared = engine.prepare_live_undo(UndoTarget::Latest).unwrap();
+        let volume = read_volume_blocks(&engine, 8);
+        if flush {
+            store.inject_flush_error(BlockError::Io);
+        } else {
+            store.inject_write_error(BlockError::Io);
+        }
+        assert_eq!(engine.write_audit_sector(0, &[1; 512]), Err(BlockError::Io));
+        let durable = store.durable_snapshot();
+        store.clear_logs();
+        assert_eq!(engine.check_prepared_undo(&prepared), Err(SnapError::ReadOnly));
+        assert_eq!(engine.execute_live_undo(prepared), Err(SnapError::ReadOnly));
+        assert_eq!(engine.undo_pending(), None);
+        assert_eq!(read_volume_blocks(&engine, 8), volume);
+        assert_eq!(store.durable_snapshot(), durable);
+        assert!(store.write_log().is_empty());
+        assert_eq!(store.flush_calls(), 0);
+    }
+}
