@@ -455,15 +455,20 @@ fn fork_map_error(err: MapError) -> UserVmError {
 }
 
 /// Snapshot sizes while Lock 1 keeps every mapped-file reference live.
-fn file_sizes(inner: &AddressSpaceInner) -> Result<BTreeMap<u64, u64>, UserVmError> {
+/// A stale backing inode (e.g. retired by live `undo`, #658) yields `None` so
+/// `fork_copy` succeeds and preserves existing private CoW leaves while
+/// non-resident pages keep faulting with `SIGBUS`.
+fn file_sizes(inner: &AddressSpaceInner) -> Result<BTreeMap<u64, Option<u64>>, UserVmError> {
     inner
         .mapped_files
         .iter()
-        .map(|(&id, file)| {
-            file.inode().stat().map(|stat| (id, stat.size)).map_err(|err| {
+        .map(|(&id, file)| match file.inode().stat() {
+            Ok(stat) => Ok((id, Some(stat.size))),
+            Err(VfsError::Stale) => Ok((id, None)),
+            Err(err) => {
                 log::error!(target: "mm", "fork stat failed for mapped file {id}: {err:?}");
-                UserVmError::OutOfMemory
-            })
+                Err(UserVmError::OutOfMemory)
+            }
         })
         .collect()
 }
@@ -582,7 +587,7 @@ fn fork_inherits(
     vma: &Vma,
     va: VirtAddr,
     leaf: &lumen_mm::paging::Mapping,
-    sizes: &BTreeMap<u64, u64>,
+    sizes: &BTreeMap<u64, Option<u64>>,
 ) -> bool {
     if leaf.shared || vma.flags.contains(VmaFlags::DONTFORK) {
         return false;
@@ -596,8 +601,8 @@ fn fork_inherits(
         }
     }
     if let Backing::File(fm) = vma.backing
-        && fm.offset + (va.as_u64() - vma.start)
-            >= *sizes.get(&fm.file_id).expect("every file VMA has a mapped_files entry and a size")
+        && let Some(size) = *sizes.get(&fm.file_id).expect("every file VMA has a mapped_files entry and a size")
+        && fm.offset + (va.as_u64() - vma.start) >= size
     {
         return false; // never inherit a private copy wholly past EOF
     }
@@ -1796,7 +1801,7 @@ impl AddressSpace {
         parent: &AddressSpaceInner,
         child: &Self,
         _copied: &mut AddressSpaceInner,
-        sizes: &BTreeMap<u64, u64>,
+        sizes: &BTreeMap<u64, Option<u64>>,
     ) -> Result<(), UserVmError> {
         let mut count = 0;
         let mut addr = USER_MIN;

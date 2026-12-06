@@ -13731,3 +13731,71 @@ crate::ktest!(
         Ok(())
     }
 );
+
+crate::ktest!(
+    fn ext4_live_undo_fork_preserves_stale_private_cow_page() {
+        use self::ktest_util::*;
+        use crate::mm::user_vm::{AddressSpace, FaultResult, MapLock, Sharing, file_vm_open};
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use lumen_vm::{MapPlace, Prot};
+
+        let s = snap_ext4(0x7e, 64, 64, 492, true)?;
+        s.fs.sync().map_err(|_| "sync pre")?;
+        s.snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
+
+        // Create a 2-page file after the snapshot so `live_undo` retires it stale.
+        let f = s.root.create(b"stale-fork", 0o644).map_err(|_| "create stale-fork")?;
+        let mut data = alloc::vec![b'A'; 2 * PAGE_SIZE];
+        data[PAGE_SIZE..].fill(b'B');
+        f.write_at(0, &data).map_err(|_| "write stale-fork")?;
+
+        let parent = Arc::new(AddressSpace::new().map_err(|_| "parent space")?);
+        let va = parent
+            .mmap_file(
+                MapPlace::Hint(None),
+                (2 * PAGE_SIZE) as u64,
+                Prot::READ | Prot::WRITE,
+                file_vm_open(&f)?,
+                0,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "mmap private")?;
+
+        // Write page 0 to create a private CoW copy; leave page 1 untouched.
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(parent.clone());
+            kassert_eq!(copy_to_user(va, b"COW-OK"), Ok(()));
+        }
+
+        let report = s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest).map_err(|_| "live_undo")?;
+        kassert_eq!(report.stale_inodes, 1);
+        kassert!(f.is_stale());
+
+        // Forking with a stale mapped file VMA must succeed, inherit the private
+        // CoW copy into the child, and keep untouched pages faulting with SIGBUS.
+        let child = parent.fork_copy().map_err(|_| "fork_copy with stale mapping")?;
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(child.clone());
+            let mut buf = [0u8; 6];
+            kassert_eq!(copy_from_user(&mut buf, va), Ok(()));
+            kassert_eq!(&buf, b"COW-OK");
+            // Writing in the child CoW-splits the private page without touching the stale inode.
+            kassert_eq!(copy_to_user(va, b"CHILD!"), Ok(()));
+        }
+        kassert_eq!(child.handle_page_fault(va + PAGE_SIZE as u64, 0x4), FaultResult::BusError);
+
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(parent.clone());
+            let mut buf = [0u8; 6];
+            kassert_eq!(copy_from_user(&mut buf, va), Ok(()));
+            kassert_eq!(&buf, b"COW-OK");
+        }
+        kassert_eq!(parent.handle_page_fault(va + PAGE_SIZE as u64, 0x4), FaultResult::BusError);
+
+        child.teardown();
+        parent.teardown();
+        Ok(())
+    }
+);

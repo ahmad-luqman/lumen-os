@@ -743,6 +743,7 @@ tests = [
     "ktest:lumen_kernel::vfs::ext4::ext4_corrupt_trip_after_store_full_escalates_and_refuses_undo",
     "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_clean_has_journal_volume_succeeds",
     "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_wakes_blocked_advisory_lock_waiters",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_fork_preserves_stale_private_cow_page",
     "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_out_of_order_guard_drop_keeps_thread_active_until_last",
     "ktest:lumen_kernel::shell::snap::snap_engine_io_errors_trip_device_latch_and_store_full_allows_undo",
     "ktest:lumen_kernel::shell::snap::snap_step5_failure_recovers_via_boot_attach_undone",
