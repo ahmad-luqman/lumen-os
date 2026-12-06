@@ -91,12 +91,15 @@ def require_runtime_rootfs(path: Path | None = None) -> Path:
     )
 
 
-# Heavy shard budget method (shared by `test_gui.py` and `test_runtimes.py`):
+# Heavy shard budget method (shared by `test_gui.py`, `test_runtimes.py` and `test_agent.py`):
 # count each shard as main's last measured heavy-job duration (total job time
 # including build/setup) plus the worst-case watchdog sum of every gate added
 # since that run, keeping every shard under 50 of `heavy.yml`'s 60 minutes.
 # Main run 47267054394 (covering gVisor, `test_mm_scale`, and M10 D1-D4):
 # shards 1-4 took 29.6 / 44.6 / 19.8 / 24.9 min.
+# Gates placed since run 47267054394:
+# - shard 3: PTY gate (`test_gui.py`, ~26.0 min) -> ~45.8 min;
+# - shard 4: `agent-heavy` (`test_agent.py`, ~20.3 min) -> ~45.2 min.
 def require_heavy_shard(name: str, slot: int) -> None:
     """Run a non-gVisor heavy test once across `heavy.yml`'s KVM shards."""
     import pytest

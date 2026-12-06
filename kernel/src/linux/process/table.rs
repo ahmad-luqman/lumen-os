@@ -179,6 +179,10 @@ impl ProcTable {
     pub(super) fn lookup_thread(&self, tid: u32) -> Option<Arc<UserThread>> {
         self.threads.get(&tid).cloned()
     }
+
+    pub(super) fn thread_exists(&self, tid: u32) -> bool {
+        self.threads.get(&tid).is_some_and(|t| !t.is_exiting())
+    }
     pub(super) fn active_pids(&self) -> Vec<u32> {
         self.procs.keys().copied().filter(|&pid| pid != INIT_PID).collect()
     }
@@ -786,18 +790,24 @@ impl ProcTable {
         })
     }
 
-    /// Send `signal` to every live (non-zombie) process in session `sid` under
-    /// one `PROCS` hold, so a pid reused after a snapshot can never be hit.
-    /// Returns the number of live members signaled.
-    pub(super) fn signal_session(&mut self, sid: u32, signal: Signal) -> usize {
+    /// Send `signal` to every live (non-zombie) process matching `matches`
+    /// under one `PROCS` hold, reusing caller-reserved `notified` capacity so
+    /// nothing allocates under the `PROCS` spinlock.
+    fn signal_matching(
+        &mut self,
+        signal: Signal,
+        notified: &mut Vec<(u32, lumen_proc::StateChange, lumen_proc::WaitStatus)>,
+        mut matches: impl FnMut(&ProcTree, u32, &Process) -> bool,
+    ) -> usize {
+        debug_assert!(notified.capacity() >= self.procs.len());
+        notified.clear();
         let info = SigInfo::new(signal, general::SI_KERNEL as i32);
         let mut count = 0;
-        let mut notified: Vec<(u32, lumen_proc::StateChange, lumen_proc::WaitStatus)> = Vec::new();
         for (&pid, process) in &self.procs {
-            if pid == INIT_PID || self.tree.sid(pid) != Some(sid) {
+            if pid == INIT_PID || matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
                 continue;
             }
-            if matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
+            if !matches(&self.tree, pid, process) {
                 continue;
             }
             count += 1;
@@ -809,10 +819,34 @@ impl ProcTable {
                 notified.push((pid, change, status));
             }
         }
-        for (pid, change, status) in notified {
+        for (pid, change, status) in notified.drain(..) {
             self.notify_change(pid, change, status);
         }
         count
+    }
+
+    /// Send `signal` to every live (non-zombie) process whose real, effective,
+    /// saved or filesystem UID equals `uid` under one `PROCS` hold.
+    /// Returns the number of live processes signaled.
+    pub(super) fn signal_uid(
+        &mut self,
+        uid: u32,
+        signal: Signal,
+        notified: &mut Vec<(u32, lumen_proc::StateChange, lumen_proc::WaitStatus)>,
+    ) -> usize {
+        self.signal_matching(signal, notified, |_, _, process| process.has_uid(uid))
+    }
+
+    /// Send `signal` to every live (non-zombie) process in session `sid` under
+    /// one `PROCS` hold, so a pid reused after a snapshot can never be hit.
+    /// Returns the number of live members signaled.
+    pub(super) fn signal_session(
+        &mut self,
+        sid: u32,
+        signal: Signal,
+        notified: &mut Vec<(u32, lumen_proc::StateChange, lumen_proc::WaitStatus)>,
+    ) -> usize {
+        self.signal_matching(signal, notified, |tree, pid, _| tree.sid(pid) == Some(sid))
     }
 
     /// Send one thread-directed SI_KERNEL SIGKILL to the first live thread

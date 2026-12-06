@@ -37,3 +37,43 @@ tests = [
     "ktest:lumen_kernel::vfs::ext4::ext4_audit_failure_before_undo_commit_refuses_without_writes",
     "ktest:lumen_kernel::vfs::ext4::ext4_audit_failure_after_undo_commit_reports_frozen",
 ]
+
+[[feature]]
+name = "Agent protocol, exact peers, escaped output and step limit (#661)"
+milestone = "M11"
+tests = ["cargo:lumen-shell"]
+
+[[feature]]
+name = "Agent control isolation, framing, grants, teardown and fail-closed snapshots (#661)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_control_framing_and_4k_limit",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_step_reply_follows_snapshot",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_refused_snapshot_fails_closed",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_control_cloexec_and_proc_reopen",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_null_stdin_session_and_no_console",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_second_concurrent_request_is_refused",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_grant_requires_repeated_peer_and_one_answer",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_grant_allow_widens_and_keeps_peers_across_grants",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_grant_wait_interrupts_on_stop_exit_release_not_nonfatal",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_setsid_descendant_is_killed_by_stop_and_exit",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_one_active_session_at_a_time",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_active_clears_after_started_done_or_exit",
+    "ktest:lumen_kernel::linux::sandbox::sandbox_agent_env_metadata_requires_root_and_private_mode",
+]
+
+[[feature]]
+name = "Agent JS loop, pinned SDK fetch, mock API and heavy-shard gating (#661)"
+milestone = "M11"
+tests = [
+    "harness:test_agent_program::*",
+    "harness:test_agent_sdk::*",
+    "harness:test_mock_claude::*",
+    "harness:test_ci_config::test_agent_shard_and_missing_image_fail_closed_in_ci[*]",
+]
+
+[[feature]]
+name = "agent-heavy"
+milestone = "M11"
+tier = "heavy"
+tests = ["scenario:test_agent::test_userspace_agent_undo_and_capability_denial"]

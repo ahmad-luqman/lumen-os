@@ -473,3 +473,80 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
   function. To debug it, run `make debug`, which starts QEMU paused with
   gdb attached at `kmain`. [CLAUDE.md](../CLAUDE.md) explains how to read
   the test artifacts.
+
+**Userspace Claude agent** (M11 C2, #661): build the optional image with
+`make deps-agent rootfs-agent`. It contains the official Anthropic SDK and
+Node from the pinned runtimes image. Today the agent runs end to end only in
+the mock scenario (which attaches virtio-net, a snapshot store, the per-run CA
+and 2 GiB of RAM; the agent refuses to start unless at least 61 of the 64
+layers are free):
+
+```bash
+make deps-agent rootfs-agent
+uv run pytest tests/scenarios/test_agent.py -k userspace_agent
+```
+
+Before launching, install `/etc/lumen-agent.env` on the rootfs image as
+root-owned with no group or other access (`mode & 0o077 == 0`, e.g. `0600` or
+`0400`). The kernel shell cannot create mode-0600 files, so install it from the
+host with `debugfs` (as `test_agent.py` does):
+
+```bash
+debugfs -w -R 'write /path/to/agent.env /etc/lumen-agent.env' build/alpine-agent.ext4
+debugfs -w -R 'set_inode_field /etc/lumen-agent.env mode 0100600' build/alpine-agent.ext4
+```
+
+`/etc/lumen-agent.env` is a literal `NAME=value` file (at most 4 KiB, valid
+UTF-8, no shell quotes or expansion); `#` comment lines and blank lines are
+ignored. Only `ANTHROPIC_API_KEY` (required) and `ANTHROPIC_MODEL` (optional;
+defaults to `claude-sonnet-5-5`) are accepted—any unknown key, duplicate key,
+empty value or ASCII control byte refuses launch. The kernel reads it before
+entering the sandbox and places its entries in Node's environment;
+`/etc/lumen-agent.env` is outside the sandbox's mounts, `agent.mjs` strips
+`ANTHROPIC_*` before spawning `run` children, and Lumen has no
+`/proc/<pid>/environ`, `mem` or ptrace, so the key is reachable only inside
+Node (`dumpable` stays 0 so Node's other `/proc/<pid>` entries remain
+root-owned). The key is still in Node's memory: this is the interim
+configuration until the keychain exists. The mock scenario installs
+`ANTHROPIC_API_KEY=lumen-dummy` and `ANTHROPIC_MODEL=mock`.
+
+```text
+agent --api 10.0.2.100:8443 -- write hello.txt and test network authority
+agent allow 1.1 10.0.2.100:80
+agent deny 1.1
+agent stop 1
+agent undo all
+agent undo 2
+```
+
+`--api` sets `ANTHROPIC_BASE_URL=https://A:P` and initially permits only that
+exact routable TCP peer (unspecified, broadcast, multicast and loopback IPv4
+addresses are refused for both `--api` and grants). `--api` takes an IP whose
+server certificate must name that IP in its SAN, so reaching a real API
+endpoint requires a proxy with an IP certificate; the mock fixture installs its
+per-run CA, and Node uses `/etc/ssl/certs/ca-certificates.crt` as
+`NODE_EXTRA_CA_CERTS`. A grant prompt names the peer and request; `allow` must
+repeat both exactly. Denial is a tool result, while a failed snapshot or audit
+append stops the agent loop. Each tool first requests a snapshot (at most 60).
+A hung store may block an audit append indefinitely, as with `audit` itself;
+`agent stop` waits until the agent leaves a hung audit append, and launching an
+agent holds the launch lock across `session_start` so a hung store blocks
+`sandbox` and `agent` as well.
+
+The agent runs in the background with a new uid, no capabilities, no new
+privileges, private mount/network namespaces and a default 512 MiB memory
+budget. `/srv/agent` is its writable `/`; `/bin`, `/lib`, `/usr`, and `/etc/ssl`
+are read-only binds. Its stdin is `/dev/null`, and stdout/stderr are prefixed
+`[agent N]` with control bytes escaped. It has no controlling terminal. Its
+private fd 3 is closed on exec and cannot be reopened through procfs.
+Only one agent may be active against this shared workspace; because each
+session has its own uid, a later agent can read but not change or delete files
+an earlier agent created (the user can, and `agent undo` restores them).
+`agent stop` and agent exit kill every live process carrying that session's
+sandbox uid (including `setsid` descendants) before releasing the slot.
+`agent undo` uses the most recent session's step snapshots and always restores
+the **whole volume**, including unrelated processes' changes: `undo K` restores
+the volume as it was *before* step K ran, `all` restores before step 1, and no
+argument restores before the latest step (undoing only the last tool). Session
+numbers, sandbox ids and step mappings restart on each boot, so the persistent
+audit log's `agent` field is unique only within a boot.

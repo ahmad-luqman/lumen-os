@@ -398,3 +398,16 @@ $(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/alpine-image-lib
 
 rootfs-runtimes: $(BUILD)/alpine-runtimes.ext4 ## Build the deterministic M10 runtime image with offline sources
 
+
+# M11 C2: opt-in SDK fetch and deterministic agent image.
+.PHONY: deps-agent rootfs-agent
+deps-agent: ## Fetch and verify the pinned official Anthropic SDK
+	python3 tools/lumen-agent/fetch.py
+
+$(BUILD)/deps/agent/.lock: tools/lumen-agent/sdk.lock tools/lumen-agent/fetch.py
+	python3 tools/lumen-agent/fetch.py
+
+$(BUILD)/alpine-agent.ext4: tools/lumen-agent/mkrootfs.sh tools/lumen-agent/agent.mjs tools/lumen-agent/sdk.lock $(BUILD)/deps/agent/.lock tools/alpine-image-lib.sh tools/ext4-image.sh tools/ext4-signed-hash.sh tools/alpine-lock.py tools/runtime-sources.py $(RUNTIME_SOURCE_FILES) $(BUILD)/deps/alpine-runtimes/.lock $(BUILD)/deps/alpine-minirootfs/.version
+	bash tools/lumen-agent/mkrootfs.sh $@
+
+rootfs-agent: $(BUILD)/alpine-agent.ext4 ## Build the deterministic runtime image with the userspace agent

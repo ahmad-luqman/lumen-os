@@ -5,13 +5,65 @@ use super::{
     exec::Exec,
     process::{self, ConsoleIo, Stdio},
 };
-use crate::{shell::Ctx, term::Place};
-use alloc::{string::String, sync::Arc, vec::Vec};
+use crate::{mm::user_vm::LoadedProgram, shell::Ctx, term::Place};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 use lumen_cred::{CAP_IPC_LOCK, CAP_NET_BIND_SERVICE, Creds};
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
-static LAUNCH: crate::sync::SleepMutex<()> = crate::sync::SleepMutex::new(());
+static LAUNCH: crate::sync::SleepMutex<Vec<u32>> = crate::sync::SleepMutex::new(Vec::new());
+
+/// True if any live process with an address space carries `uid` as its real,
+/// effective, saved or filesystem UID.
+pub(crate) fn uid_in_use(uid: u32) -> bool {
+    process::active_pids()
+        .into_iter()
+        .filter_map(process::lookup)
+        .any(|p| p.address_space().is_some() && p.has_uid(uid))
+}
+
+fn check_agent_launch_uids(agent_uids: &mut Vec<u32>, uid: u32) -> Result<(), String> {
+    agent_uids.retain(|&u| uid_in_use(u));
+    if !agent_uids.is_empty() {
+        return Err("an earlier agent process is still alive".into());
+    }
+    if uid_in_use(uid) {
+        return Err("sandbox uid belongs to a live process".into());
+    }
+    Ok(())
+}
+
+/// Perform the initial exec load, credential commit and mm installation shared
+/// by `sandbox` and `launch_agent`. Each caller keeps its own `dumpable` policy.
+fn load_initial(
+    p: &process::Process,
+    exec: &Exec,
+    creds: &Creds,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    path: &[u8],
+) -> Result<(LoadedProgram, lumen_cred::ExecResult), String> {
+    let facts = exec.credential_facts().map_err(|e| format!("{e}"))?;
+    let result = creds.exec(facts, true, false);
+    let (space, program) = exec
+        .load_with_stack(
+            argv,
+            envp,
+            path,
+            lumen_vm::StackSize::DEFAULT,
+            u64::MAX,
+            p.address_space().and_then(|mm| mm.budget().cloned()),
+        )
+        .map_err(|e| format!("{e}"))?;
+    space
+        .set_exec_ids(program.aux_start(argv.len(), envp.len()), exec.has_interp(), &result)
+        .map_err(|_| String::from("initial stack failed"))?;
+    p.update_creds(|_| Ok((result.creds.clone(), ()))).map_err(|_| String::from("initial exec credentials"))?;
+    process::set_exe_path(exec.exe_path());
+    process::set_exe_location(exec.exe_location());
+    process::replace_current_mm(Arc::new(space));
+    Ok((program, result))
+}
 
 /// Run with a unique non-root identity and an explicit, bounded ambient grant.
 #[cfg_attr(feature = "ktest", allow(dead_code))]
@@ -99,13 +151,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         Place::Window(_) => return ctx.fail("sandbox: use serial or a virtual terminal"),
     };
     let _launch = LAUNCH.lock();
-    if process::active_pids().into_iter().filter_map(process::lookup).any(|p| {
-        if p.address_space().is_none() {
-            return false;
-        }
-        let c = p.creds();
-        [c.uids().real, c.uids().effective, c.uids().saved, c.uids().fs].contains(&uid)
-    }) {
+    if uid_in_use(uid) {
         return ctx.fail("sandbox: uid belongs to a live process");
     }
     let command = &args[i + 1..];
@@ -154,27 +200,9 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
                 None => Exec::from_path(&path),
             }
             .map_err(|e| alloc::format!("{e}"))?;
-            let facts = exec.credential_facts().map_err(|e| alloc::format!("{e}"))?;
-            let result = creds.exec(facts, true, false);
             let argv: Vec<&[u8]> = command.iter().map(|s| s.as_bytes()).collect();
             let envp: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/tmp", b"TERM=vt100"];
-            let (space, program) = exec
-                .load_with_stack(
-                    &argv,
-                    &envp,
-                    path.as_bytes(),
-                    lumen_vm::StackSize::DEFAULT,
-                    u64::MAX,
-                    p.address_space().and_then(|mm| mm.budget().cloned()),
-                )
-                .map_err(|e| alloc::format!("{e}"))?;
-            space
-                .set_exec_ids(program.aux_start(argv.len(), envp.len()), exec.has_interp(), &result)
-                .map_err(|_| String::from("initial stack failed"))?;
-            p.update_creds(|_| Ok((result.creds.clone(), ()))).expect("initial exec credentials");
-            process::set_exe_path(exec.exe_path());
-            process::set_exe_location(exec.exe_location());
-            process::replace_current_mm(Arc::new(space));
+            let (program, result) = load_initial(&p, &exec, &creds, &argv, &envp, path.as_bytes())?;
             p.dumpable.store(u8::from(result.dumpable), Ordering::Release);
             Ok::<_, String>(program)
         })();
@@ -391,7 +419,7 @@ crate::ktest!(
 );
 
 /// Parse positive, page-aligned binary sizes without wrapping or rounding up.
-fn memory_limit(value: &str) -> Option<u64> {
+pub(crate) fn memory_limit(value: &str) -> Option<u64> {
     let (number, scale) = if let Some(number) = value.strip_suffix(['K', 'M', 'G']) {
         let scale = match value.as_bytes().last()? {
             b'K' => 1024u64,
@@ -422,3 +450,174 @@ crate::ktest!(
         Ok(())
     }
 );
+
+const LAUNCH_WAIT_SLEEP_NS: u64 = 1_000_000;
+const LAUNCH_WARN_ROUNDS: u32 = 30_000;
+
+fn check_env_metadata(uid: u32, mode: u16) -> Result<(), &'static str> {
+    if uid != 0 || mode & 0o077 != 0 {
+        return Err("/etc/lumen-agent.env must be root-owned with no group or other access");
+    }
+    Ok(())
+}
+
+crate::ktest!(
+    fn sandbox_agent_env_metadata_requires_root_and_private_mode() {
+        use crate::{kassert, kassert_eq};
+        kassert_eq!(check_env_metadata(0, 0o100600), Ok(()));
+        kassert_eq!(check_env_metadata(0, 0o600), Ok(()));
+        kassert_eq!(check_env_metadata(0, 0o100700), Ok(()));
+        kassert_eq!(check_env_metadata(0, 0o700), Ok(()));
+        kassert!(check_env_metadata(0, 0o100640).is_err());
+        kassert!(check_env_metadata(0, 0o100604).is_err());
+        kassert!(check_env_metadata(1000, 0o100600).is_err());
+        Ok(())
+    }
+);
+
+/// Reserve the monotonic sandbox identity used by C2's audit and namespaces.
+pub(crate) fn agent_identity() -> Result<(u32, u32), String> {
+    let number = NEXT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| "sandbox ids exhausted")?;
+    let uid = 100000u32.checked_add(number).ok_or("sandbox uids exhausted")?;
+    Ok((number, uid))
+}
+
+/// Launch C2 through the same checked mount setup and credential transition as
+/// `sandbox`. Only null/pipe stdio exists before node loads; fd 3 is added last.
+pub(crate) fn launch_agent(
+    session: Arc<process::agent::Session>,
+    peer: lumen_shell::agent::Peer,
+    pages: u64,
+    task: String,
+) -> Result<(), String> {
+    use lumen_vfs::OpenFlags;
+    let mut agent_uids = LAUNCH.lock();
+    let number = session.sandbox;
+    let uid = session.uid;
+    check_agent_launch_uids(&mut agent_uids, uid)?;
+    let mut env = alloc::vec![
+        String::from("PATH=/usr/local/bin:/bin:/usr/bin"),
+        String::from("HOME=/"),
+        format!("ANTHROPIC_BASE_URL=https://{peer}"),
+        String::from("NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt")
+    ];
+    // Read trusted launch configuration before pivoting. The key enters node's
+    // environment (not its task, logs or the sandbox filesystem); `agent.mjs`
+    // strips `ANTHROPIC_*` before spawning `run` children. Lumen has no
+    // `/proc/<pid>/environ`, `mem` or ptrace, so the key is reachable only
+    // inside node; leaving `dumpable` at 0 keeps node's other `/proc/<pid>`
+    // entries root-owned.
+    let config = process::open_kernel_file(b"/etc/lumen-agent.env", OpenFlags::O_RDONLY, 0)
+        .map_err(|e| format!("/etc/lumen-agent.env: {e}"))?;
+    let metadata = config.inode().stat().map_err(|e| format!("agent environment metadata: {e}"))?;
+    check_env_metadata(metadata.uid, metadata.mode)?;
+    let mut bytes = [0; lumen_shell::agent::LINE_LIMIT + 1];
+    let n = config.read_at(0, &mut bytes).map_err(|e| format!("agent environment: {e}"))?;
+    for entry in lumen_shell::agent::parse_env(&bytes[..n])? {
+        env.push(entry.into());
+    }
+    drop(config);
+    let creds = Creds::sandbox(uid, uid, 0).map_err(|_| "sandbox credentials")?;
+    let budget = Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), pages));
+    let space = crate::mm::user_vm::AddressSpace::new_with_budget(Some(budget)).map_err(|_| "agent address space")?;
+    let (reader, writer) = super::pipe::new_pipe(false).map_err(|_| "agent pipe")?;
+    let result: Arc<crate::sync::SpinLock<Option<Result<(), String>>>> = Arc::new(crate::sync::SpinLock::new(None));
+    let out = result.clone();
+    let child = session.clone();
+    // The reader starts before node, so a full output pipe never stalls launch.
+    let _ = crate::sched::spawn("agent-output", move || process::agent::drain(session, reader))
+        .map_err(|_| "output worker")?;
+    agent_uids.push(uid);
+    let handle = match crate::sched::spawn_user_on(
+        crate::arch::cpu_index(),
+        lumen_trace::ThreadName::from_path("node"),
+        Arc::new(space),
+        move || {
+            let stdio = match Stdio::agent(writer) {
+                Ok(stdio) => stdio,
+                Err(error) => {
+                    let failure = Err(format!("agent stdio: {error}"));
+                    *out.lock() = Some(failure);
+                    child.exited();
+                    return;
+                }
+            };
+            let pid = process::register_current(ConsoleIo::Serial, false, Vec::new(), None, stdio);
+            let p = process::current_process();
+            p.install_net_namespace(child.ns.clone());
+            let setup = (|| {
+                // register_current links a fresh root as its own group/session leader.
+                // A second setsid would correctly return EPERM for that leader.
+                if process::getsid(0) != Ok(pid) || p.controlling_tty().is_some() {
+                    return Err(String::from("agent session isolation"));
+                }
+                let binds: Vec<Bind> = ["/bin", "/lib", "/usr", "/etc/ssl"]
+                    .into_iter()
+                    .map(|path| Bind { source: path.into(), target: path.into(), readonly: true })
+                    .collect();
+                // The persistent workspace is trusted only as a no-symlink directory.
+                let (root, _) = process::current_fs_paths();
+                let workspace = mountpoint(&root, "/srv/agent", false).map_err(|e| format!("workspace: {e}"))?;
+                workspace.inode().set_owner(Some(uid), Some(uid)).map_err(|e| format!("workspace owner: {e}"))?;
+                setup_mounts(number, Some("/srv/agent"), &binds).map_err(|e| format!("agent mounts: {e}"))?;
+                p.no_new_privs.store(true, Ordering::Release);
+                p.update_creds(|_| Ok((creds.clone(), ()))).map_err(|_| String::from("agent credentials"))?;
+                // Keep dumpable at 0 across node's initial exec so node's other
+                // `/proc/<pid>` entries remain root-owned (Lumen has no
+                // `/proc/<pid>/environ`, `mem` or ptrace).
+                p.dumpable.store(0, Ordering::Release);
+                let exec = Exec::from_path("/usr/bin/node").map_err(|e| format!("{e}"))?;
+                let argv: [&[u8]; 3] = [b"/usr/bin/node", b"/usr/lib/lumen-agent/agent.mjs", task.as_bytes()];
+                let envp: Vec<&[u8]> = env.iter().map(|s| s.as_bytes()).collect();
+                let (program, _) = load_initial(&p, &exec, &creds, &argv, &envp, b"/usr/bin/node")?;
+                process::agent::install_control(child.clone()).map_err(|e| format!("agent fd: {e}"))?;
+                child.started(pid)?;
+                Ok::<_, String>(program)
+            })();
+            match setup {
+                Ok(program) => {
+                    *out.lock() = Some(Ok(()));
+                    // SAFETY: this process owns the loaded node image and its initial stack.
+                    unsafe { crate::arch::syscall::enter_ring3(program.entry, program.rsp, 0x0202) };
+                }
+                Err(e) => *out.lock() = Some(Err(e)),
+            }
+            process::take_current();
+            child.exited();
+        },
+    ) {
+        Ok(handle) => handle,
+        Err(_) => {
+            agent_uids.pop();
+            return Err("agent spawn".into());
+        }
+    };
+    let mut rounds: u32 = 0;
+    let mut warned = false;
+    let outcome = loop {
+        if let Some(outcome) = result.lock().take() {
+            break outcome;
+        }
+        rounds = rounds.saturating_add(1);
+        if !warned && rounds == LAUNCH_WARN_ROUNDS {
+            log::warn!(target: "agent", "agent launch for uid {uid} is still waiting for setup");
+            warned = true;
+        }
+        crate::time::sleep(LAUNCH_WAIT_SLEEP_NS);
+    };
+    // Dropping JoinHandle detaches; the process owns its teardown continuation.
+    drop(handle);
+    outcome
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn check_and_record_agent_uid_for_test(uid: u32, record: bool) -> Result<(), String> {
+    let mut agent_uids = LAUNCH.lock();
+    check_agent_launch_uids(&mut agent_uids, uid)?;
+    if record {
+        agent_uids.push(uid);
+    }
+    Ok(())
+}

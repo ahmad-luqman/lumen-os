@@ -1,0 +1,3 @@
+# npm package version sha256 (tarball bytes); no runtime dependencies.
+# 0.62.0 is the newest dependency-free release; supports Node >=20.
+@anthropic-ai/sdk 0.62.0 3175be62e271b44d569f00ca00e3908dbee1584fd57b5b01d3e9b7b82dca053f

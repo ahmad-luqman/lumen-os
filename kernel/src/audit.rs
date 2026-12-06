@@ -369,7 +369,6 @@ fn service() -> Result<&'static Service, Error> {
 /// Append a synchronous kind and wait for its flushed result. Producer payloads
 /// may contain up to 392 bytes; the first eight on-disk payload bytes count drops.
 /// Call with no lock below Lock 0 held.
-#[cfg_attr(not(feature = "ktest"), expect(dead_code, reason = "C2 synchronous producers"))]
 pub fn append(kind: SyncKind, agent: u32, payload: &[u8]) -> Result<Head, Error> {
     service()?.append(kind, agent, payload)
 }

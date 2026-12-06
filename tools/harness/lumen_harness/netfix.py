@@ -5,7 +5,8 @@ Use ``with NetFixture(artifacts=path) as net`` before
 close the machine first. HTTP, HTTPS and TCP echo use private Unix sockets,
 never host TCP ports. QEMU starts this file's --relay helper per guest TCP
 connection. ``prepare_image`` copies an ext4 image and installs this run's
-CA, apk public key, local repository URL and /etc/hosts entries into the copy.
+CA and /etc/hosts entries into the copy, plus an apk public key and local
+repository URL when ``apk_repository=True`` (the default).
 
 DHCP stays with slirp. No host UDP service is offered: guestfwd is TCP only.
 M9 scenarios resolve fixture names via /etc/hosts; DNS and UDP scenarios
@@ -59,7 +60,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
@@ -169,10 +170,15 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         tls: ssl.SSLContext | None,
         log: logging.Logger,
         errors: list[str],
+        handler: Callable | None = None,
+        names: str | None = None,
     ):
         self.service, self.web, self.tls = service, web, tls
+        self.handler = handler
         self.log, self.errors = log, errors
-        self.names = "/".join(name for name, port in SERVICE_PORTS.items() if port == service.port)
+        self.names = names or "/".join(
+            name for name, port in SERVICE_PORTS.items() if port == service.port
+        )
         self.connections = itertools.count(1)
         self.stopping = False
         self.active: set[socket.socket] = set()
@@ -266,7 +272,9 @@ class _Connection(socketserver.BaseRequestHandler):
                         raise
                     server.record("connection=%s TLS handshake failed: %s", connection, error)
                     return
-            if server.web is not None:
+            if server.handler is not None:
+                server.handler(client, ("local", connection), server)
+            elif server.web is not None:
                 _HTTP(client, ("local", connection), server, directory=str(server.web))
             else:
                 count = 0
@@ -286,10 +294,12 @@ class _Connection(socketserver.BaseRequestHandler):
 
 
 class NetFixture:
-    """Per-run CA, signed pinned repository, HTTP(S), and TCP echo; no host ports.
+    """Per-run CA, optional signed repository, HTTP(S), and TCP echo; no host ports.
 
     ``lock`` and ``packages`` default to the checked-in Alpine lock and already
     downloaded cache. Missing or mismatched packages fail; nothing is fetched.
+    ``apk_repository=False`` skips the repository and APK signing key, allowing
+    an absent package cache; ``prepare_image`` then preserves APK configuration.
     Generated keys and sockets are private and removed on exit, including when
     initialization fails. With ``artifacts``, relay.log and services.log survive
     teardown there. Late relay output after teardown may be lost.
@@ -306,10 +316,21 @@ class NetFixture:
         lock: Path | None = None,
         packages: Path | None = None,
         artifacts: Path | None = None,
+        apk_repository: bool = True,
+        https_handlers: Mapping[str, tuple[int, Callable]] | None = None,
     ):
         self.lockfile = lock or REPO_ROOT / "tools/alpine-packages.lock"
         self.packages = packages or BUILD_DIR / "deps/alpine-packages"
         self.artifacts = artifacts
+        self.apk_repository = apk_repository
+        handlers = dict(https_handlers or {})
+        self.ports = dict(SERVICE_PORTS)
+        self._by_port: dict[int, tuple[str, Callable]] = {}
+        for name, (port, handler) in handlers.items():
+            if name in self.ports or port in self.ports.values() or not 1 <= port <= 65535:
+                raise ValueError("handler service needs a unique name and port")
+            self.ports[name] = port
+            self._by_port[port] = (name, handler)
         self.errors: list[str] = []
         self._lock_packages = tuple(_alpine().parse_lock(self.lockfile.read_text()).packages)
         self.versions: Mapping[str, str] = MappingProxyType(
@@ -347,17 +368,27 @@ class NetFixture:
             self.ca = self.directory / "ca.pem"
             self.apk_public_key = self.directory / APK_KEY_NAME
             self._certificates()
-            self._repository()
+            if self.apk_repository:
+                self._repository()
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.load_cert_chain(self.directory / "server.pem", self.directory / "server.key")
             self.services: tuple[Service, ...] = tuple(
                 Service(port, self.directory / f"{port}.sock")
-                for port in dict.fromkeys(SERVICE_PORTS.values())
+                for port in dict.fromkeys(self.ports.values())
             )
             for service in self.services:
                 web = None if service.port == SERVICE_PORTS["echo"] else self.web
-                context = tls if service.port == SERVICE_PORTS["https"] else None
-                server = _Server(service, web, context, self.log, self.errors)
+                name, handler = self._by_port.get(service.port, (None, None))
+                context = tls if handler or service.port == SERVICE_PORTS["https"] else None
+                server = _Server(
+                    service,
+                    web,
+                    context,
+                    self.log,
+                    self.errors,
+                    handler,
+                    name,
+                )
                 try:
                     server.worker.start()
                 except BaseException:
@@ -372,11 +403,11 @@ class NetFixture:
 
     def socket(self, name: str) -> Path:
         """The private socket for a named service; repo and https share one."""
-        port = SERVICE_PORTS[name]
+        port = self.ports[name]
         return next(service.path for service in self.services if service.port == port)
 
     def _server(self, name: str) -> _Server:
-        port = SERVICE_PORTS[name]
+        port = self.ports[name]
         return next(server for server in self._servers if server.service.port == port)
 
     def accepted(self, name: str) -> int:
@@ -427,16 +458,20 @@ class NetFixture:
             "basicConstraints=critical,CA:FALSE\n"
             "keyUsage=critical,digitalSignature,keyEncipherment\n"
             "extendedKeyUsage=serverAuth\n"
-            f"subjectAltName={','.join('DNS:' + name for name in NAMES)}\n"
+            f"subjectAltName={','.join('DNS:' + name for name in NAMES)},IP:10.0.2.100\n"
         )
         _openssl(
             "x509", "-req", "-in", str(root / "server.csr"), "-CA", str(self.ca),
             "-CAkey", str(root / "ca.key"), "-CAcreateserial", "-days", "2", "-sha256",
             "-extfile", str(extensions), "-out", str(root / "server.pem"),
         )  # fmt: skip
-        _openssl("genrsa", "-out", str(root / "apk.key"), "2048")
-        _openssl("rsa", "-in", str(root / "apk.key"), "-pubout", "-out", str(self.apk_public_key))
-        for name in ("ca.key", "server.key", "apk.key"):
+        if self.apk_repository:
+            _openssl("genrsa", "-out", str(root / "apk.key"), "2048")
+            _openssl(
+                "rsa", "-in", str(root / "apk.key"), "-pubout", "-out", str(self.apk_public_key)
+            )
+            (root / "apk.key").chmod(0o600)
+        for name in ("ca.key", "server.key"):
             (root / name).chmod(0o600)
 
     def _repository(self) -> None:
@@ -491,6 +526,8 @@ class NetFixture:
         ca-certificates.crt bundles, ca-cert-lumen-run.pem and its OpenSSL
         new-style subject-hash link. /etc/ssl/cert.pem is replaced too, so
         CAfile and CApath users both trust only the run CA.
+        With ``apk_repository=False``, APK keys and repository settings are
+        preserved instead; CA, hosts and resolver setup still applies.
         The source is never written. The copy's resolver points at guest
         loopback; a DNS scenario supplies its own responder there. DHCP clients
         must not replace this resolv.conf with slirp's advertised DNS proxy.
@@ -530,9 +567,10 @@ class NetFixture:
             "/etc/ssl/certs/ca-certificates.crt": ca,
             "/etc/ssl/certs/cert.pem": ca,
             "/etc/ssl/certs/ca-cert-lumen-run.pem": ca,
-            "/etc/apk/repositories": b"https://repo.lumen.test/repo\n",
-            f"/etc/apk/keys/{APK_KEY_NAME}": self.apk_public_key.read_bytes(),
         }
+        if self.apk_repository:
+            files["/etc/apk/repositories"] = b"https://repo.lumen.test/repo\n"
+            files[f"/etc/apk/keys/{APK_KEY_NAME}"] = self.apk_public_key.read_bytes()
         for target, content in files.items():
             path = Path(target)
             for parent in reversed(path.parents):

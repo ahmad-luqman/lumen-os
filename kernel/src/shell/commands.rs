@@ -451,6 +451,13 @@ pub static COMMANDS: Table<Run> = Table(&[
         about: "last audit records, trusted head, or on-disk chain verification",
         run: audit::command,
     },
+    Command {
+        name: "agent",
+        args: &[],
+        usage: "--api A:P [--mem SIZE] -- task | stop N | allow N.R A:P | deny N.R | undo [K|all]",
+        about: "sandboxed background agent and whole-volume undo",
+        run: crate::linux::process::agent::command,
+    },
 ]);
 
 /// Split `line` into words and run the command the first names (one line

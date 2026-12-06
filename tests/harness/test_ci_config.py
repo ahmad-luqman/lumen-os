@@ -586,6 +586,16 @@ def assert_heavy_workflow(workflow):
         "kernel/src/termwin.rs",
         "kernel/src/vfs/devpts.rs",
         "crates/lumen-term/**",
+        "tools/lumen-agent/**",
+        "tools/harness/lumen_harness/mock_claude.py",
+        "tools/harness/lumen_harness/netfix.py",
+        "kernel/src/linux/process/agent.rs",
+        "kernel/src/linux/process/table.rs",
+        "kernel/src/linux/process.rs",
+        "kernel/src/linux/sandbox.rs",
+        "kernel/src/shell/commands.rs",
+        "crates/lumen-shell/src/agent.rs",
+        "crates/lumen-net/src/namespace.rs",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
@@ -620,6 +630,10 @@ def assert_heavy_workflow(workflow):
         s for s in steps if "name: Save verified M10 runtime packages before building" in s
     ]
     [runtime_build] = [s for s in steps if "run: make rootfs-runtimes" in s]
+    [agent_restore] = [s for s in steps if "name: Restore M11 agent SDK" in s]
+    [agent_fetch] = [s for s in steps if "run: make deps-agent" in s]
+    [agent_save] = [s for s in steps if "name: Save verified M11 agent SDK before building" in s]
+    [agent_build] = [s for s in steps if "run: make rootfs-agent" in s]
     [scenarios] = [s for s in steps if "run: make test-heavy" in s]
     [junit_upload] = [s for s in steps if "name: Upload shard JUnit for heavy feature gate" in s]
     [shard_upload] = [s for s in steps if "name: Upload heavy results and failure artifacts" in s]
@@ -635,6 +649,10 @@ def assert_heavy_workflow(workflow):
         < steps.index(runtime_fetch)
         < steps.index(runtime_save)
         < steps.index(runtime_build)
+        < steps.index(agent_restore)
+        < steps.index(agent_fetch)
+        < steps.index(agent_save)
+        < steps.index(agent_build)
         < steps.index(scenarios)
         < steps.index(junit_upload)
         < steps.index(shard_upload)
@@ -658,6 +676,18 @@ def assert_heavy_workflow(workflow):
     assert "key: ${{ steps.runtime-packages.outputs.cache-primary-key }}" in runtime_save
     assert re.search(r"^        run: make rootfs-runtimes$", runtime_build, re.MULTILINE)
     assert "rootfs-runtimes" not in ci
+    assert "id: agent-sdk" in agent_restore
+    assert "uses: actions/cache/restore@v6" in agent_restore
+    assert "path: build/deps/agent" in agent_restore
+    assert "hashFiles('tools/lumen-agent/sdk.lock', 'tools/lumen-agent/fetch.py')" in agent_restore
+    for step in (agent_restore, agent_fetch, agent_build):
+        assert re.search(r"^        if: matrix.shard == 4$", step, re.MULTILINE)
+    assert re.search(r"^        run: make deps-agent$", agent_fetch, re.MULTILINE)
+    assert "if: matrix.shard == 4 && steps.agent-sdk.outputs.cache-hit != 'true'" in agent_save
+    assert "uses: actions/cache/save@v6" in agent_save
+    assert "path: build/deps/agent" in agent_save
+    assert "key: ${{ steps.agent-sdk.outputs.cache-primary-key }}" in agent_save
+    assert re.search(r"^        run: make rootfs-agent$", agent_build, re.MULTILINE)
     assert kvm.index("udevadm trigger") < kvm.index("udevadm settle") < kvm.index("test -c")
     assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
     assert "exit 1" in kvm
@@ -712,6 +742,10 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
         ("run: make test-heavy", "run: make test-heavy || true"),
         ("run: make deps-runtimes", "run: make deps-runtimes || true"),
         ("run: make rootfs-runtimes", "run: make rootfs-runtimes || true"),
+        ("run: make deps-agent", "run: make deps-agent || true"),
+        ("run: make rootfs-agent", "run: make rootfs-agent || true"),
+        ("if: matrix.shard == 4", "if: matrix.shard == 2"),
+        ("      - 'tools/lumen-agent/**'\n", ""),
         ("status --check --tier heavy", "status --check --tier heavy || true"),
         ("          sudo udevadm settle\n", ""),
         (
@@ -966,6 +1000,20 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tests/scenarios/test_net.py", "+    assert tcp_echo()\n", False),
         ("tests/scenarios/test_conformance.py", "+    assert socket_suite()\n", True),
         ("tests/scenarios/test_runtimes.py", "+    assert cpp20()\n", True),
+        ("tests/scenarios/test_agent.py", "+    assert denied\n", True),
+        ("tools/lumen-agent/agent.mjs", "+// change\n", True),
+        ("tools/lumen-agent/sdk.lock", "+sdk\n", True),
+        ("tools/lumen-agent/fetch.py", "+pass\n", True),
+        ("tools/lumen-agent/mkrootfs.sh", "+echo hi\n", True),
+        ("tools/harness/lumen_harness/mock_claude.py", "+pass\n", True),
+        ("tools/harness/lumen_harness/netfix.py", "+pass\n", True),
+        ("kernel/src/linux/process/agent.rs", "+// change\n", True),
+        ("kernel/src/linux/process/table.rs", "+// change\n", True),
+        ("kernel/src/linux/process.rs", "+// change\n", True),
+        ("kernel/src/linux/sandbox.rs", "+// change\n", True),
+        ("kernel/src/shell/commands.rs", "+// change\n", True),
+        ("crates/lumen-shell/src/agent.rs", "+// change\n", True),
+        ("crates/lumen-net/src/namespace.rs", "+// change\n", True),
         ("tools/runtimes/cpp/main.cpp", "+int x;\n", True),
         ("tools/alpine-runtimes.lock", "+pkg\n", True),
         ("tools/alpine-runtimes.txt", "+g++\n", True),
@@ -1001,7 +1049,6 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
             "@@ -50,1 +50,1 @@ def test_screenshot_matches_screendump(boot, artifacts):\n+    pass\n",
             False,
         ),
-        ("kernel/src/linux/process.rs", "+// change\n", False),
         ("kernel/src/tty.rs", "+// change\n", False),
         ("crates/lumen-wm/src/wm.rs", "+// change\n", False),
         ("pyproject.toml", "+line-length = 99\n", False),
@@ -1033,6 +1080,10 @@ def test_heavy_pr_filter_selects_only_relevant_changes(
         "rootfs-runtimes",
         "$(BUILD)/deps/alpine-runtimes/.lock",
         "$(BUILD)/alpine-runtimes.ext4",
+        "deps-agent",
+        "rootfs-agent",
+        "$(BUILD)/deps/agent/.lock",
+        "$(BUILD)/alpine-agent.ext4",
         "gvisor-tests",
         "rootfs-gvisor",
         "gvisor-mm-tests",
@@ -1056,6 +1107,10 @@ def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
         "rootfs-runtimes:\n\trootfs\n"
         "$(BUILD)/deps/alpine-runtimes/.lock:\n\tlock\n"
         "$(BUILD)/alpine-runtimes.ext4:\n\timage\n"
+        "deps-agent:\n\tdeps\n"
+        "rootfs-agent:\n\trootfs\n"
+        "$(BUILD)/deps/agent/.lock:\n\tlock\n"
+        "$(BUILD)/alpine-agent.ext4:\n\timage\n"
         "gvisor-tests:\n\timage\n"
         "rootfs-gvisor:\n\timage\n"
         "gvisor-mm-tests:\n\timage\n"
@@ -1622,6 +1677,47 @@ def test_runtime_rootfs_missing_fails_in_ci_and_skips_locally(tmp_path, monkeypa
     present.write_bytes(b"img")
     monkeypatch.setattr(mod, "_RUNTIME_IMAGE", present)
     assert mod._require_runtime_rootfs() == present
+
+
+@pytest.mark.parametrize("shard", [None, "1/4", "2/4", "3/4", "4/4"])
+@pytest.mark.parametrize("ci", [False, True])
+def test_agent_shard_and_missing_image_fail_closed_in_ci(tmp_path, monkeypatch, shard, ci):
+    """The owning shard requires its image before fixture setup; other shards skip."""
+    import lumen_harness
+    from lumen_harness import netfix
+
+    spec = importlib.util.spec_from_file_location(
+        "_lumen_test_agent", REPO_ROOT / "tests/scenarios/test_agent.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(lumen_harness, "BUILD_DIR", tmp_path)
+    monkeypatch.setattr(sys, "platform", "linux")
+    if ci:
+        monkeypatch.setenv("CI", "true")
+    else:
+        monkeypatch.delenv("CI", raising=False)
+    if shard is None:
+        monkeypatch.delenv("LUMEN_GVISOR_SHARD", raising=False)
+    else:
+        monkeypatch.setenv("LUMEN_GVISOR_SHARD", shard)
+
+    def unexpected_fixture(**_):
+        raise AssertionError("agent fixture setup reached without an image")
+
+    monkeypatch.setattr(netfix, "NetFixture", unexpected_fixture)
+    owner = shard in (None, "4/4")
+    expected = pytest.fail.Exception if owner and ci else pytest.skip.Exception
+    message = (
+        "alpine-agent.ext4 is missing: run `make deps-agent rootfs-agent` first"
+        if owner and ci
+        else "no build/alpine-agent.ext4"
+        if owner
+        else "agent-heavy runs on heavy shard 4/4"
+    )
+    with pytest.raises(expected, match=re.escape(message)):
+        mod.test_userspace_agent_undo_and_capability_denial(None, tmp_path)
 
 
 def test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail(tmp_path):

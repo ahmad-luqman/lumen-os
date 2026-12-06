@@ -1,8 +1,9 @@
-"""M11 C1: persistent audit records, trusted anchors, and offline tamper detection."""
+"""M11 C1/C2: durable audit and sandboxed userspace-agent integration."""
 
 import re
 import struct
 
+import pytest
 from lumen_harness.klog import AUDIT_DISABLED_ERROR, AUDIT_RECORD_INFO, SANDBOX_NET_DENIED
 from lumen_harness.qemu import Devices
 from lumen_harness.rng import boot_with_virtio_rng
@@ -111,3 +112,127 @@ def test_audit_without_store_has_readable_subcommand_errors(boot):
     m.expect(r"lumen> ", 60)
     for command in ["audit", "audit head", "audit verify"]:
         assert run(m, command) == f"{command}: no snapshot store attached\n"
+
+
+@pytest.mark.heavy
+def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
+    """Real SDK, TLS, durable steps, refused authority and whole-volume undo."""
+    from lumen_harness import BUILD_DIR, require_heavy_shard, require_image
+    from lumen_harness.klog import (
+        AGENT_DECISION,
+        AGENT_DONE,
+        AGENT_REQUEST,
+        AGENT_STARTED,
+        AGENT_STEP,
+    )
+    from lumen_harness.mock_claude import MockClaude
+    from lumen_harness.netfix import NetFixture
+    from lumen_harness.qemu import wait_restricted_dhcp_lease
+    from lumen_harness.rootfs import debugfs
+
+    # Shard 4: 24.9-minute measured baseline (run 47267054394) + this ~20.3-minute
+    # worst-case watchdog sum (boot 120 + dhcp 60 + start 120 + request 480 +
+    # done 120 + undo 120 + verify 120 + 6 commands at 10 + quit 15 = 1215 s)
+    # -> ~45.2 min (< 50 of heavy.yml's 60 min limit).
+    require_heavy_shard("agent-heavy", 4)
+    source = require_image(BUILD_DIR / "alpine-agent.ext4", "make deps-agent rootfs-agent")
+    mock = MockClaude()
+    with NetFixture(
+        artifacts=tmp_path / "net",
+        apk_repository=False,
+        https_handlers={"claude": (8443, mock)},
+    ) as net:
+        disk = net.prepare_image(tmp_path, src=source)
+        config = tmp_path / "agent.env"
+        config.write_text("ANTHROPIC_API_KEY=lumen-dummy\nANTHROPIC_MODEL=mock\n")
+        debugfs(disk, f'write "{config}" /etc/lumen-agent.env', write=True)
+        debugfs(disk, "set_inode_field /etc/lumen-agent.env mode 0100600", write=True)
+        m = boot_with_virtio_rng(
+            boot,
+            "qemutest",
+            devices=Devices(
+                blk_image=disk,
+                snapstore=tmp_path / "agent-snap.img",
+                rng=True,
+                services=net.services,
+            ),
+            memory="2G",
+        )
+
+        def agent_run(command, timeout=10):
+            # run checks logs back to the previous shell prompt, including
+            # output observed by wait_for_output (which does not advance the
+            # expect cursor). The agent's denied-connect WARN can therefore
+            # accompany any command, even one after AGENT_DONE. Plain prefixed
+            # [agent N] lines are not WARN/ERROR logs and need no allowance.
+            return run(m, command, timeout, allow=SANDBOX_NET_DENIED)
+
+        try:
+            m.expect(r"lumen> ", 120)
+            wait_restricted_dhcp_lease(m)
+            start = len(m.output)
+            output = agent_run(
+                "agent --api 10.0.2.100:8443 -- write hello and test network authority",
+                120,
+            )
+            assert re.search(r"agent \d+ started", output), output
+            wait_for_output(
+                m,
+                start,
+                r"Answer: agent allow \d+\.\d+ 10\.0\.2\.100:80 \| agent deny \d+\.\d+",
+                480,
+            )
+            started = re.search(AGENT_STARTED, m.output[start:], re.MULTILINE)
+            request = re.search(AGENT_REQUEST, m.output[start:], re.MULTILINE)
+            assert started and request
+            n, sandbox = started["number"], started["sandbox"]
+            assert request["number"] == n and request["peer"] == "10.0.2.100:80"
+            assert (
+                f"Answer: agent allow {request['request']} 10.0.2.100:80"
+                f" | agent deny {request['request']}" in m.output[start:]
+            ), m.output[start:]
+            assert "NoEnt" not in agent_run("vfstest stat /srv/agent/hello.txt")
+            assert "hello from Claude" in agent_run("vfstest cat /srv/agent/hello.txt")
+            assert "peer does not match" in agent_run(
+                f"agent allow {request['request']} 10.0.2.100:81"
+            )
+            agent_run(f"agent deny {request['request']}")
+            wait_for_output(m, start, rf"(?m){AGENT_DONE}", 120)
+            done = re.search(AGENT_DONE, m.output[start:], re.MULTILINE)
+            assert done and done["number"] == n and done["status"] == "end_turn", m.output[start:]
+            assert "agent failed:" not in m.output[start:], m.output[start:]
+            decision = re.search(AGENT_DECISION, m.output[start:], re.MULTILINE)
+            assert (
+                decision
+                and decision["request"] == request["request"]
+                and decision["decision"] == "denied"
+            )
+            undone = agent_run("agent undo all", 120)
+            assert "whole volume" in undone and "restored step 1" in undone, undone
+            assert "NoEnt" in agent_run("vfstest stat /srv/agent/hello.txt")
+            assert "audit: verified" in agent_run("audit verify", 120)
+            listing = agent_run("audit")
+            kinds = re.findall(rf"agent {sandbox} kind (\w+)", listing)
+            collapsed = []
+            for kind in kinds:
+                if kind != "denied_connect" or not collapsed or collapsed[-1] != kind:
+                    collapsed.append(kind)
+            assert collapsed == [
+                "session_start",
+                "step",
+                "step",
+                "denied_connect",
+                "step",
+                "grant_request",
+                "deny",
+                "session_end",
+                "undo",
+            ], listing
+            steps = list(re.finditer(AGENT_STEP, m.output[start:], re.MULTILINE))
+            assert [match["tool"] for match in steps] == ["write_file", "run", "request_grant"]
+            assert f'[agent {n}] run: {{"code":1' in m.output[start:]
+            assert len(mock.requests) == 4 and net.accepted("http") == 0
+        finally:
+            m.qmp().command("quit")
+            m.wait_exit(15)
+            m.close()

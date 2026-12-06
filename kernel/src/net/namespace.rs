@@ -101,7 +101,6 @@ impl NetNs {
 
     /// Only kernel grants may replace a policy, and existing authority is
     /// preserved. The retired Arc is dropped after releasing the leaf lock.
-    #[cfg_attr(not(feature = "ktest"), expect(dead_code, reason = "C2"))]
     pub fn widen(&self, policy: Arc<NetPolicy>) -> Result<(), NetError> {
         let retired = {
             let mut old = self.uplink.lock();
