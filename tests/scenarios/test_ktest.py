@@ -232,6 +232,18 @@ def test_in_kernel_tests_pass(boot):
     # #117: the clock cross-checks report their brackets, retries and
     # placement tries on passing runs too, where nobody reads the TAP.
     check_clock_diags(report, out)
+    check_audit_log_lines(out)
+
+
+def check_audit_log_lines(out):
+    """Each first audit refusal logs once, even when a caller retries (#660)."""
+    assert Counter(re.findall(klog.AUDIT_DISABLED_ERROR, out, re.MULTILINE)) == {
+        ("region full (8 records)", "at seq", "9"): 1,
+        ("device error (Io)", "at seq", "2"): 4,  # write, flush, async flush, StoreFull escalation
+        ("device error (Io)", "reading from seq", "1"): 1,  # batch start, not failing slot
+        ("store has no flush; appends refused", "", ""): 1,
+    }
+    assert re.findall(klog.AUDIT_TORN_WARN, out, re.MULTILINE) == ["8"]
 
 
 # The vfs ktests' deliberate warnings and errors, each made by a ktest that
@@ -493,6 +505,9 @@ VFS_EXACT_LINES = {
         r"\(ro_compat 0x[0-9a-f]+, s_flags 0x0\)"
     ): 1,
     rf"WARN  vfs: ext4 on {_DEV}: mounting read-only: the journal needs recovery \(ro_compat 0x[0-9a-f]+\)": 1,
+    # #660: audit write/flush errors, including deterministic live-undo races.
+    klog.AUDIT_VOLUME_DEVICE_ERROR: 6,
+    klog.AUDIT_STORE_FULL_DEVICE_ERROR: 3,
 }
 
 

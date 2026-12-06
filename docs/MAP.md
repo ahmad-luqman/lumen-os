@@ -170,7 +170,23 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   for `make audit`. `audit.rs` (C1 dependency #659):
   `ktest:lumen_kernel::audit::sha256_matches_nist_vectors` checks abc and
   448-bit SHA-256 hashes and links sha2 into the ktest ELF for `make audit`;
-  C1 #660 adds the kernel audit log here.
+  C1 #660 adds `Log` (boot scanning, durable sector appends, error latch),
+  `Service`/`Ring` (256 preallocated request/completion slots, one `audit`
+  worker, FIFO ordering, authenticated drop counts attached at enqueue),
+  typed `append(SyncKind, …)`/`queue_denied_connect`,
+  `head`/`records_last`/`verify`, sleeping completion/space waits with atomic
+  predicates, set-once SERVICE publication, torn-tail recovery and eight
+  durability/queue/failure ktests (#660 rounds 1–2), including no-flush refusal
+  and StoreFull-to-Device escalation. `ext4_audit_trip_during_store_full_reset_refreezes_writeback`
+  injects an audit trip during live undo's latch reset. The adjacent
+  `ext4_audit_failure_before_undo_commit_refuses_without_writes` and
+  `ext4_audit_failure_after_undo_commit_reports_frozen` pin the audit-failure
+  admission check under 7a and fatal-latch completion check (#660).
+  `SnapDevice::bind_volume` associates the weak mounted volume so audit
+  write/flush failures trip its Device latch after releasing 7a; ext4 mount
+  registers that reference.
+  `main.rs` recovers it after boot timeline reporting and before the shells;
+  `shell/audit.rs` owns the bounded, escaped `audit`, `audit head`, and `audit verify [HASH]` commands.
   `script.rs`: rhai scripts (the shell's
   `rhai`; built-in scripts in `script/`). `shell/`: the shells, one on serial
   (plain text unless `lumen.ansi`), one on each virtual terminal (keyboard) and one in each terminal
@@ -1074,7 +1090,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   M11 S3 (#657): shared `lumen_vfs::procfs::allocate_ns_ino` gives mount,
   net and user namespaces non-reusing 32-bit nsfs identities. `net/namespace.rs` owns `NetNs`, the weak `NET_NAMESPACES`
   registry (snapshot/swap/drop outside the spinlock), immutable socket namespace ownership, peer authority and refusal
-  rate limiting. The one `net/stack.rs` worker polls boot and private stacks;
+  rate limiting; #660 `check_peer` also queues bounded `denied_connect` payloads,
+  sharing the WARN admission and suppression count. The one `net/stack.rs` worker polls boot and private stacks;
   `inet.rs` serializes Own/Uplink selection and UDP ephemeral re-homing,
   rejects boot-port binds, checks sends and received datagrams;
   `unix.rs` keys abstract names by namespace and type. `Process::net_ns`,
@@ -1500,7 +1517,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   vectors, plus 55/63/64/65/120-byte padding boundaries;
   `ktest:lumen_kernel::audit::sha256_matches_nist_vectors` links and
   exercises abc and 448-bit hashes for the ktest ELF's codegen audit.
-  Record framing and the log belong to C1 #660.
+  #660: `record.rs` owns explicit `Kind` codes, `SyncKind`, canonical 512-byte `Record` encoding/decoding,
+  `Head` chain building, `Scan` recovery/verification (including gaps and torn
+  tails), `verify`, `Hex` and strict `parse_hash`. `Head::build` takes the region
+  capacity. Scan tests pin data after zeros, decode failures and broken links.
+  Host tests cover every kind,
+  the 8-byte drop envelope (`dropped`/`body`, `MAX_BODY=392`), private
+  validated records, region capacity bounds, every field, padding, tampering, truncation/rewrite
+  with and without anchors, and the 32,768-record limit.
 - `crates/lumen-snap` (M11 N1, #655; N2, #658; ARCHITECTURE section 8): `no_std`
   block-level redirect-on-write snapshot store engine (`crc32c.rs` software
   RFC 3720 CRC-32C and ext4 superblock checksum; `format.rs` 4 KiB header,
@@ -1510,6 +1534,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with `vendor/ext4plus` superblock marker preservation; `store.rs` `SnapEngine`
   with merged read index, 1-bit-per-block `FreeBitmap` rebuilt at boot, 64-layer
   and 90% caps, request splitting, in-place Open-layer rewrites, `take_snapshot`,
+  #660 `read_audit_sectors`/`write_audit_sector` (bounded
+  batch reads and direct 512-byte writes, flushed under `SnapDevice` Lock 7a, independent of volume undo;
+  `audit_flush_supported` refuses unsupported durability without a volume trip;
+  `audit_io_failed` distinguishes actual I/O failures from invalid slots for the volume latch),
   redo-safe `commit_layers`/`commit_with_base_marker`, N2 pre-allocated live undo
   (`prepare_live_undo`/`check_prepared_undo`/`execute_live_undo`, `#[cfg(test)] live_undo`,
   `UndoReport`, `PreparedUndo`),
@@ -2246,7 +2274,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and kept, a WARN or ERROR failing it unless allowed or host-timed;
   `PROMPT`, `PROMPT_LINE` for line-anchored table commands; `heap_line`, `mem_frames`, `assert_frame_floor`, `blk_dirty`
   (4 KiB blocks), `parse_kv_lines`, `settle_screen_shells`),
-  `klog.py` (`SANDBOX_NET_DENIED`/`SANDBOX_OOM_KILL` match S3 refusals and victims; the kernel log line's format, as kernel/src/klog.rs
+  `klog.py` (`AUDIT_RECORD_INFO`, `AUDIT_TORN_WARN`, `AUDIT_DISABLED_ERROR`, and `AUDIT_VOLUME_DEVICE_ERROR` catalog #660 completion/recovery/refusal;
+  `SANDBOX_NET_DENIED`/`SANDBOX_OOM_KILL` match S3 refusals and victims;
+  the kernel log line's format, as kernel/src/klog.rs
   prints it; `HOST_TIMED`, the warnings a loaded host can cause on its own,
   each tied to the kernel's text — incl. the 2 s TLB shootdown stall warning, #376 — and `unexpected_warnings`, a run's "no
   warning" check without them; `HOLDING`, `HELD_BACK`, `HELD_ALL`: a
@@ -2698,3 +2728,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `ThreadName` (15 bytes, #276), failing on a name argument it can't read
   and on a function taking a `ThreadName` it doesn't list.
   `tests/features/*.toml`: feature → test map (the CI feature gate and STATUS.md).
+
+- `tests/scenarios/test_agent.py` (#660, M11 C1):
+  `test_audit_survives_undo_and_detects_tamper` obtains real refused-connect
+  records, checks trusted heads across snapshot undo/reboot, flips a payload
+  byte in its private store between boots, and checks the first bad sequence.
+  `test_ktest.py::check_audit_log_lines` pins the one-shot recovery/refusal
+  diagnostics; its VFS catalogue includes the audit-induced Device trips, and
+  the expanded combined ktest suite uses a 384 MiB guest (#660).
+  `tests/features/agent.toml` owns C1's host, ktest, and scenario gates (C2 adds
+  its own rows).

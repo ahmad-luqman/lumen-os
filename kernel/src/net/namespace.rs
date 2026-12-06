@@ -149,6 +149,13 @@ impl NetNs {
             let pid = crate::linux::process::try_current_pid().unwrap_or(0);
             let comm = crate::sched::with_current(|t| t.name()).unwrap_or_else(|| "kernel".into());
             let protocol = proto.as_str();
+            crate::audit::denied_connect(
+                u32::try_from(self.sandbox).unwrap_or(u32::MAX),
+                format_args!(
+                    "sandbox {} pid {pid} ({comm}) peer {peer}/{protocol} suppressed {suppressed}",
+                    self.sandbox
+                ),
+            );
             // IpEndpoint's Display brackets IPv6, preserving an unambiguous port.
             log::warn!(target: "sandbox", "sandbox {}: denied connect from pid {pid} ({comm}) to {peer}/{protocol} (suppressed {suppressed})", self.sandbox);
         }

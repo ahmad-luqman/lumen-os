@@ -330,13 +330,17 @@ impl LatchedCache {
     /// Reset a [`TripCause::StoreFull`] latch after live `undo` freed store
     /// blocks and invalidated dirty cached blocks (M11 N2, #658).
     ///
-    /// Returns `Ok(())` if the latch was not `StoreFull` or was reset cleanly;
-    /// returns `Err` (and freezes the latch as `Device`) if a dirty block was
-    /// unexpectedly still resident in `BlockCache`.
-    /// Caller must hold `GateClosed` so no other operation is in flight.
+    /// Returns `Ok(())` only if the latch is healthy or StoreFull was reset cleanly.
+    /// Returns `Err` with writeback frozen if dirty blocks remain or the audit
+    /// worker escalated the latch before or during the reset.
+    /// Caller must hold `GateClosed`; the audit worker can still trip outside the gate.
     fn reset_store_full(&self) -> Result<(), BlockError> {
-        if *self.trip_cause.lock() != Some(TripCause::StoreFull) {
-            return Ok(());
+        match *self.trip_cause.lock() {
+            None => return Ok(()),
+            Some(TripCause::StoreFull) => {}
+            // live_undo admits only healthy/StoreFull volumes. A fatal cause
+            // here was raised while undo ran, even before this reset began.
+            Some(TripCause::Device | TripCause::Corrupt(_)) => return Err(BlockError::Io),
         }
         // Resume the cache with no SpinLock held (`inner` uses Lock 7 `SleepMutex`).
         if let Some(ref snap) = self.snap {
@@ -350,7 +354,11 @@ impl LatchedCache {
         {
             let mut cause = self.trip_cause.lock();
             if *cause != Some(TripCause::StoreFull) {
-                return Ok(());
+                // The audit worker bypasses the snap gate and may have escalated
+                // to Device before resume_writeback. Never leave its cache thawed.
+                drop(cause);
+                self.inner.freeze();
+                return Err(BlockError::Io);
             }
             *cause = None;
             self.tripper.store(NO_THREAD, Ordering::SeqCst);
@@ -1604,6 +1612,9 @@ struct Ext4Shared {
     /// which check each outcome's state ([`ktest_util::own_result`]).
     #[cfg(feature = "ktest")]
     ok_turned_eio: AtomicBool,
+    /// One-shot audit I/O failure at a deterministic live-undo boundary.
+    #[cfg(feature = "ktest")]
+    undo_audit_fault: SleepMutex<Option<(UndoAuditPoint, Arc<lumen_bcache::MemBlockDevice>)>>,
 }
 
 /// A write-type operation on the volume, from its start to its end (the
@@ -1799,10 +1810,11 @@ pub struct LiveUndoReport {
     pub detached_mounts: usize,
 }
 
-/// Pre-discard refusal reasons for [`Ext4FileSystem::live_undo`] (M11 N2, #658).
+/// Admission refusal reasons for [`Ext4FileSystem::live_undo`] (M11 N2, #658).
 ///
-/// Every refusal returns before step 3's cache discard, leaving the on-disk
-/// snapshot store, volume latch, and cached filesystem data untouched.
+/// No undo writes are issued. Ordinary admission failures precede cache discard;
+/// an audit failure detected at the final engine check can follow discard on a
+/// volume that the failed audit I/O has already Device-latched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefuseReason {
     /// Volume is mounted read-only, already frozen (`Device`/`Corrupt`), has a
@@ -1882,7 +1894,8 @@ impl fmt::Display for UndoStep {
 /// Why [`Ext4FileSystem::live_undo`] refused or failed (M11 N2, #658).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveUndoError {
-    /// Refused before step 3's discard; the volume was not modified or frozen.
+    /// Refused before any undo write. A concurrent audit failure can already
+    /// have Device-latched the volume; see [`RefuseReason`].
     Refused(RefuseReason),
     /// Failed from step 3's discard on; the volume latch is now `FROZEN`
     /// (`Device`), and unconfirmed inodes were failed closed if the commit
@@ -1923,6 +1936,14 @@ fn generation_seed() -> u32 {
         warn!(target: "vfs", "ext4: RNG unavailable for inode generation seed; falling back to clock");
     });
     generation_seed_from(rng_res, time::now_ns())
+}
+
+#[cfg(feature = "ktest")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UndoAuditPoint {
+    Precheck,
+    Commit,
+    LatchReset,
 }
 
 #[cfg(feature = "ktest")]
@@ -2065,6 +2086,8 @@ impl Ext4FileSystem {
             clock: SleepMutex::new(None),
             #[cfg(feature = "ktest")]
             ok_turned_eio: AtomicBool::new(false),
+            #[cfg(feature = "ktest")]
+            undo_audit_fault: SleepMutex::new(None),
         });
 
         let root = {
@@ -2072,7 +2095,11 @@ impl Ext4FileSystem {
             inner.get_or_create_inode(root_disk, &shared)?
         };
 
-        Ok(Arc::new(Self { shared, rename_lock: SleepMutex::new(()), root }))
+        let fs = Arc::new(Self { shared, rename_lock: SleepMutex::new(()), root });
+        if let Some(snap) = fs.snap_device() {
+            snap.bind_volume(&fs);
+        }
+        Ok(fs)
     }
 
     /// Every live inode (dead entries pruned), for reclaim and `sync`; Lock 6
@@ -2110,6 +2137,18 @@ impl Ext4FileSystem {
         }
     }
 
+    #[cfg(feature = "ktest")]
+    fn inject_undo_audit_fault(&self, snap: &SnapDevice, point: UndoAuditPoint) {
+        let store = {
+            let mut fault = self.shared.undo_audit_fault.lock();
+            if fault.as_ref().is_some_and(|(at, _)| *at == point) { fault.take().map(|(_, store)| store) } else { None }
+        };
+        if let Some(store) = store {
+            store.inject_write_error(BlockError::Io);
+            assert_eq!(snap.write_audit_sector(0, &[1; 512]), Err(BlockError::Io));
+        }
+    }
+
     /// Execute live `undo` on this volume against `snap` (M11 N2, #658,
     /// `ARCHITECTURE.md` section 8):
     ///
@@ -2135,7 +2174,7 @@ impl Ext4FileSystem {
     ///    buffer); refresh unchanged metadata or mark stale (removing from
     ///    `live_inodes`), and detach stale non-root mounts across every mount
     ///    namespace (retaining retired mount references until step 8 reopens
-    ///    the gate). On any failure from step 3's discard on, freeze the latch
+    ///    the gate). On any I/O failure from step 3's discard on, freeze the latch
     ///    as `Device` (and if the commit point was reached, fail closed every
     ///    unconfirmed non-detached inode, keeping root if its generation matches).
     /// 8. Reset a `StoreFull` latch if set, drop `GateClosed`, and only then
@@ -2197,6 +2236,8 @@ impl Ext4FileSystem {
 
         // Re-check undo preconditions and prepared-table binding under the
         // closed gate before step 2/3 mutates mappings or discards caches.
+        #[cfg(feature = "ktest")]
+        self.inject_undo_audit_fault(snap, UndoAuditPoint::Precheck);
         snap.check_prepared_undo(&prepared_snap).map_err(|_| LiveUndoError::Refused(RefuseReason::ReadOnly))?;
 
         // Step 2: unmap page-cache-backed leaves across all address spaces,
@@ -2217,7 +2258,8 @@ impl Ext4FileSystem {
         }
         Self::discard_live_pages(&live);
 
-        // From step 3's discard on, any failure freezes the volume (never `Refused`).
+        // I/O failures from here freeze the volume. A ReadOnly admission
+        // refusal from execute_live_undo guarantees no undo write was issued.
         // Steps 4 & 5: commit point (`Dropping` + `undo_target: N`, flush),
         // then free store blocks, publish final table, and swap merged index.
         #[cfg(feature = "ktest")]
@@ -2229,8 +2271,13 @@ impl Ext4FileSystem {
             RestoreHeapGuard(armed)
         };
 
+        #[cfg(feature = "ktest")]
+        self.inject_undo_audit_fault(snap, UndoAuditPoint::Commit);
         let snap_report = match snap.execute_live_undo(prepared_snap) {
             Ok(report) => report,
+            Err(lumen_snap::SnapError::ReadOnly) => {
+                return Err(LiveUndoError::Refused(RefuseReason::ReadOnly));
+            }
             Err(err) => {
                 let cause = match err {
                     lumen_snap::SnapError::Io(b) => map_block_error(&b),
@@ -2314,6 +2361,8 @@ impl Ext4FileSystem {
 
         // Step 8: reset a StoreFull latch if set, reopen the gate, and only
         // then drop retired mounts/namespaces in `scratch`.
+        #[cfg(feature = "ktest")]
+        self.inject_undo_audit_fault(snap, UndoAuditPoint::LatchReset);
         if let Err(err) = self.shared.cache.reset_store_full() {
             return Err(LiveUndoError::Frozen {
                 step: UndoStep::Step8LatchReset,
@@ -6624,6 +6673,8 @@ pub(crate) mod ktest_util {
     ///   `ext4_unlink_whose_failed_write_ext4plus_retried_returns_eio`,
     ///   `ext4_a_failed_write_in_a_block_allocation_preserves_eio`).
     pub struct FaultCache {
+        /// One-shot audit-worker trip just before resuming cache writeback (#660).
+        pub audit_trip_before_resume: crate::sync::SpinLock<alloc::sync::Weak<Ext4FileSystem>>,
         inner: SleepMutex<BlockCache<MemBlkDev>>,
         pub(in crate::vfs) dev: MemBlkDev,
         /// Optional raw bytes captured just before an injected read error.
@@ -6911,6 +6962,10 @@ pub(crate) mod ktest_util {
         }
 
         fn resume_writeback(&self) -> Result<(), BlockError> {
+            let volume = core::mem::take(&mut *self.audit_trip_before_resume.lock()).upgrade();
+            if let Some(volume) = volume {
+                volume.trip_device("audit");
+            }
             self.injected.store(false, Ordering::Release);
             self.inner.lock().resume_writeback()
         }
@@ -6955,6 +7010,7 @@ pub(crate) mod ktest_util {
     pub fn mount(img: Vec<u8>, minor: u32) -> Result<Mnt, &'static str> {
         let dev = MemBlkDev::new(img, false);
         let cache = Arc::new(FaultCache {
+            audit_trip_before_resume: crate::sync::SpinLock::new(alloc::sync::Weak::new()),
             inner: SleepMutex::new(BlockCache::new(dev.clone(), 64).map_err(|_| "bcache")?),
             dev,
             read_failure_snapshot: SleepMutex::new(None),
@@ -13796,6 +13852,123 @@ crate::ktest!(
 
         child.teardown();
         parent.teardown();
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_audit_trip_during_store_full_reset_refreezes_writeback() {
+        use crate::{kassert, kassert_eq};
+        let m = ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(64), 239)?;
+        m.fs.sync().map_err(|_| "sync")?;
+        let _closed = m.fs.shared.gate.close().map_err(|_| "close gate")?;
+        let latch = &m.fs.shared.cache;
+        latch.trip(TripCause::StoreFull);
+        latch.settle();
+        latch.invalidate_all().map_err(|_| "invalidate")?;
+        // Deterministically inject the out-of-gate audit trip between the first
+        // cause check and resume_writeback, without a clock or scheduling race.
+        *m.cache.audit_trip_before_resume.lock() = Arc::downgrade(&m.fs);
+        kassert_eq!(latch.reset_store_full(), Err(BlockError::Io));
+        kassert_eq!(m.fs.trip_cause(), Some(TripCause::Device));
+        kassert!(m.cache.frozen());
+        kassert!(m.fs.read_only());
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+fn audit_undo_fixture(minor: u32) -> Result<ktest_util::SnapExt4, &'static str> {
+    use lumen_bcache::{BlockDevice, MemBlockDevice};
+    let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+    let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+    base.seed(0, &img);
+    drop(img);
+    let blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 12 + 1;
+    let store = Arc::new(MemBlockDevice::new(512, blocks * lumen_snap::SECTORS_PER_BLOCK));
+    lumen_snap::format_store(&*store, [69; 16], 1).map_err(|_| "format audit store")?;
+    let (snap, fs, root) = ktest_util::snap_ext4_on(
+        base.clone() as Arc<dyn BlockDevice>,
+        store.clone() as Arc<dyn BlockDevice>,
+        4,
+        |cache| Arc::new(SleepMutex::new(cache)),
+        minor,
+        true,
+    )?;
+    Ok(ktest_util::SnapExt4 { base, store, snap, fs, root })
+}
+
+crate::ktest!(
+    fn ext4_audit_failure_before_undo_commit_refuses_without_writes() {
+        use crate::{kassert, kassert_eq};
+        for point in [UndoAuditPoint::Precheck, UndoAuditPoint::Commit] {
+            let s = audit_undo_fixture(240)?;
+            let file = s.root.create(b"kept", 0o644).map_err(|_| "create")?;
+            file.write_at(0, b"before").map_err(|_| "before")?;
+            s.fs.sync().map_err(|_| "sync before")?;
+            s.snap.take_snapshot("audit-race", 0).map_err(|_| "snapshot")?;
+            file.write_at(0, b"after!").map_err(|_| "after")?;
+            s.fs.sync().map_err(|_| "sync after")?;
+            let before = s.store.durable_snapshot();
+            let layers = s.snap.list_layers();
+            s.store.clear_logs();
+            *s.fs.shared.undo_audit_fault.lock() = Some((point, s.store.clone()));
+            kassert!(matches!(
+                s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest),
+                Err(LiveUndoError::Refused(RefuseReason::ReadOnly))
+            ));
+            kassert!(s.fs.shared.undo_audit_fault.lock().is_none());
+            kassert_eq!(s.fs.trip_cause(), Some(TripCause::Device));
+            kassert!(s.fs.read_only());
+            kassert_eq!(s.snap.undo_pending(), None);
+            kassert_eq!(s.snap.list_layers(), layers);
+            kassert_eq!(s.store.durable_snapshot(), before);
+            // MemBlockDevice logs failed attempts too: only the injected audit
+            // sector was attempted, never an undo table or volume write.
+            kassert_eq!(s.store.write_log(), [(s.snap.audit_region().0 * lumen_snap::SECTORS_PER_BLOCK, 512)]);
+            kassert_eq!(s.store.flush_calls(), 0);
+            let mut bytes = [0; 6];
+            kassert_eq!(file.read_at(0, &mut bytes), Ok(6));
+            kassert_eq!(&bytes, b"after!");
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_audit_failure_after_undo_commit_reports_frozen() {
+        use crate::{kassert, kassert_eq};
+        for store_full in [false, true] {
+            let s = audit_undo_fixture(241)?;
+            let fixtures = ktest_util::prepare_store_full_fixtures(&s.fs, 12)?;
+            s.snap.take_snapshot("audit-race", 0).map_err(|_| "snapshot")?;
+            if store_full {
+                ktest_util::trip_store_full(&s.fs, &s.snap, &fixtures, 12)?;
+            }
+            let before = s.store.durable_snapshot();
+            s.store.clear_logs();
+            *s.fs.shared.undo_audit_fault.lock() = Some((UndoAuditPoint::LatchReset, s.store.clone()));
+            kassert!(matches!(
+                s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest),
+                Err(LiveUndoError::Frozen { step: UndoStep::Step8LatchReset, target: 1, cause: VfsError::Io })
+            ));
+            kassert!(s.fs.shared.undo_audit_fault.lock().is_none());
+            kassert_eq!(s.fs.trip_cause(), Some(TripCause::Device));
+            kassert!(s.fs.read_only());
+            // Both commit/finalize tables were flushed before the injected failure.
+            let writes = s.store.write_log();
+            kassert_eq!(writes.len(), 3);
+            kassert_eq!(writes[0].1, lumen_snap::format::TABLE_BYTES);
+            kassert_eq!(writes[1].1, lumen_snap::format::TABLE_BYTES);
+            kassert_eq!(writes[2], (s.snap.audit_region().0 * lumen_snap::SECTORS_PER_BLOCK, 512));
+            kassert_eq!(s.store.flush_calls(), 2);
+            kassert!(s.store.durable_snapshot() != before);
+            let (reopened, _) = crate::blk::SnapDevice::open_and_recover(s.base.clone(), s.store.clone())
+                .map_err(|_| "reopen committed undo")?;
+            kassert_eq!(reopened.undo_pending(), None);
+            kassert_eq!(reopened.list_layers().len(), 1);
+            kassert_eq!(reopened.status().open_layer_blocks, 0);
+        }
         Ok(())
     }
 );

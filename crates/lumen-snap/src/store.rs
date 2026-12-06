@@ -338,6 +338,8 @@ pub struct SnapEngine<B: BlockDevice, S: BlockDevice> {
     free_blocks: FreeBitmap,
     /// Whether the base superblock currently carries this store's marker.
     base_marked: bool,
+    /// A direct audit write/flush failed (not a caller bounds error).
+    audit_io_failed: bool,
 }
 
 impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
@@ -365,6 +367,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             open_map,
             sealed_merged: Vec::new(),
             base_marked,
+            audit_io_failed: false,
         };
         engine.rebuild_index_and_free_pool().map_err(OpenError::Format)?;
         Ok(engine)
@@ -515,6 +518,50 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// Audit region `(start_block, block_count)` in 4 KiB store blocks.
     pub const fn audit_region(&self) -> (u64, u64) {
         (self.header.audit_start_block, self.header.audit_block_count)
+    }
+
+    /// Read a bounded, sector-aligned audit range for boot recovery and inspection.
+    /// The caller supplies storage; no volume cache or CoW mapping is consulted.
+    pub fn read_audit_sectors(&self, slot: u64, bytes: &mut [u8]) -> Result<(), BlockError> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(BlockError::Unaligned);
+        }
+        let count = (bytes.len() / SECTOR_SIZE) as u64;
+        let end = slot.checked_add(count).ok_or(BlockError::OutOfRange)?;
+        if end > self.header.audit_block_count * SECTORS_PER_BLOCK {
+            return Err(BlockError::OutOfRange);
+        }
+        self.store.read_sectors(self.audit_lba(slot)?, bytes)
+    }
+
+    /// Whether the store can durably flush audit appends.
+    pub fn audit_flush_supported(&self) -> bool {
+        self.store.info().flush_supported
+    }
+
+    /// Write exactly one audit sector and flush the store before returning.
+    /// Audit writes are not gated by `undo_pending`.
+    pub fn write_audit_sector(&mut self, slot: u64, bytes: &[u8; SECTOR_SIZE]) -> Result<(), BlockError> {
+        let lba = self.audit_lba(slot)?;
+        if !self.store.info().flush_supported {
+            return Err(BlockError::Io);
+        }
+        let result = self.store.write_sectors(lba, bytes).and_then(|()| self.store.flush());
+        self.audit_io_failed |= result.is_err();
+        result
+    }
+
+    /// Whether direct audit I/O failed since open, excluding invalid slot arguments.
+    /// Kernel callers use this to trip the volume latch after releasing Lock 7a.
+    pub const fn audit_io_failed(&self) -> bool {
+        self.audit_io_failed
+    }
+
+    fn audit_lba(&self, slot: u64) -> Result<u64, BlockError> {
+        if slot >= self.header.audit_block_count * SECTORS_PER_BLOCK {
+            return Err(BlockError::OutOfRange);
+        }
+        Ok(self.header.audit_start_block * SECTORS_PER_BLOCK + slot)
     }
 
     /// Whether any snapshot layer currently exists (base is frozen).
@@ -774,7 +821,10 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     }
 
     fn check_undo_allowed(&self) -> Result<(), SnapError> {
-        if self.table.undo_target.is_some() || self.is_committing() || self.base_info.read_only {
+        // This is rechecked by execute_live_undo under the same engine lock as
+        // audit writes, immediately before publishing the undo commit table.
+        if self.audit_io_failed || self.table.undo_target.is_some() || self.is_committing() || self.base_info.read_only
+        {
             return Err(SnapError::ReadOnly);
         }
         Ok(())

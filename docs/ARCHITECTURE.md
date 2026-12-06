@@ -9241,7 +9241,9 @@ together with its credentials and its descriptors:
 - **Auditing.** A denial also queues a `denied_connect` record for C1's
   audit worker, at most one per second per sandbox, the next carrying the
   count of the rest. The queue is C1's preallocated ring, so nothing
-  allocates under 9b; the append happens in the worker.
+  allocates under 9b; the append happens in the worker. Its `agent` field
+  is the sandbox id (0 outside a sandbox), checked into u32 and saturated
+  to u32::MAX on overflow, as for all C1/C2 records.
 
 **The memory budget.** This is also Lumen's policy, with no Linux API.
 - **The struct:** `MemBudget { id, limit_pages, charged: AtomicU64, pending:
@@ -10002,9 +10004,16 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
   hash = SHA-256(prev ‖ seq ‖ time ‖ agent ‖ kind ‖ len ‖ payload)
   ```
 
-  - Integers are fixed-width little-endian.
-  - The payload is length-prefixed and at most 400 bytes, so no two
-    different records hash alike.
+  - Integers are fixed-width little-endian. Sequences start at 1; genesis
+    `prev` is all zero. `time` is nanoseconds since boot, stamped under the
+    ring lock in enqueue order (it restarts at reboot).
+  - `agent` is the sandbox id, 0 outside a sandbox, converted with
+    `u32::try_from` and saturated to `u32::MAX` on overflow. C2 uses its
+    sandbox id here, not its separate agent display number.
+  - The length-prefixed payload is 8–400 bytes: an authenticated LE `u64`
+    drop count followed by a producer body of 0–392 bytes (`MAX_BODY`).
+    `Record::dropped()` and `Record::body()` expose the envelope. Fixed-width
+    framing and the length make distinct records' hash inputs distinct.
 - **SHA-256** comes from RustCrypto's `sha2` (MIT/Apache-2.0, elected MIT),
   with `default-features = false` and `force-soft`. It arrived in #659, its
   own dependency PR before C1 (ROADMAP's one-dependency-per-PR rule), building
@@ -10014,8 +10023,20 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
   append-only.
   - Each append writes only its own 512-byte sector, straight to the store
     device, never a read-modify-write of a 4 KiB block. A torn last write
-    fails its hash and is ignored.
-  - Earlier slots are never rewritten.
+    fails its hash and is ignored only when every following slot is zero.
+    Boot logs one `WARN  audit: torn slot S ignored`; the valid prefix is
+    the head, verification accepts it, and the next append reuses that
+    uncommitted slot. An anchor still detects the missing tail.
+  - Committed earlier slots are never rewritten. Interior damage, data
+    after a bad slot, or a validly hashed record with the wrong chain links
+    refuses appends until the store is reformatted, which also discards the log.
+    Device errors latch until reboot. The first failure (including a full
+    region) logs one ERROR naming its cause and sequence; boot read errors
+    name the first sequence of the failed batch ("reading from seq N").
+    Audit write/flush failures also trip the paired volume's Device latch,
+    after releasing 7a, because CoW writes share the store. Boot read failures
+    latch appends only. A store without flush support refuses appends at open
+    ("store has no flush; appends refused") without tripping the volume.
   - The region holds 32,768 records. When full, appends fail, and C2 then
     stops the agent: it fails closed.
   - Each append is flushed before its caller continues.
@@ -10032,18 +10053,34 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     `grant_request`, `deny` and `undo`. The caller waits for its record's
     flushed append and gets its result, so C2 can fail closed.
   - **`denied_connect`** is fire-and-forget. A full ring drops it and counts
-    the drop in the next record.
+    the drop in the first successfully enqueued record after the loss.
+    If that append fails, its count is restored to the pending count, and a
+    failed `denied_connect` counts as one more drop.
 - **The API:**
-  - `append(kind, agent, payload) -> Result` (synchronous kinds) and
-    `queue(kind, agent, payload)` (fire-and-forget). Neither is called under
-    a lock below Lock 0, except `queue`, which may be called under 9b.
-  - `verify(head)`.
-  - `records(from)`.
-- **Kinds:** `session_start`, `step`, `grant_request`, `grant`, `deny`,
-  `denied_connect`, `undo`, `session_end`.
-- **Shell:** `audit` shows the last records, and `audit verify [head]`.
-- **Locks.** Writes to the region take N1's 7a lock, one Lock 8 at a time.
-  The queue is a 10c leaf.
+  - `append(kind: SyncKind, agent, body) -> Result<Head, Error>` accepts
+    the seven synchronous kinds. It sleeps on a WaitQueue for room and
+    completion, with no lock below Lock 0 held (Lock 0/00 at most).
+  - `queue_denied_connect(agent, body)` is fire-and-forget and may run under
+    9b. Oversized formatted denials are truncated; other refused enqueues
+    count as drops. Neither producer allocates ring or payload storage;
+    synchronous waiting may allocate WaitQueue storage.
+  - `Error`: `Unavailable`, internal `QueueFull`, `NoFlush`, `Full { capacity }`,
+    `Format(lumen_audit::Error)`, and `Device(BlockError)`. Format errors are `PayloadTooLong`,
+    `InvalidRecord`, `Corrupt { seq }`, `AnchorMismatch`, and `Full`.
+    Synchronous callers wait through QueueFull rather than returning it.
+  - `verify(anchor: Option<Hash>) -> Result<Head, Error>` checks the current
+    head, not an older saved prefix.
+  - `records_last(n)` returns a bounded window under one log lock;
+    `head()` returns the head and any append refusal.
+- **Kind codes (u16):** `session_start=1`, `step=2`, `grant_request=3`,
+  `grant=4`, `deny=5`, `denied_connect=6`, `undo=7`, `session_end=8`.
+- **Shell:** `audit` shows the last 16 records, `audit head` shows the head
+  and any append refusal, and `audit verify [HASH]` verifies the chain.
+- **Locks.** The Log SleepMutex is taken with no lock below Lock 0 held
+  (Lock 0/00 at most), never under Locks 1–9b, and precedes 7 and 7a;
+  I/O takes one Lock 8 at a time. The queue is a 10c
+  leaf; wakeups run after releasing it, and wait predicates read only
+  atomics. SERVICE is published once through an atomic pointer.
 - **Tests:**
   - `cargo:lumen-audit`: chain building, verification, tamper cases (a
     flipped byte, a truncated tail with and without an anchor, a rewritten
@@ -10149,7 +10186,11 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
   - **`{"op":"done","summary":…}`** appends `session_end`.
   - **Failures fail closed:** a refused `snap`, a failed audit append, or 60
     steps reached. The kernel replies `{"ok":false,"error":…}`, and the agent
-    exits.
+    exits. A hung store device also hangs a synchronous audit caller;
+    this wait is uninterruptible and has no timeout. C2 supplies the
+    sandbox id in every audit record's `agent` field. `audit verify` holds the
+    log mutex across the entire region read, so synchronous appends wait;
+    denied connects beyond the 256 queued entries are dropped and counted.
 - **Who may snapshot:** only the kernel, on a step request; or the user,
   with `snap` and `agent undo`. A sandboxed process has no other path to the
   store.
@@ -14592,6 +14633,10 @@ charges with atomics and drops retired snapshots after both guards.
     frame allocator, which page-cache fills call under Locks 4 and 5; the
     allocator only sets the atomic LOW_MEM flag
  6. Ext4 / Tmpfs filesystem lock (SleepMutex)
+ 6a. audit::Service::log (SleepMutex; C1, #660): serializes recovery,
+    verification, bounded reads and the writer. Taken with no lock below Lock 0
+    held (Lock 0/00 at most), never under Locks 1–9b; precedes 7 and 7a
+    (and may allocate before taking 7a).
  7. BlockCache lock (SleepMutex)
  7a. SnapDevice::state (SleepMutex; M11, N1, #655): the snapshot layer table,
     block maps, merged index and store allocator, and C1's audit region
@@ -14615,7 +14660,9 @@ charges with atomics and drops retired snapshots after both guards.
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
     MntNamespace::tree -> DentryCache -> InodeCache (M11 S2, #656;
     the current Path's namespace, one namespace's tree at a time)
-    (the kernel's mounted-ext4 registry, `vfs::EXT4_FILESYSTEMS`, is held
+    (SnapDevice::volume is a weak mounted-volume reference with the same
+    sleeping-leaf rule: clone it out before audit I/O and release 7a before
+    tripping the volume latch; the kernel's mounted-ext4 registry, `vfs::EXT4_FILESYSTEMS`, is held
     the same way: cloned out and released before any lock 1-8;
     procfs's `net_ns_inode` and `mnt_ns_inode` weak `INODES` registries,
     and user-namespace `NAMESPACES`, are sleeping leaves: one live nsfs

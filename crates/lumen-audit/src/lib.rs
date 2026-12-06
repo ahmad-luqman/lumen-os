@@ -1,4 +1,4 @@
-//! Software-only SHA-256 for the audit log (M11 C1 dependency #659).
+//! Allocation-free audit records, hash chains and SHA-256 (M11 C1, #659/#660).
 
 #![no_std]
 
@@ -11,3 +11,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests;
+
+mod record;
+pub use record::*;

@@ -1,0 +1,39 @@
+# M11 C1 audit log (#660); C2 adds agent producers in its own lane.
+[[feature]]
+name = "Audit record framing, chain verification, anchors and capacity (#660)"
+milestone = "M11"
+tests = ["cargo:lumen-audit", "cargo:lumen-snap"]
+
+[[feature]]
+name = "Durable sector appends, FIFO overflow and fail-closed completion (#660)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::audit::audit_appends_across_store_reboot",
+    "ktest:lumen_kernel::audit::audit_queue_fifo_and_full_ring_drop_count",
+    "ktest:lumen_kernel::audit::audit_append_fails_closed_on_full_region_and_device_errors",
+    "ktest:lumen_kernel::audit::audit_append_waits_for_flush_completion",
+    "ktest:lumen_kernel::audit::audit_synchronous_kinds_payload_limit_and_torn_tail",
+    "ktest:lumen_kernel::audit::audit_sync_append_sleeps_when_ring_full",
+    "ktest:lumen_kernel::audit::audit_denial_truncation_and_failed_append_preserve_drops",
+    "ktest:lumen_kernel::audit::audit_io_errors_trip_volume_device_latch",
+]
+
+[[feature]]
+name = "Sandbox denial audit survives undo and detects offline tampering (#660)"
+milestone = "M11"
+tests = ["scenario:test_agent::test_audit_survives_undo_and_detects_tamper"]
+
+
+[[feature]]
+name = "Audit shell reports unavailable store by subcommand (#660)"
+milestone = "M11"
+tests = ["scenario:test_agent::test_audit_without_store_has_readable_subcommand_errors"]
+
+[[feature]]
+name = "Audit failure during live-undo latch reset keeps writeback frozen (#660)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::vfs::ext4::ext4_audit_trip_during_store_full_reset_refreezes_writeback",
+    "ktest:lumen_kernel::vfs::ext4::ext4_audit_failure_before_undo_commit_refuses_without_writes",
+    "ktest:lumen_kernel::vfs::ext4::ext4_audit_failure_after_undo_commit_reports_frozen",
+]
