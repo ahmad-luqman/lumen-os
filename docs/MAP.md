@@ -2738,3 +2738,33 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the expanded combined ktest suite uses a 384 MiB guest (#660).
   `tests/features/agent.toml` owns C1's host, ktest, and scenario gates (C2 adds
   its own rows).
+
+- M11 C2 (#661): `kernel/src/linux/process/agent.rs` owns the `agent` shell
+  command, one active background session, escaped/prefixed output drain,
+  socket-backed `AgentControl` fd 3, bounded NDJSON requests, durable step
+  snapshots, peer-confirmed console grants, interruptible decisions and
+  session-scoped whole-volume undo. `linux/sandbox.rs::launch_agent` reuses
+  `setup_mounts`, allocates a sandbox uid/network/memory budget, creates a
+  session without a controlling tty and installs CLOEXEC fd 3 after loading
+  node. `Stdio::agent` gives it only null stdin and an output pipe.
+  `crates/lumen-shell/src/agent.rs` owns the dependency-free protocol parser,
+  exact IPv4 peers, tool validation, prompt text, output escaping and the
+  snapshot-before-audit step counter; its host tests exercise failures and
+  the 60-step limit. Adjacent kernel tests cover framing, real snapshots,
+  refused snapshots, concurrent requests, exec/procfs and terminal isolation.
+- `tools/lumen-agent/` (#661) holds the SDK-based `agent.mjs`, `sdk.lock`,
+  verified registry/mirror fetch (`fetch.py`, `make deps-agent`) and deterministic
+  runtime-closure image staging (`mkrootfs.sh`, `make rootfs-agent`). The image
+  installs `/usr/lib/lumen-agent` read-only and stages `/srv/agent`.
+  `tools/harness/lumen_harness/mock_claude.py` owns the four-step Messages script;
+  `netfix.py` supplies additional named handler-backed HTTPS ports and an IP SAN.
+  `tests/harness/test_mock_claude.py` exercises that service through IP-verified
+  TLS and rejects missing/incorrect tool results. `test_agent_sdk.py` checks
+  archive extraction, dependency/identity rejection and cache SHA-256 validation;
+  `test_agent_program.py` drives the real JS loop with an SDK test double and
+  confirms a refused step cannot execute its write tool. `tests/scenarios/test_agent.py`
+  adds `test_userspace_agent_undo_and_capability_denial`, the `agent-heavy` gate
+  in `tests/features/agent.toml` (shard 3; 15-minute additional watchdog budget).
+  `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
+  shard 3; `tests/harness/test_ci_config.py` covers its input filters, build
+  ordering and the scenario's missing-image failure on Linux CI (#661).

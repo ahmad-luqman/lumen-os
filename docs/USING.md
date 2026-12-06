@@ -473,3 +473,46 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
   function. To debug it, run `make debug`, which starts QEMU paused with
   gdb attached at `kmain`. [CLAUDE.md](../CLAUDE.md) explains how to read
   the test artifacts.
+
+**Userspace Claude agent** (M11 C2, #661): build the optional image with
+`make deps-agent rootfs-agent`. It contains the official Anthropic SDK and
+Node from the pinned runtimes image. Boot it as the root disk with a snapshot
+store; the agent refuses to start unless at least 61 of the 64 layers are free.
+
+Before launching, put `ANTHROPIC_API_KEY=your-key` in `/etc/lumen-agent.env`
+(mode 0600, root-owned); optionally add `ANTHROPIC_MODEL=model-id`. This is a
+literal `NAME=value` file, without shell quotes or expansion. The kernel reads
+it before entering the sandbox and places these values in Node's environment.
+The file is outside the sandbox's mounts. The key is nevertheless in agent
+memory: this is the interim configuration until the keychain exists. The mock
+scenario installs only `ANTHROPIC_API_KEY=lumen-dummy`.
+
+```text
+agent --api 10.0.2.100:8443 -- write hello.txt and test network authority
+agent --api 192.0.2.10:443 --mem 512M -- task text
+agent allow 1.1 10.0.2.100:80
+agent deny 1.1
+agent stop 1
+agent undo all
+agent undo 2
+```
+
+`--api` sets `ANTHROPIC_BASE_URL=https://A:P` and initially permits only that
+exact TCP peer. It requires a server certificate valid for the IP; the fixture
+installs its per-run CA, and Node uses `/etc/ssl/certs/ca-certificates.crt` as
+`NODE_EXTRA_CA_CERTS`. A grant prompt names the peer and request; `allow` must
+repeat both exactly. Denial is a tool result, while a failed snapshot or audit
+append stops the agent loop. Each tool first requests a snapshot (at most 60).
+A hung store may block an audit append indefinitely, as with `audit` itself.
+
+The agent runs in the background with a new uid, no capabilities, no new
+privileges, private mount/network namespaces and a default 512 MiB memory
+budget. `/srv/agent` is its writable `/`; `/bin`, `/lib`, `/usr`, and `/etc/ssl`
+are read-only binds. Its stdin is `/dev/null`, and stdout/stderr are prefixed
+`[agent N]` with control bytes escaped. It has no controlling terminal. Its
+private fd 3 is closed on exec and cannot be reopened through procfs.
+Only one agent may be active against this shared workspace. `agent undo`
+uses the most recent session's step snapshots and always restores the **whole
+volume**, including unrelated processes' changes; `all` means that session's
+first step, and no argument means its latest step. Session numbers and step
+mapping are kept in memory and do not survive reboot.

@@ -10145,6 +10145,15 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     characters escaped. The agent runs in a new session with no controlling
     tty, so it can't read the console, write to it raw, or take it.
   - `agent stop N` kills it.
+- **C2 implementation bounds (#661):** one agent is active at a time against
+  the shared `/srv/agent` workspace; `agent undo` addresses the most recent
+  session, whose step mapping is retained in memory until the next launch or
+  reboot. The kernel shell has no environment: it reads root-owned, root-only
+  `/etc/lumen-agent.env` before pivoting and passes its `ANTHROPIC_API_KEY` and
+  optional `ANTHROPIC_MODEL` entries as Node environment variables. The file
+  itself is outside the sandbox mounts. The private `AgentControl` file uses
+  existing sockfs read/write plumbing (no bind, connect, rights or listen), so
+  the existing `openat` socket rule supplies the required procfs `ENXIO`.
 - **What `agent` passes to `sandbox`:**
   - a new uid;
   - the agent workspace `/srv/agent` as the read-write root, with `/bin`,

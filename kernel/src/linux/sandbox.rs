@@ -6,7 +6,7 @@ use super::{
     process::{self, ConsoleIo, Stdio},
 };
 use crate::{shell::Ctx, term::Place};
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 use lumen_cred::{CAP_IPC_LOCK, CAP_NET_BIND_SERVICE, Creds};
 
@@ -391,7 +391,7 @@ crate::ktest!(
 );
 
 /// Parse positive, page-aligned binary sizes without wrapping or rounding up.
-fn memory_limit(value: &str) -> Option<u64> {
+pub(crate) fn memory_limit(value: &str) -> Option<u64> {
     let (number, scale) = if let Some(number) = value.strip_suffix(['K', 'M', 'G']) {
         let scale = match value.as_bytes().last()? {
             b'K' => 1024u64,
@@ -422,3 +422,168 @@ crate::ktest!(
         Ok(())
     }
 );
+
+/// Reserve the monotonic sandbox identity used by C2's audit and namespaces.
+pub(crate) fn agent_identity() -> Result<(u32, u32), String> {
+    let number = NEXT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| "sandbox ids exhausted")?;
+    let uid = 100000u32.checked_add(number).ok_or("sandbox uids exhausted")?;
+    Ok((number, uid))
+}
+
+/// Launch C2 through the same checked mount setup and credential transition as
+/// `sandbox`. Only null/pipe stdio exists before node loads; fd 3 is added last.
+pub(crate) fn launch_agent(
+    session: Arc<process::agent::Session>,
+    peer: lumen_shell::agent::Peer,
+    pages: u64,
+    task: String,
+) -> Result<(), String> {
+    use lumen_vfs::OpenFlags;
+    let _launch = LAUNCH.lock();
+    let number = session.sandbox;
+    let uid = session.uid;
+    if process::active_pids().into_iter().filter_map(process::lookup).any(|p| {
+        let c = p.creds();
+        p.address_space().is_some() && [c.uids().real, c.uids().effective, c.uids().saved, c.uids().fs].contains(&uid)
+    }) {
+        return Err("sandbox uid belongs to a live process".into());
+    }
+    let mut env = alloc::vec![
+        String::from("PATH=/usr/local/bin:/bin:/usr/bin"),
+        String::from("HOME=/"),
+        format!("ANTHROPIC_BASE_URL=https://{peer}"),
+        String::from("NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt")
+    ];
+    // Read trusted launch configuration before pivoting. The key enters only
+    // node's environment, not its task, logs or the sandbox filesystem.
+    let config = process::open_kernel_file(b"/etc/lumen-agent.env", OpenFlags::O_RDONLY, 0)
+        .map_err(|e| format!("/etc/lumen-agent.env: {e}"))?;
+    let metadata = config.inode().stat().map_err(|e| format!("agent environment metadata: {e}"))?;
+    if metadata.uid != 0 || metadata.mode & 0o077 != 0 {
+        return Err("/etc/lumen-agent.env must be root-owned and mode 0600".into());
+    }
+    let mut bytes = [0; 4097];
+    let n = config.read_at(0, &mut bytes).map_err(|e| format!("agent environment: {e}"))?;
+    if n > 4096 {
+        return Err("agent environment exceeds 4 KiB".into());
+    }
+    let text = core::str::from_utf8(&bytes[..n]).map_err(|_| "agent environment is not UTF-8")?;
+    let mut key = false;
+    for line in text.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (name, value) = line.split_once('=').ok_or("expected NAME=value in agent environment")?;
+        if !matches!(name, "ANTHROPIC_API_KEY" | "ANTHROPIC_MODEL") || value.is_empty() || value.contains('\0') {
+            return Err("invalid agent environment entry".into());
+        }
+        if name == "ANTHROPIC_API_KEY" {
+            if key {
+                return Err("duplicate API key".into());
+            }
+            key = true;
+        }
+        env.push(line.into());
+    }
+    if !key {
+        return Err("ANTHROPIC_API_KEY missing from /etc/lumen-agent.env".into());
+    }
+    drop(config);
+    let creds = Creds::sandbox(uid, uid, 0).map_err(|_| "sandbox credentials")?;
+    let budget = Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), pages));
+    let space = crate::mm::user_vm::AddressSpace::new_with_budget(Some(budget)).map_err(|_| "agent address space")?;
+    let (reader, writer) = super::pipe::new_pipe(false).map_err(|_| "agent pipe")?;
+    let ready = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let published = ready.clone();
+    let result = Arc::new(crate::sync::SpinLock::new(None));
+    let out = result.clone();
+    let child = session.clone();
+    // The reader starts before node, so a full output pipe never stalls launch.
+    let _ = crate::sched::spawn("agent-output", move || process::agent::drain(session, reader))
+        .map_err(|_| "output worker")?;
+    let handle = crate::sched::spawn_user_on(
+        crate::arch::cpu_index(),
+        lumen_trace::ThreadName::from_path("node"),
+        Arc::new(space),
+        move || {
+            let stdio = match Stdio::agent(writer) {
+                Ok(stdio) => stdio,
+                Err(error) => {
+                    *out.lock() = Some(Err(format!("agent stdio: {error}")));
+                    published.store(true, Ordering::Release);
+                    return;
+                }
+            };
+            let pid = process::register_current(ConsoleIo::Serial, false, Vec::new(), None, stdio);
+            let p = process::current_process();
+            p.install_net_namespace(child.ns.clone());
+            let setup = (|| {
+                // register_current links a fresh root as its own group/session leader.
+                // A second setsid would correctly return EPERM for that leader.
+                if process::getsid(0) != Ok(pid) || p.controlling_tty().is_some() {
+                    return Err(String::from("agent session isolation"));
+                }
+                let binds: Vec<Bind> = ["/bin", "/lib", "/usr", "/etc/ssl"]
+                    .into_iter()
+                    .map(|path| Bind { source: path.into(), target: path.into(), readonly: true })
+                    .collect();
+                // The persistent workspace is trusted only as a no-symlink directory.
+                let (root, _) = process::current_fs_paths();
+                let workspace = mountpoint(&root, "/srv/agent", false).map_err(|e| format!("workspace: {e}"))?;
+                workspace.inode().set_owner(Some(uid), Some(uid)).map_err(|e| format!("workspace owner: {e}"))?;
+                setup_mounts(number, Some("/srv/agent"), &binds).map_err(|e| format!("agent mounts: {e}"))?;
+                p.no_new_privs.store(true, Ordering::Release);
+                p.update_creds(|_| Ok((creds.clone(), ()))).map_err(|_| String::from("agent credentials"))?;
+                p.dumpable.store(0, Ordering::Release);
+                let exec = Exec::from_path("/usr/bin/node").map_err(|e| format!("{e}"))?;
+                let facts = exec.credential_facts().map_err(|e| format!("{e}"))?;
+                let result = creds.exec(facts, true, false);
+                let argv: [&[u8]; 3] = [b"/usr/bin/node", b"/usr/lib/lumen-agent/agent.mjs", task.as_bytes()];
+                let envp: Vec<&[u8]> = env.iter().map(|s| s.as_bytes()).collect();
+                let (space, program) = exec
+                    .load_with_stack(
+                        &argv,
+                        &envp,
+                        b"/usr/bin/node",
+                        lumen_vm::StackSize::DEFAULT,
+                        u64::MAX,
+                        p.address_space().and_then(|mm| mm.budget().cloned()),
+                    )
+                    .map_err(|e| format!("{e}"))?;
+                space
+                    .set_exec_ids(program.aux_start(argv.len(), envp.len()), exec.has_interp(), &result)
+                    .map_err(|_| String::from("agent initial stack"))?;
+                p.update_creds(|_| Ok((result.creds.clone(), ()))).map_err(|_| String::from("agent exec ids"))?;
+                process::set_exe_path(exec.exe_path());
+                process::set_exe_location(exec.exe_location());
+                process::replace_current_mm(Arc::new(space));
+                process::agent::install_control(child.clone()).map_err(|e| format!("agent fd: {e}"))?;
+                child.started(pid)?;
+                Ok::<_, String>(program)
+            })();
+            let program = match setup {
+                Ok(program) => {
+                    *out.lock() = Some(Ok(()));
+                    Some(program)
+                }
+                Err(e) => {
+                    *out.lock() = Some(Err(e));
+                    None
+                }
+            };
+            published.store(true, Ordering::Release);
+            if let Some(program) = program {
+                // SAFETY: this process owns the loaded node image and its initial stack.
+                unsafe { crate::arch::syscall::enter_ring3(program.entry, program.rsp, 0x0202) };
+            }
+            child.exited();
+            process::take_current();
+        },
+    )
+    .map_err(|_| "agent spawn")?;
+    while !ready.load(Ordering::Acquire) {
+        crate::sched::yield_now();
+    }
+    // Dropping JoinHandle detaches; the process owns its teardown continuation.
+    drop(handle);
+    result.lock().take().unwrap_or(Err(String::from("agent launch result missing")))
+}

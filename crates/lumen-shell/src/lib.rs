@@ -25,6 +25,7 @@
 
 extern crate alloc;
 
+pub mod agent;
 mod editor;
 mod history;
 pub mod input;

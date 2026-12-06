@@ -376,3 +376,10 @@ AUDIT_STORE_FULL_DEVICE_ERROR = (
     r"ERROR vfs: ext4 DevId\(\d+\): escalated from snapshot store full: device write failed; "
     r"the volume is read-only until reboot \(errors=remount-ro\); run e2fsck -f"
 )
+
+# M11 C2 (#661): userspace-agent lifecycle, durable steps and console decisions.
+AGENT_STARTED = r"INFO  agent: agent (?P<number>\d+) started \(pid (?P<pid>\d+), uid (?P<uid>\d+), sandbox (?P<sandbox>\d+)\)$"
+AGENT_STEP = r"INFO  agent: agent (?P<number>\d+) step (?P<step>\d+): (?P<tool>[a-z_]{1,32}) \(snapshot (?P<snapshot>\d+)\)$"
+AGENT_REQUEST = r"INFO  agent: agent (?P<number>\d+) asks to connect to (?P<peer>[0-9.]+:\d+) \(request (?P<request>\d+\.\d+)\)$"
+AGENT_DECISION = r"INFO  agent: agent (?P<number>\d+): request (?P<request>\d+\.\d+) (?P<decision>allowed|denied) by the user$"
+AGENT_DONE = r"INFO  agent: agent (?P<number>\d+) done: (?P<status>[a-z_]+)$"

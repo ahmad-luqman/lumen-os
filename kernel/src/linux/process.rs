@@ -32,6 +32,7 @@
 //! Close takes the process lease, then Files::close_access shared; leave
 //! takes only close_access exclusive, with no shared lease or inode lock held.
 
+pub(crate) mod agent;
 mod clone;
 mod files;
 pub(crate) use clone::{ProcessClone, clone_flags};

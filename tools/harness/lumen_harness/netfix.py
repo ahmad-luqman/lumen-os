@@ -59,7 +59,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
@@ -169,8 +169,10 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         tls: ssl.SSLContext | None,
         log: logging.Logger,
         errors: list[str],
+        handler: Callable | None = None,
     ):
         self.service, self.web, self.tls = service, web, tls
+        self.handler = handler
         self.log, self.errors = log, errors
         self.names = "/".join(name for name, port in SERVICE_PORTS.items() if port == service.port)
         self.connections = itertools.count(1)
@@ -266,7 +268,9 @@ class _Connection(socketserver.BaseRequestHandler):
                         raise
                     server.record("connection=%s TLS handshake failed: %s", connection, error)
                     return
-            if server.web is not None:
+            if server.handler is not None:
+                server.handler(client, ("local", connection), server)
+            elif server.web is not None:
                 _HTTP(client, ("local", connection), server, directory=str(server.web))
             else:
                 count = 0
@@ -306,10 +310,17 @@ class NetFixture:
         lock: Path | None = None,
         packages: Path | None = None,
         artifacts: Path | None = None,
+        https_handlers: Mapping[str, tuple[int, Callable]] | None = None,
     ):
         self.lockfile = lock or REPO_ROOT / "tools/alpine-packages.lock"
         self.packages = packages or BUILD_DIR / "deps/alpine-packages"
         self.artifacts = artifacts
+        self.handlers = dict(https_handlers or {})
+        self.ports = dict(SERVICE_PORTS)
+        for name, (port, _handler) in self.handlers.items():
+            if name in self.ports or port in self.ports.values() or not 1 <= port <= 65535:
+                raise ValueError("handler service needs a unique name and port")
+            self.ports[name] = port
         self.errors: list[str] = []
         self._lock_packages = tuple(_alpine().parse_lock(self.lockfile.read_text()).packages)
         self.versions: Mapping[str, str] = MappingProxyType(
@@ -352,12 +363,29 @@ class NetFixture:
             tls.load_cert_chain(self.directory / "server.pem", self.directory / "server.key")
             self.services: tuple[Service, ...] = tuple(
                 Service(port, self.directory / f"{port}.sock")
-                for port in dict.fromkeys(SERVICE_PORTS.values())
+                for port in dict.fromkeys(self.ports.values())
             )
             for service in self.services:
                 web = None if service.port == SERVICE_PORTS["echo"] else self.web
                 context = tls if service.port == SERVICE_PORTS["https"] else None
-                server = _Server(service, web, context, self.log, self.errors)
+                custom = next(
+                    (
+                        (name, handler)
+                        for name, (port, handler) in self.handlers.items()
+                        if port == service.port
+                    ),
+                    None,
+                )
+                server = _Server(
+                    service,
+                    web,
+                    tls if custom else context,
+                    self.log,
+                    self.errors,
+                    custom[1] if custom else None,
+                )
+                if custom:
+                    server.names = custom[0]
                 try:
                     server.worker.start()
                 except BaseException:
@@ -372,11 +400,11 @@ class NetFixture:
 
     def socket(self, name: str) -> Path:
         """The private socket for a named service; repo and https share one."""
-        port = SERVICE_PORTS[name]
+        port = self.ports[name]
         return next(service.path for service in self.services if service.port == port)
 
     def _server(self, name: str) -> _Server:
-        port = SERVICE_PORTS[name]
+        port = self.ports[name]
         return next(server for server in self._servers if server.service.port == port)
 
     def accepted(self, name: str) -> int:
@@ -427,7 +455,7 @@ class NetFixture:
             "basicConstraints=critical,CA:FALSE\n"
             "keyUsage=critical,digitalSignature,keyEncipherment\n"
             "extendedKeyUsage=serverAuth\n"
-            f"subjectAltName={','.join('DNS:' + name for name in NAMES)}\n"
+            f"subjectAltName={','.join('DNS:' + name for name in NAMES)},IP:10.0.2.100\n"
         )
         _openssl(
             "x509", "-req", "-in", str(root / "server.csr"), "-CA", str(self.ca),
