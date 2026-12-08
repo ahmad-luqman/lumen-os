@@ -47,7 +47,9 @@ tests = ["scenario:test_runtimes::test_full_suite[*]"]
 ```
 
 `make test-scenarios` selects `-m "not heavy"` and writes
-`build/test-results/scenarios.xml`. `make test-heavy` selects `-m heavy`,
+`build/test-results/scenarios.xml` by default; CI sets `SCENARIO_JUNIT` to
+`build/test-results/scenarios-<shard>.xml` and merges both reports in the feature gate.
+`make test-heavy` selects `-m heavy`,
 forces one worker and `LUMEN_ACCEL=kvm`, and writes
 `build/test-results/scenarios-heavy.xml`. Each preserves the other's XML.
 The heavy target requires readable/writable `/dev/kvm`, even with no heavy
@@ -118,3 +120,25 @@ without KVM and always writes failing and missing rows too; it does not claim
 that unrun heavy features pass. Unset `LUMEN_ARTIFACTS_DIR` for first runs.
 On a KVM host, run `make test-heavy` too to include current heavy evidence.
 No old STATUS rows are carried forward. Do not commit STATUS in feature PRs.
+
+### Refresh from CI artifacts
+
+Use successful CI and Heavy runs for the same clean checkout's commit. Download
+these artifacts into a fresh `build/test-results/`, merging their contents
+without per-artifact subdirectories (`<sha>` is that commit's full SHA):
+
+| Workflow | Artifact | Refresh inputs |
+|---|---|---|
+| `ci.yml` | `host-test-results` | `cargo.json`, `harness.xml` |
+| `ci.yml` | `audit-test-results` | `audit.json` |
+| `ci.yml` | `pr-scenario-results` | `scenarios.xml` |
+| `ci.yml` | `ci-1-test-results`, `ci-2-test-results` | `ktest.tap` (one shard), `rng-retries/` |
+| `heavy.yml` | `heavy-results-<sha>` | `scenarios-heavy.xml` |
+
+The merged PR artifact is uploaded only when the scenario matrix, merge and
+duplicate check succeed. Then check both tiers and regenerate the table:
+
+```sh
+PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier all
+make status
+```

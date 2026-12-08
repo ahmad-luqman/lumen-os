@@ -2206,14 +2206,40 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/conftest.py` stamps JUnit commits (tracked changes append `-dirty`) and
   orders `SLOW_SCENARIOS` first via `order_slow_first` / `pytest_collection_modifyitems`,
   interleaved with fast scenarios for xdist's `--maxschedchunk=1` initial batches (#533);
+  #681 filters non-heavy scenario nodeids first using `scenario_shards.py`'s
+  UTF-8 crc32 membership (`crc32(nodeid.encode("utf-8")) % M == N-1`,
+  `LUMEN_SCENARIO_SHARD=N/M`, validated at configuration). Membership stays
+  independent of collection order and subsets. The hook
+  reports deselections and leaves host/heavy tests untouched. Empty shards fail
+  with pytest exit 5, pinned serially and with xdist by
+  `test_empty_scenario_shard_exits_five`;
   heavy evidence and PR scenario writes must match clean HEAD,
   and status writes include failed/missing rows even without KVM;
   `__main__.py` owns `status --tier pr|heavy|all`; `.github/workflows/ci.yml`
   runs `host` (fmt-check, lint, libc-test, rootfs-dev, test-host, mirror check; no KVM) in parallel
-  with `build, audit, test` (build, KVM scenarios, TCG re-run; name retained for census)
+  with `build, audit, test (1/2)` and `(2/2)` (#681: build, KVM scenarios and
+  same-shard TCG re-run; only shard 1 saves Rust/dependency caches;
+  setup-uv restores on both shards with only `save-cache` restricted to shard 1)
   and `flag audit` (#679: build and codegen audit, restores ci's caches without saving).
-  `status` needs all three jobs and merges `host-test-results`, `ci-test-results`, and
-  `audit-test-results` (`audit.json`) for `make status-check` (#533, #679); absent audit
+  `status` needs host, ci and audit and downloads `host-test-results`,
+  `ci-<shard>-test-results` and `audit-test-results` (`audit.json`). It runs unless
+  cancelled, merges both `scenarios-<shard>.xml` files with `merge-junit`, and
+  checks cross-file duplicate cases with `python -m lumen_harness.scenario_shards
+  scenarios-1.xml scenarios-2.xml` (paths under `build/test-results/`) before
+  `make status-check` (#533, #679, #681). Repeated call/teardown cases within one
+  shard are allowed; overlap diagnostics name both files. Missing/unreadable files
+  and invalid XML produce one-line CLI errors, covered by
+  `test_scenario_shard_checker_reports_input_errors`. Missing inputs or overlap fail
+  the merge step while still allowing the feature table to render; a final
+  check rejects a failed matrix attempt even with old artifacts. After a successful
+  merge and duplicate check, and only when the scenario matrix succeeds,
+  `pr-scenario-results` preserves `scenarios.xml` for
+  the lead's STATUS refresh; its name excludes it from the gate's download.
+  `test_status_refresh_readme_artifacts_match_workflows` checks the refresh
+  instructions against CI/Heavy artifact names and contents (#681).
+  `SCENARIO_JUNIT` keeps Make's local default `scenarios.xml`; CI's TCG JUnit and failure uploads
+  also carry shard numbers. Partition, filter/rerun, cache and gate behavior
+  is covered by `test_ci_config.py`'s #681 tests. Absent audit
   evidence fails the table's gate (unreadable/malformed audit files render as not run
   with a diagnostic; only JSON `true` passes), and a final step rejects a non-successful audit job
   even with an earlier attempt's artifact. `test_audit_runs_in_its_own_job_and_gates_the_feature_gate`
@@ -2249,7 +2275,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   reflink is unavailable), and making every retry durable and visible on green
   CI via `rng_probe_retries` JUnit properties, per-boot retained logs under
   `build/test-results/rng-retries/<module>/<test>/boot-<k>/attempt-<N>/`
-  (uploaded by `ci-test-results` in `ci.yml` and `heavy-results-*` in
+  (uploaded by `ci-<shard>-test-results` in `ci.yml` and `heavy-results-*` in
   `heavy.yml`; TCG re-runs write under `build/test-artifacts-tcg/rng-retries/`),
   and `RNG-PROBE-RETRY` via `warnings.warn` and stderr), `audio.py` (wav files as QEMU's
   wav audiodev writes them: pitch by zero crossings, Goertzel amplitude),
@@ -2276,13 +2302,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   clock cross-check ktests' diagnostics, `check_clock_diags`),
   `census.py` (the flake census: CI's red first attempts per day, how many
   passed on a re-run, the tests that failed them, and a floor on retried
-  virtio-rng boots per day and per test from `SCENARIO_JOB`/`SCENARIO_STEP`'s
+  virtio-rng boots per day and per test from `SCENARIO_JOB`/`SCENARIO_SHARD_JOB`
+  and `SCENARIO_STEP`'s
+  historical and numbered shard jobs (#681), summing retries across shards and
+  counting each red run once; a red scenario shard also reads its passing sibling's
   `RNG-PROBE-RETRY` lines — reusing already-read failed scenario logs on red
   runs and scanning passing `push` runs on `main` non-fatally above
   `RATE_LIMIT_FLOOR`, counting distinct `(test, boot)` pairs across both
   warnings and stderr, distinguishing `RngStatus.NOT_SCANNED` (PR runs and red
   runs whose scenario job passed) from `RngStatus.UNREAD` (fetch errors,
-  malformed responses, budget skips, or cut-short steps missing
+  malformed responses, incomplete numbered shard sets (using the name's denominator),
+  budget skips, or cut-short steps missing
   `PYTEST_SUMMARY`) in `≥N (k unread, m not scanned)` cells and separate rows
   (`RNG_LOG_UNAVAILABLE`, `RNG_NOT_SCANNED`, `rng_retries_in_log`, #560);
   `ci.yml` only, heavy-tier `heavy.yml` retries not read; from job logs through
@@ -2519,8 +2549,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   Only shard 1 saves an absent key after building and
   packing both suites itself. Sources/zig still fetch and verify on every run.
   Heavy restores CI's Rust cache (`shared-key: ci`) without saving its own.
-  `.github/workflows/cache-cleanup.yml` (#680) uses `pull_request_target: closed`
-  to delete fork PR caches with the base repository token. It never checks out
+  `.github/workflows/cache-cleanup.yml` (#680, #681) uses `pull_request: closed`
+  with a same-repository head guard; fork tokens cannot delete entries, which
+  expire after 7 days, and repository policy blocks `pull_request_target`. It never checks out
   or executes PR-controlled content; only the PR number enters through `env`,
   and the shell rejects non-digits before any `gh` call. It deletes only that
   PR's `refs/pull/<number>/merge` cache entries; list failures fail the job, while

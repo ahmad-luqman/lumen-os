@@ -3,7 +3,7 @@ name: Clean up closed PR caches
 # This privileged workflow must never check out the PR head or run PR-controlled
 # content. Only the numeric PR number may cross into the shell, through env.
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions:
@@ -11,6 +11,9 @@ permissions:
 
 jobs:
   cleanup:
+    # Fork tokens are read-only; their cache entries expire on their own after 7 days.
+    # pull_request_target is blocked by the repository's default Actions policy.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

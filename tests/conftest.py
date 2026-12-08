@@ -13,6 +13,7 @@ environment.txt and any screenshots, and CI uploads them.
 from __future__ import annotations
 
 import operator
+import os
 import re
 import shutil
 import subprocess
@@ -23,6 +24,7 @@ from pathlib import Path
 import pytest
 from lumen_harness import BUILD_DIR, REPO_ROOT, artifact_dir, artifacts_root
 from lumen_harness.crash import BEGIN, END, PROTECTION_BROKEN
+from lumen_harness.gvisor import Shard
 from lumen_harness.qemu import (
     DEFAULT_MEMORY,
     EXIT_CRASH,
@@ -32,6 +34,7 @@ from lumen_harness.qemu import (
     default_accel,
     environment,
 )
+from lumen_harness.scenario_shards import ENV, belongs_to_shard, parse_shard
 from lumen_harness.status import COMMIT_PROPERTY, current_commit
 
 ISOS = {
@@ -46,6 +49,16 @@ ISO_CMDLINE = "lumen.qemu_exit"
 GOLDEN_DIR = Path(__file__).parent / "golden"
 
 _JUNIT_COMMIT = pytest.StashKey[str]()
+_SCENARIO_SHARD = pytest.StashKey[Shard | None]()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Reject malformed shard settings before any tests run, including empty selections."""
+    try:
+        config.stash[_SCENARIO_SHARD] = parse_shard(os.environ.get(ENV, ""))
+    except ValueError as error:
+        raise pytest.UsageError(f"{ENV}: {error}") from error
+
 
 # Longest-running PR scenarios, slowest first (#533; ranked from CI KVM
 # run 46280898342's `scenarios.xml`: 65 s down to 21 s).
@@ -97,7 +110,19 @@ def order_slow_first[T](
 # leave two slow scenarios adjacent; `--last-failed` wraps the hook and still
 # filters after this returns.
 @pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if (shard := config.stash[_SCENARIO_SHARD]) is not None:
+        deselected = [
+            item
+            for item in items
+            if item.nodeid.startswith("tests/scenarios/")
+            and item.get_closest_marker("heavy") is None
+            and not belongs_to_shard(item.nodeid, shard)
+        ]
+        dropped = set(deselected)
+        items[:] = [item for item in items if item not in dropped]
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
     items[:] = order_slow_first(items)
 
 

@@ -146,11 +146,13 @@ jobs:
 
   ci:
     # Census and harness tests key on this name; audit now runs in `flag audit`.
-    name: build, audit, test
+    name: build, audit, test (${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    outputs:
-      ci-results-uploaded: ${{ steps.ci-upload.outcome == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v7
 
@@ -174,6 +176,8 @@ jobs:
 
       # setup-uv publishes no floating major tags; pin an exact release.
       - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          save-cache: ${{ matrix.shard == 1 }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -181,6 +185,7 @@ jobs:
           # target-apps/; the target is relative to the workspace).
           # Keep the default ci job key, also restored by `flag audit` (#679).
           shared-key: ci
+          save-if: ${{ matrix.shard == 1 }}
           workspaces: |
             . -> target
             apps -> ../target-apps
@@ -191,7 +196,8 @@ jobs:
       # `build/deps`: the bare directory is one match, archived whole, so an
       # exclusion of a path inside it drops nothing.
       - name: Cache boot and userspace dependencies (Limine, OVMF, busybox, Alpine minirootfs)
-        uses: actions/cache@v6
+        id: deps-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             build/deps/*
@@ -203,6 +209,18 @@ jobs:
           key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
 
       - run: make deps
+      - name: Save the boot dependency cache
+        if: matrix.shard == 1 && steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/deps/*
+            !build/deps/zig
+            !build/deps/zig.lock
+            !build/deps/zig.tmp.*
+            !build/deps/libc-test
+            !build/deps/alpine-packages
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
 
       # musl libc-test (#345): the pinned zig and libc-test checkout, keyed on
       # the scripts that pin them (each also checks its own stamp). Restore,
@@ -224,7 +242,7 @@ jobs:
         timeout-minutes: 15
         run: make deps-zig && tools/fetch-libc-test.sh
       - name: Save the pinned zig and libc-test sources
-        if: steps.libc-test-fetch.outcome == 'success' && steps.libc-test-cache.outputs.cache-hit != 'true'
+        if: matrix.shard == 1 && steps.libc-test-fetch.outcome == 'success' && steps.libc-test-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -253,7 +271,7 @@ jobs:
           LUMEN_APK_MAX_TIME: 300
         run: make deps-dev
       - name: Save the Alpine developer image's packages
-        if: steps.apk-fetch.outcome == 'success' && steps.apk-cache.outputs.cache-hit != 'true'
+        if: matrix.shard == 1 && steps.apk-fetch.outcome == 'success' && steps.apk-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: build/deps/alpine-packages
@@ -268,6 +286,9 @@ jobs:
         run: make rootfs-dev
       - name: QEMU scenarios (boot, crash reports, in-kernel tests, golden images)
         id: scenarios
+        env:
+          LUMEN_SCENARIO_SHARD: ${{ matrix.shard }}/2
+          SCENARIO_JUNIT: build/test-results/scenarios-${{ matrix.shard }}.xml
         run: make test-scenarios
 
       # Upload directly after scenarios (before the TCG re-run), so a job
@@ -279,9 +300,9 @@ jobs:
         if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
-          name: ci-test-results
+          name: ci-${{ matrix.shard }}-test-results
           path: |
-            build/test-results/scenarios.xml
+            build/test-results/scenarios-${{ matrix.shard }}.xml
             build/test-results/ktest.tap
             build/test-results/rng-retries
           overwrite: true
@@ -303,15 +324,17 @@ jobs:
       - name: Re-run failed scenarios under TCG for interrupt traces
         if: ${{ failure() && steps.scenarios.outcome == 'failure' }}
         timeout-minutes: 10
+        env:
+          LUMEN_SCENARIO_SHARD: ${{ matrix.shard }}/2
         run: |
           rc=0
           LUMEN_ACCEL=tcg LUMEN_ARTIFACTS_DIR=build/test-artifacts-tcg \
             uv run --frozen pytest tests/scenarios --last-failed --lfnf=none -m "not heavy" -v \
-            --junitxml=build/test-artifacts-tcg/scenarios.xml || rc=$?
+            --junitxml=build/test-artifacts-tcg/scenarios-${{ matrix.shard }}.xml || rc=$?
           case $rc in
             0) echo "::notice::the scenarios that failed under KVM passed under TCG (KVM-only or flaky; passing tests keep no artifacts)" ;;
-            1) if grep -q 'errors="[1-9]' build/test-artifacts-tcg/scenarios.xml 2>/dev/null; then
-                 echo "::warning::the TCG re-run had setup errors, not only scenario failures (see its scenarios.xml)"
+            1) if grep -q 'errors="[1-9]' build/test-artifacts-tcg/scenarios-${{ matrix.shard }}.xml 2>/dev/null; then
+                 echo "::warning::the TCG re-run had setup errors, not only scenario failures (see its shard JUnit)"
                fi ;;
             5) echo "::notice::pytest recorded no failure at all (the scenarios step failed outside pytest, or was killed): nothing re-run under TCG" ;;
             *) echo "::warning::TCG re-run broke (pytest exit $rc)" ;;
@@ -321,7 +344,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: test-artifacts
+          name: test-artifacts-${{ matrix.shard }}
           path: |
             build/test-artifacts
             build/test-artifacts-tcg
@@ -394,15 +417,13 @@ jobs:
           if-no-files-found: ignore
 
   # Feature gate (#533, #679): merges host-test-results (cargo.json, harness.xml),
-  # ci-test-results (scenarios.xml, ktest.tap), and audit-test-results (audit.json)
-  # so `make status-check`
-  # sees every PR feature. Runs whenever ci uploaded scenario results (passing
-  # or failing), so the job summary shows the full feature table even on a
-  # failing run.
+  # ci-*-test-results (shard JUnit, ktest.tap), and audit-test-results (audit.json).
+  # Run even after failed jobs: matrix outputs cannot prove both uploads arrived.
+  # Missing shard inputs fail the merge; the gate still writes the feature table.
   status:
     name: feature gate
     needs: [host, ci, audit]
-    if: ${{ !cancelled() && needs.ci.outputs.ci-results-uploaded == 'true' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -422,8 +443,39 @@ jobs:
           msg="The host job ($HOST_RESULT) did not upload test results: host results (cargo and harness) are missing, or from an earlier attempt of this run."
           echo "::warning::$msg"
           printf '> %s\n\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+      - name: Merge scenario shard JUnit reports
+        id: merge
+        if: ${{ !cancelled() }}
+        shell: bash
+        # Merge first so failed inputs still leave evidence for the feature table.
+        # Compare original shards: pytest may repeat call/teardown cases within one.
+        run: |
+          PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness merge-junit \
+            build/test-results/scenarios.xml \
+            build/test-results/scenarios-1.xml \
+            build/test-results/scenarios-2.xml
+          PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness.scenario_shards \
+            build/test-results/scenarios-1.xml \
+            build/test-results/scenarios-2.xml
+      # Durable evidence for the lead's STATUS refresh. Keep this name outside
+      # *-test-results so an earlier attempt cannot feed the gate's own download.
+      - name: Upload merged PR scenarios for status refresh
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' && needs.ci.result == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-scenario-results
+          path: build/test-results/scenarios.xml
+          overwrite: true
+          if-no-files-found: error
       - name: Feature gate (every feature in tests/features/ passes)
+        if: ${{ !cancelled() && steps.merge.outcome != 'skipped' }}
         run: make status-check
+      # A previous attempt's uploads cannot satisfy a failed matrix attempt.
+      - name: Fail if the scenario shards did not succeed
+        if: ${{ !cancelled() && needs.ci.result != 'success' }}
+        run: |
+          echo "::error::the scenario shards did not succeed; earlier results cannot satisfy this run"
+          exit 1
       # Missing audit.json already fails the feature gate. Also reject an old
       # attempt's artifact when this attempt's audit did not succeed.
       - name: Fail if the flag audit did not succeed

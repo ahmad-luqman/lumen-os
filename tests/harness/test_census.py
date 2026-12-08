@@ -560,7 +560,15 @@ def test_rng_retries_in_log_matches_rng_record_retry_output(tmp_path, capsys):
 
 def test_the_scenario_markers_match_ci_yml():
     ci = CI_YML.read_text()
-    assert f"    name: {census.SCENARIO_JOB}\n" in ci
+    assert f"    name: {census.SCENARIO_JOB} (${{{{ matrix.shard }}}}/2)\n" in ci
+    for name in (
+        "build, audit, test",
+        "build, audit, test (1/2)",
+        "build, audit, test (2/2)",
+    ):
+        assert census._is_scenario_job(name)
+    for name in ("host", "build, audit, test (1/2) extra", "extra build, audit, test (1/2)"):
+        assert not census._is_scenario_job(name)
     assert ci.count(census.SCENARIO_STEP) == 1, "the scenario marker must name one step"
     step = _ci_step_containing(ci, census.SCENARIO_STEP)
     assert census.TCG_RERUN not in step
@@ -825,3 +833,72 @@ def test_unreadable_rate_limit_stops_rng_only_scanning_non_fatally(github, capsy
     err = capsys.readouterr().err
     assert "rate limit couldn't be read" in err
     assert "1 main-push run(s) not scanned" in err
+
+
+@pytest.mark.parametrize(
+    "conclusions,total",
+    [
+        (("success", "success"), 2),
+        (("failure", "success"), 2),
+        (("failure", "failure"), 2),
+        (("failure",), 2),
+        (("success",), 2),
+        (("failure", "success"), 3),
+        (("failure", "success", "success"), 3),
+    ],
+)
+def test_collect_scenario_shards_sums_retries_and_counts_one_red_run(github, conclusions, total):
+    def log(test, boots, failed=False):
+        return (
+            "##[group]Run make test-scenarios\n"
+            + (f"FAILED {test} - boom\n" if failed else "")
+            + "".join(
+                f"RNG-PROBE-RETRY {test} boot {i} attempt 1: stall\n" for i in range(1, boots + 1)
+            )
+            + "=================== 1 passed in 1.00s ===================\n"
+            + "##[group]Run LUMEN_ACCEL=tcg\nFAILED tests/scenarios/test_s.py::tcg_only - boom\n"
+        )
+
+    red = "failure" in conclusions
+    names = [f"tests/scenarios/test_s.py::test_{i}" for i in range(len(conclusions))]
+    complete = len(conclusions) == total
+    fake = github(
+        pages=[[_main_push(1, "success"), _main_push(2, "failure" if red else "success")]],
+        jobs={
+            1: [{"id": 10, "name": "build, audit, test", "conclusion": "success"}],
+            2: [
+                {
+                    "id": 20 + i,
+                    "name": f"build, audit, test ({i + 1}/{total})",
+                    "conclusion": result,
+                }
+                for i, result in enumerate(conclusions)
+            ]
+            + [{"id": 99, "name": "host", "conclusion": "success"}],
+        },
+        logs={
+            10: log(names[0], 1),
+            **{
+                20 + i: log(name, i + 2, conclusions[i] == "failure")
+                for i, name in enumerate(names)
+            },
+            99: log("tests/scenarios/test_s.py::host_only", 9),
+        },
+    )
+    runs = census.collect(REPO, 7)
+    assert runs == [
+        Run("2026-11-17", False, rng_retries=((names[0], 1),)),
+        Run(
+            "2026-11-17",
+            red,
+            tuple(t for t, c in zip(names, conclusions, strict=True) if c == "failure"),
+            rng_retries=(
+                tuple((name, i + 2) for i, name in enumerate(names))
+                if complete
+                else RngStatus.UNREAD
+            ),
+        ),
+    ]
+    assert fake.logs_read == [10] + ([20 + i for i in range(len(names))] if red or complete else [])
+    retries = str(1 + sum(range(2, len(names) + 2))) if complete else "≥1 (1 unread)"
+    assert f"| **all** | 2 | {int(red)} ({50 if red else 0}%) | 0 | {retries} |" in summary(runs)
