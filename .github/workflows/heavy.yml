@@ -309,15 +309,27 @@ jobs:
       - name: Verify and unpack both gVisor suites
         id: gvisor-unpack
         if: steps.gvisor-build.outputs.cache-hit == 'true'
+        env:
+          KEY: ${{ steps.gvisor-build-key.outputs.key }}
         run: |
-          socket_ok=true
-          mm_ok=true
-          tools/gvisor-build-cache.sh unpack socket || socket_ok=false
-          tools/gvisor-build-cache.sh unpack mm || mm_ok=false
-          if [[ "$socket_ok" == true && "$mm_ok" == true ]]; then
+          rejected=""
+          failed=false
+          for suite in socket mm; do
+            status=0
+            tools/gvisor-build-cache.sh unpack "$suite" || status=$?
+            case "$status" in
+              0) ;;
+              1) rejected="$rejected $suite" ;;
+              *) echo "::error::gVisor $suite unpack exited $status for key $KEY"; failed=true ;;
+            esac
+          done
+          if [[ -n "$rejected" ]]; then
+            echo "::warning::gVisor cache rejected for suite(s):$rejected; key $KEY; rebuild required. The entry stays until deleted (gh cache delete $KEY) or the key changes."
+          fi
+          if [[ "$failed" == true ]]; then
+            exit 1
+          elif [[ -z "$rejected" ]]; then
             echo "verified=true" >> "$GITHUB_OUTPUT"
-          else
-            echo '::warning::gVisor build cache verification failed; rebuilding both suites'
           fi
       - name: Cross-build the gVisor subset
         id: gvisor-socket-build
@@ -331,6 +343,29 @@ jobs:
         run: make rootfs-gvisor
       - name: Build the M10 mm/signal image
         run: make rootfs-gvisor-mm
+      - name: Restore the nightly entry for read-only verification
+        id: gvisor-nightly-restore
+        if: github.event_name == 'schedule' && matrix.shard == 1 && steps.gvisor-build-lookup.outputs.cache-hit == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: build/gvisor-build-cache
+          key: ${{ steps.gvisor-build-key.outputs.key }}
+      - name: Verify the nightly cache entry without unpacking
+        id: gvisor-nightly-verify
+        if: github.event_name == 'schedule' && matrix.shard == 1 && steps.gvisor-build-lookup.outputs.cache-hit == 'true'
+        env:
+          KEY: ${{ steps.gvisor-build-key.outputs.key }}
+        run: |
+          failed=false
+          for suite in socket mm; do
+            status=0
+            tools/gvisor-build-cache.sh verify "$suite" || status=$?
+            if [[ "$status" != 0 ]]; then
+              echo "::error::gVisor $suite cache verification exited $status for key $KEY; delete the entry with: gh cache delete $KEY"
+              failed=true
+            fi
+          done
+          [[ "$failed" == false ]]
       - name: Pack freshly built gVisor suites
         id: gvisor-pack
         if: matrix.shard == 1 && steps.gvisor-socket-build.outcome == 'success' && steps.gvisor-mm-build.outcome == 'success' && steps.gvisor-build.outputs.cache-hit != 'true' && steps.gvisor-build-lookup.outputs.cache-hit != 'true'
@@ -342,7 +377,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: build/gvisor-build-cache
-          key: ${{ steps.gvisor-build.outputs.cache-primary-key || steps.gvisor-build-lookup.outputs.cache-primary-key }}
+          key: ${{ steps.gvisor-build-key.outputs.key }}
       # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime packages and
       # image for test_runtimes.py (kept out of ci.yml).
       - name: Restore M10 runtime packages

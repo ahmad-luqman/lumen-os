@@ -19,7 +19,32 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          ids=$(gh cache list --ref "refs/pull/${PR_NUMBER}/merge" --limit 100 --json id --jq '.[].id')
-          for id in $ids; do
-            gh cache delete "$id" || echo "::warning::Cache $id could not be deleted (possibly already removed)"
+          ref="refs/pull/${PR_NUMBER}/merge"
+          found=0
+          deleted=0
+          seen=" "
+          # Bound retries if deletion fails or entries keep arriving. Each list
+          # returns the first remaining page; successful deletes advance it.
+          for ((pass=1; pass<=10; pass++)); do
+            ids=$(gh cache list --ref "$ref" --limit 100 --json id --jq '.[].id')
+            count=0
+            for id in $ids; do
+              count=$((count + 1))
+              case "$seen" in
+                *" $id "*) ;;
+                *) found=$((found + 1)); seen="$seen$id " ;;
+              esac
+              if gh cache delete "$id"; then
+                deleted=$((deleted + 1))
+              else
+                echo "::warning::Cache $id could not be deleted (possibly already removed)"
+              fi
+            done
+            [[ "$count" == 100 ]] || break
           done
+          echo "Cache cleanup for $ref: found $found entries; deleted $deleted entries"
+          remaining=$(gh cache list --ref "$ref" --limit 100 --json id --jq '.[].id')
+          if [[ -n "$remaining" ]]; then
+            echo "::error::Cache entries remain for $ref after bounded cleanup: $remaining"
+            exit 1
+          fi

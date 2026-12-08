@@ -913,7 +913,7 @@ def _assert_standalone_build_imports(tree):
 def _gvisor_build_inputs():
     """Discover build inputs and the scripts implementing pack/unpack in Heavy."""
     inputs = {"tools/build-gvisor-tests.sh", "tools/fetch-gvisor-tests.sh", "tools/fetch-zig.sh"}
-    for step_id in ("gvisor-pack", "gvisor-unpack"):
+    for step_id in ("gvisor-pack", "gvisor-unpack", "gvisor-nightly-verify"):
         shell = _heavy_step(f"id: {step_id}\n").split("run: |\n", 1)[1]
         scripts = set(re.findall(r"\btools/[\w./-]+\.sh\b", shell))
         assert scripts, f"{step_id} no longer names its cache script"
@@ -1004,9 +1004,13 @@ def test_gvisor_build_cache_key_covers_every_build_input(tmp_path, monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
     assert _gvisor_build_inputs() - hashed == {extra_script, extra_cache_script, extra_module}
     # Even dormant imports in a newly loaded helper must fail the same gate.
-    for forbidden in ("from . import gvisor", "import lumen_harness.gvisor", "import PIL"):
+    for forbidden, message in (
+        ("from . import gvisor", "build input must not use relative imports"),
+        ("import lumen_harness.gvisor", "build must not import the lumen_harness package"),
+        ("import PIL", "non-stdlib build import: PIL"),
+    ):
         (tmp_path / extra_module).write_text(f"def unused():\n    {forbidden}\n")
-        with pytest.raises(AssertionError):
+        with pytest.raises(AssertionError, match=message):
             _gvisor_build_inputs()
 
 
@@ -1017,6 +1021,8 @@ def test_gvisor_build_cache_restores_or_builds_and_only_shard_one_saves(tmp_path
     key = _heavy_step("id: gvisor-build-key\n")
     restore = _heavy_step("id: gvisor-build\n")
     lookup = _heavy_step("id: gvisor-build-lookup\n")
+    nightly_restore = _heavy_step("id: gvisor-nightly-restore\n")
+    nightly_verify = _heavy_step("id: gvisor-nightly-verify\n")
     unpack = _heavy_step("id: gvisor-unpack\n")
     pack = _heavy_step("id: gvisor-pack\n")
     [save] = [s for s in steps if "actions/cache/save@" in s and "gvisor-build-cache" in s]
@@ -1089,15 +1095,20 @@ def test_gvisor_build_cache_restores_or_builds_and_only_shard_one_saves(tmp_path
     assert "lookup-only:" not in restore
     assert "if: github.event_name == 'schedule'" in lookup
     assert "lookup-only: true" in lookup
-    for step in (restore, lookup):
+    for step in (restore, lookup, nightly_restore):
         assert "uses: actions/cache/restore@v6" in step
         assert "key: ${{ steps.gvisor-build-key.outputs.key }}" in step
     assert "if: steps.gvisor-build.outputs.cache-hit == 'true'" in unpack
-    assert (
-        "key: ${{ steps.gvisor-build.outputs.cache-primary-key || steps.gvisor-build-lookup.outputs.cache-primary-key }}"
-        in save
+    assert "key: ${{ steps.gvisor-build-key.outputs.key }}" in save
+    for step in (unpack, nightly_verify):
+        assert "KEY: ${{ steps.gvisor-build-key.outputs.key }}" in step
+    nightly_condition = (
+        "if: github.event_name == 'schedule' && matrix.shard == 1 && "
+        "steps.gvisor-build-lookup.outputs.cache-hit == 'true'"
     )
-    for step in (restore, lookup, save):
+    assert nightly_condition in nightly_restore and nightly_condition in nightly_verify
+    assert "lookup-only:" not in nightly_restore
+    for step in (restore, lookup, nightly_restore, save):
         assert re.findall(r"^          path: (.+)$", step, re.MULTILINE) == [
             "build/gvisor-build-cache"
         ]
@@ -1114,7 +1125,12 @@ def test_gvisor_build_cache_restores_or_builds_and_only_shard_one_saves(tmp_path
         assert max(map(steps.index, build_steps)) < steps.index(step) < steps.index(pack)
     assert steps.index(key) < steps.index(restore) < steps.index(lookup) < steps.index(unpack)
     assert steps.index(unpack) < min(map(steps.index, build_steps))
+    assert max(map(steps.index, image_steps)) < steps.index(nightly_restore)
+    assert steps.index(nightly_restore) < steps.index(nightly_verify) < steps.index(pack)
     assert steps.index(pack) < steps.index(save)
+    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
+    assert workflow.count("permissions:") == 1
+    assert workflow.split("\npermissions:\n")[1].split("\njobs:")[0].strip() == "contents: read"
     condition = (
         "matrix.shard == 1 && steps.gvisor-socket-build.outcome == 'success' && "
         "steps.gvisor-mm-build.outcome == 'success' && "
@@ -1126,28 +1142,87 @@ def test_gvisor_build_cache_restores_or_builds_and_only_shard_one_saves(tmp_path
         "tools/gvisor-build-cache.sh pack socket",
         "tools/gvisor-build-cache.sh pack mm",
     ]
-    # Execute the real fallback shell: neither a corrupt socket nor a corrupt
-    # mm entry may publish verified=true or fail the shard; both get checked.
+    # Execute both real shells: rejected entries fall back on PRs, while any
+    # other failure is fatal. Nightly verifies both suites without unpacking.
     (tmp_path / "tools").mkdir()
     stub = tmp_path / "tools/gvisor-build-cache.sh"
-    stub.write_text('#!/bin/sh\necho "$*" >> calls\n[ "$2" != "$BAD_SUITE" ]\n')
+    stub.write_text(
+        '#!/bin/sh\necho "$*" >> calls\n'
+        'case "$2" in socket) exit "$SOCKET_EXIT";; mm) exit "$MM_EXIT";; esac\n'
+    )
     stub.chmod(0o755)
-    for bad in ("none", "socket", "mm"):
-        output = tmp_path / "output"
-        output.write_text("")
-        (tmp_path / "calls").write_text("")
-        run = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", textwrap.dedent(unpack.split("run: |\n")[1])],
-            cwd=tmp_path,
-            env={**os.environ, "BAD_SUITE": bad, "GITHUB_OUTPUT": str(output)},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert run.returncode == 0, run.stderr
-        assert (tmp_path / "calls").read_text().splitlines() == ["unpack socket", "unpack mm"]
-        assert output.read_text() == ("verified=true\n" if bad == "none" else "")
-        assert ("::warning::" in run.stdout) == (bad != "none")
+    for step, operation in ((unpack, "unpack"), (nightly_verify, "verify")):
+        for socket_status, mm_status in (
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (2, 0),
+            (0, 2),
+            (127, 0),
+            (0, 127),
+            (126, 0),
+            (0, 139),
+            (1, 2),
+            (127, 1),
+        ):
+            output = tmp_path / "output"
+            output.write_text("")
+            (tmp_path / "calls").write_text("")
+            run = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", textwrap.dedent(step.split("run: |\n")[1])],
+                cwd=tmp_path,
+                env={
+                    **os.environ,
+                    "SOCKET_EXIT": str(socket_status),
+                    "MM_EXIT": str(mm_status),
+                    "KEY": "fixture-key",
+                    "GITHUB_OUTPUT": str(output),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            statuses = {"socket": socket_status, "mm": mm_status}
+            fatal = any(
+                exit_code > (1 if operation == "unpack" else 0) for exit_code in statuses.values()
+            )
+            assert (run.returncode != 0) == fatal, run.stdout + run.stderr
+            assert (tmp_path / "calls").read_text().splitlines() == [
+                f"{operation} socket",
+                f"{operation} mm",
+            ]
+            assert output.read_text() == (
+                "verified=true\n" if operation == "unpack" and not any(statuses.values()) else ""
+            )
+            for suite, exit_code in statuses.items():
+                if not exit_code:
+                    continue
+                if operation == "verify":
+                    assert (
+                        f"::error::gVisor {suite} cache verification exited {exit_code} for key fixture-key"
+                        in run.stdout
+                    )
+                    assert "gh cache delete fixture-key" in run.stdout
+                elif exit_code > 1:
+                    assert (
+                        f"::error::gVisor {suite} unpack exited {exit_code} for key fixture-key"
+                        in run.stdout
+                    )
+            if operation == "unpack" and 1 in statuses.values():
+                rejected = " ".join(
+                    suite for suite, exit_code in statuses.items() if exit_code == 1
+                )
+                assert (
+                    f"::warning::gVisor cache rejected for suite(s): {rejected}; key fixture-key"
+                    in run.stdout
+                )
+                assert (
+                    "The entry stays until deleted (gh cache delete fixture-key) or the key changes."
+                    in run.stdout
+                )
+            elif not any(statuses.values()):
+                assert "::warning::" not in run.stdout and "::error::" not in run.stdout
 
 
 @pytest.mark.parametrize("suite,directory", [("socket", "gvisor-tests"), ("mm", "gvisor-mm-tests")])
@@ -1187,10 +1262,32 @@ def test_gvisor_build_cache_pack_unpack_round_trip_and_rejects_bad_entries(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
 
-    def run(operation):
+    def run(operation, **env):
         return subprocess.run(
-            ["bash", str(script), operation, suite], capture_output=True, text=True, check=False
+            ["bash", str(script), operation, suite],
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+            check=False,
         )
+
+    def state():
+        # Include paths, bytes, permissions and mtimes to catch writes that
+        # restore identical bytes, plus directory creation/removal.
+        return {
+            path.relative_to(tmp_path).as_posix(): (
+                path.read_bytes() if path.is_file() else None,
+                path.stat().st_mode,
+                path.stat().st_mtime_ns,
+            )
+            for path in (tmp_path / "build").rglob("*")
+        }
+
+    image = (
+        tmp_path
+        / "build"
+        / ("alpine-gvisor.ext4" if suite == "socket" else "alpine-gvisor-mm.ext4")
+    )
 
     def snapshot(root):
         return {
@@ -1242,11 +1339,34 @@ def test_gvisor_build_cache_pack_unpack_round_trip_and_rejects_bad_entries(
     assert (out / "src/source.cc").read_text() == "not cached"
     assert accepted(out)
 
+    image.write_bytes(b"old image")
+    before = state()
+    result = run("verify")
+    assert result.returncode == 0, result.stderr
+    assert state() == before
+    shutil.rmtree(out)
+    before = state()
+    assert run("verify").returncode == 0
+    assert state() == before and not out.exists()
+    assert run("invalid-operation").returncode == 2
+
     damages = {
-        "omission": ("not-built.txt", b"missing_test\n", "non-empty"),
-        "targets": ("targets.txt", b"alpha_test\n", "does not match"),
-        "missing-binary": ("cmake/beta_test", None, "binary"),
-        "hash": ("cmake/beta_test", b"Xeta\x01\x02", "sha256"),
+        "omission": ("not-built.txt", b"missing_test\n", "ValueError: not-built.txt is non-empty"),
+        "targets": (
+            "targets.txt",
+            b"alpha_test\n",
+            "ValueError: tests.txt does not match targets.txt",
+        ),
+        "missing-binary": (
+            "cmake/beta_test",
+            None,
+            "ValueError: missing or non-regular binary: beta_test",
+        ),
+        "hash": (
+            "cmake/beta_test",
+            b"Xeta\x01\x02",
+            "ValueError: beta_test: sha256 differs from build-report.json",
+        ),
         "report-size": (
             "build-report.json",
             json.dumps(
@@ -1257,48 +1377,112 @@ def test_gvisor_build_cache_pack_unpack_round_trip_and_rejects_bad_entries(
                     }
                 }
             ).encode(),
-            "size",
+            "ValueError: beta_test: size differs from build-report.json",
         ),
-        "size": ("cmake/beta_test", b"short", "size"),
-        "report": ("build-report.json", None, "build-report.json"),
-        "json": ("build-report.json", b"{", "pack"),
-        "manifest": ("tests.txt", None, "tests.txt"),
-        "not-built": ("not-built.txt", None, "not-built.txt"),
-        "targets-missing": ("targets.txt", None, "targets.txt"),
-        "targets-json": ("targets.json", None, "targets.json"),
+        "size": (
+            "cmake/beta_test",
+            b"short",
+            "ValueError: beta_test: size differs from build-report.json",
+        ),
+        "json": (
+            "build-report.json",
+            b"{",
+            "JSONDecodeError: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)",
+        ),
+        "missing-binaries": ("build-report.json", b"{}", "KeyError: 'binaries'"),
+        "non-dict-json": (
+            "build-report.json",
+            b"[]",
+            "ValueError: build-report.json must be an object",
+        ),
+        "non-dict-binaries": (
+            "build-report.json",
+            b'{"binaries": []}',
+            "ValueError: build-report.json binaries must be an object",
+        ),
+        "recursion": (
+            "build-report.json",
+            b"[" * 10000 + b"]" * 10000,
+            "RecursionError: maximum recursion depth exceeded while decoding a JSON array from a unicode string",
+        ),
+        **{
+            name: (name, None, f"ValueError: missing or non-regular manifest: {name}")
+            for name in (
+                "build-report.json",
+                "tests.txt",
+                "not-built.txt",
+                "targets.txt",
+                "targets.json",
+            )
+        },
     }
     for label, (name, data, message) in damages.items():
-        for operation in ("pack", "unpack"):
+        for operation in ("pack", "unpack", "verify"):
             populate(out)
             populate(stage)
+            image.write_bytes(b"old image")
             broken = out if operation == "pack" else stage
             if data is None:
                 (broken / name).unlink()
             else:
                 (broken / name).write_bytes(data)
+            before = state()
             result = run(operation)
-            assert result.returncode != 0, (label, operation)
-            assert "gvisor-build-cache:" in result.stderr
-            if label != "json":
-                assert message in result.stderr, result.stderr
+            assert result.returncode == 1, (label, operation, result.stderr)
+            assert len(result.stderr.splitlines()) == 1, result.stderr
+            assert result.stderr.startswith(f"gvisor-build-cache: {operation}: {message}"), (
+                result.stderr
+            )
+            if operation == "verify":
+                assert state() == before
+                assert accepted(out)
+                continue
             destination = stage if operation == "pack" else out
             assert not accepted(destination), (label, operation)
             assert not accepted(out), (label, operation)
             if operation == "pack":
+                assert not image.exists()
+                assert f"removed image {image} (if present)" in result.stderr
                 # A rejected pack cannot leave a previous valid cache behind.
                 result = run("unpack")
-                assert result.returncode != 0 and not accepted(out)
+                assert result.returncode == 1 and not accepted(out)
+            else:
+                assert image.read_bytes() == b"old image"
     for text, message in (
-        (b"", "newline"),
-        (b"../bad_test\n", "invalid"),
-        (b"alpha_test\nalpha_test\n", "duplicate"),
+        (b"", "tests.txt must contain newline-terminated binary names"),
+        (b"../bad_test\n", "invalid binary name in tests.txt"),
+        (b"alpha_test\nalpha_test\n", "duplicate binary name in tests.txt"),
     ):
         populate(stage)
         (stage / "tests.txt").write_bytes(text)
         (stage / "targets.txt").write_bytes(text)
         result = run("unpack")
-        assert result.returncode != 0 and message in result.stderr
+        assert result.returncode == 1
+        assert result.stderr == f"gvisor-build-cache: unpack: ValueError: {message}\n"
         assert not accepted(out)
+
+    # A successful checksum command with no digest is a typed rejection, not
+    # an IndexError traceback. Exercise all operations through the real script.
+    checksum = tools / "sha256sum"
+    checksum.write_text("#!/bin/sh\nexit 0\n")
+    checksum.chmod(0o755)
+    for operation in ("pack", "unpack", "verify"):
+        populate(out)
+        populate(stage)
+        image.write_bytes(b"old image")
+        before = state()
+        result = run(operation, PATH=f"{tools}:{os.environ['PATH']}")
+        assert result.returncode == 1
+        assert len(result.stderr.splitlines()) == 1
+        assert result.stderr.startswith(
+            f"gvisor-build-cache: {operation}: ValueError: alpha_test: checksum tool returned empty output"
+        )
+        if operation == "verify":
+            assert state() == before
+        else:
+            assert not accepted(out)
+            if operation == "pack":
+                assert not image.exists()
 
 
 def test_heavy_rust_cache_reuses_ci_entry_without_saving():
@@ -1330,20 +1514,40 @@ def test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries(tmp_path)
     assert "${{" not in script
     stub = tmp_path / "gh"
     stub.write_text(
-        f"#!{sys.executable}\nimport os, sys, json\n"
-        "with open('calls', 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "if sys.argv[1:3] == ['cache', 'list']:\n"
-        "    print(os.environ['IDS'])\n    sys.exit(int(os.environ['LIST_EXIT']))\n"
-        "sys.exit(int(os.environ['DELETE_EXIT']))\n"
+        f"#!{sys.executable}\n"
+        + textwrap.dedent("""\
+        import json, os, sys
+        from pathlib import Path
+        with open('calls', 'a') as f:
+            f.write(json.dumps(sys.argv[1:]) + '\\n')
+        state = Path('entries')
+        entries = state.read_text().splitlines()
+        if sys.argv[1:3] == ['cache', 'list']:
+            list_count = sum(json.loads(line)[1] == 'list' for line in Path('calls').read_text().splitlines())
+            if os.environ['LIST_EXIT'] == '1' or (os.environ['LIST_EXIT'] == '2' and list_count == 2):
+                sys.exit(1)
+            print('\\n'.join(entries[:100]))
+        else:
+            if os.environ['MODE'] != 'stuck':
+                entries = [entry for entry in entries if entry != sys.argv[3]]
+                state.write_text('\\n'.join(entries))
+            sys.exit(1 if os.environ['MODE'] in ('race', 'stuck') else 0)
+        """)
     )
     stub.chmod(0o755)
-    for ids, list_exit, delete_exit in (
-        ("11\n22", 0, 0),
-        ("11\n22", 0, 1),
-        ("", 0, 0),
-        ("11", 1, 0),
+    for count, list_exit, mode in (
+        (2, 0, "success"),
+        (2, 0, "stuck"),
+        (2, 0, "race"),
+        (0, 0, "success"),
+        (1, 1, "success"),
+        (1, 2, "success"),
+        (205, 0, "success"),
+        (100, 0, "stuck"),
     ):
         (tmp_path / "calls").write_text("")
+        ids = [str(number) for number in range(1, count + 1)]
+        (tmp_path / "entries").write_text("\n".join(ids))
         result = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", script],
             cwd=tmp_path,
@@ -1351,18 +1555,23 @@ def test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries(tmp_path)
                 **os.environ,
                 "PATH": f"{tmp_path}:{os.environ['PATH']}",
                 "PR_NUMBER": "680",
-                "IDS": ids,
                 "LIST_EXIT": str(list_exit),
-                "DELETE_EXIT": str(delete_exit),
+                "MODE": mode,
             },
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
-        assert (result.returncode == 0) == (list_exit == 0), result.stderr
+        assert (result.returncode == 0) == (list_exit == 0 and mode != "stuck"), (
+            result.stdout + result.stderr
+        )
         calls = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
-        assert calls == [
-            [
+        lists = [call for call in calls if call[1] == "list"]
+        deletes = [call for call in calls if call[1] == "delete"]
+        assert all(
+            call
+            == [
                 "cache",
                 "list",
                 "--ref",
@@ -1373,9 +1582,33 @@ def test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries(tmp_path)
                 "id",
                 "--jq",
                 ".[].id",
-            ],
-            *([["cache", "delete", id] for id in ids.splitlines()] if not list_exit else []),
-        ]
+            ]
+            for call in lists
+        )
+        if list_exit:
+            assert len(lists) == list_exit
+            assert deletes == ([["cache", "delete", "1"]] if list_exit == 2 else [])
+            continue
+        assert len(lists) == (11 if count == 100 and mode == "stuck" else count // 100 + 2)
+        assert deletes == [["cache", "delete", id] for id in ids] * (
+            10 if count == 100 and mode == "stuck" else 1
+        )
+        deleted = count if mode == "success" else 0
+        assert f"found {count} entries; deleted {deleted} entries" in result.stdout
+        if mode in ("race", "stuck"):
+            for id in ids:
+                assert (
+                    f"::warning::Cache {id} could not be deleted (possibly already removed)"
+                    in result.stdout
+                )
+        else:
+            assert "::warning::" not in result.stdout
+        if mode == "stuck":
+            assert "::error::Cache entries remain for refs/pull/680/merge" in result.stdout
+            assert (tmp_path / "entries").read_text().splitlines() == ids
+        else:
+            assert "::error::" not in result.stdout
+            assert not (tmp_path / "entries").read_text()
 
 
 def test_heavy_workflow_is_pinned_and_kvm_only():

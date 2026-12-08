@@ -2485,7 +2485,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tools/gvisor-build-cache.sh` (#680) packs/unpacks socket and mm builds
   under `build/gvisor-build-cache/<suite>`: only the five manifests and
   `cmake/<name>` binaries, with completeness, size and SHA-256 verification.
-  Rejected builds invalidate `tests.txt` before they can become image input;
+  Rejected packs invalidate `tests.txt` and remove the suite image so stale
+  images cannot bypass build validation; `verify` checks staging read-only;
   successful unpack publishes `tests.txt` last and makes binaries executable.
   `.github/workflows/heavy.yml` runs 4 parallel duration-balanced matrix shards
   (60-minute limit, always building `build/alpine-runtimes.ext4` with cached
@@ -2497,26 +2498,34 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (failing on any missing shard), and runs `status --check --tier heavy`, which
   requires every shard `1..n` to pass (`status.py` shard aggregation).
   #680 caches both cross-build outputs with an exact `gvisor-build-v1` key:
-  hash the three build/fetch/zig scripts, the pack/unpack script, and the two
+  hash the three build/fetch/zig scripts, the pack/unpack/verify script, and the two
   standalone modules. After apt installs the build tools, the single key step
   appends 16 SHA-256 hex digits over CMake's first version line and Ninja's
   version. Missing, failing, or empty version commands fail before publishing
   a key. Packer changes and tool-version changes therefore select new entries.
   The host AST test derives the paths loaded by the heredocs, rejects relative
   or harness-package imports anywhere in those inputs, and checks exact key
-  coverage, including cache scripts derived from Heavy's pack/unpack steps.
+  coverage, including cache scripts derived from Heavy's pack/unpack/verify steps.
   Both new modules select Heavy and the native-reference workflow.
   Host tests pin re-export identity and run both heredocs without the package,
   checking generated targets, CMake registrations and every report field.
-  Verified hits skip both cross-builds, failed verification warns and rebuilds
-  both, and both image targets always run. Nightly runs only look up the key
-  and always build fresh. Only shard 1 saves an absent key after building and
+  Verified hits skip both cross-builds. Rejected entries (exit 1) warn with
+  suite names, key and deletion command, then rebuild both suites; other exits
+  fail the step. Both image targets always run after builds or verified unpack.
+  Nightly always builds fresh; on a lookup hit shard 1 restores staging after
+  building the images and runs read-only `verify` on both suites. Rejection
+  fails with the suite, key and `gh cache delete <key>` fix, without unpacking
+  or adding permissions. Existing entries stay until deleted or the key changes.
+  Only shard 1 saves an absent key after building and
   packing both suites itself. Sources/zig still fetch and verify on every run.
   Heavy restores CI's Rust cache (`shared-key: ci`) without saving its own.
   `.github/workflows/cache-cleanup.yml` (#680) deletes only the closed PR's
   `refs/pull/<number>/merge` cache entries; list failures fail the job, while
-  delete races warn and continue. `tests/harness/test_ci_config.py` covers the
-  cache inputs, wiring, real pack/unpack, cleanup shell and PR path selection.
+  delete races warn and continue. Cleanup processes up to ten pages of 100,
+  reports distinct entries found and successful deletes, then re-lists and fails
+  if entries remain. `tests/harness/test_ci_config.py` covers the cache inputs,
+  wiring, real pack/unpack/verify, typed rejection diagnostics, image invalidation,
+  cleanup shell and PR path selection.
 - `tools/fetch-deps.sh` probes curl once, on the first download, and retries
   every error when supported, with legacy flags on older curl. All four
   downloads remain sha256-checked. Offline flag, fallback, cache, checksum,

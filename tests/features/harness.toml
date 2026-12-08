@@ -543,7 +543,7 @@ tests = [
 ]
 
 [[feature]]
-name = "Heavy gVisor build caches (#680): complete checksummed socket/mm outputs, standalone build helpers, build/packer inputs and toolchain-version keys, fresh nightly builds, shard-1-only saves, shared CI Rust cache and closed-PR cache cleanup"
+name = "Heavy gVisor build caches (#680): complete checksummed socket/mm outputs, standalone build helpers, build/packer inputs and toolchain-version keys, fresh nightly builds with read-only cache verification, typed rejections and image invalidation, shard-1-only saves, shared CI Rust cache and verified paginated closed-PR cache cleanup"
 milestone = "M10"
 tests = [
     "harness:test_ci_config::test_gvisor_build_cache_key_covers_every_build_input",
