@@ -72,12 +72,19 @@ void TestInit(int* argc, char*** argv) {
 int RunAllTests() { return RUN_ALL_TESTS(); }
 }}
 CPP
-PYTHONPATH=tools/harness python3 - "$OUT" <<'PY'
+python3 - "$OUT" <<'PY'
 from pathlib import Path
 import json
 import os
 import sys
-from lumen_harness.gvisor import SOCKET_BINARY_COUNT, build_rules
+import importlib.util
+
+spec = importlib.util.spec_from_file_location("gvisor_build", "tools/harness/lumen_harness/gvisor_build.py")
+gvisor_build = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = gvisor_build
+spec.loader.exec_module(gvisor_build)
+SOCKET_BINARY_COUNT = gvisor_build.SOCKET_BINARY_COUNT
+build_rules = gvisor_build.build_rules
 
 out = Path(sys.argv[1])
 src = out / 'src/gvisor'
@@ -101,7 +108,7 @@ selected = {k: family(v.sources[0]) for k, v in rules.items()
             if v.kind == 'binary' and len(v.sources) == 1 and family(v.sources[0])}
 assert len(selected) == SOCKET_BINARY_COUNT, f'pinned BUILD changed: expected 34 binaries, got {len(selected)}'
 if os.environ['GVISOR_TEST_SUITE'] == 'mm':
-    from lumen_harness.gvisor import MM_BINARIES
+    MM_BINARIES = gvisor_build.MM_BINARIES
     selected = {f'//test/syscalls/linux:{name}':
                 family for name, family in MM_BINARIES.items()}
 
@@ -191,15 +198,25 @@ while IFS= read -r name; do
         echo "build-gvisor-tests: not built $name"
     fi
 done < "$OUT/targets.txt"
-PYTHONPATH=tools/harness python3 - "$OUT" "$START" <<'PY'
+python3 - "$OUT" "$START" <<'PY'
 from pathlib import Path
 import hashlib
 import json
 import subprocess
-from lumen_harness.libctest import read_elf
-from lumen_harness.gvisor import host_identity
 import sys
 import time
+import importlib.util
+
+spec = importlib.util.spec_from_file_location("gvisor_build", "tools/harness/lumen_harness/gvisor_build.py")
+gvisor_build = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = gvisor_build
+spec.loader.exec_module(gvisor_build)
+host_identity = gvisor_build.host_identity
+spec = importlib.util.spec_from_file_location("elf", "tools/harness/lumen_harness/elf.py")
+elf_reader = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = elf_reader
+spec.loader.exec_module(elf_reader)
+read_elf = elf_reader.read_elf
 out = Path(sys.argv[1])
 targets = json.loads((out / 'targets.json').read_text())
 built = (out / 'tests.txt').read_text().splitlines()

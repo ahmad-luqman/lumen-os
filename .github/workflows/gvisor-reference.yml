@@ -6,6 +6,8 @@ on:
       - 'tools/*gvisor*'
       - 'tools/run-gvisor-mm-native.sh'
       - 'tools/harness/lumen_harness/gvisor.py'
+      - 'tools/harness/lumen_harness/gvisor_build.py'
+      - 'tools/harness/lumen_harness/elf.py'
       - 'tools/harness/lumen_harness/libctest.py'
       - 'tools/fetch-zig.sh'
       - 'tools/harness/lumen_harness/__init__.py'

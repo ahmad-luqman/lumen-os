@@ -1,0 +1,56 @@
+name: Clean up closed PR caches
+
+# This privileged workflow must never check out the PR head or run PR-controlled
+# content. Only the numeric PR number may cross into the shell, through env.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Delete caches scoped to the closed PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || {
+            echo '::error::PR_NUMBER must contain only digits'
+            exit 1
+          }
+          ref="refs/pull/${PR_NUMBER}/merge"
+          found=0
+          deleted=0
+          seen=" "
+          # Bound retries if deletion fails or entries keep arriving. Each list
+          # returns the first remaining page; successful deletes advance it.
+          for ((pass=1; pass<=10; pass++)); do
+            ids=$(gh cache list --ref "$ref" --limit 100 --json id --jq '.[].id')
+            count=0
+            for id in $ids; do
+              count=$((count + 1))
+              case "$seen" in
+                *" $id "*) ;;
+                *) found=$((found + 1)); seen="$seen$id " ;;
+              esac
+              if gh cache delete "$id"; then
+                deleted=$((deleted + 1))
+              else
+                echo "::warning::Cache $id could not be deleted (possibly already removed)"
+              fi
+            done
+            [[ "$count" == 100 ]] || break
+          done
+          echo "Cache cleanup for $ref: found $found entries; deleted $deleted entries"
+          remaining=$(gh cache list --ref "$ref" --limit 100 --json id --jq '.[].id')
+          if [[ -n "$remaining" ]]; then
+            echo "::error::Cache entries remain for $ref after bounded cleanup: $remaining"
+            exit 1
+          fi

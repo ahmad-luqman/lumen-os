@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from lumen_harness import REPO_ROOT, gvisor, gvisor_guest, libctest, rootfs
+from lumen_harness import REPO_ROOT, elf, gvisor, gvisor_build, gvisor_guest, libctest, rootfs
 from lumen_harness.gvisor import Outcome
 from lumen_harness.qemu import ExpectTimeout
 
@@ -946,6 +946,148 @@ def test_record_roundtrips_full_set_and_rejects_incomplete_reports(tmp_path):
         gvisor.native_outcomes(tmp_path)
 
 
+def test_gvisor_build_helpers_are_reexported_without_copies():
+    for consumer, provider, names in (
+        (
+            gvisor,
+            gvisor_build,
+            {"SOCKET_BINARY_COUNT", "MM_BINARIES", "Rule", "build_rules", "host_identity"},
+        ),
+        (libctest, elf, {"Elf", "read_elf"}),
+    ):
+        for name in names:
+            assert getattr(consumer, name) is getattr(provider, name), name
+        # Small integers are interned: copying SOCKET_BINARY_COUNT = 34 could
+        # pass `is`, so also reject definitions shadowing the public imports.
+        for node in ast.parse(Path(consumer.__file__).read_text()).body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                assert node.name not in names
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                assert not any(isinstance(t, ast.Name) and t.id in names for t in targets)
+
+
+@pytest.mark.parametrize("suite", ["socket", "mm"])
+def test_gvisor_build_heredocs_run_without_harness_package(tmp_path, suite):
+    """Both real heredocs run with only the two standalone files and stdlib."""
+    source = (REPO_ROOT / "tools/build-gvisor-tests.sh").read_text()
+    [generator, reporter] = re.findall(r"<<'PY'\n(.*?)\nPY\n", source, re.DOTALL)
+    helpers = tmp_path / "tools/harness/lumen_harness"
+    helpers.mkdir(parents=True)
+    for name in ("gvisor_build.py", "elf.py"):
+        shutil.copyfile(REPO_ROOT / "tools/harness/lumen_harness" / name, helpers / name)
+    (helpers / "__init__.py").write_text('raise AssertionError("package must not run")\n')
+    out = tmp_path / "output"
+    util = out / "src/gvisor/test/util"
+    linux = out / "src/gvisor/test/syscalls/linux"
+    util.mkdir(parents=True)
+    linux.mkdir(parents=True)
+    (util / "BUILD").write_text('cc_library(name="helper", srcs=["helper.cc"])\n')
+    socket_names = [f"socket_generic_{i}_test" for i in range(34)]
+    names = sorted(set(socket_names) | set(gvisor_build.MM_BINARIES))
+    (linux / "BUILD").write_text(
+        "\n".join(
+            f'cc_binary(name="{name}", srcs=["{name[:-5]}.cc"], deps=["//test/util:helper"])'
+            for name in names
+        )
+    )
+    # Stable report environment; the existing host_identity test checks Linux
+    # capabilities separately. A finder rejects package imports even if a
+    # later edit adds the harness to sys.path before importing it.
+    bootstrap = """
+import os, sys, time, platform, subprocess
+from pathlib import Path
+class StandaloneOnly:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".", 1)[0] not in sys.stdlib_module_names:
+            raise ImportError("non-stdlib import: " + fullname)
+sys.meta_path.insert(0, StandaloneOnly())
+os.getuid = lambda: 123
+os.geteuid = lambda: 456
+platform.release = lambda: "fixture-kernel"
+time.time = lambda: 1000
+exists = Path.exists
+Path.exists = lambda self: False if str(self) == "/proc/self/status" else exists(self)
+versions = {("build/deps/zig/zig", "version"): "0.15.2\\n",
+            ("cmake", "--version"): "cmake fixture\\nextra line\\n",
+            ("ninja", "--version"): "ninja fixture\\n"}
+subprocess.check_output = lambda argv, **kwargs: versions[tuple(argv)]
+"""
+
+    def run_heredoc(code, *args):
+        return subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                bootstrap
+                + code
+                + '\nassert not any(n == "lumen_harness" or n.startswith("lumen_harness.") for n in sys.modules)\n',
+                str(out),
+                *args,
+            ],
+            cwd=tmp_path,
+            env={**os.environ, "GVISOR_TEST_SUITE": suite},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    result = run_heredoc(generator)
+    assert result.returncode == 0, result.stdout + result.stderr
+    selected = sorted(socket_names) if suite == "socket" else list(gvisor_build.MM_BINARIES)
+    assert (out / "targets.txt").read_text() == "\n".join(selected) + "\n"
+    targets = json.loads((out / "targets.json").read_text())
+    assert targets == (
+        dict.fromkeys(selected, "socket_generic") if suite == "socket" else gvisor_build.MM_BINARIES
+    )
+    cmake = (out / "CMakeLists.txt").read_text()
+    for name in selected:
+        [registration] = [
+            line for line in cmake.splitlines() if line.startswith(f"add_executable({name} ")
+        ]
+        for object_name in ("adapter", "obj_helper", f"obj_{name[:-5]}"):
+            assert f"$<TARGET_OBJECTS:{object_name}>" in registration
+    (out / "cmake").mkdir()
+    data = bytearray(64)
+    data[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", data, 18, 62)
+    for name in selected:
+        (out / "cmake" / name).write_bytes(data)
+    (out / "tests.txt").write_bytes((out / "targets.txt").read_bytes())
+    result = run_heredoc(reporter, "900")
+    assert result.returncode == 0, result.stdout + result.stderr
+    families = {}
+    for family in targets.values():
+        counts = families.setdefault(family, {"built": 0, "not_built": 0, "bytes": 0})
+        counts["built"] += 1
+        counts["bytes"] += len(data)
+    assert json.loads((out / "build-report.json").read_text()) == {
+        "uid": 123,
+        "euid": 456,
+        "capabilities": None,
+        "uname_r": "fixture-kernel",
+        "zig_version": "0.15.2",
+        "cmake_version": "cmake fixture",
+        "ninja_version": "ninja fixture",
+        "elapsed_seconds": 100,
+        "families": families,
+        "binaries": {
+            name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            for name in selected
+        },
+    }
+    # The actual build report must still reject a dynamic binary, not merely
+    # import the ELF reader and forget to apply the static-linking check.
+    data.extend(bytes(56))
+    struct.pack_into("<Q", data, 32, 64)
+    struct.pack_into("<HH", data, 54, 56, 1)
+    struct.pack_into("<I", data, 64, 2)  # PT_DYNAMIC
+    (out / "cmake" / selected[0]).write_bytes(data)
+    result = run_heredoc(reporter, "900")
+    assert result.returncode != 0 and "PT_DYNAMIC or PT_INTERP" in result.stderr
+
+
 def test_build_parser_preserves_one_line_lists_and_rejects_unknown_syntax():
     rule = gvisor.build_rules('cc_binary(name="a", srcs=["a.cc"], deps=[":b"])', "test")["//test:a"]
     assert rule.sources == ("test/a.cc",) and rule.deps == ("//test:b",)
@@ -1450,7 +1592,7 @@ def test_host_identity_records_linux_capability_masks(tmp_path, monkeypatch):
     status.write_text(
         "Name:\tpython\nUid:\t0\t0\t0\t0\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n"
     )
-    monkeypatch.setattr(gvisor, "Path", lambda _: status)
+    monkeypatch.setattr(gvisor_build, "Path", lambda _: status)
     monkeypatch.setattr(gvisor.os, "getuid", lambda: 0)
     monkeypatch.setattr(gvisor.os, "geteuid", lambda: 0)
     monkeypatch.setattr(gvisor.platform, "release", lambda: "fixture-kernel")
@@ -2483,8 +2625,7 @@ def test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build
 
 
 def test_gvisor_imports_with_stdlib_only_no_pil():
-    """tools/build-gvisor-tests.sh imports lumen_harness.gvisor under system python3
-    (no venv / no Pillow). Keep module-level imports stdlib-only."""
+    """Native CLI callers can import gvisor with stdlib alone (no venv / Pillow)."""
     harness_dir = str(REPO_ROOT / "tools/harness")
     code = f"""
 import sys
