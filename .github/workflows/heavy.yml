@@ -180,6 +180,10 @@ jobs:
                       for line in patch.splitlines()
                   ):
                       needed = True
+                  # Matches edits inside the reclaim test (via `--unified=0`
+                  # hunk headers) or to `_RECLAIM_HEAVY_SHARD`. Edits only to
+                  # its guest program (`_PRESSURE_GUEST`, `_pressure_binary`)
+                  # do not trigger a PR heavy run; the nightly schedule catches them.
                   if path == "tests/scenarios/test_linux_vm.py" and any(
                       re.search(
                           r"\b(?:test_page_cache_reclaim_under_memory_pressure|_RECLAIM_HEAVY_SHARD)\b",

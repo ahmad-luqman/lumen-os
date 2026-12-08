@@ -1702,19 +1702,23 @@ def _autouse_shard_fixture(tree, name):
 
 def _mm_scale_shard_slot(fixture):
     """Check the environment/skip condition and return its literal owning shard."""
-    [assignment, branch] = fixture.body
+    message = "mm_scale_shard's shape changed; update _mm_scale_shard_slot in test_ci_config.py"
+    body = fixture.body[1:] if ast.get_docstring(fixture) is not None else fixture.body
+    assert len(body) == 2, message
+    [assignment, branch] = body
     expected = ast.parse('raw = os.environ.get("LUMEN_GVISOR_SHARD", "").strip()').body[0]
-    assert ast.dump(assignment) == ast.dump(expected)
-    assert isinstance(branch, ast.If) and not branch.orelse
-    assert isinstance(branch.test, ast.BoolOp) and len(branch.test.values) == 2
+    assert ast.dump(assignment) == ast.dump(expected), message
+    assert isinstance(branch, ast.If) and not branch.orelse, message
+    assert isinstance(branch.test, ast.BoolOp) and len(branch.test.values) == 2, message
     comparison = branch.test.values[1]
-    assert isinstance(comparison, ast.Compare) and len(comparison.comparators) == 1
+    assert isinstance(comparison, ast.Compare) and len(comparison.comparators) == 1, message
     slot = ast.literal_eval(comparison.comparators[0])
     expected = ast.parse(f"raw and Shard.parse(raw).index != {slot}", mode="eval").body
-    assert ast.dump(branch.test) == ast.dump(expected)
+    assert ast.dump(branch.test) == ast.dump(expected), message
+    assert len(branch.body) == 1, message
     [skip] = branch.body
-    assert isinstance(skip, ast.Expr) and isinstance(skip.value, ast.Call)
-    assert ast.unparse(skip.value.func) == "pytest.skip"
+    assert isinstance(skip, ast.Expr) and isinstance(skip.value, ast.Call), message
+    assert ast.unparse(skip.value.func) == "pytest.skip", message
     return slot
 
 
