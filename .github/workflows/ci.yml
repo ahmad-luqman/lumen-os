@@ -333,8 +333,6 @@ jobs:
     name: flag audit
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    outputs:
-      audit-results-uploaded: ${{ steps.audit-upload.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -386,7 +384,6 @@ jobs:
       - name: Flag audit (no SSE/AVX, no red zone, kernel code model)
         run: make audit
       - name: Upload audit results for feature gate
-        id: audit-upload
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:

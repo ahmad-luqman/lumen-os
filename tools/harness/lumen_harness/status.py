@@ -196,6 +196,21 @@ def collect_results(tier: str, *, freshness: dict[str, bool] | None = None) -> d
                 if path.exists():
                     for c in tap.parse(path.read_text()).cases:
                         results[f"{prefix}:{c.name}"] = c.ok
+            elif filename == "audit.json":
+                try:
+                    evidence = json.loads(path.read_text())
+                    if not isinstance(evidence, dict):
+                        raise TypeError("expected a JSON object")
+                except FileNotFoundError:
+                    continue
+                except (OSError, UnicodeError, json.JSONDecodeError, TypeError) as error:
+                    print(
+                        f"status: {path}: invalid audit evidence; treating as not run: {error}",
+                        file=sys.stderr,
+                    )
+                    continue
+                for key, ok in evidence.items():
+                    results[f"{prefix}:{key}"] = ok is True
             elif filename.endswith(".json"):
                 if path.exists():
                     for key, ok in json.loads(path.read_text()).items():

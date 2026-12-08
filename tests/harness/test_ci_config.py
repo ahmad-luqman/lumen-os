@@ -371,6 +371,7 @@ def test_audit_runs_in_its_own_job_and_gates_the_feature_gate():
     assert re.search(r"^    runs-on: ubuntu-24.04$", audit, re.MULTILINE)
     assert re.search(r"^    timeout-minutes: 30$", audit, re.MULTILINE)
     assert "needs:" not in audit
+    assert not re.search(r"^    if:", audit, re.MULTILINE)
     for job_id, job in jobs.items():
         if job_id != "audit":
             assert "make audit" not in job
@@ -378,12 +379,13 @@ def test_audit_runs_in_its_own_job_and_gates_the_feature_gate():
     build = ci_step("run: make build", job_id="audit")
     check = ci_step("run: make audit", job_id="audit")
     assert re.search(r"^      - run: make build$", build, re.MULTILINE)
-    assert re.search(r"^        run: make audit$", check, re.MULTILINE)
-    assert "name: Flag audit (no SSE/AVX, no red zone, kernel code model)" in check
+    assert check.splitlines() == [
+        "      - name: Flag audit (no SSE/AVX, no red zone, kernel code model)",
+        "        run: make audit",
+    ]
     upload = ci_step("actions/upload-artifact@", job_id="audit")
     assert steps.index(build) < steps.index(check) < steps.index(upload)
-    assert "id: audit-upload" in upload
-    assert "audit-results-uploaded: ${{ steps.audit-upload.outcome == 'success' }}" in audit
+    assert steps.index(upload) == steps.index(check) + 1
     assert "if: ${{ !cancelled() }}" in upload
     assert "name: audit-test-results" in upload
     assert _upload_paths(upload) == ["build/test-results/audit.json"]
@@ -442,8 +444,8 @@ def test_audit_runs_in_its_own_job_and_gates_the_feature_gate():
     assert "::error::" in failed.stdout
 
 
-def test_feature_gate_requires_audit_results(tmp_path, monkeypatch):
-    """Absent/failed audit evidence fails the PR gate and still renders its table."""
+def test_feature_gate_requires_audit_results(tmp_path, monkeypatch, capsys):
+    """Only true audit evidence passes; missing/invalid evidence still renders a table."""
     audit_features = [
         f
         for f in status.load_features()
@@ -470,6 +472,37 @@ def test_feature_gate_requires_audit_results(tmp_path, monkeypatch):
         summary.write_text("")
         assert status.run_status(write=False, check=True, tier="pr") == (0 if passed else 1)
         assert ("**FAILING**" if not passed else "passing") in summary.read_text()
+
+    audit_file = tmp_path / "audit.json"
+    for payload, expected_status in (
+        (b"", "not run"),
+        (b'{"flags":', "not run"),
+        (b"[]", "not run"),
+        (b"\xff", "not run"),
+        (b'{"flags": "false"}', "**FAILING**"),
+        (b'{"flags": 1}', "**FAILING**"),
+    ):
+        audit_file.write_bytes(payload)
+        summary.unlink()
+        capsys.readouterr()
+        assert status.run_status(write=False, check=True, tier="pr") == 1
+        assert expected_status in summary.read_text()
+        if expected_status == "not run":
+            error = capsys.readouterr().err
+            assert str(audit_file) in error
+            assert "invalid audit evidence; treating as not run" in error
+
+    # A directory deterministically exercises an unreadable file without
+    # depending on whether the test runner can bypass permission bits.
+    audit_file.unlink()
+    audit_file.mkdir()
+    summary.unlink()
+    capsys.readouterr()
+    assert status.run_status(write=False, check=True, tier="pr") == 1
+    assert "not run" in summary.read_text()
+    error = capsys.readouterr().err
+    assert str(audit_file) in error
+    assert "invalid audit evidence; treating as not run" in error
 
 
 _USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)\s*$", re.MULTILINE)

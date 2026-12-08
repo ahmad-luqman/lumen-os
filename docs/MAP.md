@@ -2214,7 +2214,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and `flag audit` (#679: build and codegen audit, restores ci's caches without saving).
   `status` needs all three jobs and merges `host-test-results`, `ci-test-results`, and
   `audit-test-results` (`audit.json`) for `make status-check` (#533, #679); absent audit
-  evidence fails the table's gate, and a final step rejects a non-successful audit job
+  evidence fails the table's gate (unreadable/malformed audit files render as not run
+  with a diagnostic; only JSON `true` passes), and a final step rejects a non-successful audit job
   even with an earlier attempt's artifact. `test_audit_runs_in_its_own_job_and_gates_the_feature_gate`
   pins ordering, artifacts, cache reuse and the final failure step;
   `test_feature_gate_requires_audit_results` checks missing/failed/passing audit evidence.
