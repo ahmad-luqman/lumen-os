@@ -2497,10 +2497,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (failing on any missing shard), and runs `status --check --tier heavy`, which
   requires every shard `1..n` to pass (`status.py` shard aggregation).
   #680 caches both cross-build outputs with an exact `gvisor-build-v1` key:
-  hash only the three build/fetch/zig scripts and the two standalone modules.
+  hash the three build/fetch/zig scripts, the pack/unpack script, and the two
+  standalone modules. After apt installs the build tools, the single key step
+  appends 16 SHA-256 hex digits over CMake's first version line and Ninja's
+  version. Missing, failing, or empty version commands fail before publishing
+  a key. Packer changes and tool-version changes therefore select new entries.
   The host AST test derives the paths loaded by the heredocs, rejects relative
   or harness-package imports anywhere in those inputs, and checks exact key
-  coverage. Both new modules select Heavy and the native-reference workflow.
+  coverage, including cache scripts derived from Heavy's pack/unpack steps.
+  Both new modules select Heavy and the native-reference workflow.
   Host tests pin re-export identity and run both heredocs without the package,
   checking generated targets, CMake registrations and every report field.
   Verified hits skip both cross-builds, failed verification warns and rebuilds

@@ -911,8 +911,13 @@ def _assert_standalone_build_imports(tree):
 
 
 def _gvisor_build_inputs():
-    """Discover script paths and the standalone files loaded by the heredocs."""
+    """Discover build inputs and the scripts implementing pack/unpack in Heavy."""
     inputs = {"tools/build-gvisor-tests.sh", "tools/fetch-gvisor-tests.sh", "tools/fetch-zig.sh"}
+    for step_id in ("gvisor-pack", "gvisor-unpack"):
+        shell = _heavy_step(f"id: {step_id}\n").split("run: |\n", 1)[1]
+        scripts = set(re.findall(r"\btools/[\w./-]+\.sh\b", shell))
+        assert scripts, f"{step_id} no longer names its cache script"
+        inputs.update(scripts)
     build = (REPO_ROOT / "tools/build-gvisor-tests.sh").read_text()
     assert "PYTHONPATH=tools/harness" not in build
     code = "\n".join(line for line in build.splitlines() if not line.lstrip().startswith("#"))
@@ -970,13 +975,15 @@ def test_gvisor_build_cache_key_covers_every_build_input(tmp_path, monkeypatch):
 
     # A future helper load or shell-script call grows the derived set without
     # adding a second dependency list to this test.
-    for name in hashed:
+    for name in {*hashed, ".github/workflows/heavy.yml"}:
         destination = tmp_path / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes((REPO_ROOT / name).read_bytes())
     extra_script = "tools/new-build-input.sh"
+    extra_cache_script = "tools/new-cache-input.sh"
     extra_module = "tools/harness/lumen_harness/new_cache_input.py"
     (tmp_path / extra_script).touch()
+    (tmp_path / extra_cache_script).touch()
     (tmp_path / extra_module).write_text("import pathlib\n")
     build = tmp_path / "tools/build-gvisor-tests.sh"
     build.write_text(
@@ -987,8 +994,15 @@ def test_gvisor_build_cache_key_covers_every_build_input(tmp_path, monkeypatch):
         )
         + f'\n"${{ROOT}}/{extra_script}"\n'
     )
+    workflow = tmp_path / ".github/workflows/heavy.yml"
+    workflow.write_text(
+        workflow.read_text().replace(
+            "          tools/gvisor-build-cache.sh pack socket",
+            f"          {extra_cache_script}\n          tools/gvisor-build-cache.sh pack socket",
+        )
+    )
     monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
-    assert _gvisor_build_inputs() - hashed == {extra_script, extra_module}
+    assert _gvisor_build_inputs() - hashed == {extra_script, extra_cache_script, extra_module}
     # Even dormant imports in a newly loaded helper must fail the same gate.
     for forbidden in ("from . import gvisor", "import lumen_harness.gvisor", "import PIL"):
         (tmp_path / extra_module).write_text(f"def unused():\n    {forbidden}\n")
@@ -997,6 +1011,8 @@ def test_gvisor_build_cache_key_covers_every_build_input(tmp_path, monkeypatch):
 
 
 def test_gvisor_build_cache_restores_or_builds_and_only_shard_one_saves(tmp_path):
+    import shutil
+
     steps = _heavy_steps()
     key = _heavy_step("id: gvisor-build-key\n")
     restore = _heavy_step("id: gvisor-build\n")
@@ -1004,7 +1020,71 @@ def test_gvisor_build_cache_restores_or_builds_and_only_shard_one_saves(tmp_path
     unpack = _heavy_step("id: gvisor-unpack\n")
     pack = _heavy_step("id: gvisor-pack\n")
     [save] = [s for s in steps if "actions/cache/save@" in s and "gvisor-build-cache" in s]
-    assert 'run: echo "key=$KEY" >> "$GITHUB_OUTPUT"' in key
+    install = _heavy_step("name: Install QEMU, xorriso, e2fsprogs, and the gVisor build tools")
+    assert "cmake ninja-build" in install
+    assert steps.index(install) < steps.index(key)
+    key_shell = textwrap.dedent(key.split("run: |\n", 1)[1])
+    assert "cmake --version" in key_shell and "ninja --version" in key_shell
+    # An isolated PATH makes a removed stub truly missing even on hosts with
+    # CMake/Ninja installed. Run the production shell, including the real hash.
+    key_tools = tmp_path / "key-tools"
+    key_tools.mkdir()
+    (key_tools / "python3").symlink_to(sys.executable)
+    for tool, variable in (("cmake", "CMAKE"), ("ninja", "NINJA")):
+        stub = key_tools / tool
+        stub.write_text(
+            '#!/bin/sh\n[ "$*" = --version ] || exit 2\n'
+            f'printf "%s\\n" "${variable}_VERSION"\nexit "${{{variable}_EXIT:-0}}"\n'
+        )
+        stub.chmod(0o755)
+    bash = shutil.which("bash")
+    assert bash
+    key_output = tmp_path / "key-output"
+
+    def compute_key(cmake="cmake version 3.31.6\ntrailer", ninja="1.12.1", **env):
+        key_output.write_text("")
+        result = subprocess.run(
+            [bash, "-e", "-o", "pipefail", "-c", key_shell],
+            env={
+                **os.environ,
+                "PATH": str(key_tools),
+                "KEY": "gvisor-build-v1-Linux-fixture",
+                "GITHUB_OUTPUT": str(key_output),
+                "CMAKE_VERSION": cmake,
+                "NINJA_VERSION": ninja,
+                **env,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result, key_output.read_text()
+
+    result, baseline_key = compute_key()
+    assert result.returncode == 0, result.stderr
+    assert re.fullmatch(r"key=gvisor-build-v1-Linux-fixture-[0-9a-f]{16}\n", baseline_key)
+    for cmake, ninja, changed in (
+        ("cmake version 3.31.6\ntrailer", "1.12.1", False),
+        ("cmake version 3.31.6\ndifferent trailer", "1.12.1", False),
+        ("cmake version 4.0.0\ntrailer", "1.12.1", True),
+        ("cmake version 3.31.6\ntrailer", "1.13.0", True),
+    ):
+        result, actual_key = compute_key(cmake, ninja)
+        assert result.returncode == 0, result.stderr
+        assert (actual_key != baseline_key) == changed
+    for tool in ("cmake", "ninja"):
+        stub = key_tools / tool
+        missing = key_tools / f"{tool}.absent"
+        stub.rename(missing)
+        result, actual_key = compute_key()
+        missing.rename(stub)
+        assert result.returncode != 0 and actual_key == "", (tool, result.stderr)
+        # Nonzero version commands must fail even when they print a version;
+        # successful commands producing no version must not hash empty text.
+        result, actual_key = compute_key(**{f"{tool.upper()}_EXIT": "7"})
+        assert result.returncode != 0 and actual_key == "", tool
+        result, actual_key = compute_key(**{tool: ""})
+        assert result.returncode != 0 and actual_key == "", tool
     assert "if: github.event_name != 'schedule'" in restore
     assert "lookup-only:" not in restore
     assert "if: github.event_name == 'schedule'" in lookup

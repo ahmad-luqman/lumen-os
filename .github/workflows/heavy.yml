@@ -275,12 +275,22 @@ jobs:
             build/deps/zig
           key: ${{ steps.gvisor-sources.outputs.cache-primary-key }}
       # One key source for restores, nightly lookups, and saves. Include the
-      # standalone modules loaded by path, without the harness package (#680).
+      # standalone modules, packer contract, and installed build-tool versions (#680).
       - name: Compute the gVisor build cache key
         id: gvisor-build-key
         env:
-          KEY: gvisor-build-v1-${{ runner.os }}-${{ hashFiles('tools/build-gvisor-tests.sh', 'tools/fetch-gvisor-tests.sh', 'tools/fetch-zig.sh', 'tools/harness/lumen_harness/gvisor_build.py', 'tools/harness/lumen_harness/elf.py') }}
-        run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          KEY: gvisor-build-v1-${{ runner.os }}-${{ hashFiles('tools/build-gvisor-tests.sh', 'tools/fetch-gvisor-tests.sh', 'tools/fetch-zig.sh', 'tools/gvisor-build-cache.sh', 'tools/harness/lumen_harness/gvisor_build.py', 'tools/harness/lumen_harness/elf.py') }}
+        run: |
+          set -euo pipefail
+          cmake_version=$(cmake --version)
+          cmake_version=${cmake_version%%$'\n'*}
+          ninja_version=$(ninja --version)
+          [[ -n "$cmake_version" && -n "$ninja_version" ]] || {
+            echo '::error::CMake and Ninja must report non-empty versions'
+            exit 1
+          }
+          toolchain=$(python3 -c 'import hashlib, sys; print(hashlib.sha256("\n".join(sys.argv[1:]).encode()).hexdigest()[:16])' "$cmake_version" "$ninja_version")
+          echo "key=$KEY-$toolchain" >> "$GITHUB_OUTPUT"
       - name: Restore gVisor build outputs
         id: gvisor-build
         if: github.event_name != 'schedule'
