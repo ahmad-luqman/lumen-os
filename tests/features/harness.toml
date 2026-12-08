@@ -533,3 +533,11 @@ tests = [
     "harness:test_ci_config::test_every_heavy_scenario_is_shard_pinned_or_excepted",
     "harness:test_ci_config::test_heavy_gate_slots_are_pinned",
 ]
+
+[[feature]]
+name = "Parallel flag audit (#679): separate build/audit job restores existing caches without saving, uploads its own evidence, and gates PR features even after a failed job or missing results"
+milestone = "M10"
+tests = [
+    "harness:test_ci_config::test_audit_runs_in_its_own_job_and_gates_the_feature_gate",
+    "harness:test_ci_config::test_feature_gate_requires_audit_results",
+]

@@ -145,6 +145,7 @@ jobs:
           exit 1
 
   ci:
+    # Census and harness tests key on this name; audit now runs in `flag audit`.
     name: build, audit, test
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -178,6 +179,8 @@ jobs:
         with:
           # The root workspace, and apps/ (its own workspace, building into
           # target-apps/; the target is relative to the workspace).
+          # Keep the default ci job key, also restored by `flag audit` (#679).
+          shared-key: ci
           workspaces: |
             . -> target
             apps -> ../target-apps
@@ -257,8 +260,6 @@ jobs:
           key: ${{ steps.apk-cache.outputs.cache-primary-key }}
 
       - run: make build
-      - name: Flag audit (no SSE/AVX, no red zone, kernel code model)
-        run: make audit
       - name: Build musl libc-test with the pinned zig
         timeout-minutes: 10
         run: make libc-test
@@ -273,14 +274,13 @@ jobs:
       # timeout during the TCG re-run cannot lose the results the feature gate
       # needs. Also after failed scenarios: the `feature gate` job writes the
       # feature table to its job summary, where a failing run is most useful.
-      - name: Upload scenario and audit results for feature gate
+      - name: Upload scenario results for feature gate
         id: ci-upload
         if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
           name: ci-test-results
           path: |
-            build/test-results/audit.json
             build/test-results/scenarios.xml
             build/test-results/ktest.tap
             build/test-results/rng-retries
@@ -289,7 +289,7 @@ jobs:
 
       # KVM is fast but QEMU's `-d int` interrupt trace only works under TCG:
       # re-run the scenarios that failed under TCG so the uploaded artifacts
-      # include it. Guarded on a failed scenarios step so a build or audit error
+      # include it. Guarded on a failed scenarios step so a build error
       # skips this step outright (harness tests run in `host`, so no earlier
       # pytest ran in this job). `--lfnf=none`: if pytest recorded no failure at
       # all (an ISO build error, a killed run), re-run nothing, where the default
@@ -328,21 +328,90 @@ jobs:
             build/test-results
           if-no-files-found: ignore
 
-  # Feature gate (#533): merges host-test-results (cargo.json, harness.xml) and
-  # ci-test-results (audit.json, scenarios.xml, ktest.tap) so `make status-check`
+  # Flag audit (#679) runs alongside scenarios, restoring only existing caches.
+  audit:
+    name: flag audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      audit-results-uploaded: ${{ steps.audit-upload.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          enable-cache: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci
+          save-if: false
+          workspaces: |
+            . -> target
+            apps -> ../target-apps
+
+      - name: Restore boot and userspace dependencies (Limine, OVMF, busybox, Alpine minirootfs)
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/deps/*
+            !build/deps/zig
+            !build/deps/zig.lock
+            !build/deps/zig.tmp.*
+            !build/deps/libc-test
+            !build/deps/alpine-packages
+          key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
+
+      - run: make deps
+
+      # make build cross-compiles M11 C binaries with zig. Keep both paths
+      # to match ci's cache version; only zig needs fetching on a cold cache.
+      - name: Restore the pinned zig and libc-test sources
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/deps/zig
+            build/deps/libc-test
+          key: zig-libc-test-${{ runner.os }}-${{ hashFiles('tools/fetch-zig.sh', 'tools/fetch-libc-test.sh') }}
+      - name: Fetch the pinned zig
+        timeout-minutes: 15
+        run: make deps-zig
+
+      - run: make build
+      - name: Flag audit (no SSE/AVX, no red zone, kernel code model)
+        run: make audit
+      - name: Upload audit results for feature gate
+        id: audit-upload
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: audit-test-results
+          path: |
+            build/test-results/audit.json
+          overwrite: true
+          if-no-files-found: ignore
+
+  # Feature gate (#533, #679): merges host-test-results (cargo.json, harness.xml),
+  # ci-test-results (scenarios.xml, ktest.tap), and audit-test-results (audit.json)
+  # so `make status-check`
   # sees every PR feature. Runs whenever ci uploaded scenario results (passing
   # or failing), so the job summary shows the full feature table even on a
   # failing run.
   status:
     name: feature gate
-    needs: [host, ci]
+    needs: [host, ci, audit]
     if: ${{ !cancelled() && needs.ci.outputs.ci-results-uploaded == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.2
-      - name: Download test results from host and build, audit, test
+      - name: Download test results from host, scenarios, and flag audit
         uses: actions/download-artifact@v7
         with:
           pattern: '*-test-results'
@@ -358,3 +427,10 @@ jobs:
           printf '> %s\n\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
       - name: Feature gate (every feature in tests/features/ passes)
         run: make status-check
+      # Missing audit.json already fails the feature gate. Also reject an old
+      # attempt's artifact when this attempt's audit did not succeed.
+      - name: Fail if the flag audit did not succeed
+        if: ${{ !cancelled() && needs.audit.result != 'success' }}
+        run: |
+          echo "::error::the flag audit job did not succeed; earlier audit results cannot satisfy this run"
+          exit 1
