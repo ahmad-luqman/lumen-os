@@ -541,3 +541,17 @@ tests = [
     "harness:test_ci_config::test_audit_runs_in_its_own_job_and_gates_the_feature_gate",
     "harness:test_ci_config::test_feature_gate_requires_audit_results",
 ]
+
+[[feature]]
+name = "Heavy gVisor build caches (#680): complete checksummed socket/mm outputs, standalone build helpers and five-input keys, fresh nightly builds, shard-1-only saves, shared CI Rust cache and closed-PR cache cleanup"
+milestone = "M10"
+tests = [
+    "harness:test_ci_config::test_gvisor_build_cache_key_covers_every_build_input",
+    "harness:test_ci_config::test_gvisor_build_cache_restores_or_builds_and_only_shard_one_saves",
+    "harness:test_ci_config::test_gvisor_build_cache_pack_unpack_round_trip_and_rejects_bad_entries[*]",
+    "harness:test_ci_config::test_heavy_rust_cache_reuses_ci_entry_without_saving",
+    "harness:test_ci_config::test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries",
+    "harness:test_ci_config::test_heavy_pr_filter_selects_only_relevant_changes[*]",
+    "harness:test_gvisor::test_gvisor_build_helpers_are_reexported_without_copies",
+    "harness:test_gvisor::test_gvisor_build_heredocs_run_without_harness_package[*]",
+]

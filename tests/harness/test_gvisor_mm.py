@@ -363,7 +363,8 @@ def test_gvisor_executor_attributes_only_case_logs(tmp_path):
 
 def test_mm_heavy_workflow_builds_and_keeps_separate_evidence():
     workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
-    assert "run: make gvisor-mm-tests rootfs-gvisor-mm" in workflow
+    assert "run: make gvisor-mm-tests\n" in workflow
+    assert "run: make rootfs-gvisor-mm\n" in workflow
     assert '"tests/conformance/gvisor-mm-xfail.txt",' in workflow
     assert '"tests/conformance/gvisor-mm-native.txt",' in workflow
     assert "LUMEN_GVISOR_MM_REPORT: build/test-results/gvisor-mm-report-" in workflow

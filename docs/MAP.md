@@ -2353,6 +2353,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with zig 0.15.2 targets static x86_64-linux-musl; Release is `-O3 -DNDEBUG`,
   source paths are remapped for reproducibility, and zero `PT_GNU_STACK`
   preserves musl's default pthread stack size (as GNU ld does).
+  #680's standalone `lumen_harness/gvisor_build.py` owns `SOCKET_BINARY_COUNT`,
+  `MM_BINARIES`, `Rule`, `build_rules` and `host_identity`; `gvisor.py` re-exports
+  the same objects. `lumen_harness/elf.py` owns `Elf`/`read_elf`, re-exported by
+  `libctest.py`. Both modules import only stdlib, with no relative imports.
+  The build's two Python heredocs load these files directly by path, so the
+  harness package's `__init__.py` and guest runner dependencies never run.
   `gvisor.build_rules`/`Rule` parse the pinned BUILD vocabulary, rejecting
   unknown expressions/attributes; 34 socket/epoll/eventfd/timerfd source
   closures use object libraries to retain parameterized registrations.
@@ -2470,12 +2476,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   allowed in CI returning a `Selection`, live per-binary progress lines with
   slowest cases on real stderr, and a local-only `LUMEN_GVISOR_BINARIES` subset
   selector forbidden under `CI`) while `lumen_harness/gvisor.py` stays
-  stdlib-only for the build scripts and provides `Shard`, `binary_durations`
+  stdlib-only for native CLI callers and provides `Shard`, `binary_durations`
   and shard-aware binary comparison;
   `tests/conformance/gvisor-xfail.txt` holds reviewed expected failures;
   `tests/scenarios/test_conformance.py::test_gvisor_socket_suite` runs the
   heavy-tier gate on loopback only with incremental schema-3 reports and is
   mapped in `tests/features/net.toml` (`tier = "heavy"`).
+  `tools/gvisor-build-cache.sh` (#680) packs/unpacks socket and mm builds
+  under `build/gvisor-build-cache/<suite>`: only the five manifests and
+  `cmake/<name>` binaries, with completeness, size and SHA-256 verification.
+  Rejected builds invalidate `tests.txt` before they can become image input;
+  successful unpack publishes `tests.txt` last and makes binaries executable.
   `.github/workflows/heavy.yml` runs 4 parallel duration-balanced matrix shards
   (60-minute limit, always building `build/alpine-runtimes.ext4` with cached
   `build/deps/alpine-runtimes` packages — `ci.yml` never builds it — and
@@ -2485,6 +2496,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (`pattern`/`merge-multiple`), merges them via `lumen_harness merge-junit`
   (failing on any missing shard), and runs `status --check --tier heavy`, which
   requires every shard `1..n` to pass (`status.py` shard aggregation).
+  #680 caches both cross-build outputs with an exact `gvisor-build-v1` key:
+  hash only the three build/fetch/zig scripts and the two standalone modules.
+  The host AST test derives the paths loaded by the heredocs, rejects relative
+  or harness-package imports anywhere in those inputs, and checks exact key
+  coverage. Both new modules select Heavy and the native-reference workflow.
+  Host tests pin re-export identity and run both heredocs without the package,
+  checking generated targets, CMake registrations and every report field.
+  Verified hits skip both cross-builds, failed verification warns and rebuilds
+  both, and both image targets always run. Nightly runs only look up the key
+  and always build fresh. Only shard 1 saves an absent key after building and
+  packing both suites itself. Sources/zig still fetch and verify on every run.
+  Heavy restores CI's Rust cache (`shared-key: ci`) without saving its own.
+  `.github/workflows/cache-cleanup.yml` (#680) deletes only the closed PR's
+  `refs/pull/<number>/merge` cache entries; list failures fail the job, while
+  delete races warn and continue. `tests/harness/test_ci_config.py` covers the
+  cache inputs, wiring, real pack/unpack, cleanup shell and PR path selection.
 - `tools/fetch-deps.sh` probes curl once, on the first download, and retries
   every error when supported, with legacy flags on older curl. All four
   downloads remain sha256-checked. Offline flag, fallback, cache, checksum,

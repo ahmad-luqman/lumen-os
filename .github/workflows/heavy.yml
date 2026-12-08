@@ -19,6 +19,8 @@ on:
       - 'tools/ext4-image.sh'
       - 'tools/ext4-signed-hash.sh'
       - 'tools/harness/lumen_harness/gvisor.py'
+      - 'tools/harness/lumen_harness/gvisor_build.py'
+      - 'tools/harness/lumen_harness/elf.py'
       - 'tools/harness/lumen_harness/gvisor_guest.py'
       - 'tests/conformance/gvisor-*'
       # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime image, sources,
@@ -128,12 +130,15 @@ jobs:
                   "crates/lumen-shell/src/agent.rs",
                   "crates/lumen-net/src/namespace.rs",
                   "tools/harness/lumen_harness/gvisor.py",
+                  "tools/harness/lumen_harness/gvisor_build.py",
+                  "tools/harness/lumen_harness/elf.py",
                   "tools/harness/lumen_harness/gvisor_guest.py",
                   "tools/mkrootfs-gvisor.sh",
                   "tools/ext4-image.sh",
                   "tools/ext4-signed-hash.sh",
                   "tools/build-gvisor-tests.sh",
                   "tools/fetch-gvisor-tests.sh",
+                  "tools/gvisor-build-cache.sh",
                   "tests/conformance/gvisor-native.txt",
                   "tests/conformance/gvisor-xfail.txt",
                   "tests/conformance/gvisor-mm-native.txt",
@@ -242,6 +247,8 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.2
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ci
+          save-if: false
           workspaces: |
             . -> target
             apps -> ../target-apps
@@ -267,10 +274,65 @@ jobs:
             build/gvisor-sources/
             build/deps/zig
           key: ${{ steps.gvisor-sources.outputs.cache-primary-key }}
-      - name: Cross-build the gVisor subset and its image
-        run: make gvisor-tests rootfs-gvisor
-      - name: Cross-build the M10 mm/signal subset and its image
-        run: make gvisor-mm-tests rootfs-gvisor-mm
+      # One key source for restores, nightly lookups, and saves. Include the
+      # standalone modules loaded by path, without the harness package (#680).
+      - name: Compute the gVisor build cache key
+        id: gvisor-build-key
+        env:
+          KEY: gvisor-build-v1-${{ runner.os }}-${{ hashFiles('tools/build-gvisor-tests.sh', 'tools/fetch-gvisor-tests.sh', 'tools/fetch-zig.sh', 'tools/harness/lumen_harness/gvisor_build.py', 'tools/harness/lumen_harness/elf.py') }}
+        run: echo "key=$KEY" >> "$GITHUB_OUTPUT"
+      - name: Restore gVisor build outputs
+        id: gvisor-build
+        if: github.event_name != 'schedule'
+        uses: actions/cache/restore@v6
+        with:
+          path: build/gvisor-build-cache
+          key: ${{ steps.gvisor-build-key.outputs.key }}
+      - name: Look up the gVisor build key without restoring nightly outputs
+        id: gvisor-build-lookup
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v6
+        with:
+          path: build/gvisor-build-cache
+          key: ${{ steps.gvisor-build-key.outputs.key }}
+          lookup-only: true
+      - name: Verify and unpack both gVisor suites
+        id: gvisor-unpack
+        if: steps.gvisor-build.outputs.cache-hit == 'true'
+        run: |
+          socket_ok=true
+          mm_ok=true
+          tools/gvisor-build-cache.sh unpack socket || socket_ok=false
+          tools/gvisor-build-cache.sh unpack mm || mm_ok=false
+          if [[ "$socket_ok" == true && "$mm_ok" == true ]]; then
+            echo "verified=true" >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::gVisor build cache verification failed; rebuilding both suites'
+          fi
+      - name: Cross-build the gVisor subset
+        id: gvisor-socket-build
+        if: steps.gvisor-unpack.outputs.verified != 'true'
+        run: make gvisor-tests
+      - name: Cross-build the M10 mm/signal subset
+        id: gvisor-mm-build
+        if: steps.gvisor-unpack.outputs.verified != 'true'
+        run: make gvisor-mm-tests
+      - name: Build the gVisor image
+        run: make rootfs-gvisor
+      - name: Build the M10 mm/signal image
+        run: make rootfs-gvisor-mm
+      - name: Pack freshly built gVisor suites
+        id: gvisor-pack
+        if: matrix.shard == 1 && steps.gvisor-socket-build.outcome == 'success' && steps.gvisor-mm-build.outcome == 'success' && steps.gvisor-build.outputs.cache-hit != 'true' && steps.gvisor-build-lookup.outputs.cache-hit != 'true'
+        run: |
+          tools/gvisor-build-cache.sh pack socket
+          tools/gvisor-build-cache.sh pack mm
+      - name: Save freshly built gVisor suites
+        if: matrix.shard == 1 && steps.gvisor-socket-build.outcome == 'success' && steps.gvisor-mm-build.outcome == 'success' && steps.gvisor-pack.outcome == 'success' && steps.gvisor-build.outputs.cache-hit != 'true' && steps.gvisor-build-lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/gvisor-build-cache
+          key: ${{ steps.gvisor-build.outputs.cache-primary-key || steps.gvisor-build-lookup.outputs.cache-primary-key }}
       # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime packages and
       # image for test_runtimes.py (kept out of ci.yml).
       - name: Restore M10 runtime packages

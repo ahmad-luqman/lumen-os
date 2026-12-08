@@ -609,6 +609,8 @@ def test_gvisor_reference_workflow_is_pinned():
         "tools/*gvisor*",
         "tools/run-gvisor-mm-native.sh",
         "tools/harness/lumen_harness/gvisor.py",
+        "tools/harness/lumen_harness/gvisor_build.py",
+        "tools/harness/lumen_harness/elf.py",
         "tools/harness/lumen_harness/libctest.py",
         "tools/fetch-zig.sh",
         "tools/harness/lumen_harness/__init__.py",
@@ -873,6 +875,427 @@ def assert_heavy_workflow(workflow):
         re.MULTILINE,
     )
     assert "exit 1" in require_shards
+
+
+def _heavy_steps():
+    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
+    job = workflow.split("\n  heavy:\n", 1)[1].split("\n  heavy-gate:\n", 1)[0]
+    return [step + "\n" for step in re.split(r"\n(?=      - )", job)[1:]]
+
+
+def _heavy_step(needle):
+    [step] = [s for s in _heavy_steps() if needle in s]
+    return step
+
+
+def _assert_standalone_build_imports(tree):
+    """Build inputs may use only stdlib imports, including inside functions."""
+    for node in ast.walk(tree):
+        modules = []
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "build input must not use relative imports"
+            modules = [node.module]
+        elif isinstance(node, ast.Call) and (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "__import__"
+            or isinstance(node.func, ast.Attribute)
+            and node.func.attr == "import_module"
+        ):
+            modules = [ast.literal_eval(node.args[0])]
+        for module in modules:
+            top = module.split(".", 1)[0]
+            assert top != "lumen_harness", "build must not import the lumen_harness package"
+            assert top in sys.stdlib_module_names, f"non-stdlib build import: {module}"
+
+
+def _gvisor_build_inputs():
+    """Discover script paths and the standalone files loaded by the heredocs."""
+    inputs = {"tools/build-gvisor-tests.sh", "tools/fetch-gvisor-tests.sh", "tools/fetch-zig.sh"}
+    build = (REPO_ROOT / "tools/build-gvisor-tests.sh").read_text()
+    assert "PYTHONPATH=tools/harness" not in build
+    code = "\n".join(line for line in build.splitlines() if not line.lstrip().startswith("#"))
+    code = code.replace("${ROOT}/", "").replace("$ROOT/", "")
+    for path in re.findall(r"(?<![\w/])(?:tools|crates|apps|kernel|vendor|tests)/[\w./-]+", code):
+        if not (REPO_ROOT / path).is_dir():
+            inputs.add(path)
+    heredocs = re.findall(r"python3[^\n]*<<'([A-Z]+)'\n(.*?)\n\1\n", build, re.DOTALL)
+    assert len(heredocs) == 2, "build script Python heredoc syntax changed; update input discovery"
+    loaded = set()
+    for _, source in heredocs:
+        tree = ast.parse(source)
+        _assert_standalone_build_imports(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            function = node.func
+            name = (
+                function.attr
+                if isinstance(function, ast.Attribute)
+                else (function.id if isinstance(function, ast.Name) else None)
+            )
+            if name == "spec_from_file_location":
+                # Require literal repo paths: a dynamic expression must not
+                # silently disappear from the key's dependency analysis.
+                path = ast.literal_eval(node.args[1])
+                assert isinstance(path, str) and not Path(path).is_absolute()
+                assert ".." not in Path(path).parts and path.endswith(".py")
+                loaded.add(path)
+    assert loaded, "build must load its standalone helpers by path"
+    for path in loaded:
+        _assert_standalone_build_imports(ast.parse((REPO_ROOT / path).read_text()))
+    return inputs | loaded
+
+
+def test_gvisor_build_cache_key_covers_every_build_input(tmp_path, monkeypatch):
+    key_step = _heavy_step("id: gvisor-build-key\n")
+    [key] = re.findall(r"^          KEY: (.+)$", key_step, re.MULTILINE)
+    assert key.startswith("gvisor-build-v1-${{ runner.os }}-")
+    [arguments] = re.findall(r"hashFiles\(([^)]+)\)", key)
+    hashed = set(ast.literal_eval("[" + arguments + "]"))
+    # Equality also prevents unrelated harness modules from churning this cache.
+    assert hashed == _gvisor_build_inputs()
+    assert all((REPO_ROOT / path).is_file() for path in hashed), hashed
+    for step in _heavy_steps():
+        if "path: build/gvisor-build-cache" in step:
+            assert "restore-keys:" not in step
+    paths = re.findall(
+        r"^      - '([^']+)'$",
+        (REPO_ROOT / ".github/workflows/heavy.yml").read_text(),
+        re.MULTILINE,
+    )
+    for path in ("tools/gvisor-build-cache.sh", *(p for p in hashed if p.endswith(".py"))):
+        assert any(Path(path).match(pattern) for pattern in paths), path
+
+    # A future helper load or shell-script call grows the derived set without
+    # adding a second dependency list to this test.
+    for name in hashed:
+        destination = tmp_path / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes((REPO_ROOT / name).read_bytes())
+    extra_script = "tools/new-build-input.sh"
+    extra_module = "tools/harness/lumen_harness/new_cache_input.py"
+    (tmp_path / extra_script).touch()
+    (tmp_path / extra_module).write_text("import pathlib\n")
+    build = tmp_path / "tools/build-gvisor-tests.sh"
+    build.write_text(
+        build.read_text().replace(
+            "import sys\n",
+            f'import sys\nimportlib.util.spec_from_file_location("extra", "{extra_module}")\n',
+            1,
+        )
+        + f'\n"${{ROOT}}/{extra_script}"\n'
+    )
+    monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+    assert _gvisor_build_inputs() - hashed == {extra_script, extra_module}
+    # Even dormant imports in a newly loaded helper must fail the same gate.
+    for forbidden in ("from . import gvisor", "import lumen_harness.gvisor", "import PIL"):
+        (tmp_path / extra_module).write_text(f"def unused():\n    {forbidden}\n")
+        with pytest.raises(AssertionError):
+            _gvisor_build_inputs()
+
+
+def test_gvisor_build_cache_restores_or_builds_and_only_shard_one_saves(tmp_path):
+    steps = _heavy_steps()
+    key = _heavy_step("id: gvisor-build-key\n")
+    restore = _heavy_step("id: gvisor-build\n")
+    lookup = _heavy_step("id: gvisor-build-lookup\n")
+    unpack = _heavy_step("id: gvisor-unpack\n")
+    pack = _heavy_step("id: gvisor-pack\n")
+    [save] = [s for s in steps if "actions/cache/save@" in s and "gvisor-build-cache" in s]
+    assert 'run: echo "key=$KEY" >> "$GITHUB_OUTPUT"' in key
+    assert "if: github.event_name != 'schedule'" in restore
+    assert "lookup-only:" not in restore
+    assert "if: github.event_name == 'schedule'" in lookup
+    assert "lookup-only: true" in lookup
+    for step in (restore, lookup):
+        assert "uses: actions/cache/restore@v6" in step
+        assert "key: ${{ steps.gvisor-build-key.outputs.key }}" in step
+    assert "if: steps.gvisor-build.outputs.cache-hit == 'true'" in unpack
+    assert (
+        "key: ${{ steps.gvisor-build.outputs.cache-primary-key || steps.gvisor-build-lookup.outputs.cache-primary-key }}"
+        in save
+    )
+    for step in (restore, lookup, save):
+        assert re.findall(r"^          path: (.+)$", step, re.MULTILINE) == [
+            "build/gvisor-build-cache"
+        ]
+        assert "build/gvisor-tests" not in step and "build/gvisor-mm-tests" not in step
+    build_steps = [_heavy_step(f"id: gvisor-{suite}-build\n") for suite in ("socket", "mm")]
+    image_steps = [
+        _heavy_step(f"run: make {target}\n") for target in ("rootfs-gvisor", "rootfs-gvisor-mm")
+    ]
+    for step, target in zip(build_steps, ("gvisor-tests", "gvisor-mm-tests"), strict=True):
+        assert "if: steps.gvisor-unpack.outputs.verified != 'true'" in step
+        assert re.search(rf"^        run: make {target}$", step, re.MULTILINE)
+    for step in image_steps:
+        assert "if:" not in step
+        assert max(map(steps.index, build_steps)) < steps.index(step) < steps.index(pack)
+    assert steps.index(key) < steps.index(restore) < steps.index(lookup) < steps.index(unpack)
+    assert steps.index(unpack) < min(map(steps.index, build_steps))
+    assert steps.index(pack) < steps.index(save)
+    condition = (
+        "matrix.shard == 1 && steps.gvisor-socket-build.outcome == 'success' && "
+        "steps.gvisor-mm-build.outcome == 'success' && "
+    )
+    absent = "steps.gvisor-build.outputs.cache-hit != 'true' && steps.gvisor-build-lookup.outputs.cache-hit != 'true'"
+    assert f"if: {condition}{absent}" in pack
+    assert f"if: {condition}steps.gvisor-pack.outcome == 'success' && {absent}" in save
+    assert textwrap.dedent(pack.split("run: |\n")[1]).strip().splitlines() == [
+        "tools/gvisor-build-cache.sh pack socket",
+        "tools/gvisor-build-cache.sh pack mm",
+    ]
+    # Execute the real fallback shell: neither a corrupt socket nor a corrupt
+    # mm entry may publish verified=true or fail the shard; both get checked.
+    (tmp_path / "tools").mkdir()
+    stub = tmp_path / "tools/gvisor-build-cache.sh"
+    stub.write_text('#!/bin/sh\necho "$*" >> calls\n[ "$2" != "$BAD_SUITE" ]\n')
+    stub.chmod(0o755)
+    for bad in ("none", "socket", "mm"):
+        output = tmp_path / "output"
+        output.write_text("")
+        (tmp_path / "calls").write_text("")
+        run = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", textwrap.dedent(unpack.split("run: |\n")[1])],
+            cwd=tmp_path,
+            env={**os.environ, "BAD_SUITE": bad, "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, run.stderr
+        assert (tmp_path / "calls").read_text().splitlines() == ["unpack socket", "unpack mm"]
+        assert output.read_text() == ("verified=true\n" if bad == "none" else "")
+        assert ("::warning::" in run.stdout) == (bad != "none")
+
+
+@pytest.mark.parametrize("suite,directory", [("socket", "gvisor-tests"), ("mm", "gvisor-mm-tests")])
+def test_gvisor_build_cache_pack_unpack_round_trip_and_rejects_bad_entries(
+    tmp_path, suite, directory
+):
+    import hashlib
+    import shutil
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    script = tools / "gvisor-build-cache.sh"
+    shutil.copyfile(REPO_ROOT / "tools/gvisor-build-cache.sh", script)
+    out = tmp_path / "build" / directory
+    stage = tmp_path / "build/gvisor-build-cache" / suite
+    binaries = {"alpha_test": b"alpha\x00\xff", "beta_test": b"beta\x01\x02"}
+    report = {
+        "binaries": {
+            name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            for name, data in binaries.items()
+        }
+    }
+    files = {
+        "tests.txt": b"alpha_test\nbeta_test\n",
+        "targets.txt": b"alpha_test\nbeta_test\n",
+        "not-built.txt": b"",
+        "targets.json": b'{"alpha_test": "socket", "beta_test": "mm"}\n',
+        "build-report.json": json.dumps(report).encode(),
+        **{f"cmake/{name}": data for name, data in binaries.items()},
+    }
+
+    def populate(root):
+        if root.exists():
+            shutil.rmtree(root)
+        for name, data in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    def run(operation):
+        return subprocess.run(
+            ["bash", str(script), operation, suite], capture_output=True, text=True, check=False
+        )
+
+    def snapshot(root):
+        return {
+            p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()
+        }
+
+    # Use mkrootfs's real preflight as the acceptance oracle. Stop at the first
+    # image-tool call, before any image can be created (no uv/e2fsprogs needed).
+    shutil.copyfile(REPO_ROOT / "tools/mkrootfs-gvisor.sh", tools / "mkrootfs-gvisor.sh")
+    ext4 = tools / "ext4-image.sh"
+    ext4.write_text("#!/bin/sh\necho ACCEPTED_BUILD\nexit 42\n")
+    ext4.chmod(0o755)
+    mini = tmp_path / "mini"
+    for name in (".version", "lib/ld-musl-x86_64.so.1", "bin/busybox"):
+        path = mini / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o755)
+
+    def accepted(root):
+        result = subprocess.run(
+            ["bash", str(tools / "mkrootfs-gvisor.sh")],
+            env={**os.environ, "MINIROOTFS": str(mini), "GVISOR_DIR": str(root)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return "ACCEPTED_BUILD" in result.stdout
+
+    populate(out)
+    for name in ("src/source.cc", "cmake/CMakeFiles/config", ".zig-cache/object", "logs/build.log"):
+        path = out / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("not cached")
+    populate(stage)
+    (stage / "stale").touch()
+    assert accepted(out)
+    result = run("pack")
+    assert result.returncode == 0, result.stderr
+    assert snapshot(stage) == files
+    assert {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_dir()} == {"cmake"}
+    (out / "cmake/obsolete_test").write_text("old binary")
+    (out / "targets.old").write_text("old manifest")
+    (out / "cmake/alpha_test").write_bytes(b"stale")
+    result = run("unpack")
+    assert result.returncode == 0, result.stderr
+    assert all((out / name).read_bytes() == data for name, data in files.items())
+    assert all((out / "cmake" / name).stat().st_mode & 0o111 == 0o111 for name in binaries)
+    assert not (out / "cmake/obsolete_test").exists() and not (out / "targets.old").exists()
+    assert (out / "src/source.cc").read_text() == "not cached"
+    assert accepted(out)
+
+    damages = {
+        "omission": ("not-built.txt", b"missing_test\n", "non-empty"),
+        "targets": ("targets.txt", b"alpha_test\n", "does not match"),
+        "missing-binary": ("cmake/beta_test", None, "binary"),
+        "hash": ("cmake/beta_test", b"Xeta\x01\x02", "sha256"),
+        "report-size": (
+            "build-report.json",
+            json.dumps(
+                {
+                    "binaries": {
+                        **report["binaries"],
+                        "beta_test": {**report["binaries"]["beta_test"], "bytes": 999},
+                    }
+                }
+            ).encode(),
+            "size",
+        ),
+        "size": ("cmake/beta_test", b"short", "size"),
+        "report": ("build-report.json", None, "build-report.json"),
+        "json": ("build-report.json", b"{", "pack"),
+        "manifest": ("tests.txt", None, "tests.txt"),
+        "not-built": ("not-built.txt", None, "not-built.txt"),
+        "targets-missing": ("targets.txt", None, "targets.txt"),
+        "targets-json": ("targets.json", None, "targets.json"),
+    }
+    for label, (name, data, message) in damages.items():
+        for operation in ("pack", "unpack"):
+            populate(out)
+            populate(stage)
+            broken = out if operation == "pack" else stage
+            if data is None:
+                (broken / name).unlink()
+            else:
+                (broken / name).write_bytes(data)
+            result = run(operation)
+            assert result.returncode != 0, (label, operation)
+            assert "gvisor-build-cache:" in result.stderr
+            if label != "json":
+                assert message in result.stderr, result.stderr
+            destination = stage if operation == "pack" else out
+            assert not accepted(destination), (label, operation)
+            assert not accepted(out), (label, operation)
+            if operation == "pack":
+                # A rejected pack cannot leave a previous valid cache behind.
+                result = run("unpack")
+                assert result.returncode != 0 and not accepted(out)
+    for text, message in (
+        (b"", "newline"),
+        (b"../bad_test\n", "invalid"),
+        (b"alpha_test\nalpha_test\n", "duplicate"),
+    ):
+        populate(stage)
+        (stage / "tests.txt").write_bytes(text)
+        (stage / "targets.txt").write_bytes(text)
+        result = run("unpack")
+        assert result.returncode != 0 and message in result.stderr
+        assert not accepted(out)
+
+
+def test_heavy_rust_cache_reuses_ci_entry_without_saving():
+    heavy = _heavy_step("Swatinem/rust-cache@v2")
+    ci = ci_step("Swatinem/rust-cache@v2", job_id="ci")
+    assert re.search(r"^          shared-key: ci$", heavy, re.MULTILINE)
+    assert re.search(r"^          save-if: false$", heavy, re.MULTILINE)
+    assert _upload_paths(heavy.replace("workspaces:", "path:")) == _upload_paths(
+        ci.replace("workspaces:", "path:")
+    )
+
+
+def test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries(tmp_path):
+    workflow = (REPO_ROOT / ".github/workflows/cache-cleanup.yml").read_text()
+    assert (
+        workflow.split("\non:\n")[1].split("\npermissions:")[0].strip()
+        == "pull_request:\n    types: [closed]"
+    )
+    permissions = workflow.split("\npermissions:\n")[1].split("\njobs:")[0]
+    grants = dict(re.findall(r"^  ([\w-]+): (\w+)$", permissions, re.MULTILINE))
+    assert grants in ({"actions": "write"}, {"actions": "write", "contents": "read"})
+    assert workflow.count("permissions:") == 1
+    assert "runs-on: ubuntu-24.04" in workflow and "timeout-minutes: 5" in workflow
+    assert "uses:" not in workflow  # No checkout or other action is needed.
+    assert "GH_TOKEN: ${{ github.token }}" in workflow
+    assert "GH_REPO: ${{ github.repository }}" in workflow
+    assert "PR_NUMBER: ${{ github.event.pull_request.number }}" in workflow
+    script = textwrap.dedent(workflow.split("run: |\n")[1])
+    assert "${{" not in script
+    stub = tmp_path / "gh"
+    stub.write_text(
+        f"#!{sys.executable}\nimport os, sys, json\n"
+        "with open('calls', 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1:3] == ['cache', 'list']:\n"
+        "    print(os.environ['IDS'])\n    sys.exit(int(os.environ['LIST_EXIT']))\n"
+        "sys.exit(int(os.environ['DELETE_EXIT']))\n"
+    )
+    stub.chmod(0o755)
+    for ids, list_exit, delete_exit in (
+        ("11\n22", 0, 0),
+        ("11\n22", 0, 1),
+        ("", 0, 0),
+        ("11", 1, 0),
+    ):
+        (tmp_path / "calls").write_text("")
+        result = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", script],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "PR_NUMBER": "680",
+                "IDS": ids,
+                "LIST_EXIT": str(list_exit),
+                "DELETE_EXIT": str(delete_exit),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert (result.returncode == 0) == (list_exit == 0), result.stderr
+        calls = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
+        assert calls == [
+            [
+                "cache",
+                "list",
+                "--ref",
+                "refs/pull/680/merge",
+                "--limit",
+                "100",
+                "--json",
+                "id",
+                "--jq",
+                ".[].id",
+            ],
+            *([["cache", "delete", id] for id in ids.splitlines()] if not list_exit else []),
+        ]
 
 
 def test_heavy_workflow_is_pinned_and_kvm_only():
@@ -1185,6 +1608,12 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tools/harness/lumen_harness/rootfs.py", "+pass\n", True),
         ("tools/harness/lumen_harness/shell.py", "+pass\n", True),
         ("tools/harness/lumen_harness/gvisor_guest.py", "", True),
+        ("tools/gvisor-build-cache.sh", "+echo changed\n", True),
+        ("tools/gvisor-build-cache.sh", "", True),
+        ("tools/harness/lumen_harness/gvisor_build.py", "+pass\n", True),
+        ("tools/harness/lumen_harness/gvisor_build.py", "", True),
+        ("tools/harness/lumen_harness/elf.py", "+pass\n", True),
+        ("tools/harness/lumen_harness/elf.py", "", True),
         (".github/workflows/heavy.yml", "", True),
         ("tools/harness/lumen_harness/status.py", "", True),
         ("tools/harness/lumen_harness/__main__.py", "", True),
