@@ -2207,7 +2207,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   orders `SLOW_SCENARIOS` first via `order_slow_first` / `pytest_collection_modifyitems`,
   interleaved with fast scenarios for xdist's `--maxschedchunk=1` initial batches (#533);
   #681 filters non-heavy scenario nodeids first using `scenario_shards.py`'s
-  UTF-8 crc32 membership (`LUMEN_SCENARIO_SHARD=N/M`, validated at configuration),
+  salted UTF-8 crc32 membership (`crc32(f"{SCENARIO_SHARD_SALT}:{nodeid}".encode()) % M == N-1`,
+  `LUMEN_SCENARIO_SHARD=N/M`, validated at configuration). The fixed salt `"5"`
+  is tuned from measured JUnit times when shards drift apart; membership stays
+  independent of collection order and subsets. The hook
   reports deselections and leaves host/heavy tests untouched;
   heavy evidence and PR scenario writes must match clean HEAD,
   and status writes include failed/missing rows even without KVM;

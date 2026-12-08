@@ -3158,15 +3158,20 @@ def test_scenario_shards_partition_every_pr_scenario_exactly_once():
 
 def test_scenario_shard_is_a_pure_function_of_the_nodeid():
     from lumen_harness.gvisor import Shard
-    from lumen_harness.scenario_shards import belongs_to_shard
+    from lumen_harness.scenario_shards import SCENARIO_SHARD_SALT, belongs_to_shard
 
-    whole = _scenario_collection()
     known = "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass"
-    assert zlib.crc32(known.encode()) == 3707370224
+    assert zlib.crc32(f"{SCENARIO_SHARD_SALT}:{known}".encode()) == 3973670922
+    assert [belongs_to_shard(known, Shard(i, 3)) for i in (1, 2, 3)] == [True, False, False]
+    whole = _scenario_collection()
     for total in (2, 3):
         for index in range(1, total + 1):
             shard = Shard(index, total)
-            expected = {n for n in whole if zlib.crc32(n.encode()) % total == index - 1}
+            expected = {
+                n
+                for n in whole
+                if zlib.crc32(f"{SCENARIO_SHARD_SALT}:{n}".encode()) % total == index - 1
+            }
             for items in (whole, whole[::-1], whole[::3], [known]):
                 assert {n for n in items if belongs_to_shard(n, shard)} == expected.intersection(
                     items

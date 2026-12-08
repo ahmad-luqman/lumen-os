@@ -14,6 +14,11 @@ from pathlib import Path
 from lumen_harness.gvisor import Shard
 
 ENV = "LUMEN_SCENARIO_SHARD"
+# CI run 48176978510's measured JUnit times for M=2: unsalted 1430 s / 2213 s
+# (194 / 209 tests); salt "5" gives 1793 s / 1850 s (199 / 204 tests).
+# Re-pick from measured JUnit times if shards drift apart: this is a tuning
+# value, not a correctness input. Keep it fixed across collections and workers.
+SCENARIO_SHARD_SALT = "5"
 
 
 def parse_shard(raw: str) -> Shard | None:
@@ -22,8 +27,8 @@ def parse_shard(raw: str) -> Shard | None:
 
 
 def belongs_to_shard(nodeid: str, shard: Shard) -> bool:
-    """Membership depends only on the UTF-8 nodeid and the shard selector."""
-    return zlib.crc32(nodeid.encode("utf-8")) % shard.total == shard.index - 1
+    """With the fixed salt, membership depends only on the nodeid and selector."""
+    return zlib.crc32(f"{SCENARIO_SHARD_SALT}:{nodeid}".encode()) % shard.total == shard.index - 1
 
 
 def check_unique_junit(path: Path) -> int:
