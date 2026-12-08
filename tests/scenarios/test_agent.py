@@ -130,10 +130,10 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
     from lumen_harness.qemu import wait_restricted_dhcp_lease
     from lumen_harness.rootfs import debugfs
 
-    # Shard 4: 24.9-minute measured baseline (run 47267054394) + this ~20.3-minute
-    # worst-case watchdog sum (boot 120 + dhcp 60 + start 120 + request 480 +
-    # done 120 + undo 120 + verify 120 + 6 commands at 10 + quit 15 = 1215 s)
-    # -> ~45.2 min (< 50 of heavy.yml's 60 min limit).
+    # Shard 4: see the budget method and measured baseline above require_heavy_shard
+    # in lumen_harness/__init__.py. This gate is included in that baseline.
+    # Its ~20.3-minute worst-case watchdog sum is boot 120 + dhcp 60 + start 120 +
+    # request 480 + done 120 + undo 120 + verify 120 + 6 commands at 10 + quit 15 = 1215 s.
     require_heavy_shard("agent-heavy", 4)
     source = require_image(BUILD_DIR / "alpine-agent.ext4", "make deps-agent rootfs-agent")
     mock = MockClaude()

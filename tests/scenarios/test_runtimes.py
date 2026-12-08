@@ -46,26 +46,24 @@ from lumen_harness.shell import PROMPT, assert_frame_floor, mem_frames, parse_kv
 logger = logging.getLogger(__name__)
 
 # Heavy-shard assignment: D1-D4 use the test names in ARCHITECTURE section 8.
-# Shard budgets follow the method in `lumen_harness.require_heavy_shard` (main
-# run 47267054394: shards 1-4 took 29.6 / 44.6 / 19.8 / 24.9 min, already
-# including D1-D4, gVisor, and `test_mm_scale`). Keep Rust off shard 2
-# (44.6 min with `test_mm_scale`); `test_gui.py` puts its heavy PTY gate on
-# shard 3 (lowest measured baseline at 19.8 min).
+# Shard budgets and the measured baseline are documented above
+# `require_heavy_shard` in `lumen_harness/__init__.py`.
+# Keep Rust off MM scale's shard 2; the heavy PTY gate uses shard 3.
 # Each gate runs once across heavy.yml's four KVM shards. Local unsharded
 # runs (unset LUMEN_GVISOR_SHARD) run every test.
 # Per-gate watchdog sums (checked when each gate was added; watchdogs are
 # failure bounds, never assertions on workload performance):
-# - Shard 3 (Node D3 + gVisor shard 3; now part of main's 19.8 min baseline):
+# - Shard 3 (Node D3 + gVisor shard 3; included in the shared baseline):
 #   all steps inside run-d3.sh (/opt/m10/run.sh node with its 600 s watchdog in
 #   main.cjs, `timeout 300 npm install`, and app.cjs with its 240 s unref'd
 #   watchdog) share the single Python driver watchdog `_NODE_FULL_TIMEOUT = 900` s
 #   (15 min), plus `_NODE_SMOKE_TIMEOUT = 300` s (5 min), two 120 s boots +
 #   two 120 s syncs (8 min), and a 180 s recovery sync.
-# - Shard 4 (Rust D2 + C++20 D4; now part of main's 24.9 min baseline):
+# - Shard 4 (Rust D2 + C++20 D4; included in the shared baseline):
 #   D2's 180 + 900 s drivers and D4's 300 s driver = 23 min (all three passed
 #   locally under TCG in 146 s total), three 120 s boots + three 120 s normal
 #   syncs + three 30 s exits = 13.5 min, plus three 180 s recovery syncs (9 min).
-# - Shard 1 (Go D1; now part of main's 29.6 min baseline):
+# - Shard 1 (Go D1; included in the shared baseline):
 #   D1's 300 + 600 s drivers (15 min), two 120 s boots + two 120 s normal syncs
 #   + two 30 s exits (9 min), plus two failure-path 30 s prompt waits + 180 s
 #   recovery syncs (7 min, overlapping the normal path).

@@ -524,3 +524,12 @@ tests = [
     "harness:test_gvisor_mm::test_gvisor_executor_attributes_only_case_logs",
     "harness:test_gvisor_mm::test_mm_heavy_workflow_builds_and_keeps_separate_evidence",
 ]
+
+[[feature]]
+name = "Heavy shard placement (#678): reclaim runs on heavy shard 1 only (`_RECLAIM_HEAVY_SHARD`; other shards skip before image setup; unsharded local runs run it), and every heavy scenario has a shard gate or an explicit sharding exception"
+milestone = "M10"
+tests = [
+    "harness:test_ci_config::test_reclaim_gate_runs_on_exactly_one_heavy_shard",
+    "harness:test_ci_config::test_every_heavy_scenario_is_shard_pinned_or_excepted",
+    "harness:test_ci_config::test_heavy_gate_slots_are_pinned",
+]

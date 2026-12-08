@@ -5,6 +5,7 @@
 import re
 
 import pytest
+from lumen_harness import require_heavy_shard
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
@@ -995,9 +996,16 @@ def _pressure_binary(tmp_path):
     return binary
 
 
+# Main run 47647908177: reclaim took 568/575/488/716 s on shards 1-4;
+# other scenarios took 259/628/435/675 s, leaving shard 1 the most room.
+_RECLAIM_HEAVY_SHARD = 1
+
+
 @pytest.mark.heavy
 def test_page_cache_reclaim_under_memory_pressure(boot, tmp_path):
     """#600: 2 GiB, half-RAM holder, twice-RAM I/O, then read pressure."""
+    require_heavy_shard("test_page_cache_reclaim_under_memory_pressure", _RECLAIM_HEAVY_SHARD)
+
     import subprocess
 
     from lumen_harness.rootfs import debugfs, find_e2fsprogs
