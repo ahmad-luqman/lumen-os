@@ -2213,7 +2213,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with `build, audit, test` (build, audit, KVM scenarios, TCG re-run) and
   merges both result artifacts in `status` (`make status-check`, #533); `make test-heavy` and
   `.github/workflows/heavy.yml` run one KVM worker after a cheap PR diff gate; `test_status.py` and
-  `test_ci_config.py` check tier isolation, scenario ordering and workflow/Make wiring),
+  `test_ci_config.py` check tier isolation, scenario ordering and workflow/Make wiring,
+  plus reclaim's early shard-1 gate and explicit heavy-scenario shard pinning (#678)),
   `wasm.py` (the built apps checked: `wasmtime` validation with the
   proposals past rustc's defaults that wasmtime-py can switch off
   switched off (`OFF`, each a real `Config` setting), and a reader for custom sections,
@@ -2658,7 +2659,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   pipes/FIFOs, PTY termios/job control, `ash -i` console job control,
   `ptyrun`'s console relay, #437; epoll and pwait, #476;
   `test_inotify_watch`, #601),
-  `test_linux_vm.py` (cross-CPU `munmap`/`mprotect` TLB shootdowns),
+  `test_linux_vm.py` (cross-CPU `munmap`/`mprotect` TLB shootdowns;
+  `test_page_cache_reclaim_under_memory_pressure` runs only on heavy shard 1
+  via `_RECLAIM_HEAVY_SHARD`, before image setup, or unsharded locally; #678),
   `test_mm_scale.py` (#583, M10 heavy measurement spike): isolated 2/4 GiB
   q35 guests, allocator reservation sizes/heap snapshots, census and 4/8/32 GiB
   sparse reservations, VMA fault scaling, 1/4-CPU mprotect, non-sparse ext4

@@ -1655,6 +1655,96 @@ def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
         )
 
 
+def test_reclaim_gate_runs_on_exactly_one_heavy_shard(monkeypatch):
+    """Reclaim skips before setup, runs locally, and runs only on shard 1 in CI."""
+    from lumen_harness import require_heavy_shard
+
+    name = "test_page_cache_reclaim_under_memory_pressure"
+    tree = ast.parse((REPO_ROOT / "tests/scenarios/test_linux_vm.py").read_text())
+    [assignment] = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "_RECLAIM_HEAVY_SHARD"
+            for target in node.targets
+        )
+    ]
+    assert ast.literal_eval(assignment.value) == 1
+    [function] = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    body = function.body[1:] if ast.get_docstring(function) is not None else function.body
+    expected = ast.parse(f'require_heavy_shard("{name}", _RECLAIM_HEAVY_SHARD)').body[0]
+    # Exact first-statement shape also excludes calls hidden in its arguments,
+    # so no setup call (including copy_rootfs) can run before the shard check.
+    assert ast.dump(body[0]) == ast.dump(expected)
+
+    monkeypatch.delenv("LUMEN_GVISOR_SHARD", raising=False)
+    require_heavy_shard(name, 1)
+    for total in (4, 2):
+        ran_on = []
+        for idx in range(1, total + 1):
+            monkeypatch.setenv("LUMEN_GVISOR_SHARD", f"{idx}/{total}")
+            try:
+                require_heavy_shard(name, 1)
+            except pytest.skip.Exception:
+                continue
+            ran_on.append(idx)
+        assert ran_on == [1], (total, ran_on)
+
+
+def test_every_heavy_scenario_outside_gvisor_is_shard_pinned():
+    """Heavy function decorators require an explicit gate or a named sharding exception."""
+    allowlist = {
+        # Both suites split their binaries internally using LUMEN_GVISOR_SHARD.
+        "test_conformance::test_gvisor_socket_suite",
+        "test_conformance::test_gvisor_mm_suite",
+        # The module's autouse mm_scale_shard fixture skips every shard except 2.
+        "test_mm_scale::test_mm_scale",
+        # Each runtime uses autouse _runtime_shard_gate and the tested _RUNTIME_SHARDS map.
+        "test_runtimes::test_go_run_smoke",
+        "test_runtimes::test_go_build_goroutines_and_http",
+        "test_runtimes::test_rustc_tiny_smoke",
+        "test_runtimes::test_rustc_cargo_with_proc_macro",
+        "test_runtimes::test_node_eval_smoke",
+        "test_runtimes::test_node_v8_jit_libuv_http_and_npm",
+        "test_runtimes::test_cpp20_multifile_build",
+    }
+    heavy = set()
+    unpinned = set()
+    for path in sorted((REPO_ROOT / "tests/scenarios").glob("test_*.py")):
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not any(
+                ast.unparse(dec.func if isinstance(dec, ast.Call) else dec) == "pytest.mark.heavy"
+                for dec in node.decorator_list
+            ):
+                continue
+            name = f"{path.stem}::{node.name}"
+            heavy.add(name)
+            calls = [
+                call.func
+                for statement in node.body
+                for call in ast.walk(statement)
+                if isinstance(call, ast.Call)
+            ]
+            call_names = [
+                func.id if isinstance(func, ast.Name) else func.attr
+                for func in calls
+                if isinstance(func, (ast.Name, ast.Attribute))
+            ]
+            if name not in allowlist and not any(
+                "require_heavy_shard" in called or "_require_runtime_shard" in called
+                for called in call_names
+            ):
+                unpinned.add(name)
+    assert not allowlist - heavy, f"stale heavy sharding exceptions: {sorted(allowlist - heavy)}"
+    assert not unpinned, f"heavy scenarios without a shard gate: {sorted(unpinned)}"
+
+
 def test_runtime_rootfs_missing_fails_in_ci_and_skips_locally(tmp_path, monkeypatch):
     """A missing runtime image fails closed on Linux CI and skips locally."""
     mod = _load_test_runtimes()
