@@ -2210,8 +2210,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and status writes include failed/missing rows even without KVM;
   `__main__.py` owns `status --tier pr|heavy|all`; `.github/workflows/ci.yml`
   runs `host` (fmt-check, lint, libc-test, rootfs-dev, test-host, mirror check; no KVM) in parallel
-  with `build, audit, test` (build, audit, KVM scenarios, TCG re-run) and
-  merges both result artifacts in `status` (`make status-check`, #533); `make test-heavy` and
+  with `build, audit, test` (build, KVM scenarios, TCG re-run; name retained for census)
+  and `flag audit` (#679: build and codegen audit, restores ci's caches without saving).
+  `status` needs all three jobs and merges `host-test-results`, `ci-test-results`, and
+  `audit-test-results` (`audit.json`) for `make status-check` (#533, #679); absent audit
+  evidence fails the table's gate (unreadable/malformed audit files render as not run
+  with a diagnostic; only JSON `true` passes), and a final step rejects a non-successful audit job
+  even with an earlier attempt's artifact. `test_audit_runs_in_its_own_job_and_gates_the_feature_gate`
+  pins ordering, artifacts, cache reuse and the final failure step;
+  `test_feature_gate_requires_audit_results` checks missing/failed/passing audit evidence.
+  `make test-heavy` and
   `.github/workflows/heavy.yml` run one KVM worker after a cheap PR diff gate; `test_status.py` and
   `test_ci_config.py` check tier isolation, scenario ordering and workflow/Make wiring,
   plus reclaim's early shard-1 gate, fixed gate slots (`test_heavy_gate_slots_are_pinned`),

@@ -1,6 +1,6 @@
 """The build and CI wiring that no other test exercises: scenarios run in
-parallel by default with slow-first interleaved ordering, CI splits host checks
-from KVM scenarios and merges both in the feature gate (which also runs after
+parallel by default with slow-first interleaved ordering, CI splits host checks,
+flag audit and KVM scenarios and merges them in the feature gate (which also runs after
 failed scenarios to write the job summary), and CI's TCG re-run of failed
 scenarios (its step's shell, and the pinned pytest's --last-failed behaviour it
 relies on)."""
@@ -243,7 +243,7 @@ def test_feature_gate_runs_after_failed_scenarios():
     ci_steps = ci_job_steps("ci")
     scenarios = ci_step("run: make test-scenarios", job_id="ci")
     rerun = ci_step("Re-run failed scenarios under TCG", job_id="ci")
-    ci_upload = ci_step("Upload scenario and audit results for feature gate", job_id="ci")
+    ci_upload = ci_step("Upload scenario results for feature gate", job_id="ci")
     assert "id: scenarios" in scenarios
     assert "id: ci-upload" in ci_upload
     assert "ci-results-uploaded: ${{ steps.ci-upload.outcome == 'success' }}" in jobs["ci"]
@@ -266,21 +266,23 @@ def test_feature_gate_runs_after_failed_scenarios():
     assert "if: ${{ !cancelled() && steps.host-tests.outcome != 'skipped' }}" in host_upload
     assert re.search(r"^          overwrite: true$", host_upload, re.MULTILINE), host_upload
 
-    # Together the two uploads cover status.PR_RESULT_FILES with no overlap,
+    # Together the three uploads cover status.PR_RESULT_FILES with no overlap,
     # plus retained virtio-rng probe retry logs (#496) on ci-test-results so
     # retries remain inspectable on green runs.
     host_paths = _upload_paths(host_upload)
     ci_paths = _upload_paths(ci_upload)
+    audit_paths = _upload_paths(ci_step("Upload audit results for feature gate", job_id="audit"))
     assert set(host_paths).isdisjoint(ci_paths), (host_paths, ci_paths)
+    assert set(audit_paths).isdisjoint(host_paths + ci_paths)
     assert "build/test-results/rng-retries" in ci_paths
     assert "if-no-files-found: ignore" in ci_upload
-    assert set(host_paths) | set(ci_paths) == {
+    assert set(host_paths) | set(ci_paths) | set(audit_paths) == {
         *(f"build/test-results/{name}" for name in status.PR_RESULT_FILES),
         "build/test-results/rng-retries",
     }
 
     status_job = jobs["status"]
-    assert "needs: [host, ci]" in status_job
+    assert "needs: [host, ci, audit]" in status_job
     assert "if: ${{ !cancelled() && needs.ci.outputs.ci-results-uploaded == 'true' }}" in status_job
     download = ci_step("actions/download-artifact@", job_id="status")
     assert "pattern: '*-test-results'" in download
@@ -322,7 +324,7 @@ def test_host_failure_note_script_warns_and_writes_summary(tmp_path):
 
 def test_ci_workflow_runs_host_and_qemu_in_parallel():
     jobs = ci_jobs()
-    assert set(jobs) == {"host", "ci", "status"}
+    assert set(jobs) == {"host", "ci", "audit", "status"}
     # `host` and `ci` have no `needs:` so they overlap; `ci` keeps the
     # `build, audit, test` name for continuity in the Actions UI and the census.
     assert "needs:" not in jobs["host"]
@@ -351,7 +353,7 @@ def test_ci_workflow_runs_host_and_qemu_in_parallel():
     continue_lines = re.findall(r"^\s*continue-on-error:.*$", ci_text, re.MULTILINE)
     assert continue_lines == ["        continue-on-error: true"], continue_lines
     assert re.search(r"^\s*continue-on-error: true$", mirror_check, re.MULTILINE), mirror_check
-    # `ci` runs build, audit, scenarios, and keeps cache saves on its side.
+    # `ci` runs build and scenarios, and keeps cache saves on its side.
     assert "make fmt-check" not in jobs["ci"]
     assert "make lint" not in jobs["ci"]
     assert "make test-host" not in jobs["ci"]
@@ -360,6 +362,147 @@ def test_ci_workflow_runs_host_and_qemu_in_parallel():
     # Every action used in ci.yml is pinned to one consistent ref across all jobs.
     actions = _workflow_actions(ci_text)
     assert all(len(pins) == 1 and "" not in pins for pins in actions.values()), actions
+
+
+def test_audit_runs_in_its_own_job_and_gates_the_feature_gate():
+    jobs = ci_jobs()
+    audit = jobs["audit"]
+    assert re.search(r"^    name: flag audit$", audit, re.MULTILINE)
+    assert re.search(r"^    runs-on: ubuntu-24.04$", audit, re.MULTILINE)
+    assert re.search(r"^    timeout-minutes: 30$", audit, re.MULTILINE)
+    assert "needs:" not in audit
+    assert not re.search(r"^    if:", audit, re.MULTILINE)
+    for job_id, job in jobs.items():
+        if job_id != "audit":
+            assert "make audit" not in job
+    steps = ci_job_steps("audit")
+    build = ci_step("run: make build", job_id="audit")
+    check = ci_step("run: make audit", job_id="audit")
+    assert re.search(r"^      - run: make build$", build, re.MULTILINE)
+    assert check.splitlines() == [
+        "      - name: Flag audit (no SSE/AVX, no red zone, kernel code model)",
+        "        run: make audit",
+    ]
+    upload = ci_step("actions/upload-artifact@", job_id="audit")
+    assert steps.index(build) < steps.index(check) < steps.index(upload)
+    assert steps.index(upload) == steps.index(check) + 1
+    assert "if: ${{ !cancelled() }}" in upload
+    assert "name: audit-test-results" in upload
+    assert _upload_paths(upload) == ["build/test-results/audit.json"]
+    assert "overwrite: true" in upload
+    assert "if-no-files-found: ignore" in upload
+    assert "build/test-results/audit.json" not in jobs["ci"]
+
+    # No new cache entries, including setup-uv's automatic dependency cache.
+    assert "actions/cache@" not in audit
+    assert "actions/cache/save@" not in audit
+    rust_cache = ci_step("Swatinem/rust-cache@v2", job_id="audit")
+    ci_rust_cache = ci_step("Swatinem/rust-cache@v2", job_id="ci")
+    assert re.search(r"^          save-if: false$", rust_cache, re.MULTILINE)
+    for cache in (rust_cache, ci_rust_cache):
+        assert re.search(r"^          shared-key: ci$", cache, re.MULTILINE)
+        assert "workspaces: |\n            . -> target\n            apps -> ../target-apps" in cache
+    assert "enable-cache: false" in ci_step("astral-sh/setup-uv@", job_id="audit")
+    # Identical paths AND keys reuse ci's existing cache versions. Zig is
+    # needed by make build; libc-test sources need no fetch or build here.
+    for needle in ("boot and userspace dependencies", "Restore the pinned zig"):
+        restore = ci_step(needle, job_id="audit")
+        original = ci_step(needle, job_id="ci")
+        assert "uses: actions/cache/restore@v6" in restore
+        assert (
+            restore.split("        with:\n", 1)[1].strip()
+            == original.split("        with:\n", 1)[1].strip()
+        )
+        assert steps.index(restore) < steps.index(build)
+    for needle in ("actions/checkout@", "rustup toolchain install", "run: make deps\n"):
+        assert steps.index(ci_step(needle, job_id="audit")) < steps.index(build)
+    assert steps.index(ci_step("run: make deps-zig", job_id="audit")) < steps.index(build)
+    for unnecessary in (
+        "apt-get",
+        "QEMU",
+        "xorriso",
+        "gdb",
+        "KVM",
+        "make libc-test",
+        "fetch-libc-test.sh\n",
+    ):
+        assert unnecessary not in audit
+
+    assert "needs: [host, ci, audit]" in jobs["status"]
+    failure = ci_step("Fail if the flag audit did not succeed", job_id="status")
+    assert "if: ${{ !cancelled() && needs.audit.result != 'success' }}" in failure
+    status_steps = ci_job_steps("status")
+    assert status_steps.index(ci_step("run: make status-check", job_id="status")) < (
+        status_steps.index(failure)
+    )
+    assert status_steps[-1] == failure
+    script = textwrap.dedent(failure.split("run: |\n", 1)[1])
+    failed = subprocess.run(
+        ["bash", "-e", "-c", script], capture_output=True, text=True, check=False
+    )
+    assert failed.returncode == 1, failed.stdout + failed.stderr
+    assert "::error::" in failed.stdout
+
+
+def test_feature_gate_requires_audit_results(tmp_path, monkeypatch, capsys):
+    """Only true audit evidence passes; missing/invalid evidence still renders a table."""
+    audit_features = [
+        f
+        for f in status.load_features()
+        if f["tier"] == "pr" and any(p.startswith("audit:") for p in f["tests"])
+    ]
+    assert audit_features, "the PR gate must retain features requiring audit results"
+    monkeypatch.setattr(status, "RESULTS", tmp_path)
+    monkeypatch.setattr(status, "load_features", lambda: audit_features)
+    # Supply every other required test so only the audit can make this gate fail.
+    other = {
+        pattern: True
+        for f in audit_features
+        for pattern in f["tests"]
+        if not pattern.startswith("audit:")
+    }
+    collect = status.collect_results
+    monkeypatch.setattr(status, "collect_results", lambda *a, **kw: other | collect(*a, **kw))
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert status.run_status(write=False, check=True, tier="pr") == 1
+    assert "not run" in summary.read_text()
+    for passed in (False, True):
+        (tmp_path / "audit.json").write_text(json.dumps({"flags": passed}))
+        summary.write_text("")
+        assert status.run_status(write=False, check=True, tier="pr") == (0 if passed else 1)
+        assert ("**FAILING**" if not passed else "passing") in summary.read_text()
+
+    audit_file = tmp_path / "audit.json"
+    for payload, expected_status in (
+        (b"", "not run"),
+        (b'{"flags":', "not run"),
+        (b"[]", "not run"),
+        (b"\xff", "not run"),
+        (b'{"flags": "false"}', "**FAILING**"),
+        (b'{"flags": 1}', "**FAILING**"),
+    ):
+        audit_file.write_bytes(payload)
+        summary.unlink()
+        capsys.readouterr()
+        assert status.run_status(write=False, check=True, tier="pr") == 1
+        assert expected_status in summary.read_text()
+        if expected_status == "not run":
+            error = capsys.readouterr().err
+            assert str(audit_file) in error
+            assert "invalid audit evidence; treating as not run" in error
+
+    # A directory deterministically exercises an unreadable file without
+    # depending on whether the test runner can bypass permission bits.
+    audit_file.unlink()
+    audit_file.mkdir()
+    summary.unlink()
+    capsys.readouterr()
+    assert status.run_status(write=False, check=True, tier="pr") == 1
+    assert "not run" in summary.read_text()
+    error = capsys.readouterr().err
+    assert str(audit_file) in error
+    assert "invalid audit evidence; treating as not run" in error
 
 
 _USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)\s*$", re.MULTILINE)
