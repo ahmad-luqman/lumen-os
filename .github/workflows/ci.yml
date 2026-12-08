@@ -177,7 +177,7 @@ jobs:
       # setup-uv publishes no floating major tags; pin an exact release.
       - uses: astral-sh/setup-uv@v10.3.2
         with:
-          enable-cache: ${{ matrix.shard == 1 }}
+          save-cache: ${{ matrix.shard == 1 }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -453,6 +453,16 @@ jobs:
             build/test-results/scenarios-2.xml
           PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness.scenario_shards \
             build/test-results/scenarios.xml
+      # Durable evidence for the lead's STATUS refresh. Keep this name outside
+      # *-test-results so an earlier attempt cannot feed the gate's own download.
+      - name: Upload merged PR scenarios for status refresh
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-scenario-results
+          path: build/test-results/scenarios.xml
+          overwrite: true
+          if-no-files-found: error
       - name: Feature gate (every feature in tests/features/ passes)
         if: ${{ !cancelled() && steps.merge.outcome != 'skipped' }}
         run: make status-check

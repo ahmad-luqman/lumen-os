@@ -2214,7 +2214,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `__main__.py` owns `status --tier pr|heavy|all`; `.github/workflows/ci.yml`
   runs `host` (fmt-check, lint, libc-test, rootfs-dev, test-host, mirror check; no KVM) in parallel
   with `build, audit, test (1/2)` and `(2/2)` (#681: build, KVM scenarios and
-  same-shard TCG re-run; only shard 1 saves Rust/dependency caches)
+  same-shard TCG re-run; only shard 1 saves Rust/dependency caches;
+  setup-uv restores on both shards with only `save-cache` restricted to shard 1)
   and `flag audit` (#679: build and codegen audit, restores ci's caches without saving).
   `status` needs host, ci and audit and downloads `host-test-results`,
   `ci-<shard>-test-results` and `audit-test-results` (`audit.json`). It runs unless
@@ -2222,8 +2223,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   checks duplicate cases with `python -m lumen_harness.scenario_shards` before
   `make status-check` (#533, #679, #681). Missing inputs or duplicate cases fail
   the merge step while still allowing the feature table to render; a final
-  check rejects a failed matrix attempt even with old artifacts. `SCENARIO_JUNIT`
-  keeps Make's local default `scenarios.xml`; CI's TCG JUnit and failure uploads
+  check rejects a failed matrix attempt even with old artifacts. After a successful
+  merge and duplicate check, `pr-scenario-results` preserves `scenarios.xml` for
+  the lead's STATUS refresh; its name excludes it from the gate's download.
+  `test_status_refresh_readme_artifacts_match_workflows` checks the refresh
+  instructions against CI/Heavy artifact names and contents (#681).
+  `SCENARIO_JUNIT` keeps Make's local default `scenarios.xml`; CI's TCG JUnit and failure uploads
   also carry shard numbers. Partition, filter/rerun, cache and gate behavior
   is covered by `test_ci_config.py`'s #681 tests. Absent audit
   evidence fails the table's gate (unreadable/malformed audit files render as not run
@@ -2261,7 +2266,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   reflink is unavailable), and making every retry durable and visible on green
   CI via `rng_probe_retries` JUnit properties, per-boot retained logs under
   `build/test-results/rng-retries/<module>/<test>/boot-<k>/attempt-<N>/`
-  (uploaded by `ci-test-results` in `ci.yml` and `heavy-results-*` in
+  (uploaded by `ci-<shard>-test-results` in `ci.yml` and `heavy-results-*` in
   `heavy.yml`; TCG re-runs write under `build/test-artifacts-tcg/rng-retries/`),
   and `RNG-PROBE-RETRY` via `warnings.warn` and stderr), `audio.py` (wav files as QEMU's
   wav audiodev writes them: pitch by zero crossings, Goertzel amplitude),

@@ -3330,7 +3330,13 @@ def test_ci_scenarios_run_as_two_shards_with_one_cache_saver():
     rust = ci_step("Swatinem/rust-cache@", "ci")
     assert "shared-key: ci" in rust
     assert "save-if: ${{ matrix.shard == 1 }}" in rust
-    assert "enable-cache: ${{ matrix.shard == 1 }}" in ci_step("astral-sh/setup-uv@", "ci")
+    # v10.3.2 defaults enable-cache to auto and restore-cache to true. Restrict
+    # only saving: both shards must retain the action's normal restore behavior.
+    uv_cache = ci_step("astral-sh/setup-uv@", "ci")
+    assert "uses: astral-sh/setup-uv@v10.3.2" in uv_cache
+    assert "save-cache: ${{ matrix.shard == 1 }}" in uv_cache
+    assert not re.search(r"^\s*(?:enable-cache|restore-cache):", uv_cache, re.MULTILINE)
+    assert not re.search(r"^\s*if:", uv_cache, re.MULTILINE)
     assert "uses: actions/cache@" not in ci
     saves = [s for s in ci_job_steps("ci") if "uses: actions/cache/save@" in s]
     assert len(saves) == 3
@@ -3377,6 +3383,17 @@ def test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one(tmp
         < steps.index(merge)
         < steps.index(gate)
     )
+    upload = ci_step("Upload merged PR scenarios for status refresh", "status")
+    assert steps.index(merge) < steps.index(upload) < steps.index(gate)
+    assert "if: ${{ !cancelled() && steps.merge.outcome == 'success' }}" in upload
+    assert "uses: actions/upload-artifact@v7" in upload
+    assert "path: build/test-results/scenarios.xml" in upload
+    assert "overwrite: true" in upload
+    assert "if-no-files-found: error" in upload
+    name = re.search(r"^          name: (.+)$", upload, re.MULTILINE)[1]
+    assert name == "pr-scenario-results"
+    pattern = re.search(r"pattern: '([^']+)'", ci_step("actions/download-artifact@", "status"))[1]
+    assert not fnmatch.fnmatch(name, pattern), "merged evidence must never feed back into the gate"
     failure = ci_step("Fail if the scenario shards did not succeed", "status")
     assert "if: ${{ !cancelled() && needs.ci.result != 'success' }}" in failure
     assert steps.index(gate) < steps.index(failure)
@@ -3471,3 +3488,49 @@ def test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one(tmp
                 assert combined.returncode != 0
                 assert checked.returncode == 0, checked.stdout + checked.stderr
                 assert "missing input" in combined.stderr
+
+
+def test_status_refresh_readme_artifacts_match_workflows():
+    """Refresh instructions name existing artifacts with every required status input."""
+    readme = (REPO_ROOT / "tests/features/README.md").read_text()
+    rows = re.findall(r"^\| `([^`]+\.yml)` \| (.+?) \| (.+?) \|$", readme, re.MULTILINE)
+    assert rows, "the refresh artifact table is missing"
+    shard_spec = re.search(r"^        shard: \[([^]]+)\]$", ci_jobs()["ci"], re.MULTILINE)[1]
+    shards = [str(int(value.strip())) for value in shard_spec.split(",")]
+    uploads = {}
+    for workflow in {row[0] for row in rows}:
+        text = (REPO_ROOT / ".github/workflows" / workflow).read_text()
+        for step in re.split(r"\n(?=      - )", text):
+            if "uses: actions/upload-artifact@" not in step:
+                continue
+            name = re.search(r"^          name: (.+)$", step, re.MULTILINE)[1]
+            path = re.search(r"^          path: (.+)$", step, re.MULTILINE)[1]
+            paths = _upload_paths(step) if path == "|" else [path]
+            for shard in shards:
+                artifact = name.replace("${{ matrix.shard }}", shard).replace(
+                    "${{ github.sha }}", "<sha>"
+                )
+                uploads[workflow, artifact] = {Path(p).name for p in paths}
+
+    documented = set()
+    inputs = set()
+    for workflow, names, contents in rows:
+        artifacts = re.findall(r"`([^`]+)`", names)
+        files = {name.rstrip("/") for name in re.findall(r"`([^`]+)`", contents)}
+        assert artifacts and files, (workflow, names, contents)
+        for artifact in artifacts:
+            key = (workflow, artifact)
+            assert key in uploads, f"README names absent artifact {key}"
+            assert files <= uploads[key], f"{key} does not supply {files - uploads[key]}"
+            documented.add(key)
+        inputs |= files
+    assert inputs == {*status.PR_RESULT_FILES, "scenarios-heavy.xml", "rng-retries"}
+    # TAP can come from either shard, so instructions must include both uploads.
+    name = re.search(
+        r"^          name: (.+)$",
+        ci_step("Upload scenario results for feature gate", "ci"),
+        re.MULTILINE,
+    )[1]
+    assert {
+        ("ci.yml", name.replace("${{ matrix.shard }}", shard)) for shard in shards
+    } <= documented
