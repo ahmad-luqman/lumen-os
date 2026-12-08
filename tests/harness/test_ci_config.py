@@ -1010,6 +1010,21 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("kernel/src/linux/process/agent.rs", "+// change\n", True),
         ("kernel/src/linux/process/table.rs", "+// change\n", True),
         ("kernel/src/linux/process.rs", "+// change\n", True),
+        (
+            "tests/scenarios/test_linux_vm.py",
+            "@@ -1010,1 +1010,1 @@ def test_page_cache_reclaim_under_memory_pressure(boot, tmp_path):\n+    pass\n",
+            True,
+        ),
+        (
+            "tests/scenarios/test_linux_vm.py",
+            "+_RECLAIM_HEAVY_SHARD = 2\n",
+            True,
+        ),
+        (
+            "tests/scenarios/test_linux_vm.py",
+            "@@ -20,1 +20,1 @@ def test_cross_cpu_munmap_and_mprotect_shootdown(boot, tmp_path):\n+    pass\n",
+            False,
+        ),
         ("kernel/src/linux/sandbox.rs", "+// change\n", True),
         ("kernel/src/shell/commands.rs", "+// change\n", True),
         ("crates/lumen-shell/src/agent.rs", "+// change\n", True),
@@ -1655,29 +1670,68 @@ def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
         )
 
 
+def _assigned_value(tree, name):
+    """Return the single module assignment's value, with or without an annotation."""
+    [assignment] = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        and any(
+            isinstance(target, ast.Name) and target.id == name
+            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+        )
+    ]
+    return assignment.value
+
+
+def _autouse_shard_fixture(tree, name):
+    [fixture] = [
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    assert any(
+        isinstance(dec, ast.Call)
+        and ast.unparse(dec.func) == "pytest.fixture"
+        and any(
+            kw.arg == "autouse" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in dec.keywords
+        )
+        for dec in fixture.decorator_list
+    ), f"{name} must be a pytest.fixture with autouse=True"
+    return fixture
+
+
+def _mm_scale_shard_slot(fixture):
+    """Check the environment/skip condition and return its literal owning shard."""
+    [assignment, branch] = fixture.body
+    expected = ast.parse('raw = os.environ.get("LUMEN_GVISOR_SHARD", "").strip()').body[0]
+    assert ast.dump(assignment) == ast.dump(expected)
+    assert isinstance(branch, ast.If) and not branch.orelse
+    assert isinstance(branch.test, ast.BoolOp) and len(branch.test.values) == 2
+    comparison = branch.test.values[1]
+    assert isinstance(comparison, ast.Compare) and len(comparison.comparators) == 1
+    slot = ast.literal_eval(comparison.comparators[0])
+    expected = ast.parse(f"raw and Shard.parse(raw).index != {slot}", mode="eval").body
+    assert ast.dump(branch.test) == ast.dump(expected)
+    [skip] = branch.body
+    assert isinstance(skip, ast.Expr) and isinstance(skip.value, ast.Call)
+    assert ast.unparse(skip.value.func) == "pytest.skip"
+    return slot
+
+
 def test_reclaim_gate_runs_on_exactly_one_heavy_shard(monkeypatch):
-    """Reclaim skips before setup, runs locally, and runs only on shard 1 in CI."""
+    """Reclaim skips before image setup, runs locally, and runs only on shard 1 in CI."""
     from lumen_harness import require_heavy_shard
 
     name = "test_page_cache_reclaim_under_memory_pressure"
     tree = ast.parse((REPO_ROOT / "tests/scenarios/test_linux_vm.py").read_text())
-    [assignment] = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "_RECLAIM_HEAVY_SHARD"
-            for target in node.targets
-        )
-    ]
-    assert ast.literal_eval(assignment.value) == 1
+    assert ast.literal_eval(_assigned_value(tree, "_RECLAIM_HEAVY_SHARD")) == 1
     [function] = [
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name
     ]
     body = function.body[1:] if ast.get_docstring(function) is not None else function.body
     expected = ast.parse(f'require_heavy_shard("{name}", _RECLAIM_HEAVY_SHARD)').body[0]
     # Exact first-statement shape also excludes calls hidden in its arguments,
-    # so no setup call (including copy_rootfs) can run before the shard check.
+    # so no call in the test body (including copy_rootfs) can run before the shard check.
     assert ast.dump(body[0]) == ast.dump(expected)
 
     monkeypatch.delenv("LUMEN_GVISOR_SHARD", raising=False)
@@ -1694,33 +1748,98 @@ def test_reclaim_gate_runs_on_exactly_one_heavy_shard(monkeypatch):
         assert ran_on == [1], (total, ran_on)
 
 
-def test_every_heavy_scenario_outside_gvisor_is_shard_pinned():
-    """Heavy function decorators require an explicit gate or a named sharding exception."""
+def test_heavy_gate_slots_are_pinned():
+    """Changing a non-runtime gate's slot requires revisiting the shared budget comment."""
+    trees = {
+        name: ast.parse((REPO_ROOT / f"tests/scenarios/{name}.py").read_text())
+        for name in ("test_linux_vm", "test_gui", "test_agent", "test_mm_scale")
+    }
+    [agent_gate] = [
+        node
+        for node in ast.walk(trees["test_agent"])
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "require_heavy_shard"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "agent-heavy"
+    ]
+    assert len(agent_gate.args) == 2 and not agent_gate.keywords
+    slots = {
+        "test_page_cache_reclaim_under_memory_pressure": ast.literal_eval(
+            _assigned_value(trees["test_linux_vm"], "_RECLAIM_HEAVY_SHARD")
+        ),
+        "test_terminal_window_runs_linux_shell_over_pty": ast.literal_eval(
+            _assigned_value(trees["test_gui"], "_PTY_HEAVY_SHARD")
+        ),
+        "agent-heavy": ast.literal_eval(agent_gate.args[1]),
+        "test_mm_scale": _mm_scale_shard_slot(
+            _autouse_shard_fixture(trees["test_mm_scale"], "mm_scale_shard")
+        ),
+    }
+    assert slots == {
+        "test_page_cache_reclaim_under_memory_pressure": 1,
+        "test_terminal_window_runs_linux_shell_over_pty": 3,
+        "agent-heavy": 4,
+        "test_mm_scale": 2,
+    }, "heavy gate slots changed; revisit the budget comment in lumen_harness/__init__.py"
+
+
+def test_every_heavy_scenario_is_shard_pinned_or_excepted():
+    """Scan heavy function decorators and test_* functions under module-level heavy
+    pytestmark in every scenarios/test_*.py; reject heavy pytest.param marks because
+    parametrized heavy cases are not scanned. Require body gates, checked autouse
+    fixtures, or named exceptions; do not analyze gate reachability.
+    """
+
+    def has_heavy_mark(node):
+        return any(
+            isinstance(child, ast.Attribute)
+            and child.attr == "heavy"
+            and isinstance(child.value, ast.Attribute)
+            and child.value.attr == "mark"
+            for child in ast.walk(node)
+        )
+
     allowlist = {
         # Both suites split their binaries internally using LUMEN_GVISOR_SHARD.
         "test_conformance::test_gvisor_socket_suite",
         "test_conformance::test_gvisor_mm_suite",
-        # The module's autouse mm_scale_shard fixture skips every shard except 2.
-        "test_mm_scale::test_mm_scale",
-        # Each runtime uses autouse _runtime_shard_gate and the tested _RUNTIME_SHARDS map.
-        "test_runtimes::test_go_run_smoke",
-        "test_runtimes::test_go_build_goroutines_and_http",
-        "test_runtimes::test_rustc_tiny_smoke",
-        "test_runtimes::test_rustc_cargo_with_proc_macro",
-        "test_runtimes::test_node_eval_smoke",
-        "test_runtimes::test_node_v8_jit_libuv_http_and_npm",
-        "test_runtimes::test_cpp20_multifile_build",
     }
     heavy = set()
     unpinned = set()
     for path in sorted((REPO_ROOT / "tests/scenarios").glob("test_*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
+        module_heavy = any(
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and any(
+                isinstance(target, ast.Name) and target.id == "pytestmark"
+                for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            )
+            and node.value is not None
+            and has_heavy_mark(node.value)
+            for node in tree.body
+        )
+        module_gated = False
+        if path.stem == "test_mm_scale":
+            fixture = _autouse_shard_fixture(tree, "mm_scale_shard")
+            assert _mm_scale_shard_slot(fixture) == 2
+            module_gated = True
+        elif path.stem == "test_runtimes":
+            # Its behaviour is covered by test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail.
+            _autouse_shard_fixture(tree, "_runtime_shard_gate")
+            module_gated = True
         for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "pytest.param":
+                assert not any(
+                    kw.arg == "marks" and has_heavy_mark(kw.value) for kw in node.keywords
+                ), (
+                    f"{path.name}:{node.lineno}: pytest.param heavy marks are not scanned; use a heavy function decorator"
+                )
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            if not any(
-                ast.unparse(dec.func if isinstance(dec, ast.Call) else dec) == "pytest.mark.heavy"
-                for dec in node.decorator_list
+            if not (
+                (module_heavy and node.name.startswith("test_"))
+                or any(has_heavy_mark(dec) for dec in node.decorator_list)
             ):
                 continue
             name = f"{path.stem}::{node.name}"
@@ -1736,9 +1855,13 @@ def test_every_heavy_scenario_outside_gvisor_is_shard_pinned():
                 for func in calls
                 if isinstance(func, (ast.Name, ast.Attribute))
             ]
-            if name not in allowlist and not any(
-                "require_heavy_shard" in called or "_require_runtime_shard" in called
-                for called in call_names
+            if (
+                not module_gated
+                and name not in allowlist
+                and not any(
+                    "require_heavy_shard" in called or "_require_runtime_shard" in called
+                    for called in call_names
+                )
             ):
                 unpinned.add(name)
     assert not allowlist - heavy, f"stale heavy sharding exceptions: {sorted(allowlist - heavy)}"

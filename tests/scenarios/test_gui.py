@@ -1569,12 +1569,10 @@ def test_the_launcher_answers_with_the_new_window_s_button(boot):
 # `lumen-shell`'s record table encodes control characters (including `\n`
 # between visible terminal rows) as U+FFFD so each record stays on one line.
 _UI_NL = "\ufffd"
-# Heavy shard assignment follows the budget method in
-# `lumen_harness.require_heavy_shard`. Main run 47267054394 measured shard 3
-# at 19.8 min (lowest of 29.6 / 44.6 / 19.8 / 24.9 min, already including
-# `test_runtimes.py` and gVisor); adding this gate's ~26.0 min worst-case
-# watchdog sum gives ~45.8 min (< 50 of `heavy.yml`'s 60 min limit) and keeps
-# Rust (`cargo run`) off shard 2.
+# Heavy shard assignment follows the budget method above `require_heavy_shard`
+# in `lumen_harness/__init__.py`, which owns the measured baseline.
+# This gate's ~26.0 min worst-case watchdog sum was budgeted on shard 3,
+# keeping Rust (`cargo run`) off MM scale's shard 2; it is included in that baseline.
 _PTY_HEAVY_SHARD = 3
 
 

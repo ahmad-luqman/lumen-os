@@ -180,6 +180,14 @@ jobs:
                       for line in patch.splitlines()
                   ):
                       needed = True
+                  if path == "tests/scenarios/test_linux_vm.py" and any(
+                      re.search(
+                          r"\b(?:test_page_cache_reclaim_under_memory_pressure|_RECLAIM_HEAVY_SHARD)\b",
+                          line,
+                      )
+                      for line in patch.splitlines()
+                  ):
+                      needed = True
                   changed = [line[1:] for line in patch.splitlines()
                              if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
                   if any(re.search(r"\bmark\.heavy\b", line) for line in changed):

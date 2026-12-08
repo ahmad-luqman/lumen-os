@@ -998,7 +998,6 @@ def _pressure_binary(tmp_path):
 
 # Main run 47647908177: reclaim took 568/575/488/716 s on shards 1-4;
 # other scenarios took 259/628/435/675 s, leaving shard 1 the most room.
-# PR run 47644252797 whole jobs took 26.7/32.4/25.8/37.8 min.
 _RECLAIM_HEAVY_SHARD = 1
 
 
