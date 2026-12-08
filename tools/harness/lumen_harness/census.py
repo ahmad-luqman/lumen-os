@@ -68,6 +68,7 @@ SCRIPT_ECHO = 2000
 # tied by a test): RNG probe retries are read only from this job's scenario
 # step, so `host` self-tests and TCG re-runs are never counted.
 SCENARIO_JOB = "build, audit, test"
+SCENARIO_JOBS = {SCENARIO_JOB, *(f"{SCENARIO_JOB} ({i}/2)" for i in (1, 2))}
 SCENARIO_STEP = "make test-scenarios"
 # Only passing `push` runs on `DEFAULT_BRANCH` receive extra RNG-only API reads
 # (PR runs are skipped to stay within `github.token`'s hourly rate limit).
@@ -357,7 +358,7 @@ def _collect_green_rng_retries(repo: str, run_id: int) -> tuple[tuple[str, int],
         return RngStatus.UNREAD
     scenario_logs: list[str | None] = []
     for job in jobs:
-        if job.get("name") != SCENARIO_JOB or job.get("conclusion") == "skipped":
+        if job.get("name") not in SCENARIO_JOBS or job.get("conclusion") == "skipped":
             continue
         job_id = job.get("id")
         if not isinstance(job_id, int) or isinstance(job_id, bool):
@@ -372,8 +373,9 @@ def collect(repo: str, days: int, workflow: str = "ci.yml") -> list[Run]:
     requests) created in the last `days` days, those that didn't finish or
     really run left out (`RED`).
 
-    Red runs reuse the logs already downloaded for failed jobs to count
-    `RNG-PROBE-RETRY` boots (a red run whose scenario job passed is marked
+    Red runs reuse failed job logs and read the passing sibling shards when
+    any scenario shard failed, summing `RNG-PROBE-RETRY` boots across shards
+    (a red run whose scenario jobs all passed is marked
     `RngStatus.NOT_SCANNED`). Passing runs are scanned for RNG retries only on
     `push` events to `DEFAULT_BRANCH`, non-fatally and only while core API
     quota stays at or above `RATE_LIMIT_FLOOR`; other passing runs are marked
@@ -413,12 +415,21 @@ def collect(repo: str, days: int, workflow: str = "ci.yml") -> list[Run]:
                     continue
                 failures: list[str] = []
                 scenario_logs: list[str | None] = []
+                scenario_failed = any(
+                    job.get("name") in SCENARIO_JOBS and job["conclusion"] not in PASSED
+                    for job in jobs
+                )
                 for job in jobs:
-                    if job["conclusion"] in PASSED:
+                    scenario = job.get("name") in SCENARIO_JOBS
+                    failed = job["conclusion"] not in PASSED
+                    if not failed and not (
+                        scenario_failed and scenario and job["conclusion"] == "success"
+                    ):
                         continue
                     log = _log(repo, job["id"])
-                    failures += [LOG_UNAVAILABLE] if log is None else failures_in_log(log)
-                    if job.get("name") == SCENARIO_JOB:
+                    if failed:
+                        failures += [LOG_UNAVAILABLE] if log is None else failures_in_log(log)
+                    if scenario:
                         scenario_logs.append(log)
                 rerun_passed = r["run_attempt"] > 1 and r["conclusion"] == "success"
                 rng_retries: tuple[tuple[str, int], ...] | RngStatus = (

@@ -24,9 +24,9 @@ This module makes "the probe answered in time" an explicit boot precondition:
   on green CI: it records `rng_probe_retries` in JUnit XML (`user_properties`),
   copies the stalled attempt's `serial.log` and `qemu.log` into
   `build/test-results/rng-retries/<module>/<test>/boot-<k>/attempt-<N>/`
-  (uploaded by `ci-test-results` in `ci.yml` and `heavy-results-*` in
+  (uploaded by `ci-<shard>-test-results` in `ci.yml` and `heavy-results-*` in
   `heavy.yml`; TCG re-runs write under `build/test-artifacts-tcg/rng-retries/`,
-  uploaded by `test-artifacts` on failure), prints `RNG-PROBE-RETRY ...` to
+  uploaded by `test-artifacts-<shard>` on failure), prints `RNG-PROBE-RETRY ...` to
   stderr, and emits the same line via `warnings.warn` so pytest's warnings
   summary displays it on passing runs (including under xdist).
 """

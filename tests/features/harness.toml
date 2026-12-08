@@ -555,3 +555,19 @@ tests = [
     "harness:test_gvisor::test_gvisor_build_helpers_are_reexported_without_copies",
     "harness:test_gvisor::test_gvisor_build_heredocs_run_without_harness_package[*]",
 ]
+
+
+[[feature]]
+name = "PR scenario shards (#681): stable crc32 selection, isolated reruns and artifacts, one cache saver, complete duplicate-free gate evidence, summed census and same-repository closed-PR cleanup"
+milestone = "M10"
+tests = [
+    "harness:test_ci_config::test_scenario_shards_partition_every_pr_scenario_exactly_once",
+    "harness:test_ci_config::test_scenario_shard_is_a_pure_function_of_the_nodeid",
+    "harness:test_ci_config::test_scenario_shard_rejects_malformed_values",
+    "harness:test_ci_config::test_tcg_rerun_stays_inside_its_shard",
+    "harness:test_ci_config::test_ci_scenarios_run_as_two_shards_with_one_cache_saver",
+    "harness:test_ci_config::test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one",
+    "harness:test_census::test_collect_scenario_shards_sums_retries_and_counts_one_red_run[*]",
+    "harness:test_census::test_the_scenario_markers_match_ci_yml",
+    "harness:test_ci_config::test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries",
+]

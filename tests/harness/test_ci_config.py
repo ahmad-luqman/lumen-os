@@ -6,6 +6,7 @@ scenarios (its step's shell, and the pinned pytest's --last-failed behaviour it
 relies on)."""
 
 import ast
+import fnmatch
 import functools
 import importlib.util
 import json
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import textwrap
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +27,15 @@ from lumen_harness import REPO_ROOT, status
 
 # What a calling make (`make test SCENARIO_JOBS=0`) or the shell would pass
 # down: the defaults are checked, not this session's settings.
-_INHERITED = {"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "SCENARIO_JOBS", "HEAVY_JUNIT"}
+_INHERITED = {
+    "MAKEFLAGS",
+    "MFLAGS",
+    "MAKELEVEL",
+    "MAKEOVERRIDES",
+    "SCENARIO_JOBS",
+    "SCENARIO_JUNIT",
+    "HEAVY_JUNIT",
+}
 
 
 def scenario_command(*make_args: str) -> str:
@@ -106,7 +116,7 @@ def rerun_uv_stub_dir(tmp_path_factory) -> Path:
         "#!/bin/sh\n"
         'echo "LUMEN_ACCEL=$LUMEN_ACCEL LUMEN_ARTIFACTS_DIR=$LUMEN_ARTIFACTS_DIR uv $*" > uv.args\n'
         'if [ -n "$JUNIT" ]; then mkdir -p build/test-artifacts-tcg; '
-        'printf %s "$JUNIT" > build/test-artifacts-tcg/scenarios.xml; fi\n'
+        'printf %s "$JUNIT" > build/test-artifacts-tcg/scenarios-1.xml; fi\n'
         'exit "$UV_EXIT"\n'
     )
     stub.chmod(0o755)
@@ -118,9 +128,11 @@ def run_rerun_step(
 ) -> subprocess.CompletedProcess[str]:
     """The re-run step's shell, as GitHub runs it (bash -e), with a stub `uv`
     that records its environment and arguments and exits with `uv_exit` (after
-    writing `junit` as the re-run's scenarios.xml, if given)."""
+    writing `junit` as the re-run's scenarios-1.xml, if given)."""
     script = textwrap.dedent(
-        ci_step("Re-run failed scenarios under TCG", job_id="ci").split("run: |\n", 1)[1]
+        ci_step("Re-run failed scenarios under TCG", job_id="ci")
+        .split("run: |\n", 1)[1]
+        .replace("${{ matrix.shard }}", "1")
     )
     env = {
         **os.environ,
@@ -173,7 +185,7 @@ def test_tcg_rerun_step_annotates_every_outcome(tmp_path, rerun_uv_stub_dir):
         "not",
         "heavy",
         "-v",
-        "--junitxml=build/test-artifacts-tcg/scenarios.xml",
+        "--junitxml=build/test-artifacts-tcg/scenarios-1.xml",
     ]
 
 
@@ -246,7 +258,7 @@ def test_feature_gate_runs_after_failed_scenarios():
     ci_upload = ci_step("Upload scenario results for feature gate", job_id="ci")
     assert "id: scenarios" in scenarios
     assert "id: ci-upload" in ci_upload
-    assert "ci-results-uploaded: ${{ steps.ci-upload.outcome == 'success' }}" in jobs["ci"]
+    assert "ci-results-uploaded" not in jobs["ci"]
     # Results upload happens right after scenarios, before the TCG re-run, so a
     # job timeout during the re-run cannot lose the evidence the gate needs.
     assert ci_steps.index(scenarios) < ci_steps.index(ci_upload) < ci_steps.index(rerun)
@@ -267,10 +279,13 @@ def test_feature_gate_runs_after_failed_scenarios():
     assert re.search(r"^          overwrite: true$", host_upload, re.MULTILINE), host_upload
 
     # Together the three uploads cover status.PR_RESULT_FILES with no overlap,
-    # plus retained virtio-rng probe retry logs (#496) on ci-test-results so
+    # plus retained virtio-rng probe retry logs (#496) on ci-<shard>-test-results so
     # retries remain inspectable on green runs.
     host_paths = _upload_paths(host_upload)
-    ci_paths = _upload_paths(ci_upload)
+    ci_paths = [
+        p.replace("scenarios-${{ matrix.shard }}.xml", "scenarios.xml")
+        for p in _upload_paths(ci_upload)
+    ]
     audit_paths = _upload_paths(ci_step("Upload audit results for feature gate", job_id="audit"))
     assert set(host_paths).isdisjoint(ci_paths), (host_paths, ci_paths)
     assert set(audit_paths).isdisjoint(host_paths + ci_paths)
@@ -283,7 +298,8 @@ def test_feature_gate_runs_after_failed_scenarios():
 
     status_job = jobs["status"]
     assert "needs: [host, ci, audit]" in status_job
-    assert "if: ${{ !cancelled() && needs.ci.outputs.ci-results-uploaded == 'true' }}" in status_job
+    assert status_job.split("    steps:")[0].count("if: ${{ !cancelled() }}") == 1
+    assert "needs.ci.outputs" not in status_job
     download = ci_step("actions/download-artifact@", job_id="status")
     assert "pattern: '*-test-results'" in download
     assert "merge-multiple: true" in download
@@ -326,10 +342,10 @@ def test_ci_workflow_runs_host_and_qemu_in_parallel():
     jobs = ci_jobs()
     assert set(jobs) == {"host", "ci", "audit", "status"}
     # `host` and `ci` have no `needs:` so they overlap; `ci` keeps the
-    # `build, audit, test` name for continuity in the Actions UI and the census.
+    # numbered `build, audit, test` names for the Actions UI and the census.
     assert "needs:" not in jobs["host"]
     assert "needs:" not in jobs["ci"]
-    assert re.search(r"^    name: build, audit, test$", jobs["ci"], re.MULTILINE)
+    assert "    name: build, audit, test (${{ matrix.shard }}/2)\n" in jobs["ci"]
     assert re.search(r"^    name: host$", jobs["host"], re.MULTILINE)
     # `host` needs no KVM, no kernel build, and no bootable ISOs.
     assert "/dev/kvm" not in jobs["host"]
@@ -1499,7 +1515,7 @@ def test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries(tmp_path)
     workflow = (REPO_ROOT / ".github/workflows/cache-cleanup.yml").read_text()
     assert (
         workflow.split("\non:\n")[1].split("\npermissions:")[0].strip()
-        == "pull_request_target:\n    types: [closed]"
+        == "pull_request:\n    types: [closed]"
     )
     permissions = workflow.split("\npermissions:\n")[1].split("\njobs:")[0]
     grants = dict(re.findall(r"^  ([\w-]+): (\w+)$", permissions, re.MULTILINE))
@@ -1509,8 +1525,15 @@ def test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries(tmp_path)
     assert "actions/checkout" not in workflow
     assert "uses:" not in workflow  # No checkout or other action is needed.
     assert re.findall(r"\bgithub\.event(?:\.\w+)*", workflow) == [
-        "github.event.pull_request.number"
+        "github.event.pull_request.head.repo.full_name",
+        "github.event.pull_request.number",
     ]
+    assert "  cleanup:\n" in workflow
+    assert re.search(
+        r"^    if: github.event.pull_request.head.repo.full_name == github.repository$",
+        workflow,
+        re.MULTILINE,
+    )
     assert "GH_TOKEN: ${{ github.token }}" in workflow
     assert "GH_REPO: ${{ github.repository }}" in workflow
     assert "PR_NUMBER: ${{ github.event.pull_request.number }}" in workflow
@@ -3087,3 +3110,364 @@ def test_runtime_guest_wires_failure_log_recovery(tmp_path, monkeypatch, failed)
     assert (("send", "\x03") in events) == failed
     assert (("sync", mod._RUNTIME_RECOVERY_SYNC_TIMEOUT, True) in events) == failed
     assert not disk.exists()
+
+
+def _scenario_collection(shard=None, *, mark="not heavy", extra=()):
+    env = {
+        k: v for k, v in os.environ.items() if k not in ("PYTEST_ADDOPTS", "LUMEN_SCENARIO_SHARD")
+    }
+    if shard is not None:
+        env["LUMEN_SCENARIO_SHARD"] = shard
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/scenarios",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-m",
+            mark,
+            *extra,
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    return [line for line in run.stdout.splitlines() if line.startswith("tests/scenarios/")]
+
+
+def test_scenario_shards_partition_every_pr_scenario_exactly_once():
+    whole = set(_scenario_collection())
+    assert whole
+    for total in (2, 3):
+        shards = [set(_scenario_collection(f"{i}/{total}")) for i in range(1, total + 1)]
+        assert all(shards)
+        assert set.union(*shards) == whole
+        assert sum(map(len, shards)) == len(whole), "a scenario appears in multiple shards"
+    heavy = _scenario_collection(mark="heavy")
+    assert heavy
+    for shard in ("1/2", "2/2", "1/3", "2/3", "3/3"):
+        assert _scenario_collection(shard, mark="heavy") == heavy
+
+
+def test_scenario_shard_is_a_pure_function_of_the_nodeid():
+    from lumen_harness.gvisor import Shard
+    from lumen_harness.scenario_shards import belongs_to_shard
+
+    whole = _scenario_collection()
+    known = "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass"
+    assert zlib.crc32(known.encode()) == 3707370224
+    for total in (2, 3):
+        for index in range(1, total + 1):
+            shard = Shard(index, total)
+            expected = {n for n in whole if zlib.crc32(n.encode()) % total == index - 1}
+            for items in (whole, whole[::-1], whole[::3], [known]):
+                assert {n for n in items if belongs_to_shard(n, shard)} == expected.intersection(
+                    items
+                )
+            collected = _scenario_collection(str(shard))
+            assert set(collected) == expected
+            # Filtering precedes slow-first ordering, including its filler choices.
+            mod = _load_root_conftest()
+            assert collected == mod.order_slow_first([n for n in whole if n in expected], key=str)
+            subset = _scenario_collection(str(shard), extra=("-k", "ktest or boot"))
+            assert set(subset) == expected.intersection(
+                _scenario_collection(extra=("-k", "ktest or boot"))
+            )
+
+
+def _shard_project(tmp_path):
+    tests = tmp_path / "tests"
+    (tests / "scenarios").mkdir(parents=True)
+    (tests / "harness").mkdir()
+    (tests / "conftest.py").write_text((REPO_ROOT / "tests/conftest.py").read_text())
+    (tmp_path / "pytest.ini").write_text(
+        f"[pytest]\npythonpath = {REPO_ROOT / 'tools/harness'}\nmarkers = heavy: heavy scenario\n"
+    )
+    return tests
+
+
+def test_scenario_shard_rejects_malformed_values(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMEN_SCENARIO_SHARD", raising=False)
+    tests = _shard_project(tmp_path)
+    (tests / "scenarios/test_s.py").write_text(
+        "from pathlib import Path\ndef test_runs():\n    Path('ran').touch()\n"
+    )
+    for invalid in ("0/2", "3/2", "a/b", "1/0", "1", "1/2/3", "-1/2"):
+        run = pytest_in(tmp_path, "tests", "-q", env={"LUMEN_SCENARIO_SHARD": invalid})
+        assert run.returncode == pytest.ExitCode.USAGE_ERROR, run.stdout + run.stderr
+        assert "LUMEN_SCENARIO_SHARD" in run.stderr
+        assert not (tmp_path / "ran").exists()
+    scenario = tests / "scenarios/test_s.py"
+    scenario.write_text(
+        scenario.read_text() + "\n".join(f"def test_more_{i}():\n    pass\n" for i in range(8))
+    )
+    for env in ({}, {"LUMEN_SCENARIO_SHARD": ""}):
+        run = pytest_in(tmp_path, "tests/scenarios", "-q", env=env)
+        assert "9 passed" in run.stdout, run.stdout + run.stderr
+    assert _scenario_collection("") == _scenario_collection()
+    # Harness tests are never filtered, even when their hashes belong elsewhere.
+    (tests / "harness/test_h.py").write_text(
+        "\n".join(f"def test_host_{i}():\n    pass\n" for i in range(8))
+    )
+    for shard in ("1/2", "2/2"):
+        run = pytest_in(tmp_path, "tests/harness", "-q", env={"LUMEN_SCENARIO_SHARD": shard})
+        assert "8 passed" in run.stdout, run.stdout + run.stderr
+
+
+def _offline_uv(tmp_path):
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    uv = stub_dir / "uv"
+    uv.write_text(
+        "#!/bin/sh\nset -eu\n"
+        '[ "$1" = run ] && [ "$2" = --frozen ]\nshift 2\n'
+        'if [ "$1" = python ]; then shift; '
+        f'exec {shlex.quote(sys.executable)} "$@"; fi\n'
+        f'exec {shlex.quote(sys.executable)} -m "$@"\n'
+    )
+    uv.chmod(0o755)
+    return {**os.environ, "PATH": f"{stub_dir}:{os.environ['PATH']}", "PYTEST_ADDOPTS": ""}
+
+
+def test_tcg_rerun_stays_inside_its_shard(tmp_path):
+    from lumen_harness.gvisor import Shard
+    from lumen_harness.scenario_shards import belongs_to_shard
+
+    tests = _shard_project(tmp_path)
+    (tests / "scenarios/test_s.py").write_text(
+        "\n".join(f"def test_fail_{i}():\n    assert False\n" for i in range(8))
+        + "\ndef test_pass():\n    pass\n"
+    )
+    first = pytest_in(
+        tmp_path, "tests/scenarios", "-q", "-n", "2", env={"LUMEN_SCENARIO_SHARD": ""}
+    )
+    assert "8 failed, 1 passed" in first.stdout, first.stdout + first.stderr
+    expected = {
+        f"test_fail_{i}"
+        for i in range(8)
+        if belongs_to_shard(f"tests/scenarios/test_s.py::test_fail_{i}", Shard(1, 2))
+    }
+    assert 0 < len(expected) < 8
+    step = ci_step("Re-run failed scenarios under TCG", "ci")
+    script = textwrap.dedent(step.split("run: |\n")[1]).replace("${{ matrix.shard }}", "1")
+    env = _offline_uv(tmp_path)
+    env["LUMEN_SCENARIO_SHARD"] = "1/2"
+    run = subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    report = ET.parse(tmp_path / "build/test-artifacts-tcg/scenarios-1.xml")
+    cases = list(report.iter("testcase"))
+    assert {case.get("name") for case in cases} == expected
+    assert all(case.find("failure") is not None for case in cases)
+    assert f"{8 - len(expected)} deselected" in run.stdout, run.stdout
+    # The same workers also agree on selection with sharding enabled.
+    xdist = pytest_in(
+        tmp_path,
+        "tests/scenarios",
+        "--last-failed",
+        "--lfnf=none",
+        "-n",
+        "2",
+        "-q",
+        env={"LUMEN_SCENARIO_SHARD": "1/2"},
+    )
+    assert f"{len(expected)} failed" in xdist.stdout, xdist.stdout + xdist.stderr
+
+
+def test_ci_scenarios_run_as_two_shards_with_one_cache_saver():
+    ci = ci_jobs()["ci"]
+    assert "    strategy:\n      fail-fast: false\n      matrix:\n        shard: [1, 2]\n" in ci
+    assert "name: build, audit, test (${{ matrix.shard }}/2)" in ci
+    for needle in ("run: make test-scenarios", "Re-run failed scenarios under TCG"):
+        assert "env:\n          LUMEN_SCENARIO_SHARD: ${{ matrix.shard }}/2" in ci_step(
+            needle, "ci"
+        )
+    scenarios = ci_step("run: make test-scenarios", "ci")
+    assert "SCENARIO_JUNIT: build/test-results/scenarios-${{ matrix.shard }}.xml" in scenarios
+    assert "--junitxml=build/test-results/scenarios.xml" in scenario_command()
+    assert "--junitxml=build/test-results/scenarios-2.xml" in scenario_command(
+        "SCENARIO_JUNIT=build/test-results/scenarios-2.xml"
+    )
+    make = (
+        (REPO_ROOT / "Makefile")
+        .read_text()
+        .split("test-scenarios: iso rootfs", 1)[1]
+        .split("\naudit:")[0]
+    )
+    assert "rm -f $(SCENARIO_JUNIT) $(RESULTS)/ktest.tap" in make
+    upload = ci_step("Upload scenario results for feature gate", "ci")
+    assert "name: ci-${{ matrix.shard }}-test-results" in upload
+    assert _upload_paths(upload) == [
+        "build/test-results/scenarios-${{ matrix.shard }}.xml",
+        "build/test-results/ktest.tap",
+        "build/test-results/rng-retries",
+    ]
+    pattern = re.search(r"pattern: '([^']+)'", ci_step("actions/download-artifact@", "status"))[1]
+    for shard in (1, 2):
+        assert fnmatch.fnmatch(f"ci-{shard}-test-results", pattern)
+    assert "name: test-artifacts-${{ matrix.shard }}" in ci_step(
+        "Upload test artifacts on failure", "ci"
+    )
+    rerun = ci_step("Re-run failed scenarios under TCG", "ci")
+    assert "--junitxml=build/test-artifacts-tcg/scenarios-${{ matrix.shard }}.xml" in rerun
+    assert (
+        "grep -q 'errors=\"[1-9]' build/test-artifacts-tcg/scenarios-${{ matrix.shard }}.xml"
+        in rerun
+    )
+    rust = ci_step("Swatinem/rust-cache@", "ci")
+    assert "shared-key: ci" in rust
+    assert "save-if: ${{ matrix.shard == 1 }}" in rust
+    assert "enable-cache: ${{ matrix.shard == 1 }}" in ci_step("astral-sh/setup-uv@", "ci")
+    assert "uses: actions/cache@" not in ci
+    saves = [s for s in ci_job_steps("ci") if "uses: actions/cache/save@" in s]
+    assert len(saves) == 3
+    for save, cache_id, fetch_id in zip(
+        saves,
+        ("deps-cache", "libc-test-cache", "apk-cache"),
+        (None, "libc-test-fetch", "apk-fetch"),
+        strict=True,
+    ):
+        assert "if: matrix.shard == 1 && " in save
+        assert f"steps.{cache_id}.outputs.cache-hit != 'true'" in save
+        assert f"key: ${{{{ steps.{cache_id}.outputs.cache-primary-key }}}}" in save
+        restore = ci_step(f"id: {cache_id}\n", "ci")
+        assert "uses: actions/cache/restore@" in restore
+        assert (
+            _upload_paths(save) == _upload_paths(restore)
+            if cache_id != "apk-cache"
+            else (
+                "path: build/deps/alpine-packages" in save
+                and "path: build/deps/alpine-packages" in restore
+            )
+        )
+        if fetch_id:
+            assert f"steps.{fetch_id}.outcome == 'success'" in save
+        else:
+            steps = ci_job_steps("ci")
+            [fetch] = [step for step in steps if step.strip() == "- run: make deps"]
+            assert steps.index(restore) < steps.index(fetch) < steps.index(save)
+
+
+def test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one(tmp_path):
+    import shutil
+
+    merge = ci_step("name: Merge scenario shard JUnit reports", "status")
+    assert "id: merge" in merge and "if: ${{ !cancelled() }}" in merge
+    assert "python -m lumen_harness merge-junit" in merge
+    for name in ("scenarios.xml", "scenarios-1.xml", "scenarios-2.xml"):
+        assert f"build/test-results/{name}" in merge
+    gate = ci_step("run: make status-check", "status")
+    assert "if: ${{ !cancelled() && steps.merge.outcome != 'skipped' }}" in gate
+    steps = ci_job_steps("status")
+    assert (
+        steps.index(ci_step("actions/download-artifact@", "status"))
+        < steps.index(merge)
+        < steps.index(gate)
+    )
+    failure = ci_step("Fail if the scenario shards did not succeed", "status")
+    assert "if: ${{ !cancelled() && needs.ci.result != 'success' }}" in failure
+    assert steps.index(gate) < steps.index(failure)
+    failed = subprocess.run(
+        ["bash", "-e", "-c", textwrap.dedent(failure.split("run: |\n")[1])],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert failed.returncode == 1 and "::error::" in failed.stdout
+
+    # Relocate the real harness and status recipe: CLI commands resolve only tmp evidence.
+    shutil.copytree(
+        REPO_ROOT / "tools/harness",
+        tmp_path / "tools/harness",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    makefile = (REPO_ROOT / "Makefile").read_text()
+    harness = re.search(r"^HARNESS +:= .+$", makefile, re.MULTILINE)[0]
+    recipe = makefile.split("status-check: ", 1)[1].split("\n\n", 1)[0]
+    (tmp_path / "Makefile").write_text(harness + "\nstatus-check: " + recipe + "\n")
+    features = tmp_path / "tests/features"
+    features.mkdir(parents=True)
+    (features / "probe.toml").write_text(
+        '[[feature]]\nname = "shards"\nmilestone = "M10"\n'
+        'tests = ["scenario:test_s::test_one", "scenario:test_s::test_two", "ktest:kernel_probe"]\n'
+    )
+    env = _offline_uv(tmp_path)
+    env["GITHUB_STEP_SUMMARY"] = str(tmp_path / "summary.md")
+    results = tmp_path / "build/test-results"
+    results.mkdir(parents=True)
+    script = textwrap.dedent(merge.split("run: |\n")[1])
+    for tap_owner in (1, 2):
+        for damage in (None, "missing-1", "missing-2", "duplicate", "neither", "failed", "corrupt"):
+            for path in results.iterdir():
+                path.unlink()
+            # Model merge-multiple download: either artifact supplies the same TAP path.
+            uploads = tmp_path / f"ci-{tap_owner}-test-results"
+            uploads.mkdir(exist_ok=True)
+            (uploads / "ktest.tap").write_text("TAP version 13\n1..1\nok 1 - kernel_probe\n")
+            shutil.copyfile(uploads / "ktest.tap", results / "ktest.tap")
+            for index, name in ((1, "test_one"), (2, "test_two")):
+                if damage == f"missing-{index}":
+                    continue
+                cases = (
+                    f'<testcase classname="tests.scenarios.test_s" name="{name}">'
+                    + ("<failure/>" if damage == "failed" and index == 2 else "")
+                    + "</testcase>"
+                )
+                if damage == "duplicate" and index == 2:
+                    cases += '<testcase classname="tests.scenarios.test_s" name="test_one"/>'
+                # Even complete evidence in the surviving artifact cannot excuse
+                # a missing shard file (for example, an older attempt's upload).
+                if damage in ("missing-1", "missing-2"):
+                    other = "test_one" if index == 2 else "test_two"
+                    cases += f'<testcase classname="tests.scenarios.test_s" name="{other}"/>'
+                if damage == "neither" and index == 2:
+                    cases = ""
+                (results / f"scenarios-{index}.xml").write_text(
+                    "broken"
+                    if damage == "corrupt" and index == 2
+                    else f"<testsuite>{cases}</testsuite>"
+                )
+            combined = subprocess.run(
+                ["bash", "-e", "-c", script],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            checked = subprocess.run(
+                ["make", "status-check"],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert (combined.returncode == 0 and checked.returncode == 0) == (damage is None), (
+                damage,
+                combined.stdout,
+                combined.stderr,
+                checked.stdout,
+                checked.stderr,
+            )
+            assert "# Lumen status" in (tmp_path / "summary.md").read_text()
+            (tmp_path / "summary.md").unlink()
+            if damage == "duplicate":
+                assert "duplicate testcase tests.scenarios.test_s::test_one" in combined.stderr
+            if damage and damage.startswith("missing"):
+                assert combined.returncode != 0
+                assert checked.returncode == 0, checked.stdout + checked.stderr
+                assert "missing input" in combined.stderr

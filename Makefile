@@ -253,10 +253,11 @@ test-host: ## Host-side unit tests (Rust crates + harness self-tests)
 # in the main pytest process. Don't run more workers than CPUs: a starved TCG
 # guest loses local APIC timer ticks, and test_time and test_acpi count them.
 SCENARIO_JOBS ?= auto
+SCENARIO_JUNIT ?= $(RESULTS)/scenarios.xml
 
 test-scenarios: iso rootfs ## Boot QEMU headless and run every scenario (incl. in-kernel tests; SCENARIO_JOBS=0: serially)
-	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/scenarios.xml $(RESULTS)/ktest.tap
-	uv run --frozen pytest tests/scenarios -m "not heavy" -v -n $(SCENARIO_JOBS) --maxschedchunk=1 --junitxml=$(RESULTS)/scenarios.xml
+	@mkdir -p $(RESULTS) && rm -f $(SCENARIO_JUNIT) $(RESULTS)/ktest.tap
+	uv run --frozen pytest tests/scenarios -m "not heavy" -v -n $(SCENARIO_JOBS) --maxschedchunk=1 --junitxml=$(SCENARIO_JUNIT)
 
 audit: build ## Prove kernel codegen flags and image layout (no SSE/AVX, no red zone, stack probes, kernel code model, sections in place)
 	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/audit.json
