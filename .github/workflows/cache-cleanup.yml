@@ -1,7 +1,9 @@
 name: Clean up closed PR caches
 
+# This privileged workflow must never check out the PR head or run PR-controlled
+# content. Only the numeric PR number may cross into the shell, through env.
 on:
-  pull_request:
+  pull_request_target:
     types: [closed]
 
 permissions:
@@ -19,6 +21,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || {
+            echo '::error::PR_NUMBER must contain only digits'
+            exit 1
+          }
           ref="refs/pull/${PR_NUMBER}/merge"
           found=0
           deleted=0

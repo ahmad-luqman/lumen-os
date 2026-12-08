@@ -1499,14 +1499,18 @@ def test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries(tmp_path)
     workflow = (REPO_ROOT / ".github/workflows/cache-cleanup.yml").read_text()
     assert (
         workflow.split("\non:\n")[1].split("\npermissions:")[0].strip()
-        == "pull_request:\n    types: [closed]"
+        == "pull_request_target:\n    types: [closed]"
     )
     permissions = workflow.split("\npermissions:\n")[1].split("\njobs:")[0]
     grants = dict(re.findall(r"^  ([\w-]+): (\w+)$", permissions, re.MULTILINE))
     assert grants in ({"actions": "write"}, {"actions": "write", "contents": "read"})
     assert workflow.count("permissions:") == 1
     assert "runs-on: ubuntu-24.04" in workflow and "timeout-minutes: 5" in workflow
+    assert "actions/checkout" not in workflow
     assert "uses:" not in workflow  # No checkout or other action is needed.
+    assert re.findall(r"\bgithub\.event(?:\.\w+)*", workflow) == [
+        "github.event.pull_request.number"
+    ]
     assert "GH_TOKEN: ${{ github.token }}" in workflow
     assert "GH_REPO: ${{ github.repository }}" in workflow
     assert "PR_NUMBER: ${{ github.event.pull_request.number }}" in workflow
@@ -1535,6 +1539,38 @@ def test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries(tmp_path)
         """)
     )
     stub.chmod(0o755)
+    for invalid_number in (
+        "",
+        "abc",
+        "68x",
+        "x680",
+        "680\n",
+        "680/merge",
+        "٦٨٠",
+        "$(touch injected)",
+        "680; touch injected",
+    ):
+        (tmp_path / "calls").write_text("")
+        (tmp_path / "entries").write_text("")
+        result = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", script],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "PR_NUMBER": invalid_number,
+                "LIST_EXIT": "0",
+                "MODE": "success",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 1, (invalid_number, result.stdout, result.stderr)
+        assert "::error::PR_NUMBER must contain only digits" in result.stdout
+        assert not (tmp_path / "calls").read_text(), invalid_number
+        assert not (tmp_path / "injected").exists()
+
     for count, list_exit, mode in (
         (2, 0, "success"),
         (2, 0, "stuck"),

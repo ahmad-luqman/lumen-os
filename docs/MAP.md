@@ -2519,8 +2519,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   Only shard 1 saves an absent key after building and
   packing both suites itself. Sources/zig still fetch and verify on every run.
   Heavy restores CI's Rust cache (`shared-key: ci`) without saving its own.
-  `.github/workflows/cache-cleanup.yml` (#680) deletes only the closed PR's
-  `refs/pull/<number>/merge` cache entries; list failures fail the job, while
+  `.github/workflows/cache-cleanup.yml` (#680) uses `pull_request_target: closed`
+  to delete fork PR caches with the base repository token. It never checks out
+  or executes PR-controlled content; only the PR number enters through `env`,
+  and the shell rejects non-digits before any `gh` call. It deletes only that
+  PR's `refs/pull/<number>/merge` cache entries; list failures fail the job, while
   delete races warn and continue. Cleanup processes up to ten pages of 100,
   reports distinct entries found and successful deletes, then re-lists and fails
   if entries remain. `tests/harness/test_ci_config.py` covers the cache inputs,
