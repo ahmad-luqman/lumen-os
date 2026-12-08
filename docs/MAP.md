@@ -2207,11 +2207,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   orders `SLOW_SCENARIOS` first via `order_slow_first` / `pytest_collection_modifyitems`,
   interleaved with fast scenarios for xdist's `--maxschedchunk=1` initial batches (#533);
   #681 filters non-heavy scenario nodeids first using `scenario_shards.py`'s
-  salted UTF-8 crc32 membership (`crc32(f"{SCENARIO_SHARD_SALT}:{nodeid}".encode()) % M == N-1`,
-  `LUMEN_SCENARIO_SHARD=N/M`, validated at configuration). The fixed salt `"5"`
-  is tuned from measured JUnit times when shards drift apart; membership stays
+  UTF-8 crc32 membership (`crc32(nodeid.encode("utf-8")) % M == N-1`,
+  `LUMEN_SCENARIO_SHARD=N/M`, validated at configuration). Membership stays
   independent of collection order and subsets. The hook
-  reports deselections and leaves host/heavy tests untouched;
+  reports deselections and leaves host/heavy tests untouched. Empty shards fail
+  with pytest exit 5, pinned serially and with xdist by
+  `test_empty_scenario_shard_exits_five`;
   heavy evidence and PR scenario writes must match clean HEAD,
   and status writes include failed/missing rows even without KVM;
   `__main__.py` owns `status --tier pr|heavy|all`; `.github/workflows/ci.yml`
@@ -2223,11 +2224,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `status` needs host, ci and audit and downloads `host-test-results`,
   `ci-<shard>-test-results` and `audit-test-results` (`audit.json`). It runs unless
   cancelled, merges both `scenarios-<shard>.xml` files with `merge-junit`, and
-  checks duplicate cases with `python -m lumen_harness.scenario_shards` before
-  `make status-check` (#533, #679, #681). Missing inputs or duplicate cases fail
+  checks cross-file duplicate cases with `python -m lumen_harness.scenario_shards
+  scenarios-1.xml scenarios-2.xml` (paths under `build/test-results/`) before
+  `make status-check` (#533, #679, #681). Repeated call/teardown cases within one
+  shard are allowed; overlap diagnostics name both files. Missing/unreadable files
+  and invalid XML produce one-line CLI errors, covered by
+  `test_scenario_shard_checker_reports_input_errors`. Missing inputs or overlap fail
   the merge step while still allowing the feature table to render; a final
   check rejects a failed matrix attempt even with old artifacts. After a successful
-  merge and duplicate check, `pr-scenario-results` preserves `scenarios.xml` for
+  merge and duplicate check, and only when the scenario matrix succeeds,
+  `pr-scenario-results` preserves `scenarios.xml` for
   the lead's STATUS refresh; its name excludes it from the gate's download.
   `test_status_refresh_readme_artifacts_match_workflows` checks the refresh
   instructions against CI/Heavy artifact names and contents (#681).
@@ -2296,7 +2302,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   clock cross-check ktests' diagnostics, `check_clock_diags`),
   `census.py` (the flake census: CI's red first attempts per day, how many
   passed on a re-run, the tests that failed them, and a floor on retried
-  virtio-rng boots per day and per test from `SCENARIO_JOBS`/`SCENARIO_STEP`'s
+  virtio-rng boots per day and per test from `SCENARIO_JOB`/`SCENARIO_SHARD_JOB`
+  and `SCENARIO_STEP`'s
   historical and numbered shard jobs (#681), summing retries across shards and
   counting each red run once; a red scenario shard also reads its passing sibling's
   `RNG-PROBE-RETRY` lines — reusing already-read failed scenario logs on red
@@ -2304,7 +2311,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `RATE_LIMIT_FLOOR`, counting distinct `(test, boot)` pairs across both
   warnings and stderr, distinguishing `RngStatus.NOT_SCANNED` (PR runs and red
   runs whose scenario job passed) from `RngStatus.UNREAD` (fetch errors,
-  malformed responses, budget skips, or cut-short steps missing
+  malformed responses, incomplete numbered shard sets (using the name's denominator),
+  budget skips, or cut-short steps missing
   `PYTEST_SUMMARY`) in `≥N (k unread, m not scanned)` cells and separate rows
   (`RNG_LOG_UNAVAILABLE`, `RNG_NOT_SCANNED`, `rng_retries_in_log`, #560);
   `ci.yml` only, heavy-tier `heavy.yml` retries not read; from job logs through

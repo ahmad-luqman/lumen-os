@@ -238,6 +238,25 @@ def test_last_failed_behaves_as_the_rerun_step_relies_on(tmp_path):
     assert "1 failed" in only.stdout and "passed" not in only.stdout, only.stdout + only.stderr
 
 
+@pytest.mark.parametrize("workers", [0, 2])
+def test_empty_scenario_shard_exits_five(tmp_path, workers):
+    from lumen_harness.scenario_shards import belongs_to_shard, parse_shard
+
+    tests = _shard_project(tmp_path)
+    (tests / "scenarios/test_s.py").write_text(
+        "from pathlib import Path\ndef test_runs():\n    Path('ran').touch()\n"
+    )
+    nodeid = "tests/scenarios/test_s.py::test_runs"
+    owner = 1 if belongs_to_shard(nodeid, parse_shard("1/2")) else 2
+    args = ("tests/scenarios", "-q", *(["-n", "2"] if workers else []))
+    selected = pytest_in(tmp_path, *args, env={"LUMEN_SCENARIO_SHARD": f"{owner}/2"})
+    assert selected.returncode == 0, selected.stdout + selected.stderr
+    (tmp_path / "ran").unlink()
+    empty = pytest_in(tmp_path, *args, env={"LUMEN_SCENARIO_SHARD": f"{3 - owner}/2"})
+    assert empty.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, empty.stdout + empty.stderr
+    assert not (tmp_path / "ran").exists()
+
+
 def _upload_paths(step: str) -> list[str]:
     """Entries in a `path: |` block of an `actions/upload-artifact` step."""
     block = step.split("path: |\n", 1)[1]
@@ -3158,20 +3177,16 @@ def test_scenario_shards_partition_every_pr_scenario_exactly_once():
 
 def test_scenario_shard_is_a_pure_function_of_the_nodeid():
     from lumen_harness.gvisor import Shard
-    from lumen_harness.scenario_shards import SCENARIO_SHARD_SALT, belongs_to_shard
+    from lumen_harness.scenario_shards import belongs_to_shard
 
     known = "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass"
-    assert zlib.crc32(f"{SCENARIO_SHARD_SALT}:{known}".encode()) == 3973670922
-    assert [belongs_to_shard(known, Shard(i, 3)) for i in (1, 2, 3)] == [True, False, False]
+    assert zlib.crc32(known.encode("utf-8")) == 3707370224
+    assert [belongs_to_shard(known, Shard(i, 3)) for i in (1, 2, 3)] == [False, False, True]
     whole = _scenario_collection()
     for total in (2, 3):
         for index in range(1, total + 1):
             shard = Shard(index, total)
-            expected = {
-                n
-                for n in whole
-                if zlib.crc32(f"{SCENARIO_SHARD_SALT}:{n}".encode()) % total == index - 1
-            }
+            expected = {n for n in whole if zlib.crc32(n.encode("utf-8")) % total == index - 1}
             for items in (whole, whole[::-1], whole[::3], [known]):
                 assert {n for n in items if belongs_to_shard(n, shard)} == expected.intersection(
                     items
@@ -3377,9 +3392,16 @@ def test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one(tmp
 
     merge = ci_step("name: Merge scenario shard JUnit reports", "status")
     assert "id: merge" in merge and "if: ${{ !cancelled() }}" in merge
+    assert "shell: bash" in merge  # Actions invokes bash with -e and -o pipefail.
     assert "python -m lumen_harness merge-junit" in merge
     for name in ("scenarios.xml", "scenarios-1.xml", "scenarios-2.xml"):
         assert f"build/test-results/{name}" in merge
+    checker = merge.split("python -m lumen_harness.scenario_shards", 1)[1]
+    assert shlex.split(checker.replace("\\\n", ""), comments=True) == [
+        "build/test-results/scenarios-1.xml",
+        "build/test-results/scenarios-2.xml",
+    ]
+    assert merge.index("merge-junit") < merge.index("lumen_harness.scenario_shards")
     gate = ci_step("run: make status-check", "status")
     assert "if: ${{ !cancelled() && steps.merge.outcome != 'skipped' }}" in gate
     steps = ci_job_steps("status")
@@ -3390,7 +3412,10 @@ def test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one(tmp
     )
     upload = ci_step("Upload merged PR scenarios for status refresh", "status")
     assert steps.index(merge) < steps.index(upload) < steps.index(gate)
-    assert "if: ${{ !cancelled() && steps.merge.outcome == 'success' }}" in upload
+    assert (
+        "if: ${{ !cancelled() && steps.merge.outcome == 'success' && needs.ci.result == 'success' }}"
+        in upload
+    )
     assert "uses: actions/upload-artifact@v7" in upload
     assert "path: build/test-results/scenarios.xml" in upload
     assert "overwrite: true" in upload
@@ -3432,7 +3457,16 @@ def test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one(tmp
     results.mkdir(parents=True)
     script = textwrap.dedent(merge.split("run: |\n")[1])
     for tap_owner in (1, 2):
-        for damage in (None, "missing-1", "missing-2", "duplicate", "neither", "failed", "corrupt"):
+        for damage in (
+            None,
+            "missing-1",
+            "missing-2",
+            "duplicate",
+            "neither",
+            "failed",
+            "corrupt",
+            "call-and-teardown",
+        ):
             for path in results.iterdir():
                 path.unlink()
             # Model merge-multiple download: either artifact supplies the same TAP path.
@@ -3445,11 +3479,20 @@ def test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one(tmp
                     continue
                 cases = (
                     f'<testcase classname="tests.scenarios.test_s" name="{name}">'
-                    + ("<failure/>" if damage == "failed" and index == 2 else "")
+                    + (
+                        "<failure/>"
+                        if damage in ("failed", "call-and-teardown") and index == 2
+                        else ""
+                    )
                     + "</testcase>"
                 )
                 if damage == "duplicate" and index == 2:
                     cases += '<testcase classname="tests.scenarios.test_s" name="test_one"/>'
+                if damage == "call-and-teardown" and index == 2:
+                    cases += (
+                        '<testcase classname="tests.scenarios.test_s" name="test_two">'
+                        "<error/></testcase>"
+                    )
                 # Even complete evidence in the surviving artifact cannot excuse
                 # a missing shard file (for example, an older attempt's upload).
                 if damage in ("missing-1", "missing-2"):
@@ -3489,10 +3532,60 @@ def test_feature_gate_merges_both_scenario_shards_and_fails_on_a_missing_one(tmp
             (tmp_path / "summary.md").unlink()
             if damage == "duplicate":
                 assert "duplicate testcase tests.scenarios.test_s::test_one" in combined.stderr
+                assert "scenarios-1.xml" in combined.stderr
+                assert "scenarios-2.xml" in combined.stderr
+            if damage == "call-and-teardown":
+                assert combined.returncode == 0, combined.stderr
+                assert "duplicate" not in combined.stderr
+                assert checked.returncode != 0
+                assert "scenario:test_s::test_two: failed" in checked.stderr
+                repeated = ET.parse(results / "scenarios.xml").findall(
+                    ".//testcase[@name='test_two']"
+                )
+                assert len(repeated) == 2
+                assert repeated[0].find("failure") is not None
+                assert repeated[1].find("error") is not None
             if damage and damage.startswith("missing"):
                 assert combined.returncode != 0
                 assert checked.returncode == 0, checked.stdout + checked.stderr
                 assert "missing input" in combined.stderr
+
+
+@pytest.mark.parametrize("damage", ["missing", "malformed", "encoding", "unreadable", "no-input"])
+def test_scenario_shard_checker_reports_input_errors(tmp_path, damage):
+    path = tmp_path / "shard.xml"
+    if damage == "malformed":
+        path.write_text("<testsuite>")
+    elif damage == "encoding":
+        path.write_text('<?xml version="1.0" encoding="unknown-encoding"?><testsuite/>')
+    elif damage == "unreadable":
+        path.mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "lumen_harness.scenario_shards",
+            *([] if damage == "no-input" else [str(path)]),
+        ],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT / "tools/harness")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert len(result.stderr.splitlines()) == 1, result.stderr
+    assert "Traceback" not in result.stderr
+    reason = {
+        "missing": "missing file",
+        "malformed": "invalid XML in",
+        "encoding": "invalid XML in",
+        "unreadable": "cannot read file",
+        "no-input": "expected shard JUnit files",
+    }[damage]
+    assert result.stderr.startswith(f"scenario-shards: {reason}")
+    if damage != "no-input":
+        assert str(path) in result.stderr
 
 
 def test_status_refresh_readme_artifacts_match_workflows():

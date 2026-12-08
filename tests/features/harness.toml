@@ -571,4 +571,6 @@ tests = [
     "harness:test_census::test_the_scenario_markers_match_ci_yml",
     "harness:test_ci_config::test_pr_cache_cleanup_workflow_deletes_only_the_closed_prs_entries",
     "harness:test_ci_config::test_status_refresh_readme_artifacts_match_workflows",
+    "harness:test_ci_config::test_scenario_shard_checker_reports_input_errors[*]",
+    "harness:test_ci_config::test_empty_scenario_shard_exits_five[*]",
 ]

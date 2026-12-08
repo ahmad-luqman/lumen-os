@@ -135,8 +135,8 @@ without per-artifact subdirectories (`<sha>` is that commit's full SHA):
 | `ci.yml` | `ci-1-test-results`, `ci-2-test-results` | `ktest.tap` (one shard), `rng-retries/` |
 | `heavy.yml` | `heavy-results-<sha>` | `scenarios-heavy.xml` |
 
-The merged PR artifact is uploaded only after the merge and duplicate check
-succeed. Then check both tiers and regenerate the table:
+The merged PR artifact is uploaded only when the scenario matrix, merge and
+duplicate check succeed. Then check both tiers and regenerate the table:
 
 ```sh
 PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier all

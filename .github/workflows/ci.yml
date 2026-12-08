@@ -446,17 +446,21 @@ jobs:
       - name: Merge scenario shard JUnit reports
         id: merge
         if: ${{ !cancelled() }}
+        shell: bash
+        # Merge first so failed inputs still leave evidence for the feature table.
+        # Compare original shards: pytest may repeat call/teardown cases within one.
         run: |
           PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness merge-junit \
             build/test-results/scenarios.xml \
             build/test-results/scenarios-1.xml \
             build/test-results/scenarios-2.xml
           PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness.scenario_shards \
-            build/test-results/scenarios.xml
+            build/test-results/scenarios-1.xml \
+            build/test-results/scenarios-2.xml
       # Durable evidence for the lead's STATUS refresh. Keep this name outside
       # *-test-results so an earlier attempt cannot feed the gate's own download.
       - name: Upload merged PR scenarios for status refresh
-        if: ${{ !cancelled() && steps.merge.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.merge.outcome == 'success' && needs.ci.result == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: pr-scenario-results
