@@ -1,0 +1,9 @@
+[package]
+name = "lumen-wayland"
+description = "Bounded no_std Wayland wire codec and surface helpers for Lumen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

@@ -1,4 +1,15 @@
-# M12 Wayland bridge (#699): one file for the Wayland lanes (W1 #694, I #695, W2 #696, W3 #697, W4 #698).
+# M12 W1 (#694). Later bridge lanes append their own feature rows.
+
+[[feature]]
+name = "Bounded Wayland wire codec: framing, descriptors, frame-bound fd batches, object versions/deprecations and atomic reuse, protocol errors, shm/transform/damage helpers and seeded allocation/fd-conservation fuzzing"
+milestone = "M12"
+tests = ["cargo:lumen-wayland"]
+
+[[feature]]
+name = "Pinned Wayland and xdg-shell protocol tables regenerate deterministically without build dependencies"
+milestone = "M12"
+tests = ["harness:test_wayland_tables::test_wayland_tables_regenerate"]
+
 [[feature]]
 name = "Per-package file filter in tools/alpine-lock.py (`pkg:path,path` wanted syntax with no globs, 5th `paths=` lock field and third header line, listed-paths-only extraction with missing/directory refusals, skipped install scripts on filtered packages, dependencies not followed, and needed-whole refusal; #695)"
 milestone = "M12"
