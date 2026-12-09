@@ -2651,8 +2651,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   closure and makes three full builds (one under umask 077), comparing them with
   each other and the first with `build/alpine-runtimes.ext4` in that workflow.
 - `tools/ext4-image.sh`, `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`,
-  `tools/mkrootfs-gvisor.sh`, `tools/linux-m7/`, `tools/linux-m8/`,
-  `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the shared deterministic
+  `tools/mkrootfs-gui.sh`, `tools/mkrootfs-gvisor.sh`, `tools/linux-m7/`,
+  `tools/linux-m8/`, `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the
+  shared deterministic
   ext4 image builder (`--check` for matched e2fsprogs discovery, bottom-up
   fixed-epoch mtimes, #248 `mke2fs` flags with optional `-N` inode count,
   `tools/ext4-signed-hash.sh` #308 signed directory hashes, `debugfs` inode
@@ -2677,6 +2678,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   fixture destinations in `/etc/ssl` and `/etc/apk/keys` for #453's `prepare_image`.
   `tests/harness/test_rootfs_dev.py` checks M9's runtime ELF closures,
   extension build files, exact trust-store layout and deterministic image rebuilds;
+  `tools/mkrootfs-gui.sh` (`make deps-gui`, `make rootfs-gui`, `make run GUI=1`,
+  #695) builds `build/alpine-gui.ext4` (`lumen-gui`, `FIXED_UUID`
+  `4c756d65-6e2d-3132-8000-000000000001`) from the minirootfs,
+  `tools/alpine-gui.{txt,lock}` (using `tools/alpine-lock.py`'s per-package file
+  filter: `pkg:path,path` wanted syntax, 5th `paths=` lock field, third lock
+  header line, listed-paths-only extraction, skipped install scripts, and
+  needed-whole refusal) and `/usr/local/bin/wl_probe`; `lumen_harness` adds
+  `require_gui_rootfs()` and `rootfs.copy_gui_rootfs()`;
+  `tests/harness/test_rootfs_gui.py` covers the file filter, transitive
+  `DT_NEEDED` resolution over the staged image, plumbing, and both fixture and
+  built-image determinism tests;
   `lumen_harness.rootfs.resolve_soname` confines library lookup to the guest;
   `tools/linux-m7/` `#![no_std]` dynamic musl test binaries (`m7_test`, its modes
   for #255's exit scenarios, and `libm7.so`;
@@ -2763,6 +2775,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   on refresh, `ESTALE`/`SIGBUS` on the stale file, and `ENOENT`/`ESTALE` on
   the stale cwd/dirfd. `test_sandbox.py` drives the credential, escape, net,
   and mem probes, and `test_fs.py` drives `m11_undo`.
+- `tools/linux-m12/wl_probe.c` (#695): static musl C Wayland wire-protocol
+  probe built with `zig cc` (`build/linux/wl_probe`) and staged at
+  `/usr/local/bin/wl_probe` in `build/alpine-gui.ext4`. Speaks the Wayland core
+  and xdg-shell wire protocols directly (no libwayland) over
+  `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, with `paint` (64x48 XRGB8888 four-quadrant
+  toplevel), `frames N`, and `bad <case>` (all 19 wave-1/W2 protocol-error and
+  remap cases).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,
@@ -2855,7 +2874,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with `e2fsck` and persisted ELF checks), and `test_smp.py` (incl. MT stress, #390).
   `tests/harness/`: harness self-tests (incl. `test_crash.py` (#492),
   `test_rng.py` (#496), `test_rootfs.py`,
-  `test_rootfs_dev.py`, `test_libctest.py`,
+  `test_rootfs_dev.py`, `test_rootfs_gui.py` (#695), `test_libctest.py`,
   `test_syscalls.py`, `test_census_dns.py`, `test_ci_config.py`),
   and `test_scenario_typing.py`, a lint: a raw key in a scenario needs
   `# unconfirmed: <why>`, and lumen_harness types raw only where it

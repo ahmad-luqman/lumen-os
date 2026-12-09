@@ -3371,14 +3371,12 @@ def test_ci_scenarios_run_as_two_shards_with_one_cache_saver():
         assert f"key: ${{{{ steps.{cache_id}.outputs.cache-primary-key }}}}" in save
         restore = ci_step(f"id: {cache_id}\n", "ci")
         assert "uses: actions/cache/restore@" in restore
-        assert (
-            _upload_paths(save) == _upload_paths(restore)
-            if cache_id != "apk-cache"
-            else (
-                "path: build/deps/alpine-packages" in save
-                and "path: build/deps/alpine-packages" in restore
-            )
-        )
+        assert _upload_paths(save) == _upload_paths(restore)
+        if cache_id == "apk-cache":
+            assert _upload_paths(restore) == [
+                "build/deps/alpine-packages",
+                "build/deps/alpine-gui",
+            ]
         if fetch_id:
             assert f"steps.{fetch_id}.outcome == 'success'" in save
         else:
@@ -3632,3 +3630,42 @@ def test_status_refresh_readme_artifacts_match_workflows():
     assert {
         ("ci.yml", name.replace("${{ matrix.shard }}", shard)) for shard in shards
     } <= documented
+
+
+def test_ci_mirrors_caches_and_builds_gui_rootfs():
+    """ci.yml checks alpine-gui.lock on the durable mirror, caches
+    build/deps/alpine-gui with the apk cache key, excludes it from the generic
+    build/deps/* cache, and builds `make rootfs-gui` in host and both scenario
+    shards."""
+    check = ci_step("tools/mirror-alpine-packages.sh check", job_id="host")
+    assert "tools/mirror-alpine-packages.sh check tools/alpine-gui.lock" in check
+
+    expected_key = (
+        "key: alpine-packages-${{ hashFiles('tools/alpine-packages.lock', "
+        "'tools/alpine-gui.lock') }}"
+    )
+    for job_id, gate_needle in (
+        ("host", "run: make test-host"),
+        ("ci", "run: make test-scenarios"),
+    ):
+        steps = ci_job_steps(job_id)
+        deps_cache = ci_step("boot and userspace dependencies", job_id=job_id)
+        assert "!build/deps/alpine-gui" in _upload_paths(deps_cache)
+
+        apk_restore = ci_step("Restore the Alpine image packages", job_id=job_id)
+        assert _upload_paths(apk_restore) == [
+            "build/deps/alpine-packages",
+            "build/deps/alpine-gui",
+        ]
+        assert expected_key in apk_restore
+
+        apk_fetch = ci_step("Fetch the Alpine image packages", job_id=job_id)
+        assert "run: make deps-dev deps-gui" in apk_fetch
+
+        gui_build = ci_step("run: make rootfs-gui", job_id=job_id)
+        gate = ci_step(gate_needle, job_id=job_id)
+        assert steps.index(apk_restore) < steps.index(apk_fetch) < steps.index(gui_build)
+        assert steps.index(gui_build) < steps.index(gate)
+
+    audit_deps = ci_step("boot and userspace dependencies", job_id="audit")
+    assert "!build/deps/alpine-gui" in _upload_paths(audit_deps)

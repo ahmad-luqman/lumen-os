@@ -412,5 +412,16 @@ def copy_dev_rootfs(
     return dest
 
 
+def copy_gui_rootfs(
+    dest_dir: Path, *, src: Path | None = None, name: str = "alpine-gui.ext4"
+) -> Path:
+    """Copy the master `alpine-gui.ext4` (#695, `make rootfs-gui`) into a
+    writable per-test path, using a filesystem clone when available."""
+    master = BUILD_DIR / "alpine-gui.ext4" if src is None else src
+    if not master.is_file():
+        raise FileNotFoundError(f"rootfs image not found: {master} (run `make rootfs-gui` first)")
+    return copy_dev_rootfs(dest_dir, src=master, name=name)
+
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -1,0 +1,7 @@
+# The Alpine 3.21 GUI image's top-level packages (#695): one per line.
+# Filtered packages (`pkg:path,path`) contribute only their listed paths and
+# their dependencies aren't followed, so the binary's real library needs are
+# named on their own lines. Re-run tools/alpine-lock.py after editing this file.
+wayland-libs-client
+libffi
+weston-clients:usr/bin/weston-simple-shm

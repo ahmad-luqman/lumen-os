@@ -1,0 +1,32 @@
+# M12 Wayland bridge (#699): one file for the Wayland lanes (W1 #694, I #695, W2 #696, W3 #697, W4 #698).
+[[feature]]
+name = "Per-package file filter in tools/alpine-lock.py (`pkg:path,path` wanted syntax with no globs, 5th `paths=` lock field and third header line, listed-paths-only extraction with missing/directory refusals, skipped install scripts on filtered packages, dependencies not followed, and needed-whole refusal; #695)"
+milestone = "M12"
+tests = [
+    "harness:test_rootfs_gui::test_parse_wanted_accepts_filtered_packages",
+    "harness:test_rootfs_gui::test_parse_wanted_refuses_bad_filter_syntax[*]",
+    "harness:test_rootfs_gui::test_lock_format_and_parse_round_trip_with_filter",
+    "harness:test_rootfs_gui::test_parse_lock_refuses_bad_paths_field[*]",
+    "harness:test_rootfs_gui::test_gui_lock_and_wanted_are_well_formed",
+    "harness:test_rootfs_gui::test_resolver_does_not_follow_filtered_package_deps_or_install_if",
+    "harness:test_rootfs_gui::test_resolver_refuses_filtered_package_needed_whole",
+    "harness:test_rootfs_gui::test_stage_extracts_only_listed_paths_from_filtered_package",
+    "harness:test_rootfs_gui::test_stage_refuses_missing_or_directory_filtered_path",
+    "harness:test_rootfs_gui::test_stage_skips_install_scripts_of_filtered_package",
+    "harness:test_rootfs_gui::test_cmd_lock_checks_filtered_paths_and_writes_lock",
+    "harness:test_rootfs_gui::test_gui_stage_missing_package_names_deps_gui",
+]
+
+[[feature]]
+name = "Deterministic Alpine GUI image (`make deps-gui rootfs-gui`, `make run GUI=1`, `tools/mkrootfs-gui.sh`, `tools/alpine-gui.{txt,lock}`, fetch/mirror apk-dir mapping, CI mirror/cache/shard wiring, `require_gui_rootfs()`, `rootfs.copy_gui_rootfs()`, transitive `DT_NEEDED` check over every ELF in the staged image, and fixture + built-image determinism; #695)"
+milestone = "M12"
+tests = [
+    "harness:test_rootfs_gui::test_transitive_dt_needed_check_catches_dropped_library",
+    "harness:test_rootfs_gui::test_fetch_and_mirror_default_to_alpine_gui_dir",
+    "harness:test_rootfs_gui::test_require_gui_rootfs_and_copy_gui_rootfs",
+    "harness:test_rootfs_gui::test_make_gui_targets_and_run_gui_switch",
+    "harness:test_rootfs_gui::test_mkrootfs_gui_builds_the_same_image_twice_from_fixtures",
+    "harness:test_rootfs_gui::test_gui_image_passes_e2fsck_and_resolves_all_elfs",
+    "harness:test_rootfs_gui::test_gui_image_builds_the_same_twice",
+    "harness:test_ci_config::test_ci_mirrors_caches_and_builds_gui_rootfs",
+]

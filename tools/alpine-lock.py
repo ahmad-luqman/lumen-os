@@ -22,11 +22,13 @@ sha256 is recorded: its length to the index's `S:`, its control segment to
 `build/deps/alpine-packages/`, where `tools/fetch-alpine-packages.sh` would
 put them.
 
-`stage` and `size` serve both `tools/mkrootfs-dev.sh` and
-`tools/mkrootfs-runtimes.sh`, with any selected lock: `stage` checks every locked
+`stage` and `size` serve `tools/mkrootfs-dev.sh`, `tools/mkrootfs-runtimes.sh`
+and `tools/mkrootfs-gui.sh`, with any selected lock: `stage` checks every locked
 `.apk`'s sha256, then extracts each one's data segment only (never its install
 scripts; a package carrying any is refused unless `HANDLED_SCRIPTS` says how
-the image reproduces them) into a staged root; `size` works out the image's
+the image reproduces them, or the package is filtered to listed `paths=...`,
+in which case only those paths are extracted and its install scripts are
+skipped) into a staged root; `size` works out the image's
 size and inode count from the staged content, the same on every host. `files`
 is `tools/fetch-alpine-packages.sh`'s: the lock, parsed and checked here, as
 `mirror-path file sha256` lines (the path under an Alpine-layout mirror's
@@ -55,7 +57,7 @@ import tarfile
 import urllib.request
 import zlib
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -227,21 +229,60 @@ def parse_index(text: str, repo: str) -> dict[str, Package]:
     return packages
 
 
+_GLOB_CHARS = frozenset("*?[]")
+
+
+def _parse_filter_paths(raw: str, where: str) -> tuple[str, ...]:
+    """Parse a comma-separated list of literal relative paths for a filtered
+    package. Globs, empty entries, whitespace, leading/trailing slashes, `.` or
+    `..` segments, control paths and duplicates are refused."""
+    if not raw:
+        raise LockError(f"{where}: empty path filter")
+    paths: list[str] = []
+    seen: set[str] = set()
+    for p in raw.split(","):
+        if not p:
+            raise LockError(f"{where}: empty path in filter {raw!r}")
+        if any(ch in _GLOB_CHARS for ch in p):
+            raise LockError(f"{where}: globs are not allowed in path filter: {p!r}")
+        if any(ch.isspace() for ch in p):
+            raise LockError(f"{where}: whitespace in path filter: {p!r}")
+        parts = _safe_parts(p)
+        if "/".join(parts) != p:
+            raise LockError(f"{where}: path must be a canonical relative path: {p!r}")
+        if p in seen:
+            raise LockError(f"{where}: duplicate path {p!r}")
+        seen.add(p)
+        paths.append(p)
+    return tuple(paths)
+
+
+def split_wanted(spec: str, where: str = "wanted") -> tuple[str, tuple[str, ...]]:
+    """Split a wanted specification (`pkg` or `pkg:path,path`) into `(name, paths)`."""
+    name, sep, raw_paths = spec.partition(":")
+    if not _NAME.fullmatch(name):
+        raise LockError(f"{where}: not a package name: {spec!r}")
+    if not sep:
+        return name, ()
+    return name, _parse_filter_paths(raw_paths, where)
+
+
 def parse_wanted(text: str, packages_file: str = "alpine-packages.txt") -> list[str]:
-    """Parse the selected packages file: a name per line, `#` comments."""
-    names = []
+    """Parse the selected packages file: `name` or `name:path,path` per line, `#` comments."""
+    specs: list[str] = []
+    seen_names: set[str] = set()
     for n, line in enumerate(text.splitlines(), 1):
         word = line.split("#", 1)[0].strip()
         if not word:
             continue
-        if not _NAME.fullmatch(word):
-            raise LockError(f"{packages_file}:{n}: not a package name: {word!r}")
-        if word in names:
-            raise LockError(f"{packages_file}:{n}: {word} listed twice")
-        names.append(word)
-    if not names:
+        name, _ = split_wanted(word, f"{packages_file}:{n}")
+        if name in seen_names:
+            raise LockError(f"{packages_file}:{n}: {name} listed twice")
+        seen_names.add(name)
+        specs.append(word)
+    if not specs:
         raise LockError(f"{packages_file} names no package")
-    return names
+    return specs
 
 
 # --- Resolution ----------------------------------------------------------------
@@ -250,6 +291,7 @@ def parse_wanted(text: str, packages_file: str = "alpine-packages.txt") -> list[
 @dataclass(frozen=True)
 class Resolution:
     packages: tuple[Package, ...]
+    paths: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def repos(self) -> list[str]:
@@ -258,7 +300,7 @@ class Resolution:
 
 
 def resolve(
-    wanted: list[str],
+    wanted: Sequence[str],
     available: dict[str, Package],
     installed: dict[str, Package],
     packages_file: str = "alpine-packages.txt",
@@ -278,8 +320,15 @@ def resolve(
     An `i:` atom `!name` holds while nothing meets `name`, and must still
     hold in the result (an error otherwise). A conflict (`!name`) in a
     chosen or installed package's `D:` met by the result is an error, and
-    so is an installed package too old or too new for an atom naming it."""
+    so is an installed package too old or too new for an atom naming it.
+
+    A filtered entry (`pkg:path,path`) locks `pkg` without following its
+    dependencies and does not satisfy other packages' dependencies or
+    `install_if` rules; another package needing a filtered package whole is an
+    error."""
     chosen: dict[str, Package] = {}
+    filtered: dict[str, tuple[str, ...]] = {}
+    filtered_pkgs: dict[str, Package] = {}
 
     def met(dep: Dep) -> bool:
         return any(p.satisfies(dep) for p in (*installed.values(), *chosen.values()))
@@ -324,12 +373,20 @@ def resolve(
             dep, needed_by = queue.popleft()
             if met(dep):
                 continue
+            if dep.name in filtered:
+                raise LockError(
+                    f"{needed_by} needs {dep.name} whole, but {packages_file} filters it"
+                )
             # Unmet, so an installed package of that name is the wrong version.
             if (wrong := installed.get(dep.name)) is not None:
                 raise LockError(
                     f"{needed_by} needs {dep}, but the minirootfs has {wrong.name}-{wrong.version}"
                 )
             pkg = candidate(dep, needed_by)
+            if pkg.name in filtered:
+                raise LockError(
+                    f"{needed_by} needs {pkg.name} whole, but {packages_file} filters it"
+                )
             # An index package chosen already would have met `dep`; one the
             # minirootfs has at another version may provide it here.
             if pkg.name in installed:
@@ -338,7 +395,24 @@ def resolve(
                 )
             choose(pkg)
 
-    for name in wanted:
+    seen_wanted: set[str] = set()
+    for spec in wanted:
+        name, paths = split_wanted(spec, packages_file)
+        if name in seen_wanted:
+            raise LockError(f"{packages_file}: {name} listed twice")
+        seen_wanted.add(name)
+        if paths:
+            if name in installed:
+                raise LockError(
+                    f"{packages_file} filters {name}, which is already in the minirootfs"
+                )
+            if name not in available:
+                providers = sorted(p.name for p in available.values() if p.satisfies(Dep(name)))
+                hint = f" ({', '.join(providers)} provide it: name one)" if providers else ""
+                raise LockError(f"{packages_file} names {name}, which the index lacks{hint}")
+            filtered[name] = tuple(sorted(paths))
+            filtered_pkgs[name] = available[name]
+            continue
         if name in installed:
             continue
         if name not in available:
@@ -349,12 +423,18 @@ def resolve(
     drain()
 
     while True:
+        for name, p in sorted(filtered_pkgs.items()):
+            if p.install_if and all(holds(d) for d in p.install_if):
+                raise LockError(
+                    f"{name} joined by install_if whole, but {packages_file} filters it"
+                )
         joining = [
             p
             for name, p in sorted(available.items())
             if p.install_if
             and name not in chosen
             and name not in installed
+            and name not in filtered
             and all(holds(d) for d in p.install_if)
         ]
         if not joining:
@@ -382,7 +462,10 @@ def resolve(
                 if clash:
                     raise LockError(f"{pkg.name} conflicts with {dep.name} ({', '.join(clash)})")
 
-    return Resolution(tuple(sorted(chosen.values(), key=lambda p: p.name)))
+    return Resolution(
+        tuple(sorted((*chosen.values(), *filtered_pkgs.values()), key=lambda p: p.name)),
+        filtered,
+    )
 
 
 def merge_repos(indexes: list[dict[str, Package]]) -> dict[str, Package]:
@@ -404,6 +487,7 @@ class Locked:
     version: str
     repo: str
     sha256: str
+    paths: tuple[str, ...] = ()
 
     @property
     def filename(self) -> str:
@@ -418,8 +502,8 @@ class Lock:
 
 
 def parse_lock(text: str) -> Lock:
-    """`tools/alpine-packages.lock`: `#` header lines (one `# minirootfs
-    <version>`), then `name version repo sha256` lines, sorted by name, each
+    """`tools/alpine-*.lock`: `#` header lines (one `# minirootfs <version>`),
+    then `name version repo sha256 [paths=a,b]` lines, sorted by name, each
     name once."""
     minirootfs = None
     packages: list[Locked] = []
@@ -432,9 +516,18 @@ def parse_lock(text: str) -> Lock:
                 minirootfs = words[1]
             continue
         words = line.split()
-        if len(words) != 4:
-            raise LockError(f"lock:{n}: want `name version repo sha256`, got {line!r}")
-        name, version, repo, sha = words
+        if len(words) not in (4, 5):
+            raise LockError(
+                f"lock:{n}: want `name version repo sha256` (optional `paths=a,b`), got {line!r}"
+            )
+        name, version, repo, sha = words[:4]
+        paths: tuple[str, ...] = ()
+        if len(words) == 5:
+            if not words[4].startswith("paths="):
+                raise LockError(
+                    f"lock:{n}: want `name version repo sha256` (optional `paths=a,b`), got {line!r}"
+                )
+            paths = _parse_filter_paths(words[4][len("paths=") :], f"lock:{n}")
         if not _NAME.fullmatch(name) or not _VERSION.fullmatch(version):
             raise LockError(f"lock:{n}: bad name or version {name!r} {version!r}")
         if repo not in DEFAULT_REPOS:
@@ -443,7 +536,7 @@ def parse_lock(text: str) -> Lock:
             raise LockError(f"lock:{n}: bad sha256 {sha!r}")
         if packages and name <= packages[-1].name:
             raise LockError(f"lock:{n}: {name} is out of order or listed twice")
-        packages.append(Locked(name, version, repo, sha))
+        packages.append(Locked(name, version, repo, sha, paths))
     if minirootfs is None:
         raise LockError("lock: no `# minirootfs <version>` line")
     if not packages:
@@ -477,8 +570,10 @@ def format_lock(
         }
         hashes = {p.name: p.sha256 for p in resolution.packages}
         minirootfs = resolution.minirootfs
-        resolution = Resolution(resolution.packages)
+        filtered = {p.name: p.paths for p in resolution.packages if p.paths}
+        resolution = Resolution(resolution.packages, filtered)
     assert hashes is not None and indexes is not None
+    has_filter = bool(resolution.paths)
     lines = [
         LOCK_HEADER.replace("tools/alpine-packages.lock", lock_file),
         f"# Alpine {ALPINE_BRANCH} {ARCH}, the closure of {packages_file} less the",
@@ -487,8 +582,17 @@ def format_lock(
     for repo in resolution.repos:
         description, sha = indexes[repo]
         lines.append(f"#   {repo}/{ARCH}/APKINDEX.tar.gz {description} sha256 {sha}")
-    lines += [f"# minirootfs {minirootfs}", "# name version repo sha256"]
-    lines += [f"{p.name} {p.version} {p.repo} {hashes[p.name]}" for p in resolution.packages]
+    if has_filter:
+        lines.append("# filtered packages contribute only their listed paths")
+    columns = (
+        "# name version repo sha256 [paths=a,b]" if has_filter else "# name version repo sha256"
+    )
+    lines += [f"# minirootfs {minirootfs}", columns]
+    for p in resolution.packages:
+        suffix = (
+            f" paths={','.join(resolution.paths[p.name])}" if p.name in resolution.paths else ""
+        )
+        lines.append(f"{p.name} {p.version} {p.repo} {hashes[p.name]}{suffix}")
     return "\n".join(lines) + "\n"
 
 
@@ -639,6 +743,7 @@ def extract_data(
     dest: Path,
     replaceable: frozenset[str] = frozenset(),
     pending_modes: Mapping[Path, int] | None = None,
+    only_paths: Collection[str] | None = None,
 ) -> Extracted:
     """Extract an `.apk`'s data segment into `dest`. Stricter than apk,
     which overwrites any file no package owns: a path already in `dest` (the
@@ -652,18 +757,38 @@ def extract_data(
     (`pending_modes`, not yet applied) and this archive gives another is an
     error; one the minirootfs made takes the package's mode, as apk sets it
     (the minirootfs' own modes went through the umask of
-    tools/fetch-deps.sh's extraction). Owners and times are left to
-    mkrootfs-dev.sh."""
+    tools/fetch-deps.sh's extraction). When `only_paths` is given, only those
+    exact non-directory paths (and their ancestor directories) are extracted, and
+    any listed path missing from the archive is an error. Owners and times are
+    left to mkrootfs-dev.sh."""
     pending = pending_modes or {}
+    wanted: frozenset[str] | None = frozenset(only_paths) if only_paths is not None else None
+    ancestors: set[str] = set()
+    if wanted is not None:
+        for rel in wanted:
+            segs = rel.split("/")
+            for i in range(1, len(segs)):
+                ancestors.add("/".join(segs[:i]))
+    found: set[str] = set()
     written = []
     replaced = set()
     dir_modes: dict[Path, int] = {}
     with tarfile.open(fileobj=io.BytesIO(apk.data), mode="r:gz") as tar:
         for m in tar:
             parts = _safe_parts(m.name)
+            rel = "/".join(parts)
+            if wanted is not None:
+                if m.isdir():
+                    if rel in wanted:
+                        raise LockError(f"{rel}: filtered path is a directory, list its files")
+                    if rel not in ancestors:
+                        continue
+                else:
+                    if rel not in wanted:
+                        continue
+                    found.add(rel)
             parent = _real_parent(dest, parts)
             path = parent / parts[-1]
-            rel = "/".join(parts)
             if m.isdir():
                 if path.is_symlink() or (path.exists() and not path.is_dir()):
                     raise LockError(f"{rel}: a directory over a file")
@@ -696,6 +821,8 @@ def extract_data(
             else:
                 raise LockError(f"{rel}: a device node or FIFO, which the image doesn't take")
             written.append(rel)
+    if wanted is not None and (missing := wanted - found):
+        raise LockError(f"filtered path(s) not found in .apk: {', '.join(sorted(missing))}")
     return Extracted(tuple(written), frozenset(replaced), dir_modes)
 
 
@@ -879,26 +1006,28 @@ def stage(
             raise LockError(
                 f"{path}: sha256 {got}, the lock says {pkg.sha256}: run `make {deps_target}`"
             )
-        apks.append((pkg.name, split_apk(data)))
+        apks.append((pkg, split_apk(data)))
     handled = []
-    for name, apk in apks:
+    for pkg, apk in apks:
+        if pkg.paths:
+            continue
         for script, sha in apk.scripts:
-            how = HANDLED_SCRIPTS.get((name, script, sha))
+            how = HANDLED_SCRIPTS.get((pkg.name, script, sha))
             if how is None:
                 raise LockError(
-                    f"{name} carries {script} (sha256 {sha}), which the image never runs: work "
+                    f"{pkg.name} carries {script} (sha256 {sha}), which the image never runs: work "
                     "out what it does, reproduce it in alpine-lock.py ca-store and list it in "
                     "tools/alpine-lock.py's HANDLED_SCRIPTS"
                 )
-            handled.append((name, script, how))
+            handled.append((pkg.name, script, how))
     installed_db = (minirootfs / "lib/apk/db/installed").read_text()
     check_triggers(minirootfs, parse_index(installed_db, "installed"))
     owned = owned_paths(installed_db)
     links = frozenset(busybox_links(dest, owned))
     replaced: set[str] = set()
     dir_modes: dict[Path, int] = {}
-    for _, apk in apks:
-        out = extract_data(apk, dest, links - replaced, dir_modes)
+    for pkg, apk in apks:
+        out = extract_data(apk, dest, links - replaced, dir_modes, only_paths=pkg.paths or None)
         replaced |= out.replaced
         dir_modes |= out.dir_modes
     apply_dir_modes(dir_modes)
@@ -919,7 +1048,7 @@ OPENSSL_DIRS = ("/opt/homebrew/opt/openssl@3/bin", "/usr/local/opt/openssl@3/bin
 
 def locks_ca_certificates(lock: Lock) -> bool:
     """Whether the lock requires the CA package's trigger effects."""
-    return any(p.name == "ca-certificates" for p in lock.packages)
+    return any(p.name == "ca-certificates" and not p.paths for p in lock.packages)
 
 
 def find_openssl(env: Mapping[str, str] | None = None) -> Path:
@@ -1138,6 +1267,18 @@ def cmd_lock(a: argparse.Namespace) -> int:
             raise LockError(f"{pkg.filename}: {exc}") from None
         if not parts.has_datahash:
             raise LockError(f"{pkg.filename}: its .PKGINFO gives no datahash for the data segment")
+        if pkg.name in resolution.paths:
+            with tarfile.open(fileobj=io.BytesIO(parts.data), mode="r:gz") as tar:
+                members = {"/".join(_safe_parts(m.name)): m.isdir() for m in tar}
+            for wanted_path in resolution.paths[pkg.name]:
+                if wanted_path not in members:
+                    raise LockError(
+                        f"{pkg.filename}: filtered path {wanted_path!r} not found in .apk"
+                    )
+                if members[wanted_path]:
+                    raise LockError(
+                        f"{pkg.filename}: filtered path {wanted_path!r} is a directory, list its files"
+                    )
         if downloaded:
             tmp = path.with_suffix(".apk.part")
             tmp.write_bytes(data)
@@ -1160,13 +1301,19 @@ def cmd_lock(a: argparse.Namespace) -> int:
     return 0
 
 
+_DEPS_TARGETS = {
+    "alpine-runtimes.lock": "deps-runtimes",
+    "alpine-gui.lock": "deps-gui",
+}
+
+
 def cmd_stage(a: argparse.Namespace) -> int:
     staged = stage(
         parse_lock(a.lock.read_text()),
         a.apk_dir,
         a.minirootfs,
         a.dest,
-        "deps-runtimes" if a.lock.name == "alpine-runtimes.lock" else "deps-dev",
+        _DEPS_TARGETS.get(a.lock.name, "deps-dev"),
     )
     for name, script, how in staged.handled:
         print(f"install script not run, reproduced: {name} {script}: {how}")

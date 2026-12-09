@@ -60,6 +60,7 @@ jobs:
             !build/deps/zig.tmp.*
             !build/deps/libc-test
             !build/deps/alpine-packages
+            !build/deps/alpine-gui
           key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
 
       - run: make deps
@@ -99,23 +100,30 @@ jobs:
         run: |
           tools/mirror-alpine-packages.sh check
           tools/mirror-alpine-packages.sh check tools/alpine-runtimes.lock
+          tools/mirror-alpine-packages.sh check tools/alpine-gui.lock
 
-      # Alpine developer image (#344): tests/harness/test_rootfs_dev.py and
-      # tests/harness/test_netfix.py check the locked packages and built image.
-      - name: Restore the Alpine developer image's packages
+      # Alpine developer (#344) and GUI (#695) images: tests/harness/test_rootfs_dev.py,
+      # tests/harness/test_rootfs_gui.py and tests/harness/test_netfix.py check the
+      # locked packages and built images.
+      - name: Restore the Alpine image packages
         uses: actions/cache/restore@v6
         with:
-          path: build/deps/alpine-packages
-          key: alpine-packages-${{ hashFiles('tools/alpine-packages.lock') }}
+          path: |
+            build/deps/alpine-packages
+            build/deps/alpine-gui
+          key: alpine-packages-${{ hashFiles('tools/alpine-packages.lock', 'tools/alpine-gui.lock') }}
           restore-keys: alpine-packages-
-      - name: Fetch the Alpine developer image's packages
+      - name: Fetch the Alpine image packages
         timeout-minutes: 15
         env:
           LUMEN_APK_MAX_TIME: 300
-        run: make deps-dev
+        run: make deps-dev deps-gui
       - name: Build the Alpine developer image
         timeout-minutes: 5
         run: make rootfs-dev
+      - name: Build the Alpine GUI image
+        timeout-minutes: 5
+        run: make rootfs-gui
 
       - name: Host tests (Rust crates and harness self-tests)
         id: host-tests
@@ -206,6 +214,7 @@ jobs:
             !build/deps/zig.tmp.*
             !build/deps/libc-test
             !build/deps/alpine-packages
+            !build/deps/alpine-gui
           key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
 
       - run: make deps
@@ -220,6 +229,7 @@ jobs:
             !build/deps/zig.tmp.*
             !build/deps/libc-test
             !build/deps/alpine-packages
+            !build/deps/alpine-gui
           key: ${{ steps.deps-cache.outputs.cache-primary-key }}
 
       # musl libc-test (#345): the pinned zig and libc-test checkout, keyed on
@@ -257,24 +267,28 @@ jobs:
       # (about 5 s), not cached. A cold cache fetches from dl-cdn, and the durable
       # mirror serves any file dl-cdn doesn't give (a dropped build, or dl-cdn
       # down; tools/fetch-alpine-packages.sh), each try capped at 300 s.
-      - name: Restore the Alpine developer image's packages
+      - name: Restore the Alpine image packages
         id: apk-cache
         uses: actions/cache/restore@v6
         with:
-          path: build/deps/alpine-packages
-          key: alpine-packages-${{ hashFiles('tools/alpine-packages.lock') }}
+          path: |
+            build/deps/alpine-packages
+            build/deps/alpine-gui
+          key: alpine-packages-${{ hashFiles('tools/alpine-packages.lock', 'tools/alpine-gui.lock') }}
           restore-keys: alpine-packages-
-      - name: Fetch the Alpine developer image's packages
+      - name: Fetch the Alpine image packages
         id: apk-fetch
         timeout-minutes: 15
         env:
           LUMEN_APK_MAX_TIME: 300
-        run: make deps-dev
-      - name: Save the Alpine developer image's packages
+        run: make deps-dev deps-gui
+      - name: Save the Alpine image packages
         if: matrix.shard == 1 && steps.apk-fetch.outcome == 'success' && steps.apk-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: build/deps/alpine-packages
+          path: |
+            build/deps/alpine-packages
+            build/deps/alpine-gui
           key: ${{ steps.apk-cache.outputs.cache-primary-key }}
 
       - run: make build
@@ -284,6 +298,9 @@ jobs:
       - name: Build the Alpine developer image
         timeout-minutes: 5
         run: make rootfs-dev
+      - name: Build the Alpine GUI image
+        timeout-minutes: 5
+        run: make rootfs-gui
       - name: QEMU scenarios (boot, crash reports, in-kernel tests, golden images)
         id: scenarios
         env:
@@ -386,6 +403,7 @@ jobs:
             !build/deps/zig.tmp.*
             !build/deps/libc-test
             !build/deps/alpine-packages
+            !build/deps/alpine-gui
           key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
 
       - run: make deps
