@@ -2998,13 +2998,16 @@ impl AddressSpace {
         // Enforce `StackGrowth` and `RLIMIT_AS` before extending the committed
         // stack low-water mark (Linux v6.12 `mm/mmap.c::acct_stack_growth` ->
         // `may_expand_vm` -> SIGSEGV; GUP paths pass `StackGrowth::Deny`).
-        if inner.stack_bounds().uncommitted(&vma, page_va.as_u64()) {
+        // `grow` counts only Reservation extents in the span; `Moved` and other
+        // VMAs there are already in `total_bytes` and holes map nothing (#648).
+        let stack = inner.stack_bounds();
+        if stack.uncommitted(&vma, page_va.as_u64()) {
             let StackGrowth::Allow { rlimit_as } = growth else {
                 return FaultResult::Invalid;
             };
-            let grow = inner.stack_committed - page_va.as_u64();
+            let grow = inner.vmas.stack_growth_bytes(stack, page_va.as_u64());
             let limits = VmLimits { rlimit_as, ..VmLimits::UNLIMITED };
-            if inner.vmas.check_expand(limits, inner.stack_bounds(), grow, false, None).is_err() {
+            if inner.vmas.check_expand(limits, stack, grow, false, None).is_err() {
                 return FaultResult::Invalid;
             }
         }
@@ -3031,7 +3034,7 @@ impl AddressSpace {
         if let Err(err) = unsafe { map_zeroed_reserved(self, page_va, prot_to_attrs(vma.prot), &mut reservation) } {
             return map_error_fault(err);
         }
-        if inner.stack_bounds().uncommitted(&vma, page_va.as_u64()) {
+        if stack.uncommitted(&vma, page_va.as_u64()) {
             inner.stack_committed = page_va.as_u64();
             return FaultResult::Resolved(Resolution::Stack);
         }
@@ -8330,6 +8333,68 @@ crate::ktest!(
         let zero_data = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0, rlimit_data_max: 0 };
         space.mprotect_with_limits(dst, PAGE_SIZE, Prot::READ, zero_data).map_err(|_| "ro")?;
         space.mprotect_with_limits(dst, PAGE_SIZE, RW, zero_data).map_err(|_| "rw")?;
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn stack_growth_past_a_moved_page_charges_only_the_reservation() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let (_bottom, committed) = space.install_test_stack(64, 32)?;
+        let fixed = u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED);
+
+        // Populate a committed stack page and move it to `committed - 3P`,
+        // splitting `[committed - 5P, committed)` into Reservation `[c - 5P, c - 3P)`,
+        // Moved `[c - 3P, c - 2P)`, and Reservation `[c - 2P, c)`.
+        kassert!(space.handle_page_fault(committed, FAULT_USER | FAULT_WRITE).is_resolved());
+        let before = space.statm().size;
+        let moved_dst = committed - 3 * PAGE_SIZE;
+        kassert_eq!(
+            space.mremap(committed, PAGE_SIZE, PAGE_SIZE, fixed, moved_dst, u64::MAX, VmLimits::UNLIMITED),
+            Ok(moved_dst)
+        );
+        kassert_eq!(space.inner.lock().vmas.find(moved_dst).ok_or("moved vma")?.stack, lumen_vm::StackRole::Moved);
+        kassert_eq!(space.stack_committed_for_test(), committed);
+        kassert_eq!(space.statm().size, before);
+
+        // Faulting at `committed - 5P` grows the stack reservation by 4 pages
+        // (2 below + 2 above the moved page; not 5 for the whole span, not 2 for
+        // the faulting piece alone, and not 1).
+        let target = committed - 5 * PAGE_SIZE;
+        let total = before * PAGE_SIZE;
+
+        // Limit one page short of the 4-page growth refuses and leaves `stack_committed` unchanged.
+        kassert_eq!(
+            space.handle_page_fault_with(
+                target,
+                FAULT_USER | FAULT_WRITE,
+                StackGrowth::Allow { rlimit_as: total + 3 * PAGE_SIZE },
+            ),
+            FaultResult::Invalid
+        );
+        kassert_eq!(space.stack_committed_for_test(), committed);
+        kassert!(file_vm_leaf(&space, target).is_none());
+
+        // Limit at the exact 4-page growth resolves as `Resolution::Stack`.
+        kassert_eq!(
+            space.handle_page_fault_with(
+                target,
+                FAULT_USER | FAULT_WRITE,
+                StackGrowth::Allow { rlimit_as: total + 4 * PAGE_SIZE },
+            ),
+            FaultResult::Resolved(Resolution::Stack)
+        );
+        kassert_eq!(space.stack_committed_for_test(), target);
+        kassert!(file_vm_leaf(&space, target).is_some());
+        kassert_eq!(space.statm().size, before + 4);
+
+        // `StackGrowth::Deny` remains refused below the new `stack_committed`.
+        kassert_eq!(
+            space.handle_page_fault_with(target - PAGE_SIZE, FAULT_USER | FAULT_WRITE, StackGrowth::Deny),
+            FaultResult::Invalid
+        );
+        kassert_eq!(space.stack_committed_for_test(), target);
         Ok(())
     }
 );

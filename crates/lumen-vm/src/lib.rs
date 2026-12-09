@@ -668,6 +668,25 @@ impl VmaMap {
         total
     }
 
+    /// Bytes by which [`Self::total_bytes`] rises when `stack.committed` drops
+    /// to `new_committed` (page-aligned): the sum of [`StackRole::Reservation`]
+    /// VMA extents inside `[new_committed, stack.committed)` (zero if
+    /// `new_committed >= stack.committed`).
+    pub fn stack_growth_bytes(&self, stack: StackBounds, new_committed: u64) -> u64 {
+        if new_committed >= stack.committed {
+            return 0;
+        }
+        let mut total = 0u64;
+        for vma in self.overlapping(new_committed, stack.committed) {
+            if matches!(vma.stack, StackRole::Reservation) {
+                let lo = vma.start.max(new_committed);
+                let hi = vma.end.min(stack.committed);
+                total = total.saturating_add(hi.saturating_sub(lo));
+            }
+        }
+        total
+    }
+
     /// Enforce `RLIMIT_AS` and `RLIMIT_DATA` (Linux v6.12 `mm/mmap.c::may_expand_vm`)
     /// for adding `add_bytes` (page-aligned) of a mapping with data-mapping
     /// status `is_data`, optionally replacing existing mappings in `replace`.
@@ -2645,5 +2664,95 @@ mod tests {
         assert_eq!(map.protect_with_limits(big.start, 64 * mib, RW, low_as_unlim_data, stack), Ok(()));
         assert_eq!(map.data_bytes(), 64 * mib);
         assert_invariants(&map);
+    }
+
+    #[test]
+    fn stack_growth_charges_only_reservation_pieces() {
+        let bottom = USER_STACK_TOP - 32 * P;
+        let committed = USER_STACK_TOP - 8 * P;
+        let stack = StackBounds::new(bottom, committed);
+
+        let check = |map: &VmaMap, new_committed: u64, want: u64| {
+            assert_invariants(map);
+            let before = map.total_bytes(stack);
+            let after = map.total_bytes(StackBounds::new(stack.bottom, new_committed));
+            let grow = map.stack_growth_bytes(stack, new_committed);
+            assert_eq!(grow, want);
+            assert_eq!(grow, after - before);
+            let exact = VmLimits { rlimit_as: before + grow, ..VmLimits::UNLIMITED };
+            assert_eq!(map.check_expand(exact, stack, grow, false, None), Ok(()));
+            if grow > 0 {
+                let under = VmLimits { rlimit_as: before + grow - P, ..VmLimits::UNLIMITED };
+                assert_eq!(map.check_expand(under, stack, grow, false, None), Err(VmError::NoMem));
+            }
+        };
+
+        // 1. Plain reservation: no-op at/above committed, exact delta below.
+        let mut plain = VmaMap::new();
+        plain.map_stack(bottom, 32 * P, RW).unwrap();
+        assert_eq!(plain.stack_growth_bytes(stack, committed + P), 0);
+        check(&plain, committed, 0);
+        check(&plain, committed - 3 * P, 3 * P);
+        check(&plain, bottom, 24 * P);
+
+        // 2. Reservation split by `protect` inside the span: every piece stays
+        //    `StackRole::Reservation`, so faulting at `committed - 6P` charges all 6P.
+        let mut with_protect = plain.clone();
+        with_protect.protect(committed - 4 * P, 2 * P, Prot::READ).unwrap();
+        assert_eq!(with_protect.find(committed - 4 * P).unwrap().stack, StackRole::Reservation);
+        assert_eq!(with_protect.find(committed - 4 * P).unwrap().prot, Prot::READ);
+        check(&with_protect, committed - 6 * P, 6 * P);
+
+        // 3. A `Moved` VMA in the span (committed stack page moved right below `committed`):
+        //    growing 1 page past it charges 1P, not 2P.
+        let mut with_moved = plain.clone();
+        with_moved.remap_to(committed, P, committed - P, P, stack).unwrap();
+        assert_eq!(with_moved.find(committed - P).unwrap().stack, StackRole::Moved);
+        check(&with_moved, committed - 2 * P, P);
+        check(&with_moved, committed - 5 * P, 4 * P);
+
+        // 4. A `MAP_FIXED` non-stack VMA (`StackRole::None`) in the span:
+        //    already charged in `total_bytes`, excluded from growth.
+        let mut with_fixed = plain.clone();
+        with_fixed.map_fixed(committed - 3 * P, 2 * P, RW).unwrap();
+        assert_eq!(with_fixed.find(committed - 3 * P).unwrap().stack, StackRole::None);
+        check(&with_fixed, committed - 4 * P, 2 * P);
+        check(&with_fixed, committed - 6 * P, 4 * P);
+
+        // 5. An unmapped hole in the span: nothing mapped there, excluded from growth.
+        let mut with_hole = plain.clone();
+        with_hole.unmap(committed - 4 * P, 2 * P).unwrap();
+        assert!(with_hole.find(committed - 4 * P).is_none());
+        check(&with_hole, committed - 5 * P, 3 * P);
+
+        // 6. Combined: `Moved` VMA, `MAP_FIXED` non-stack VMA, and hole in the span,
+        //    with a reservation piece straddling `committed`.
+        //    Layout below `committed` (`c`, with `bottom = c - 24P`):
+        //      [c - 2P, c)      : 2P Reservation
+        //      [c - 3P, c - 2P) : 1P Moved
+        //      [c - 5P, c - 3P) : 2P Reservation
+        //      [c - 7P, c - 5P) : 2P None (MAP_FIXED)
+        //      [c - 9P, c - 7P) : 2P Reservation
+        //      [c - 12P, c - 9P): 3P hole
+        //      [bottom, c - 12P): 12P Reservation
+        let mut combined = plain.clone();
+        combined.remap_to(committed + 2 * P, P, committed - 3 * P, P, stack).unwrap(); // 1P Moved
+        combined.map_fixed(committed - 7 * P, 2 * P, Prot::READ).unwrap(); // 2P None
+        combined.unmap(committed - 12 * P, 3 * P).unwrap(); // 3P hole
+        assert_eq!(combined.find(committed - 3 * P).unwrap().stack, StackRole::Moved);
+        assert_eq!(combined.find(committed - 7 * P).unwrap().stack, StackRole::None);
+        assert!(combined.find(committed - 12 * P).is_none());
+        assert_eq!(combined.find(bottom).unwrap().stack, StackRole::Reservation);
+        // `new_committed` inside the `Moved` VMA (`c - 3P`): only [c - 2P, c) is Reservation -> 2P.
+        check(&combined, committed - 3 * P, 2 * P);
+        // `new_committed` inside the non-stack VMA (`c - 6P`): [c - 5P, c - 3P) (2P) + [c - 2P, c) (2P) -> 4P.
+        check(&combined, committed - 6 * P, 4 * P);
+        // `new_committed` inside the hole (`c - 11P`): [c - 9P, c - 7P) (2P) + [c - 5P, c - 3P) (2P) + [c - 2P, c) (2P) -> 6P.
+        check(&combined, committed - 11 * P, 6 * P);
+        // Fault in the lowest piece, strictly above `bottom` (lowest piece straddles `new_committed`):
+        // span = 23P, obstacles = 1P Moved + 2P None + 3P hole = 6P -> 17P reservation growth.
+        check(&combined, bottom + P, 17 * P);
+        // Fault at the very bottom of the lowest piece: span = 24P, obstacles = 6P -> 18P growth.
+        check(&combined, bottom, 18 * P);
     }
 }

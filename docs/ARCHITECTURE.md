@@ -7675,9 +7675,19 @@ PR needs a heavy run on KVM.
       - A fault there is an ordinary demand fault, never stack growth.
       - Fork copies it.
       - It never merges with a `Reservation` piece.
-    - **Lumen departs:** a `Moved` VMA doesn't grow down. Linux's keeps
-      `VM_GROWSDOWN` and could expand on a fault in the gap below it. No
-      test or census does this.
+    - **Lumen departs:**
+      - A `Moved` VMA doesn't grow down. Linux's keeps `VM_GROWSDOWN` and
+        could expand on a fault in the gap below it. No test or census does
+        this.
+      - Demand stack growth charges `RLIMIT_AS` only for
+        `StackRole::Reservation` extents between the fault and
+        `stack_committed` (`VmaMap::stack_growth_bytes`, #648), as Linux
+        v6.12 `acct_stack_growth` charges only the stack VMA's own growth.
+        Two things differ from Linux and stay so: `expand_downwards` refuses
+        growth within `stack_guard_gap` (256 pages by default) of an accessible
+        non-stack mapping below the stack where Lumen grows past it, and
+        `acct_stack_growth` re-checks `RLIMIT_STACK` at growth where Lumen
+        fixes the reservation size at `execve`.
   - **Tests:**
     - **lumen-vm host tests:**
       - the existing `stack_identity_...` test now expects `Moved`;
