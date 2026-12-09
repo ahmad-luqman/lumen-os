@@ -18339,18 +18339,21 @@ libwayland would post on the dead object, which the encoder refuses).
   - **One keymap per Lumen layout,** under `kernel/assets/xkb/`, with an
     XKB name for each:
 
-    | Lumen | `--model` | `--layout` | `--variant` |
-    |---|---|---|---|
-    | `us` | `pc105` | `us` | |
-    | `uk` | `pc105` | `gb` | |
-    | `de` | `pc105` | `de` | |
-    | `fr` | `pc105` | `fr` | |
-    | `no` | `pc105` | `no` | |
-    | `se` | `pc105` | `se` | |
-    | `jp` | `jp106` | `jp` | |
-    | `dvorak` | `pc105` | `us` | `dvorak` |
-    | `colemak` | `pc105` | `us` | `colemak` |
+    | Lumen | `--model` | `--layout` | `--variant` | `--options` |
+    |---|---|---|---|---|
+    | `us` | `pc105` | `us` | | |
+    | `uk` | `pc105` | `gb` | | |
+    | `de` | `pc105` | `de` | | |
+    | `fr` | `pc105` | `fr` | | |
+    | `no` | `pc105` | `no` | | |
+    | `se` | `pc105` | `se` | | |
+    | `jp` | `jp106` | `jp` | | |
+    | `dvorak` | `pc105` | `us` | `dvorak` | |
+    | `colemak` | `pc105` | `us` | `colemak` | `lv3:ralt_alt` |
 
+  - colemak gets `lv3:ralt_alt`: xkeyboard-config's `us(colemak)` makes
+    Right Alt `ISO_Level3_Shift`, but Lumen's colemak has no AltGr layer and
+    reports Right Alt as Mod1, so the keymap must agree.
   - The lead generates each keymap on Linux, before W3 starts, with
     `tools/gen-xkb-keymaps.sh` (owned by W3): `xkbcli compile-keymap
     --rules evdev` with the table's model, layout and variant, from the
