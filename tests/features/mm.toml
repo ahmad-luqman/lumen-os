@@ -358,3 +358,11 @@ tests = [
     "ktest:lumen_kernel::mm::user_vm::mremap_fixed_unmap_order_and_dontunmap_rejection",
     "scenario:test_linux_proc::test_rlimit_as_data_and_fsize",
 ]
+
+[[feature]]
+name = "Demand stack growth charges only StackRole::Reservation pieces against RLIMIT_AS (#648): VmaMap::stack_growth_bytes excludes Moved VMAs, MAP_FIXED mappings and holes between the fault and stack_committed"
+milestone = "post-M11"
+tests = [
+    "cargo:lumen-vm",
+    "ktest:lumen_kernel::mm::user_vm::stack_growth_past_a_moved_page_charges_only_the_stack",
+]
