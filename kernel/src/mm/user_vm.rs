@@ -3034,7 +3034,7 @@ impl AddressSpace {
         if let Err(err) = unsafe { map_zeroed_reserved(self, page_va, prot_to_attrs(vma.prot), &mut reservation) } {
             return map_error_fault(err);
         }
-        if inner.stack_bounds().uncommitted(&vma, page_va.as_u64()) {
+        if stack.uncommitted(&vma, page_va.as_u64()) {
             inner.stack_committed = page_va.as_u64();
             return FaultResult::Resolved(Resolution::Stack);
         }
@@ -8344,7 +8344,7 @@ crate::ktest!(
         let (_bottom, committed) = space.install_test_stack(64, 32)?;
         let fixed = u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED);
 
-        // Populate a committed stack page and move it to just below `stack_committed`,
+        // Populate a committed stack page and move it to `committed - 3P`,
         // splitting `[committed - 5P, committed)` into Reservation `[c - 5P, c - 3P)`,
         // Moved `[c - 3P, c - 2P)`, and Reservation `[c - 2P, c)`.
         kassert!(space.handle_page_fault(committed, FAULT_USER | FAULT_WRITE).is_resolved());
