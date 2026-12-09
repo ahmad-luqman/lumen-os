@@ -12143,8 +12143,10 @@ host-tested):
   refusal's log names the decoder, the input's length and the bytes left
   over.
 
-**`Event`** (host to app; each `WindowEvent` becomes one, section 11's
-queue rules unchanged):
+**`Event`** (host to app; each `WindowEvent` becomes one, except hover:
+`PointerEnter`, `PointerLeave` and a `PointerMove` with no button held are
+skipped (M12 W3: only Wayland clients take hover); section 11's queue
+rules unchanged):
 
 | Event | Fields |
 |---|---|
@@ -16399,7 +16401,7 @@ until a crash.
   | `stray_forgotten`, `stray_unpressed` | button releases ignored: their press was forgotten (`FocusLost`, `Lost`) or dropped (expected), or the button was never pressed (never expected) |
   | `key_releases_unpaired` | key releases ignored because their press didn't reach that window (expected: keys go to the window focused when they arrive) |
   | `ignored_presses` | presses not taken as presses on a window: made in an `after_overrun` event, or while buttons held across a pause or gap or at a resume (the first start included) were down |
-  | `rationed`, `overflowed` | presses and moves dropped past a queue's 48 entries, and releases that didn't fit its 64 (each set `Lost`): their sum is `windows`' `lost`, totalled over every window, closed ones too |
+  | `rationed`, `overflowed` | presses, moves and hover enters dropped past a queue's 48 entries, and releases and hover leaves that didn't fit its 64 (each set `Lost`): their sum is `windows`' `lost`, totalled over every window, closed ones too |
   | `grab_ends` | grabs ended before their last button came up (their window closed or lost the focus, or input was interrupted) |
   | `dead_pushes` | events and flags for a window that had closed: its queue's own count after it was killed, plus deliveries and `ui invoke` requests whose window is no longer on the list (a delivery: 0 by construction, the list and `lumen-wm` change in one hold; a request: one asked for as its window closed) |
   | `glyph_misses` | glyphs the compositor rasterized for the titles (its own glyph cache's misses, not the windows'): flat once every title's glyphs are cached; `-` with no UI font (#154) |
@@ -16516,7 +16518,10 @@ meaning only "look at your own state again"; `Deadline` once `deadline`,
 `settled` rule above. `wait_event` takes a `Waker`'s pokes and ignores
 them, so an owner that waits there hands none out) return
 `WindowEvent`s: `Key(KeyEvent)`, `PointerDown`, `PointerMove`,
-`PointerUp` (client coordinates and the buttons held), `FocusGained`,
+`PointerUp` (client coordinates and the buttons held), `PointerEnter`
+and `PointerLeave` (M12 W3's hover, which only Wayland clients act on:
+every M4 owner skips them and ungrabbed moves before drawing or waking),
+`FocusGained`,
 `FocusLost`, `Lost` (events for this window were dropped), `Close` (the
 close box, or `ui invoke <root> close`), `Request` (a `ui invoke`
 request, `crate::ui::Request`, #156: the node, the action and its reply
@@ -16581,7 +16586,11 @@ client area with, a window's first event and again after each switch).
   entries. A `PointerMove` replaces a `PointerMove` at the tail. Presses,
   moves, key presses and requests are queued only while fewer than 48
   entries are; past that a press or move is dropped (`rationed`) and a
-  request refused (`ui invoke` says "window <id> busy"). A release is
+  request refused (`ui invoke` says "window <id> busy"). M12 W3: a hover
+  `PointerEnter` is rationed like a press, and its `PointerLeave` paired
+  like a release: queued in any free slot if the queue took the enter,
+  skipped if it didn't, and `Lost` if no slot is free, so a client
+  window's enter and leave never go missing. A release is
   queued (in any free slot) only if the queue took that key's or
   button's press; any other release is ignored and counted: a key's as
   `key_releases_unpaired` (expected: keys go to the window focused when
@@ -16644,7 +16653,9 @@ window (other buttons meanwhile are ignored); the owner decides, and
 `Wm::close` removes it. A press on the desktop or a border (or with
 another button on a title bar or close box) does nothing until every
 button is up (a press on a border first focuses and raises the window).
-Moves with no button held aren't delivered (no hover in M4). A left
+Moves with no button held weren't delivered in M4; M12 W3 delivers them
+to the window under the pointer, with `PointerEnter`/`PointerLeave`
+(section 11, W3), and M4's owners skip them. A left
 press on the minimize box and its left release over it minimize the
 window (#157). A panel (#157, the taskbar) is frameless, docked along the
 bottom, in front of every other window, never focused, raised or moved; a
@@ -18229,6 +18240,7 @@ read outside its pool, or block another client or the compositor.
 | Windows | 4 per client, 8 per uid, 16 in all; 1024 opens per connection | `Hub::charge`, before `Desktop::open_window_in_since` (the 1024-open count in `commit`) | `no_memory` |
 | Surface memory | 32 MiB per uid, 64 MiB in all (both surfaces of each window, and W4's per-surface copies); one window no bigger than the screen | `Hub::charge` at open and resize (a refused growth keeps the old size and charge); the screen-size check in `commit` | `no_memory` |
 | Keyboards, pointers | 4 each per client (W3) | `get_keyboard`, `get_pointer` | `no_memory` |
+| Keymaps sent | 16 per connection (each a sealed memfd's rights, charged to the sender) (W3) | `get_keyboard` | `no_memory` |
 | Subsurfaces | 16 per tree, depth 4, counted over the whole tree (W4) | `get_subsurface` and `set_parent`-like changes | `no_memory` |
 | Log lines | each rate-limited `WARN` kind (refusal, backlog, accept, error event) at most once per second, with its own limiter; client text in a log line cut to 256 bytes with control characters escaped, and `comm` printed as a `ThreadName` | their log sites | dropped |
 
@@ -18372,10 +18384,14 @@ libwayland would post on the dead object, which the encoder refuses).
   - `button` for `PointerDown`/`PointerUp` (`BTN_LEFT` 0x110, `BTN_RIGHT`
     0x111, `BTN_MIDDLE` 0x112);
   - `frame` after each, to v5 bindings.
-  - Lumen gives a window no pointer-leave event. So before an `enter` on
-    one of the client's surfaces, the server sends `leave` to any other of
-    its surfaces still entered. It also sends `leave` on `FocusLost`,
-    `Lost` and unmap.
+  - Coordinates are surface-local: the window's client coordinates plus
+    the clipped `set_window_geometry` origin (a GTK or libdecor window's
+    shadow margin), for `enter`, `motion` and the position a button
+    stores.
+  - Before an `enter` on one of the client's surfaces, the server sends
+    `leave` to any other of its surfaces still entered. It sends `leave`
+    on `PointerLeave`, `Lost` and unmap, not on `FocusLost`: the hover
+    rule below decides where the pointer is, and keyboard focus doesn't.
 
   Lumen's events have no wheel, so there is no `axis`.
 - **Hover is new in W3.** Today `Wm::pointer` (`wm.rs:686-695`) delivers
@@ -18384,12 +18400,22 @@ libwayland would post on the dead object, which the encoder refuses).
   motion is hit-tested and delivered to the window under the pointer. A
   new `PointerEnter`/`PointerLeave` pair is delivered when the window under
   the pointer changes. That changes lumen-wm's `Delivery`, the event queue's
-  entries, and `WindowEvent`. M4's existing owners ignore the new events,
-  and the hover moves follow the queue's existing ration (a move replaces a
-  move at the tail). With these, the server's `wl_pointer.enter`/`leave`
-  follow the real pointer, not the rule above.
-- **Cursors:** `set_cursor` is accepted, and its surface gets the cursor
-  role. Its commits are released without being drawn, because Lumen draws
+  entries, and `WindowEvent`. M4's existing owners skip the new events and
+  ungrabbed moves. Hover moves follow the queue's ration (a move replaces
+  a move at the tail); an enter is rationed like a press and its leave
+  paired like a release, so a client never keeps a pointer that left
+  (section 11's queue). With these, the server's `wl_pointer.enter`/
+  `leave` follow the real pointer.
+- **Modifiers are live.** `enter`'s `modifiers` come from the keyboard's
+  current state (a lock-free snapshot, logo keys included), and each
+  service pass sends `modifiers` when that state differs from what the
+  client was last told, since the queue drops a release whose press went
+  to another window. A drop (`Lost`, a pause, a key gap) sends `leave`
+  and forgets the held keys.
+- **Cursors:** `set_cursor` is accepted only with the serial of the
+  client's last pointer `enter` while the pointer is on one of its
+  surfaces, as weston does; otherwise it is ignored and assigns no role.
+  An accepted surface gets the cursor role. Its commits are released without being drawn, because Lumen draws
   its own pointer.
 - **The `surface` node gains `type <text>` and `key <name>`.**
   - Each answers `Failed: not focused` unless its window has the focus.
@@ -18399,7 +18425,15 @@ libwayland would post on the dead object, which the encoder refuses).
     test checks every entry against it): a key code plus the modifiers
     that produce the character. The modifier presses and the `modifiers`
     events go around it, and a character the layout can't type answers
-    `Failed`.
+    `Failed` before anything is sent. Dead-key characters (`^`, `` ` ``,
+    `~` on some layouts) can't be typed.
+  - Each stroke is exact: `modifiers` carry only the stroke's own
+    modifiers, with Caps (and Num on keypad keys) unlocked for it, then
+    the live state is restored; keys the user holds aren't pressed again.
+    A stroke is sent whole or not at all: with no room for it in the
+    client's buffer the request answers `Failed`. `type` takes at most 256
+    characters, and with no `wl_keyboard` it answers `Failed: no
+    keyboard`. A client that faults mid-request still answers it.
   - Named keys use the `terminal` role's key names (section 8, M11's T
     lane), mapped to `KeyCode`s by a new table in `lumen-wayland`.
   - Each press and its release are queued together, then flushed once. So
