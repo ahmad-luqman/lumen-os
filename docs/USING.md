@@ -279,18 +279,39 @@ pipe/socket buffers, unmapped page cache or tmpfs contents. Without
 
 `sandbox --store SIZE` sets a snapshot write quota for the process and its
 descendants, across fork and exec. A plain sandbox has no default; `agent`
-defaults to 64 MiB, and `agent --store SIZE` overrides that limit.
-The SIZE grammar is the same as `--mem`; repeats are refused. A distinct
-4 KiB inode page costs one block while a snapshot exists. Rewrites in the
-same Open layer are free even after fsync. A new snapshot permits charging
-those pages again; `undo` or `snap commit` resets the quota and reclaims
-store space. With no snapshot, nothing is charged. Quota exhaustion returns
-ENOSPC (or a short write) without making the volume read-only.
-Growing truncate, fallocate extensions and shared writable file faults also
-count (a refused mapped store delivers SIGBUS). Metadata is not charged,
-so this is not a guarantee against a full store. Sandboxes without `--store`,
-unsandboxed processes and metadata writes can still fill it; tmpfs keeps its
-separate quota.
+defaults to 64 MiB, overridden by `--store SIZE`. The SIZE grammar is the
+same as `--mem`; repeats are refused. The limit is clamped to the snapshot
+store's pool size, with a shell message when reduced. Without a store the
+option is accepted and inert, also reported by one shell line.
+
+A distinct 4 KiB inode page costs one block while a snapshot exists.
+Rewrites in the same Open layer are free even after fsync; after `snap`,
+rewriting a page costs a block again. A sandbox at its limit stays refused
+after `snap`. Deleting or truncating returns no quota. `undo K` restores
+the charges of the layers below K, empties K and drops newer layers;
+`undo all` clears all charges and leaves the first layer empty. `snap
+commit` clears all charges and removes every layer. With no layer, nothing
+is charged. ENOSPC (or a short write) means the request exceeds the quota,
+without making the volume read-only. `df`/`statfs` does not show this quota.
+
+Growing truncate counts every page of the new range, sparse ones too:
+`truncate -s 1G` under the agent's 64 MiB default returns ENOSPC. Shrinking
+truncate charges a kept partial tail when it writes that page; aligned
+shrinks, truncate(0), O_TRUNC and unlink are not refused by the quota.
+Fallocate extensions and shared writable file faults also count. Refused
+userspace mapped stores deliver SIGBUS; kernel stores into a refused
+mapping (such as `read()` into it) return EFAULT, as on Linux. The page set
+uses kernel heap outside the memory budget, at most 16 bytes per block of
+the clamped limit plus fixed layer accounting; failure to grow it returns
+ENOMEM with a warning.
+
+Metadata and data written outside this write path (long symlink targets
+and directory blocks) are not charged. Page keys survive shrink: rewriting
+after truncate/O_TRUNC is free even if ext4 allocates blocks not yet in the
+Open layer, bounded by the pre-snapshot data the sandbox may modify.
+Sandboxes without `--store`, unsandboxed processes and these uncharged
+writes can still fill the store. A quota binds to one snapshot volume;
+writes to another snapshot volume get ENOSPC. Tmpfs keeps its separate quota.
 
 The default uid is 100000 plus the sandbox number; the gid defaults to that
 uid and supplementary groups are empty. Sandbox numbers restart each boot;

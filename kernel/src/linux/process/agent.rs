@@ -123,7 +123,7 @@ impl Session {
         self.cancelled.store(true, Ordering::Release);
         self.wait.wake_all();
     }
-    fn print(&self, text: &str) {
+    pub(crate) fn print(&self, text: &str) {
         match self.place {
             Place::Anywhere => {
                 let _ = writeln!(crate::klog::LockedSerial, "{text}");
@@ -723,7 +723,7 @@ fn start(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
 fn start_with(
     place: Place,
     args: &[String],
-    launch: impl FnOnce(Place, Peer, u64, Option<u64>, String) -> Result<Arc<Session>, String>,
+    launch: impl FnOnce(Place, Peer, u64, u64, String) -> Result<Arc<Session>, String>,
 ) -> Result<u32, String> {
     let mut api = None;
     let mut memory: Option<u64> = None;
@@ -733,10 +733,18 @@ fn start_with(
         let value = args.get(i + 1).ok_or("missing option value")?;
         match args[i].as_str() {
             "--api" if api.is_none() => api = Some(Peer::parse(value).ok_or("expected exact IPv4:port")?),
-            "--mem" if memory.is_none() => {
+            "--mem" => {
+                if memory.is_some() {
+                    return Err("repeated --mem".into());
+                }
                 memory = Some(sandbox::memory_limit(value).ok_or("invalid memory size")?);
             }
-            "--store" => sandbox::store_limit(&mut store, value)?,
+            "--store" => {
+                if store.is_some() {
+                    return Err("repeated --store".into());
+                }
+                store = Some(sandbox::store_limit(value)?);
+            }
             _ => return Err("expected --api A:P [--mem SIZE] [--store SIZE] -- task".into()),
         }
         i += 2;
@@ -746,7 +754,7 @@ fn start_with(
         return Err("missing task".into());
     }
     let memory = memory.unwrap_or(DEFAULT_MEMORY_PAGES);
-    let store = Some(store.unwrap_or(DEFAULT_STORE_BLOCKS));
+    let store = store.unwrap_or(DEFAULT_STORE_BLOCKS);
     let _start = START.lock();
     if CURRENT.lock().as_ref().is_some_and(|s| s.active.load(Ordering::Acquire)) {
         return Err("an agent is already active".into());
@@ -1389,6 +1397,7 @@ mod tests {
             let _guard = ClearCurrent;
             for (options, expected) in [
                 (alloc::vec!["--store", "0"], "invalid store size (bytes or K, M, G)"),
+                (alloc::vec!["--mem", "4K", "--mem", "8K"], "repeated --mem"),
                 (alloc::vec!["--store", "4K", "--store", "8K"], "repeated --store"),
             ] {
                 let args: Vec<String> = ["--api", "10.0.2.100:8443"]
@@ -1402,7 +1411,7 @@ mod tests {
                     Err(String::from(expected))
                 );
             }
-            for (options, expected) in [(alloc::vec![], Some(16384)), (alloc::vec!["--store", "4K"], Some(1))] {
+            for (options, expected) in [(alloc::vec![], 16384), (alloc::vec!["--store", "4K"], 1)] {
                 let args: Vec<String> = ["--api", "10.0.2.100:8443", "--mem", "32M"]
                     .into_iter()
                     .chain(options)
@@ -1421,6 +1430,27 @@ mod tests {
                 );
                 kassert_eq!(observed, Some((8192, expected, String::from("task"))));
                 held.exited();
+            }
+            for (options, pool, expected) in [
+                (alloc::vec![], Some(32768), Some(16384)),
+                (alloc::vec!["--store", "4K"], Some(32768), Some(1)),
+                (alloc::vec!["--store", "4G"], Some(32), Some(32)),
+                (alloc::vec![], None, None),
+            ] {
+                let probe = sandbox::StoreLaunchProbe::new(pool);
+                let args: Vec<String> = ["--api", "10.0.2.100:8443"]
+                    .into_iter()
+                    .chain(options)
+                    .chain(["--", "task"])
+                    .map(String::from)
+                    .collect();
+                let launched = session();
+                start_with(Place::Anywhere, &args, |_, peer, memory, store, task| {
+                    sandbox::launch_agent(launched.clone(), peer, memory, store, task)?;
+                    Ok(launched)
+                })
+                .map_err(|_| "launch probe")?;
+                kassert_eq!(probe.observed(), Some(expected));
             }
             Ok(())
         }

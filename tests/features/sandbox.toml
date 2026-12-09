@@ -349,4 +349,10 @@ tests = [
     "ktest:lumen_kernel::linux::process::agent::tests::agent_store_option_reaches_launch_and_rejects_bad_values",
     "ktest:lumen_kernel::vfs::ext4::ext4_sandbox_store_quota_shared_faults_are_transactional",
     "ktest:lumen_kernel::shell::commands::sandbox_store_command_reports_option_errors",
+    "ktest:lumen_kernel::vfs::ext4::ext4_sandbox_store_quota_shrink_tail_is_admitted_before_changes",
+    "ktest:lumen_kernel::vfs::ext4::ext4_sandbox_store_quota_partial_eof_and_detached_writes",
+    "ktest:lumen_kernel::vfs::ext4::ext4_sandbox_store_quota_reopened_layers_are_active",
+    "ktest:lumen_kernel::linux::sandbox::sandbox_store_options_install_clamped_quota_in_launched_thread",
+    "ktest:lumen_kernel::linux::process::store_quota::store_quota_warnings_report_reason_and_rearm_after_undo",
+    "ktest:lumen_kernel::vfs::ext4::ext4_sandbox_store_quota_partial_undo_retains_older_charges",
 ]

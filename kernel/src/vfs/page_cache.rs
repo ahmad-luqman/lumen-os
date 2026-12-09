@@ -1302,7 +1302,8 @@ impl PageCache {
     /// past `u64::MAX`, before anything changes. The caller holds the
     /// inode's Lock 4 (`old_size` is the size it read under it) and this
     /// lock (Lock 5), and sets the size and times.
-    pub fn write_from(
+    /// This variant performs no snapshot store-quota admission.
+    pub(super) fn write_from_uncharged(
         &mut self,
         offset: u64,
         buf: &[u8],
@@ -1940,9 +1941,9 @@ crate::ktest!(
         let (new_page, spanning, in_detached) = hard_limit_crossing(|| {
             reach_hard_limit();
             (
-                pc.write_from(PAGE_SIZE as u64, &data[..10], size, &mut fill),
-                pc.write_from(PAGE_SIZE as u64 - 6, &data, size, &mut fill),
-                detached.write_from(2 * PAGE_SIZE as u64, &data[..10], size, &mut fill),
+                pc.write_from_uncharged(PAGE_SIZE as u64, &data[..10], size, &mut fill),
+                pc.write_from_uncharged(PAGE_SIZE as u64 - 6, &data, size, &mut fill),
+                detached.write_from_uncharged(2 * PAGE_SIZE as u64, &data[..10], size, &mut fill),
             )
         });
         kassert_eq!(new_page, Err(VfsError::NoSpc));
@@ -1977,9 +1978,9 @@ crate::ktest!(
         let data = [0x5a; 16];
         let size = 3 * PAGE_SIZE as u64;
         let (first, spanning) = hard_limit_crossing(|| {
-            let first = pc.write_from(PAGE_SIZE as u64, &data[..10], size, &mut fill);
+            let first = pc.write_from_uncharged(PAGE_SIZE as u64, &data[..10], size, &mut fill);
             set_ext4_limits_for_test(None);
-            (first, pc.write_from(PAGE_SIZE as u64 - 6, &data, size, &mut fill))
+            (first, pc.write_from_uncharged(PAGE_SIZE as u64 - 6, &data, size, &mut fill))
         });
         kassert_eq!(first, Err(VfsError::NoSpc));
         kassert_eq!(spanning, Ok(6)); // the cached page's part
@@ -2047,7 +2048,7 @@ crate::ktest!(
         let mut pc = ext4_cache_with_page0()?;
         let tail = Arc::clone(pc.get(0).ok_or("page 0")?);
         tail.write_bytes(200, b"junk"); // past the end, as a mapping stores
-        let refused = pc.write_from(2 * p, b"ab", size, |_| Err(VfsError::Io));
+        let refused = pc.write_from_uncharged(2 * p, b"ab", size, |_| Err(VfsError::Io));
         kassert_eq!(refused, Err(VfsError::Io));
         kassert!(!tail.is_dirty());
         let mut stale = [1u8; 4];
@@ -2055,19 +2056,19 @@ crate::ktest!(
         kassert_eq!(stale, [0; 4]); // zeroed all the same
         kassert_eq!(pc.len(), 1);
         // Page 1's byte written, page 2's fill failing: a short count.
-        let short = pc.write_from(2 * p - 1, b"ab", size, |span| {
+        let short = pc.write_from_uncharged(2 * p - 1, b"ab", size, |span| {
             if span.index() == 1 { CachePage::new_zeroed() } else { Err(VfsError::Io) }
         });
         kassert_eq!(short, Ok(1));
         kassert!(tail.is_dirty());
         let mut whole = ext4_cache_with_page0()?;
-        kassert_eq!(whole.write_from(2 * p, b"ab", size, |_| CachePage::new_zeroed()), Ok(2));
+        kassert_eq!(whole.write_from_uncharged(2 * p, b"ab", size, |_| CachePage::new_zeroed()), Ok(2));
         kassert!(whole.get(0).ok_or("page 0")?.is_dirty());
         // A tmpfs file's pages are never written back: its tail page isn't
         // marked dirty either.
         let mut tmp = PageCache::new_tmpfs(Arc::new(QuotaCounter::new_pages("ktest", 4)));
         tmp.insert_new(0, Arc::new(CachePage::new_zeroed().map_err(|_| "frame")?)).map_err(|_| "insert")?;
-        kassert_eq!(tmp.write_from(2 * p, b"ab", size, |_| CachePage::new_zeroed()), Ok(2));
+        kassert_eq!(tmp.write_from_uncharged(2 * p, b"ab", size, |_| CachePage::new_zeroed()), Ok(2));
         kassert!(!tmp.get(0).ok_or("tmpfs page 0")?.is_dirty());
         Ok(())
     }

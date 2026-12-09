@@ -2881,42 +2881,44 @@ impl Ext4Inode {
         Ok(())
     }
 
-    /// Charge only linked snapshot-backed data accepted by a sandbox. The
-    /// gate is held by the caller; admission never acquires the store lock.
+    fn store_charge(
+        &self,
+    ) -> Option<(Arc<crate::linux::process::store_quota::StoreQuota>, [u8; 16], lumen_proc::store_quota::Epoch, u64)>
+    {
+        if self.is_detached() {
+            return None;
+        }
+        let snap = self.shared.cache.snap.as_ref()?;
+        let thread = crate::linux::process::try_current_thread()?;
+        let quota = thread.process().store_quota()?;
+        let inode = (u64::from(self.generation) << 32) | u64::from(self.disk_ino);
+        Some((quota, snap.store_id(), snap.quota_epoch(), inode))
+    }
+
+    /// Charge linked snapshot-backed data on the calling process's quota.
+    /// The gate is held by the caller; admission never acquires the store lock.
     fn with_store_charge<T>(
         &self,
         range: core::ops::Range<u64>,
         tail: Option<u64>,
         write: impl FnOnce() -> Result<T, VfsError>,
     ) -> Result<T, VfsError> {
-        if !self.is_detached()
-            && let Some(snap) = &self.shared.cache.snap
-            && let Some(thread) = crate::linux::process::try_current_thread()
-            && let Some(quota) = thread.process().store_quota()
-        {
-            let inode = (u64::from(self.generation) << 32) | u64::from(self.disk_ino);
-            quota.write(snap.quota_epoch(), inode, range, tail, write)
-        } else {
-            write()
+        match self.store_charge() {
+            Some((quota, volume, epoch, inode)) => quota.write(volume, epoch, inode, range, tail, write),
+            None => write(),
         }
     }
 
-    /// Charge a shared write fault before installing its writable PTE. The
-    /// fault path has entered the snap gate and holds no page-table lock yet.
+    /// Charge before writable PTE publication. The fault path has entered
+    /// the snap gate and holds Lock 1, with no page-cache or filesystem lock.
     pub(super) fn with_store_fault(
         &self,
         index: u64,
         install: impl FnOnce() -> crate::mm::user_vm::FaultResult,
     ) -> crate::mm::user_vm::FaultResult {
-        if !self.is_detached()
-            && let Some(snap) = &self.shared.cache.snap
-            && let Some(thread) = crate::linux::process::try_current_thread()
-            && let Some(quota) = thread.process().store_quota()
-        {
-            let inode = (u64::from(self.generation) << 32) | u64::from(self.disk_ino);
-            quota.fault(snap.quota_epoch(), inode, index, install)
-        } else {
-            install()
+        match self.store_charge() {
+            Some((quota, volume, epoch, inode)) => quota.fault(volume, epoch, inode, index, install),
+            None => install(),
         }
     }
 
@@ -6411,59 +6413,73 @@ impl VfsInode for Ext4Inode {
             if !detached && meta.nlink == 0 {
                 return Err(VfsError::NoEnt);
             }
-            self.remove_privs_locked(&mut meta)?;
             let mut pages = self.pages.lock();
             let old_size = meta.size;
 
-            if new_size < old_size {
-                if !detached {
+            if new_size < old_size && !detached {
+                // Probe before taking the quota lock, releasing Lock 6 before
+                // Lock 5a. Locks 4/5 keep this inode and its cache stable.
+                let tail = page::resize_tail(old_size, new_size);
+                let saved_tail = if let Some(tail) = &tail {
+                    let mut inner = self.shared.state.lock();
+                    let disk = self.read_checked_disk_inode(&mut inner)?;
+                    let end = disk.size_in_bytes().min((tail.index() + 1) * PAGE_SIZE as u64);
+                    if end > new_size {
+                        let mut probe = vec![0; (end - new_size) as usize];
+                        let got = ext4_read_full(&inner.ext4, &disk, &mut probe, new_size).map_err(map_ext4_err)?;
+                        probe.truncate(got);
+                        probe.iter().any(|&b| b != 0).then_some(probe)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let charged_tail =
+                    tail.as_ref().filter(|tail| saved_tail.is_some() || pages.get(tail.index()).is_some());
+                let mut shrink = || {
+                    self.remove_privs_locked(&mut meta)?;
                     let mut inner = self.shared.state.lock();
                     let mut disk = self.read_checked_disk_inode(&mut inner)?;
-                    // `ext4plus::truncate` does not zero `[new_size % 4096 .. 4096)`
-                    // on disk; zero non-zero disk tail bytes (confined to `check_len`
-                    // so sub-page files are never temporarily extended to 4096)
-                    // before truncating, and restore them if `ext4_truncate` fails.
-                    let mut saved_tail: Option<Vec<u8>> = None;
-                    if let Some(tail) = page::resize_tail(old_size, new_size)
-                        && disk.size_in_bytes() > new_size
-                    {
-                        let tail_end = (tail.index() + 1) * PAGE_SIZE as u64;
-                        let check_len = (disk.size_in_bytes().min(tail_end) - new_size) as usize;
-                        if check_len > 0 {
-                            let mut probe = vec![0u8; check_len];
-                            let got = ext4_read_full(&inner.ext4, &disk, &mut probe, new_size).map_err(map_ext4_err)?;
-                            if probe[..got].iter().any(|&b| b != 0) {
-                                let zeros = vec![0u8; got];
-                                if let Err(e) = ext4_write_all(&inner.ext4, &mut disk, &zeros, new_size) {
-                                    if ext4_write_all(&inner.ext4, &mut disk, &probe[..got], new_size).is_err() {
-                                        self.log_tail_restore_failure();
-                                    }
-                                    return Err(map_ext4_err(e));
-                                }
-                                probe.truncate(got);
-                                saved_tail = Some(probe);
+                    // ext4plus does not zero the kept disk tail. Restore it if
+                    // either the zero write or the subsequent truncate fails.
+                    if let Some(probe) = &saved_tail {
+                        let zeros = vec![0; probe.len()];
+                        if let Err(e) = ext4_write_all(&inner.ext4, &mut disk, &zeros, new_size) {
+                            if ext4_write_all(&inner.ext4, &mut disk, probe, new_size).is_err() {
+                                self.log_tail_restore_failure();
                             }
+                            return Err(map_ext4_err(e));
                         }
                     }
                     if let Err(e) = ext4_truncate(&inner.ext4, &mut disk, new_size) {
-                        if let Some(orig_tail) = saved_tail {
+                        if let Some(probe) = &saved_tail {
                             let mut restore_disk = Inode::read(&inner.ext4, self.disk_inode_index()).unwrap_or(disk);
-                            if ext4_write_all(&inner.ext4, &mut restore_disk, &orig_tail, new_size).is_err() {
+                            if ext4_write_all(&inner.ext4, &mut restore_disk, probe, new_size).is_err() {
                                 self.log_tail_restore_failure();
                             }
                         }
                         return Err(map_ext4_err(e));
                     }
                     meta.blocks_512 = disk.blocks();
+                    Ok(())
+                };
+                if let Some(tail) = charged_tail {
+                    self.with_store_charge(tail.index()..tail.index() + 1, None, shrink)?;
+                } else {
+                    shrink()?;
                 }
             } else if new_size > old_size && !detached {
                 self.with_store_charge(old_size / PAGE_SIZE as u64..page::pages_in(new_size), None, || {
+                    self.remove_privs_locked(&mut meta)?;
                     let mut inner = self.shared.state.lock();
                     let mut disk = self.read_checked_disk_inode(&mut inner)?;
                     ext4_truncate(&inner.ext4, &mut disk, new_size).map_err(map_ext4_err)?;
                     meta.blocks_512 = disk.blocks();
                     Ok(())
                 })?;
+            } else {
+                self.remove_privs_locked(&mut meta)?;
             }
             // The cached pages, once the disk holds the new size.
             pages.resize(old_size, new_size);
@@ -14176,7 +14192,9 @@ crate::ktest!(
             })??;
             kassert_eq!(quota.charged(), 2);
             fs.live_undo(&snap, lumen_snap::UndoTarget::Latest).map_err(|_| "undo")?;
-            kassert_eq!(file.write_at(0, &[0x44; 2 * PAGE_SIZE]), Ok(2 * PAGE_SIZE));
+            kassert_eq!(file.write_at(2 * PAGE_SIZE as u64, b"X"), Ok(1));
+            kassert_eq!(quota.charged(), 1);
+            kassert_eq!(file.write_at(0, &[0x44; PAGE_SIZE]), Ok(PAGE_SIZE));
             kassert_eq!(quota.charged(), 2);
             fs.sync().map_err(|_| "post undo sync")?;
             // Sealing keeps the charge but makes even the same page a new request.
@@ -14302,13 +14320,169 @@ crate::ktest!(
             kassert_eq!(space.handle_page_fault(base + 2 * PAGE_SIZE as u64, 0x6), FaultResult::BusError);
             kassert_eq!(quota.charged(), 1);
             s.fs.sync().map_err(|_| "mapped sync")?;
+            crate::user::copy_to_user(base, b"Y").map_err(|_| "write after sync")?;
             crate::shell::snap::take_snapshot_on(&s.fs, &s.snap, "again").map_err(|_| "seal")?;
             kassert_eq!(space.handle_page_fault(base, 0x7), FaultResult::BusError);
-            s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest).map_err(|_| "undo")?;
+            s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::First).map_err(|_| "undo")?;
             kassert!(matches!(space.handle_page_fault(base + PAGE_SIZE as u64, 0x6), FaultResult::Resolved(_)));
             kassert_eq!(quota.charged(), 1);
             kassert!(!s.snap.is_store_full());
             kassert_eq!(s.fs.trip_cause(), None);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ext4_sandbox_store_quota_shrink_tail_is_admitted_before_changes() {
+        use crate::linux::process::{self, store_quota::StoreQuota};
+        use crate::{kassert, kassert_eq};
+        for cached in [false, true] {
+            let s = ktest_util::snap_ext4(0x66, 64, 8, 666, true)?;
+            let file = s.root.create(b"shrink", NewInode::root(0o644)).map_err(|_| "create")?;
+            file.write_at(0, &vec![if cached { 0 } else { 0x44 }; 3 * PAGE_SIZE]).map_err(|_| "seed")?;
+            s.fs.sync().map_err(|_| "seed sync")?;
+            let inode = file.as_any().and_then(|a| a.downcast_ref::<Ext4Inode>()).ok_or("ext4")?;
+            inode.pages.lock().remove_from(0);
+            if cached {
+                // A cached zero tail is still dirtied by resize; the uncached
+                // case instead exercises nonzero disk-tail zeroing.
+                for index in [1, 2] {
+                    page_cache::mmap_page(&file, index).map_err(|_| "cache tail")?;
+                }
+            }
+            s.snap.take_snapshot("shrink", 0).map_err(|_| "snap")?;
+            process::in_test_process(move |_| {
+                let q = Arc::new(StoreQuota::new(666, 1));
+                process::current_process().install_store_quota(q.clone());
+                kassert_eq!(file.truncate(2 * PAGE_SIZE as u64 + 1), Ok(()));
+                kassert_eq!(q.charged(), 1);
+                kassert_eq!(file.truncate(PAGE_SIZE as u64 + 1), Err(VfsError::NoSpc));
+                kassert_eq!(file.stat().map_err(|_| "stat")?.size, 2 * PAGE_SIZE as u64 + 1);
+                kassert!(!s.snap.is_store_full());
+                kassert_eq!(s.fs.trip_cause(), None);
+                kassert_eq!(file.truncate(PAGE_SIZE as u64), Ok(()));
+                kassert_eq!(file.truncate(0), Ok(()));
+                kassert_eq!(q.charged(), 1);
+                kassert_eq!(s.root.unlink(b"shrink"), Ok(()));
+                Ok(())
+            })??;
+        }
+        // An uncached, already-zero sparse tail requires no data write.
+        let s = ktest_util::snap_ext4(0x67, 64, 8, 667, true)?;
+        let file = s.root.create(b"hole", NewInode::root(0o644)).map_err(|_| "hole")?;
+        file.truncate(3 * PAGE_SIZE as u64).map_err(|_| "sparse seed")?;
+        s.fs.sync().map_err(|_| "sync")?;
+        s.snap.take_snapshot("hole", 0).map_err(|_| "snap")?;
+        process::in_test_process(move |_| {
+            let q = Arc::new(StoreQuota::new(667, 0));
+            process::current_process().install_store_quota(q.clone());
+            kassert_eq!(file.truncate(PAGE_SIZE as u64 + 1), Ok(()));
+            kassert_eq!(q.charged(), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ext4_sandbox_store_quota_partial_eof_and_detached_writes() {
+        use crate::linux::process::{self, store_quota::StoreQuota};
+        use crate::{kassert, kassert_eq};
+        let s = ktest_util::snap_ext4(0x68, 64, 8, 668, true)?;
+        let write = s.root.create(b"write", NewInode::root(0o644)).map_err(|_| "create")?;
+        let grow = s.root.create(b"grow", NewInode::root(0o644)).map_err(|_| "create")?;
+        let detached = s.root.create(b"detach", NewInode::root(0o644)).map_err(|_| "create")?;
+        for file in [&write, &grow, &detached] {
+            file.write_at(0, b"x").map_err(|_| "seed")?;
+        }
+        s.fs.sync().map_err(|_| "sync")?;
+        s.snap.take_snapshot("tails", 0).map_err(|_| "snap")?;
+        let pin = page_cache::mmap_page(&write, 0).map_err(|_| "pin tail")?;
+        process::in_test_process(move |_| {
+            let q = Arc::new(StoreQuota::new(668, 2));
+            process::current_process().install_store_quota(q.clone());
+            kassert_eq!(write.write_at(PAGE_SIZE as u64, b"x"), Ok(1));
+            kassert_eq!(q.charged(), 2);
+            kassert!(pin.page().is_dirty());
+            kassert_eq!(write.write_at(2 * PAGE_SIZE as u64, b"x"), Err(VfsError::NoSpc));
+            let open = lumen_vfs::OpenGuard::try_new(detached.clone()).map_err(|_| "open")?;
+            s.root.unlink(b"detach").map_err(|_| "unlink")?;
+            kassert!(detached.is_detached());
+            kassert_eq!(detached.write_at(0, b"detached"), Ok(8));
+            kassert_eq!(q.charged(), 2);
+            drop(open);
+            Ok(())
+        })??;
+        process::in_test_process(move |_| {
+            let q = Arc::new(StoreQuota::new(669, 1));
+            process::current_process().install_store_quota(q.clone());
+            kassert_eq!(grow.truncate(2 * PAGE_SIZE as u64), Err(VfsError::NoSpc));
+            kassert_eq!(grow.stat().map_err(|_| "stat")?.size, 1);
+            kassert_eq!(q.charged(), 0);
+            kassert_eq!(grow.truncate(PAGE_SIZE as u64), Ok(()));
+            kassert_eq!(q.charged(), 1);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ext4_sandbox_store_quota_reopened_layers_are_active() {
+        use crate::linux::process::{self, store_quota::StoreQuota};
+        use crate::{kassert, kassert_eq};
+        let s = ktest_util::snap_ext4(0x69, 64, 8, 670, true)?;
+        let file = s.root.create(b"reopen", NewInode::root(0o644)).map_err(|_| "create")?;
+        file.write_at(0, &[0x22; 2 * PAGE_SIZE]).map_err(|_| "seed")?;
+        s.fs.sync().map_err(|_| "sync")?;
+        s.snap.take_snapshot("reopen", 0).map_err(|_| "snap")?;
+        s.snap.mark_clean().map_err(|_| "clean")?;
+        drop(file);
+        drop(s.root);
+        drop(s.fs);
+        drop(s.snap);
+        let (snap, fs, root) =
+            ktest_util::snap_ext4_on(s.base, s.store, 8, |cache| Arc::new(SleepMutex::new(cache)), 671, false)?;
+        let file = root.lookup(b"reopen").map_err(|_| "lookup")?;
+        process::in_test_process(move |_| {
+            let q = Arc::new(StoreQuota::new(670, 1));
+            process::current_process().install_store_quota(q.clone());
+            kassert_eq!(file.write_at(0, b"x"), Ok(1));
+            kassert_eq!(q.charged(), 1);
+            kassert_eq!(file.write_at(PAGE_SIZE as u64, b"x"), Err(VfsError::NoSpc));
+            kassert!(!snap.is_store_full());
+            kassert_eq!(fs.trip_cause(), None);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ext4_sandbox_store_quota_partial_undo_retains_older_charges() {
+        use crate::kassert_eq;
+        use crate::linux::process::{self, store_quota::StoreQuota};
+        let s = ktest_util::snap_ext4(0x6a, 64, 8, 672, true)?;
+        let file = s.root.create(b"layers", NewInode::root(0o644)).map_err(|_| "create")?;
+        file.write_at(0, &[0x11; 3 * PAGE_SIZE]).map_err(|_| "seed")?;
+        s.fs.sync().map_err(|_| "sync")?;
+        s.snap.take_snapshot("first", 0).map_err(|_| "snap")?;
+        process::in_test_process(move |_| {
+            let q = Arc::new(StoreQuota::new(672, 3));
+            process::current_process().install_store_quota(q.clone());
+            for count in 1..=3 {
+                kassert_eq!(file.write_at(0, b"x"), Ok(1));
+                kassert_eq!(q.charged(), count);
+                if count < 3 {
+                    crate::shell::snap::take_snapshot_on(&s.fs, &s.snap, "next").map_err(|_| "seal")?;
+                }
+            }
+            kassert_eq!(file.write_at(PAGE_SIZE as u64, b"x"), Err(VfsError::NoSpc));
+            s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest).map_err(|_| "undo latest")?;
+            kassert_eq!(file.write_at(PAGE_SIZE as u64, b"x"), Ok(1));
+            kassert_eq!(q.charged(), 3); // Two sealed layers plus the new Open write.
+            kassert_eq!(file.write_at(2 * PAGE_SIZE as u64, b"x"), Err(VfsError::NoSpc));
+            s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::First).map_err(|_| "undo first")?;
+            kassert_eq!(file.write_at(2 * PAGE_SIZE as u64, b"x"), Ok(1));
+            kassert_eq!(q.charged(), 1);
             Ok(())
         })?
     }

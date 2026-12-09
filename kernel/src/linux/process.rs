@@ -854,7 +854,7 @@ pub struct Process {
     /// allocates it, before its thread enters ring 3; pid 1's by
     /// `start_init` before it is linked.
     pid: AtomicU32,
-    /// Kernel-installed once, inherited by fork and unaffected by exec/setns.
+    /// Kernel-installed once, inherited by every descendant and retained by exec.
     store_quota: SpinLock<Option<Arc<store_quota::StoreQuota>>>,
     /// Its address space, whose one process user it holds (B4's
     /// `AddressSpace::drop_user` at its takedown): the `Arc` its thread also
@@ -7662,21 +7662,22 @@ crate::ktest!(
             let parent = current_process();
             let quota = Arc::new(store_quota::StoreQuota::new(663, 1));
             parent.install_store_quota(quota.clone());
-            let epoch = lumen_proc::store_quota::Epoch { seal: 1, reset: 0, active: true };
-            kassert_eq!(quota.write(epoch, 1, 0..1, None, || Ok(())), Ok(()));
+            let mut epoch = lumen_proc::store_quota::Epoch { seal: 1, active: true, ..Default::default() };
+            epoch.lineage[0] = 1;
+            kassert_eq!(quota.write([1; 16], epoch, 1, 0..1, None, || Ok(())), Ok(()));
             for flags in [0, general::CLONE_VM, general::CLONE_NEWNET] {
                 let child = Process::copy_for_fork(&parent, flags).map_err(|_| "fork")?;
                 let inherited = child.process.store_quota().ok_or("child quota")?;
                 kassert!(Arc::ptr_eq(&inherited, &quota));
-                kassert_eq!(inherited.write(epoch, 1, 1..2, None, || Ok(())), Err(VfsError::NoSpc));
-                kassert_eq!(inherited.write(epoch, 1, 0..1, None, || Ok(())), Ok(()));
+                kassert_eq!(inherited.write([1; 16], epoch, 1, 1..2, None, || Ok(())), Err(VfsError::NoSpc));
+                kassert_eq!(inherited.write([1; 16], epoch, 1, 0..1, None, || Ok(())), Ok(()));
                 drop(child);
             }
             kassert_eq!(ktest_exec(), 0);
             let kept = current_process().store_quota().ok_or("exec quota")?;
             kassert!(Arc::ptr_eq(&kept, &quota));
             kassert_eq!(kept.charged(), 1);
-            kassert_eq!(kept.write(epoch, 1, 1..2, None, || Ok(())), Err(VfsError::NoSpc));
+            kassert_eq!(kept.write([1; 16], epoch, 1, 1..2, None, || Ok(())), Err(VfsError::NoSpc));
             Ok(())
         })?
     }

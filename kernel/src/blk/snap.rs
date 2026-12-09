@@ -31,6 +31,7 @@ pub struct SnapDevice {
     layer_epoch: AtomicU64,
     reset_epoch: AtomicU64,
     layers_active: AtomicBool,
+    lineage: [AtomicU64; lumen_proc::store_quota::MAX_LAYERS],
     /// Lock 7a (`SleepMutex`): guards the layer table, block maps, merged
     /// index, and store allocator. Takes Lock 8 of `base` and `store` strictly
     /// one at a time.
@@ -50,14 +51,20 @@ impl SnapDevice {
         let (engine, report) = SnapEngine::open_and_recover(base, store)?;
         let base_info = engine.info();
         let store_id = engine.store_id();
+        let depth = engine.status().layer_count;
+        const {
+            assert!(lumen_proc::store_quota::MAX_LAYERS == lumen_snap::format::MAX_LAYERS);
+        }
+        let lineage = core::array::from_fn(|i| AtomicU64::new(if i < depth { i as u64 + 1 } else { 0 }));
         Ok((
             Arc::new(Self {
                 base_info,
                 volume: SleepMutex::new(Weak::new()),
                 store_id,
                 store_full: AtomicBool::new(false),
-                layer_epoch: AtomicU64::new(0),
+                layer_epoch: AtomicU64::new(depth as u64),
                 reset_epoch: AtomicU64::new(0),
+                lineage,
                 layers_active: AtomicBool::new(engine.has_layers()),
                 state: SleepMutex::new(engine),
             }),
@@ -122,6 +129,7 @@ impl SnapDevice {
             seal: self.layer_epoch.load(Ordering::Acquire),
             reset: self.reset_epoch.load(Ordering::Acquire),
             active: self.layers_active.load(Ordering::Acquire),
+            lineage: core::array::from_fn(|i| self.lineage[i].load(Ordering::Acquire)),
         }
     }
 
@@ -163,21 +171,26 @@ impl SnapDevice {
     }
 
     /// Seal the current Open layer (if any) and open layer `N`.
+    /// Callers close the volume's gate first.
     pub fn take_snapshot(&self, label: &str, created_sec: i64) -> Result<u32, SnapError> {
         let mut state = self.state.lock();
         let result = state.take_snapshot(label, created_sec)?;
-        self.layer_epoch.fetch_add(1, Ordering::Release);
+        let identity = self.layer_epoch.fetch_add(1, Ordering::Release) + 1;
+        self.lineage[state.status().layer_count - 1].store(identity, Ordering::Release);
         self.layers_active.store(true, Ordering::Release);
         Ok(result)
     }
 
     /// Fold all layers into the base device and clear the store table
-    /// (commit steps 2..=5a). The caller clears the base superblock marker last.
+    /// (commit steps 2..=5a). Callers close the gate first and clear the base marker last.
     pub fn commit_layers(&self) -> Result<CommitReport, SnapError> {
         let mut state = self.state.lock();
         let result = state.commit_layers()?;
         self.reset_epoch.fetch_add(1, Ordering::Release);
         self.layers_active.store(false, Ordering::Release);
+        for id in &self.lineage {
+            id.store(0, Ordering::Release);
+        }
         Ok(result)
     }
 
@@ -192,11 +205,17 @@ impl SnapDevice {
     }
 
     /// Execute live-undo steps 4 (commit point) and 5 (free & rebuild index) (M11 N2, #658).
+    /// Callers close the volume's gate first.
     pub fn execute_live_undo(&self, prepared: PreparedUndo) -> Result<UndoReport, SnapError> {
         let mut state = self.state.lock();
         let result = state.execute_live_undo(prepared)?;
         self.reset_epoch.fetch_add(1, Ordering::Release);
         self.layers_active.store(state.has_layers(), Ordering::Release);
+        let depth = state.status().layer_count;
+        let identity = self.layer_epoch.fetch_add(1, Ordering::Release) + 1;
+        for (i, id) in self.lineage.iter().enumerate().skip(depth.saturating_sub(1)) {
+            id.store(if i + 1 == depth { identity } else { 0 }, Ordering::Release);
+        }
         Ok(result)
     }
 
