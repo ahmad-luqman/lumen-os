@@ -53,16 +53,12 @@ impl StoreQuota {
         match result {
             Ok(result) => result,
             Err(refusal) => {
-                let bit = match refusal {
-                    Refusal::Full => 1,
-                    Refusal::NoMemory => 2,
-                    Refusal::OtherVolume => 4,
-                };
+                let bit = 1u8 << refusal as u8;
                 if state.warned & bit == 0 {
                     state.warned |= bit;
                     match refusal {
                         Refusal::Full => log::warn!(target: "snap",
-                            "sandbox {}: store quota of {} blocks reached ({} charged); writes get ENOSPC until undo or snap commit",
+                            "sandbox {}: store quota of {} blocks reached ({} charged, request refused); writes get ENOSPC and mapped stores SIGBUS until an undo below these writes or snap commit",
                             self.id, state.accounting.limit(), state.accounting.charged()),
                         Refusal::NoMemory => log::warn!(target: "snap",
                             "sandbox {}: store quota page set could not grow; writes get ENOMEM", self.id),
@@ -163,7 +159,7 @@ crate::ktest!(
         let mut out = alloc::vec![0; crate::klog::RING_BYTES];
         let (n, _) = crate::klog::copy_recent(&mut out);
         let text = core::str::from_utf8(&out[..n]).map_err(|_| "log utf8")?;
-        kassert_eq!(text.matches("WARN  snap: sandbox 69001: store quota of 1 blocks reached (1 charged); writes get ENOSPC until undo or snap commit").count(), 2);
+        kassert_eq!(text.matches("WARN  snap: sandbox 69001: store quota of 1 blocks reached (1 charged, request refused); writes get ENOSPC and mapped stores SIGBUS until an undo below these writes or snap commit").count(), 2);
         kassert_eq!(
             text.matches(
                 "WARN  snap: sandbox 69001: store quota belongs to another snapshot volume; writes get ENOSPC"

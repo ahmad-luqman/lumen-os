@@ -281,18 +281,19 @@ pipe/socket buffers, unmapped page cache or tmpfs contents. Without
 descendants, across fork and exec. A plain sandbox has no default; `agent`
 defaults to 64 MiB, overridden by `--store SIZE`. The SIZE grammar is the
 same as `--mem`; repeats are refused. The limit is clamped to the snapshot
-store's pool size, with a shell message when reduced. Without a store the
-option is accepted and inert, also reported by one shell line.
+store's pool size, with a shell message when reduced; the agent identifies
+when its default was clamped. Without a store, `sandbox --store` is accepted
+and inert, also reported by one shell line. `agent` needs a store to start.
 
 A distinct 4 KiB inode page costs one block while a snapshot exists.
 Rewrites in the same Open layer are free even after fsync; after `snap`,
 rewriting a page costs a block again. A sandbox at its limit stays refused
-after `snap`. Deleting or truncating returns no quota. `undo K` restores
-the charges of the layers below K, empties K and drops newer layers;
-`undo all` clears all charges and leaves the first layer empty. `snap
-commit` clears all charges and removes every layer. With no layer, nothing
-is charged. ENOSPC (or a short write) means the request exceeds the quota,
-without making the volume read-only. `df`/`statfs` does not show this quota.
+after `snap`. Deleting or truncating returns no quota. `undo <id>` puts the
+count back to what the sandbox had been charged when snapshot `<id>` was
+taken; `undo all` and `snap commit` put it at 0. A sandbox that reached its
+limit before the newest snapshot is still refused after undoing only that
+snapshot. With no layer, nothing is charged. ENOSPC (or a short write)
+means the request exceeds the quota, without making the volume read-only. `df`/`statfs` does not show this quota.
 
 Growing truncate counts every page of the new range, sparse ones too:
 `truncate -s 1G` under the agent's 64 MiB default returns ENOSPC. Shrinking
@@ -302,8 +303,9 @@ Fallocate extensions and shared writable file faults also count. Refused
 userspace mapped stores deliver SIGBUS; kernel stores into a refused
 mapping (such as `read()` into it) return EFAULT, as on Linux. The page set
 uses kernel heap outside the memory budget, at most 16 bytes per block of
-the clamped limit plus fixed layer accounting; failure to grow it returns
-ENOMEM with a warning.
+the clamped limit plus fixed layer accounting. Failure to grow it returns
+ENOMEM for write/truncate; a shared write fault instead enters the fault
+path's out-of-memory handling. Both log a warning.
 
 Metadata and data written outside this write path (long symlink targets
 and directory blocks) are not charged. Page keys survive shrink: rewriting
@@ -311,7 +313,8 @@ after truncate/O_TRUNC is free even if ext4 allocates blocks not yet in the
 Open layer, bounded by the pre-snapshot data the sandbox may modify.
 Sandboxes without `--store`, unsandboxed processes and these uncharged
 writes can still fill the store. A quota binds to one snapshot volume;
-writes to another snapshot volume get ENOSPC. Tmpfs keeps its separate quota.
+writes to another snapshot volume get ENOSPC only while it has layers.
+Tmpfs keeps its separate quota.
 
 The default uid is 100000 plus the sandbox number; the gid defaults to that
 uid and supplementary groups are empty. Sandbox numbers restart each boot;

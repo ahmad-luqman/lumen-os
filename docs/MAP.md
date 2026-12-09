@@ -443,6 +443,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
   `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`; #663
   `quota_epoch` exposes atomic seal/reset/layer-presence and lineage mirrors for admission;
+  `seal` is the newest layer identity issued (advancing on undo too), while
+  `reset` re-arms warnings only; lineage restores the accounting;
   #658 `prepare_live_undo`/`execute_live_undo`/`clear_store_full`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
   `flush`, straight to the device, past its cache; `set_write_protected` makes `blk write` refuse snapshot stores and their snapshotted base). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
   `sources`, `stats` (the shell's `random`, rhai's `random()`),
@@ -601,7 +603,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   credentials (#663: `--store` uses the `memory_limit` grammar via
   `store_limit`; both sandbox and agent install immutable process quotas;
   `linux/process/agent.rs::DEFAULT_STORE_BLOCKS` supplies the agent's 64 MiB
-  default; `store_install_limit` clamps to the boot store pool before
+  default; `AgentLimits` carries named memory/store budgets and default
+  provenance into `launch_agent`; `store_install_limit` clamps to the boot store pool before
   the spawned thread installs it).
   Shared `uid_in_use` and `load_initial` helpers also serve C2's
   `launch_agent` and `agent_identity`, #661; `tools/linux-m11/m11_escape.c`
@@ -638,8 +641,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   an ext4 ktest covers reclaim beyond a writable-mapped dirty prefix.
   Deterministic ktests cover synthetic 4 GiB limits and scan counts/cursor progress. One check, `admit_unreclaimable`, for a dirty or mapped
   page, `QuotaCounter` (bytes; a leak logged and its shared charge released when dropped), the detached-inode
-  quota; `read_into`/`write_from_uncharged`/`resize`/`map_page`, the page I/O ext4 and
-  tmpfs share, #264; a failure past the first page a short count (`page::short_count`), #321; `mmap_page`,
+  quota; `read_into`/`resize`/`map_page` and the write variants
+  `write_from_checked` (ext4) / `write_from_uncharged` (tmpfs), the shared page I/O, #264; a failure past the first page a short count (`page::short_count`), #321; `mmap_page`,
   re-exported as `vfs::mmap_page`: an ext4 or tmpfs file's own cached page
   for a mapping, through `VfsInode::as_any`, and `MappedPage::copy_to_frame` (under the cache lock)
   for copy-on-write, #255; `WritableMap`, the guard counting a writable
@@ -649,7 +652,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   positional I/O, `fsync` and `sync` ktests).
   #663: `vfs/ext4.rs::store_charge` resolves the process quota and page key;
   `with_store_charge` admits writes and truncate tails/ranges;
-  `PageCache::write_from_checked` supplies per-page admission callbacks.
+  `PageCache::write_from_checked` supplies per-page admission callbacks,
+  using the quota/epoch resolved once per `Ext4Inode::write_locked` call.
   `MappedPage::with_store_fault` connects
   `mm/user_vm.rs`'s shared-write PTE installations to quota admission.
   `vfs/ext4.rs`

@@ -10,12 +10,14 @@ pub const MAX_LAYERS: usize = 64;
 /// stable throughout admission and the associated write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Epoch {
+    /// The newest layer identity issued; it also advances on an undo.
     pub seal: u64,
+    /// Re-arms warnings only; accounting restoration follows the lineage.
     pub reset: u64,
     pub active: bool,
     /// Nonzero identities of live layer contents, oldest first; zero suffix.
     /// A seal appends an identity. Undo replaces the emptied target identity
-    /// and drops its suffix. This preserves unseen undo/seal transitions.
+    /// and drops its suffix, so a transition the quota did not see is still detected.
     pub lineage: [u64; MAX_LAYERS],
 }
 
@@ -104,11 +106,8 @@ impl StoreQuota {
         write: impl FnOnce() -> Result<T, E>,
     ) -> Result<Result<T, E>, Refusal> {
         // An unrelated volume must not alter this quota's epochs or counts.
-        if epoch.active && self.volume.is_some_and(|bound| bound != volume) {
-            return Err(Refusal::OtherVolume);
-        }
-        if !epoch.active && self.volume.is_some_and(|bound| bound != volume) {
-            return Ok(write());
+        if self.volume.is_some_and(|bound| bound != volume) {
+            return if epoch.active { Err(Refusal::OtherVolume) } else { Ok(write()) };
         }
         self.observe(epoch);
         if !epoch.active {
@@ -257,6 +256,7 @@ mod tests {
         assert!(q.pages.is_empty());
         assert_eq!(q.write(OPEN, VOLUME, 1, 4..5, Some(0), || Ok::<_, ()>(())), Ok(Ok(())));
         assert_eq!(q.pages, [(1, 0), (1, 4)]);
+        assert!(q.pages.capacity() <= 2, "reservation includes the tail slot");
         assert_eq!(q.write(OPEN, VOLUME, 1, 4..5, Some(4), || Ok::<_, ()>(())), Ok(Ok(())));
         assert_eq!(q.charged(), 2);
     }
@@ -351,6 +351,9 @@ mod tests {
     fn other_volume_cannot_reset_or_reuse_keys() {
         let mut q = StoreQuota::new(1);
         charge(&mut q, OPEN, 1, 0..1).unwrap();
+        assert_eq!(q.write(Epoch::default(), [2; 16], 9, 0..4, None, || Ok::<_, ()>(())), Ok(Ok(())));
+        assert_eq!(q.charged(), 1);
+        assert_eq!(charge(&mut q, OPEN, 2, 0..1), Err(Refusal::Full));
         assert_eq!(
             q.write(epoch(&[9], 10), [2; 16], 1, 0..1, None, || -> Result<(), ()> { panic!("foreign volume write") }),
             Err(Refusal::OtherVolume)
@@ -358,5 +361,46 @@ mod tests {
         assert_eq!(q.charged(), 1);
         assert_eq!(charge(&mut q, OPEN, 2, 0..1), Err(Refusal::Full));
         charge(&mut q, OPEN, 1, 0..1).unwrap();
+    }
+
+    #[test]
+    fn unobserved_seals_fill_every_intermediate_total() {
+        let mut q = StoreQuota::new(3);
+        charge(&mut q, OPEN, 1, 0..2).unwrap();
+        charge(&mut q, epoch(&[1, 2, 3, 4], 0), 1, 0..1).unwrap();
+        assert_eq!(q.charged(), 3);
+        // Undo only the newest layer: the two earlier unobserved seals
+        // both carry 2, so one new charge brings the total back to 3.
+        charge(&mut q, epoch(&[1, 2, 3, 5], 1), 2, 0..1).unwrap();
+        assert_eq!(q.charged(), 3);
+    }
+
+    #[test]
+    fn unobserved_seals_replace_stale_high_totals() {
+        let mut q = StoreQuota::new(6);
+        charge(&mut q, OPEN, 1, 0..2).unwrap();
+        charge(&mut q, epoch(&[1, 2], 0), 1, 0..2).unwrap();
+        charge(&mut q, epoch(&[1, 2, 3], 0), 1, 0..2).unwrap();
+        assert_eq!(&q.totals[..3], &[2, 4, 6]);
+        charge(&mut q, epoch(&[7], 1), 1, 0..1).unwrap();
+        assert_eq!(q.charged(), 1);
+        charge(&mut q, epoch(&[7, 8, 9], 1), 2, 0..1).unwrap();
+        assert_eq!(q.charged(), 2);
+        // Undo layer 9, observed by an empty write: layer 7 holds one
+        // charge and layer 8 adds none. Neither stale 4 nor 6 survives.
+        charge(&mut q, epoch(&[7, 8, 10], 2), 3, 0..0).unwrap();
+        assert_eq!(q.charged(), 1);
+    }
+
+    #[test]
+    fn tail_count_overflow_refuses_before_write() {
+        let mut q = StoreQuota::new(u64::MAX);
+        assert_eq!(
+            q.write(OPEN, VOLUME, 1, 0..u64::MAX, Some(u64::MAX), || -> Result<(), ()> {
+                panic!("overflowing request ran")
+            }),
+            Err(Refusal::Full)
+        );
+        assert_eq!(q.charged(), 0);
     }
 }

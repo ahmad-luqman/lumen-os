@@ -588,17 +588,37 @@ pub(crate) fn agent_identity() -> Result<(u32, u32), String> {
     Ok((number, uid))
 }
 
+/// Named launch budgets keep memory pages and store blocks distinct at call sites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AgentLimits {
+    pub memory_pages: u64,
+    pub store_blocks: u64,
+    pub store_is_default: bool,
+}
+
 /// Launch C2 through the same checked mount setup and credential transition as
 /// `sandbox`. Only null/pipe stdio exists before node loads; fd 3 is added last.
 pub(crate) fn launch_agent(
     session: Arc<process::agent::Session>,
     peer: lumen_shell::agent::Peer,
-    pages: u64,
-    store_blocks: u64,
+    limits: AgentLimits,
     task: String,
 ) -> Result<(), String> {
     use lumen_vfs::OpenFlags;
-    let store_blocks = store_install_limit(store_blocks, |message| session.print(message));
+    let store_blocks = store_install_limit(limits.store_blocks, |message| {
+        let default =
+            if limits.store_is_default && message.starts_with("store quota clamped") { "default " } else { "" };
+        let notice = format!("agent {}: {default}{message}", session.number);
+        #[cfg(feature = "ktest")]
+        {
+            let probe = STORE_LAUNCH_PROBE.lock().clone();
+            if let Some(probe) = probe {
+                let captured = notice.clone();
+                *probe.notice.lock() = Some(captured);
+            }
+        }
+        session.print(&notice);
+    });
     let mut agent_uids = LAUNCH.lock();
     let number = session.sandbox;
     let uid = session.uid;
@@ -632,7 +652,7 @@ pub(crate) fn launch_agent(
         drop(config);
     }
     let creds = agent_creds(uid)?;
-    let budget = Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), pages));
+    let budget = Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), limits.memory_pages));
     let space = crate::mm::user_vm::AddressSpace::new_with_budget(Some(budget)).map_err(|_| "agent address space")?;
     let (reader, writer) = super::pipe::new_pipe(false).map_err(|_| "agent pipe")?;
     let result: Arc<crate::sync::SpinLock<Option<Result<(), String>>>> = Arc::new(crate::sync::SpinLock::new(None));
@@ -759,9 +779,10 @@ crate::ktest!(
     }
 );
 
-// A launch test substitutes only the boot store capacity and the work after
-// registration. It runs the real parser, clamp, spawn and install statements;
-// observations come from the launched thread's current process.
+// A launch test substitutes the boot store capacity and work after registration;
+// the agent also skips reading and checking /etc/lumen-agent.env. It runs the
+// real parser, clamp, spawn and install statements; observations come from the
+// launched thread's current process, and notices retain the printed text.
 #[cfg(feature = "ktest")]
 static STORE_LAUNCH_PROBE: crate::sync::SpinLock<Option<Arc<StoreLaunchObservation>>> =
     crate::sync::SpinLock::new(None);
@@ -769,15 +790,23 @@ static STORE_LAUNCH_PROBE: crate::sync::SpinLock<Option<Arc<StoreLaunchObservati
 struct StoreLaunchObservation {
     pool: Option<u64>,
     limit: crate::sync::SpinLock<Option<Option<u64>>>,
+    notice: crate::sync::SpinLock<Option<String>>,
 }
 #[cfg(feature = "ktest")]
 pub(crate) struct StoreLaunchProbe(Arc<StoreLaunchObservation>);
 #[cfg(feature = "ktest")]
 impl StoreLaunchProbe {
     pub(crate) fn new(pool: Option<u64>) -> Self {
-        let observation = Arc::new(StoreLaunchObservation { pool, limit: crate::sync::SpinLock::new(None) });
+        let observation = Arc::new(StoreLaunchObservation {
+            pool,
+            limit: crate::sync::SpinLock::new(None),
+            notice: crate::sync::SpinLock::new(None),
+        });
         assert!(STORE_LAUNCH_PROBE.lock().replace(observation.clone()).is_none());
         Self(observation)
+    }
+    pub(crate) fn take_notice(&self) -> Option<String> {
+        self.0.notice.lock().take()
     }
     pub(crate) fn observed(&self) -> Option<Option<u64>> {
         *self.0.limit.lock()

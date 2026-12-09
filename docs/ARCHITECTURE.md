@@ -9652,12 +9652,14 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   SIZE` share `--mem`'s positive, 4 KiB-aligned bytes/K/M/G grammar. A plain
   sandbox has no default; an agent defaults to 64 MiB (16384 blocks).
   At installation the limit is clamped to the boot store's pool size, with
-  one shell line if clamped. Without a store, the option is accepted and
-  inert, with one shell line explaining this. The kernel-installed
+  one shell line if clamped (the agent identifies a clamped default).
+  Without a store, `sandbox --store` is accepted and inert, with one shell
+  line explaining this; `agent` needs a store to start. The kernel-installed
   `Process::store_quota` Arc is inherited by every descendant and retained
   by exec; no syscall replaces it. It is separate from the address space.
   A quota binds to the first snapshot volume it charges and refuses another
-  snapshot volume with ENOSPC, without changing its accounting.
+  snapshot volume with ENOSPC only while that volume has layers, without
+  changing its accounting.
   - One block is charged per distinct inode incarnation and 4 KiB page
     dirtied by write/pwrite/writev/append or fallocate extension. Growing
     truncate counts every page of the new range, sparse ones too, including
@@ -9675,19 +9677,24 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
     the first layer open and empty, with count zero; `snap commit` removes
     all layers and resets to zero. With no layer, writes neither charge nor
     refuse. `SnapDevice` publishes a bounded lineage of at most 64 layer
-    identities and seal/reset epochs after successful transitions. The quota
-    stores cumulative counts per layer and observes them lazily under the
-    gate; missed seals inherit the same count, while changed lineage detects
+    identities and seal/reset epochs after successful transitions. `seal` is
+    the newest layer identity issued; it also advances on an undo. `reset`
+    re-arms warnings only; accounting restoration follows the lineage.
+    The quota stores cumulative counts per layer and observes them lazily
+    under the gate; missed seals inherit the same count, while changed lineage detects
     even missed undo/reseal sequences. No process traversal or store lock
     is needed on admission.
   - The sorted page set is reserved fallibly before writing, bounded by the
     clamped limit. It occupies kernel heap outside the memory budget, at most
     16 bytes per block of that limit, plus fixed per-layer accounting.
     Charges commit only after a successful write. Failure to grow the set
-    returns ENOMEM, with a once-only `WARN snap` describing the allocation
-    failure. Exhaustion returns ENOSPC before dirtying the refused page;
-    preceding pages return a short count. Warnings give limit, count and
-    remedy, and re-arm on a reset epoch; neither refusal trips StoreFull.
+    returns ENOMEM for write/truncate or invokes the fault path's
+    out-of-memory handling for a shared write fault, with a once-only
+    `WARN snap` describing the allocation failure. Exhaustion returns ENOSPC
+    before dirtying the refused page; preceding pages return a short count. Warnings give limit, count and
+    remedy (undo below these writes or snap commit), distinguish ENOSPC from
+    mapped-store SIGBUS, and re-arm on a reset epoch; neither refusal trips
+    StoreFull.
     `df`/`statfs` reports filesystem space, not this quota.
   - All ext4 writes and shared write faults of one sandbox serialize on
     the quota's sleeping lock. Write/truncate holds Locks 4 and 5 before it,
@@ -13145,7 +13152,7 @@ per-inode `PageCache` holding 4 KiB `Arc<CachePage>` entries keyed by
   `PageCache::admit_unreclaimable` (private to `page_cache.rs`), for a new
   page of a linked `ext4` file that reclaim can't drop: `insert_new` asks
   it for a page that is dirty when inserted, whichever path made it
-  (`write_from` also asks before making the page, and the insert asks again
+  (`write_from_checked` also asks before making the page, and the insert asks again
   in case the cache filled meanwhile), and `map_page` asks it before making
   a page a mapping will pin (a disk read) and again after it (the page is
   clean, so the insert lets it in); a clean page (a read's, which reclaim
@@ -13159,12 +13166,13 @@ per-inode `PageCache` holding 4 KiB `Arc<CachePage>` entries keyed by
   recording it in the inode leaks that block (its free is crate-private):
   `e2fsck` reclaims it.
 - **Shared page I/O (#264, #265):** `tmpfs` and `ext4` move a file's bytes
-  through the same four `PageCache` methods, under the inode's Lock 4 and
+  through the shared `PageCache` read, write, resize and map operations, under the inode's Lock 4 and
   Lock 5: `read_into(offset, buf, file_size, miss)` (a page not cached is
   `miss`'s: a page read from disk, inserted after the copy, or `None`, a
   hole read as zeros without a frame; an error past the first page is a
   short count, the bytes before it, as Linux's `filemap_read` gives, #321),
-  `write_from(offset, buf, old_size, fill)` (a page not cached is
+  `write_from_checked(offset, buf, old_size, fill, admit)` for ext4 and
+  `write_from_uncharged(offset, buf, old_size, fill)` for tmpfs (a page not cached is
   `fill`'s, a zero page or one holding the disk's bytes a partial write
   keeps, through the same `Ext4Inode::load_page` as a read, which logs a
   failed disk read, first page or not; a write starting past

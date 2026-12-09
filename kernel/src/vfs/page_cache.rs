@@ -1190,7 +1190,7 @@ impl PageCache {
     /// couldn't get below it (the dirty data can't be written back, or
     /// mappings pin the pages), the caller's own write added more pages
     /// than the gap, or other threads added pages while a fill slept (a
-    /// disk read), which is why [`Self::write_from`] and [`Self::map_page`]
+    /// disk read), which is why [`Self::write_from_checked`] and [`Self::map_page`]
     /// ask again after their fill. Quotas (`tmpfs`, detached) are reserved
     /// by `insert_new` itself. The caller holds this lock (Lock 5).
     fn admit_unreclaimable(&self) -> Result<(), VfsError> {
@@ -1339,7 +1339,7 @@ impl PageCache {
         Ok(done)
     }
 
-    /// One page's part of [`Self::write_from`].
+    /// One page's part of [`Self::write_from_checked`].
     fn write_span(
         &mut self,
         span: &PageSpan,
@@ -1390,7 +1390,7 @@ impl PageCache {
     /// a change of the size from `old_size` to `new_size` zeroes, leaving
     /// the page's dirty bit as it is; the page zeroed, if any. Its callers
     /// mark it dirty if it is written back: [`Self::resize`] at once, a
-    /// write past the end ([`Self::write_from`]) once it has written
+    /// write past the end ([`Self::write_from_checked`]) once it has written
     /// something.
     #[must_use = "a grown tail page's zeros reach the disk only once it is marked dirty"]
     fn zero_tail(&self, old_size: u64, new_size: u64) -> Option<Arc<CachePage>> {
@@ -2164,7 +2164,7 @@ crate::ktest!(
 );
 
 /// `write_at` over a file's cached pages on `root`'s filesystem (through
-/// [`PageCache::write_from`]): an overwrite inside the file, at an offset
+/// [`PageCache::write_from_checked`]): an overwrite inside the file, at an offset
 /// inside a page, keeps the rest of that page (it is no shrink, and zeroes
 /// no tail); and a write starting past the end zeroes the old last page's
 /// bytes past the end, where a mapping stored, so the gap it opens reads

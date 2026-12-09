@@ -2997,6 +2997,9 @@ impl Ext4Inode {
         // returns short, the pages before it taken while the volume was
         // healthy, as any write's bytes are until a sync (and those, like
         // every unsynced byte, now never reach the disk).
+        // The entered gate and Lock 4 keep the volume epoch and inode
+        // identity stable across every span in this write.
+        let store_charge = self.store_charge();
         let done = pages.write_from_checked(
             offset,
             buf,
@@ -3012,7 +3015,12 @@ impl Ext4Inode {
                     CachePage::new_zeroed()
                 }
             },
-            |index, tail, write| self.with_store_charge(index..index + 1, tail, write),
+            |index, tail, write| match &store_charge {
+                Some((quota, volume, epoch, inode)) => {
+                    quota.write(*volume, *epoch, *inode, index..index + 1, tail, write)
+                }
+                None => write(),
+            },
         )?;
 
         let written_end = offset + done as u64;
@@ -6423,6 +6431,8 @@ impl VfsInode for Ext4Inode {
                 let saved_tail = if let Some(tail) = &tail {
                     let mut inner = self.shared.state.lock();
                     let disk = self.read_checked_disk_inode(&mut inner)?;
+                    // Bound the probe by the disk size and tail end so zeroing
+                    // never temporarily extends a sub-page file to 4096 bytes.
                     let end = disk.size_in_bytes().min((tail.index() + 1) * PAGE_SIZE as u64);
                     if end > new_size {
                         let mut probe = vec![0; (end - new_size) as usize];
@@ -14165,7 +14175,7 @@ crate::ktest!(
         let snap = s.snap.clone();
         let file = fixtures.big.clone();
         process::in_test_process(move |_| {
-            let quota = Arc::new(StoreQuota::new(663, 2));
+            let quota = Arc::new(StoreQuota::new(69003, 2));
             process::current_process().install_store_quota(quota.clone());
             // The third page must remain untouched, even in this multi-page write.
             kassert_eq!(file.write_at(0, &[0x22; 3 * PAGE_SIZE]), Ok(2 * PAGE_SIZE));
@@ -14201,6 +14211,13 @@ crate::ktest!(
             crate::shell::snap::take_snapshot_on(&fs, &snap, "sealed").map_err(|_| "seal")?;
             kassert_eq!(file.write_at(0, b"X"), Err(VfsError::NoSpc));
             kassert_eq!(quota.charged(), 2);
+            let warning_count = || -> Result<usize, &'static str> {
+                let mut out = vec![0; crate::klog::RING_BYTES];
+                let (n, _) = crate::klog::copy_recent(&mut out);
+                let text = core::str::from_utf8(&out[..n]).map_err(|_| "log utf8")?;
+                Ok(text.matches("WARN  snap: sandbox 69003: store quota of 2 blocks reached").count())
+            };
+            kassert_eq!(warning_count()?, 2);
             // Commit frees both layers and disables charging until the next snap.
             let closed = fs.close_gate_and_sync_writable().map_err(|_| "commit sync")?;
             snap.commit_layers().map_err(|_| "commit")?;
@@ -14208,6 +14225,11 @@ crate::ktest!(
             drop(closed);
             kassert_eq!(file.write_at(0, &[0x55; 3 * PAGE_SIZE]), Ok(3 * PAGE_SIZE));
             kassert_eq!(quota.charged(), 0);
+            crate::shell::snap::take_snapshot_on(&fs, &snap, "after commit").map_err(|_| "snap after commit")?;
+            kassert_eq!(file.write_at(0, &[0x77; 2 * PAGE_SIZE]), Ok(2 * PAGE_SIZE));
+            kassert_eq!(file.write_at(2 * PAGE_SIZE as u64, b"X"), Err(VfsError::NoSpc));
+            kassert_eq!(quota.charged(), 2);
+            kassert_eq!(warning_count()?, 3);
             Ok(())
         })??;
         // A caller without the quota can continue writing and syncing.
@@ -14359,6 +14381,11 @@ crate::ktest!(
                 kassert_eq!(q.charged(), 1);
                 kassert_eq!(file.truncate(PAGE_SIZE as u64 + 1), Err(VfsError::NoSpc));
                 kassert_eq!(file.stat().map_err(|_| "stat")?.size, 2 * PAGE_SIZE as u64 + 1);
+                if !cached {
+                    let mut tail = [0; PAGE_SIZE - 1];
+                    kassert_eq!(file.read_at(PAGE_SIZE as u64 + 1, &mut tail), Ok(tail.len()));
+                    kassert_eq!(tail, [0x44; PAGE_SIZE - 1]);
+                }
                 kassert!(!s.snap.is_store_full());
                 kassert_eq!(s.fs.trip_cause(), None);
                 kassert_eq!(file.truncate(PAGE_SIZE as u64), Ok(()));
@@ -14483,6 +14510,9 @@ crate::ktest!(
             s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::First).map_err(|_| "undo first")?;
             kassert_eq!(file.write_at(2 * PAGE_SIZE as u64, b"x"), Ok(1));
             kassert_eq!(q.charged(), 1);
+            crate::shell::snap::take_snapshot_on(&s.fs, &s.snap, "after first undo").map_err(|_| "seal after undo")?;
+            kassert_eq!(file.write_at(0, b"x"), Ok(1));
+            kassert_eq!(q.charged(), 2);
             Ok(())
         })?
     }
