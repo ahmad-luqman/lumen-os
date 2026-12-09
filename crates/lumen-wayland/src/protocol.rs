@@ -28,7 +28,8 @@ pub struct MessageSpec {
     /// libwayland signature: optional since prefix, then nullable flags and types.
     pub signature: &'static str,
     pub since: u32,
-    /// Events are forbidden at or above this version.
+    /// Events are forbidden at or above this version. Intentionally event-only:
+    /// the pinned XML has no deprecated requests; the generator rejects them.
     pub deprecated_since: Option<u32>,
     pub destructor: bool,
     pub args: &'static [ArgSpec],

@@ -20,7 +20,8 @@ struct Counting;
 #[derive(Clone, Copy, Default)]
 struct Counts {
     active: bool,
-    live: usize,
+    // Signed delta: measured() may start after an allocation was made.
+    live: isize,
     peak: usize,
     largest: usize,
 }
@@ -29,8 +30,8 @@ fn allocated(size: usize) {
     let _ = COUNTS.try_with(|state| {
         let mut c = state.get();
         if c.active {
-            c.live += size;
-            c.peak = c.peak.max(c.live);
+            c.live += size as isize;
+            c.peak = c.peak.max(c.live.max(0) as usize);
             c.largest = c.largest.max(size);
             state.set(c);
         }
@@ -40,7 +41,7 @@ fn deallocated(size: usize) {
     let _ = COUNTS.try_with(|state| {
         let mut c = state.get();
         if c.active {
-            c.live -= size;
+            c.live -= size as isize;
             state.set(c);
         }
     });
@@ -397,4 +398,132 @@ fn seeded_fd_conservation_across_chunks_errors_and_disconnect() {
     }
     assert!(successes > 1000);
     assert!(failures > 1000);
+}
+
+#[test]
+fn encoder_storage_is_preallocated_and_compacts_in_place() {
+    let mut map = ObjectMap::new();
+    map.insert(2, &XDG_TOPLEVEL, 1).unwrap();
+    let mut encoder = Encoder::<u32>::new();
+    let counts = measured(|| {
+        for _ in 0..MAX_OUTGOING / 8 {
+            encoder.event(&map, 2, 1, vec![]).unwrap();
+        }
+        assert!(encoder.consume_sent(3, 0));
+        assert!(encoder.consume_sent(5, 0));
+        encoder.event(&map, 2, 1, vec![]).unwrap();
+        assert_eq!(encoder.batch().0.len(), MAX_OUTGOING);
+    });
+    assert_eq!(counts.largest, 0, "encoder grew after new()");
+}
+
+#[test]
+fn seeded_encoder_partial_sends_preserve_order_and_tokens() {
+    for seed in 1..=128u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let live = std::rc::Rc::new(Cell::new(0));
+        let mut client = Decoder::with_direction(Direction::Event);
+        client.objects_mut().insert(2, &WL_KEYBOARD, 1).unwrap();
+        client.objects_mut().insert(3, &WL_CALLBACK, 1).unwrap();
+        client.objects_mut().insert(4, &XDG_TOPLEVEL, 1).unwrap();
+        let mut encoder = Encoder::new();
+        let mut expected = VecDeque::new();
+        let mut accepted_fds = 0;
+        let mut delivered_fds = 0;
+        let mut sequence = 0;
+        for step in 0..2000 {
+            // Bound outstanding rights across both peers, including already-sent
+            // rights awaiting their frame: the decoder has its own 64-fd limit.
+            if !rng.next().is_multiple_of(3) && accepted_fds - delivered_fds < MAX_FDS {
+                let kind = rng.next() % 3;
+                let array_len = rng.next() as usize % 4001;
+                let (id, args) = match kind {
+                    0 => (
+                        2,
+                        vec![
+                            Argument::Uint(1),
+                            Argument::Fd((sequence, FdToken::new(&live))),
+                            Argument::Uint(sequence),
+                        ],
+                    ),
+                    1 => (3, vec![Argument::Uint(sequence)]),
+                    _ => {
+                        (4, vec![Argument::Int(sequence as i32), Argument::Int(1), Argument::Array(vec![7; array_len])])
+                    }
+                };
+                match encoder.event(client.objects(), id, 0, args) {
+                    Ok(()) => {
+                        expected.push_back((id, sequence, array_len));
+                        sequence += 1;
+                        accepted_fds += usize::from(id == 2);
+                    }
+                    Err(EncodeError::Backlog) => {}
+                    Err(error) => panic!("seed {seed}, step {step}: {error:?}"),
+                }
+                assert_eq!(live.get(), accepted_fds - delivered_fds);
+            } else {
+                send_encoder_chunk(&mut encoder, &mut client, &mut expected, &live, &mut rng, &mut delivered_fds);
+                assert_eq!(live.get(), accepted_fds - delivered_fds, "seed {seed}, step {step}");
+            }
+        }
+        while !encoder.batch().0.is_empty() {
+            send_encoder_chunk(&mut encoder, &mut client, &mut expected, &live, &mut rng, &mut delivered_fds);
+            assert_eq!(live.get(), accepted_fds - delivered_fds, "seed {seed}");
+        }
+        assert!(expected.is_empty(), "seed {seed}: lost frames");
+        assert_eq!(accepted_fds, delivered_fds, "seed {seed}: lost rights");
+        client.finish().unwrap();
+        drop(encoder);
+        drop(client);
+        assert_eq!(live.get(), 0, "seed {seed}: leaked tokens");
+    }
+}
+
+fn send_encoder_chunk(
+    encoder: &mut Encoder<(u32, FdToken)>,
+    client: &mut Decoder<(u32, FdToken)>,
+    expected: &mut VecDeque<(u32, u32, usize)>,
+    live: &std::rc::Rc<Cell<usize>>,
+    rng: &mut Rng,
+    delivered_fds: &mut usize,
+) {
+    let (bytes, fds) = encoder.batch();
+    assert!(fds.len() <= lumen_wayland::MAX_RECEIVE_FDS);
+    if bytes.is_empty() {
+        assert!(fds.is_empty());
+        return;
+    }
+    let sent = match rng.next() % 3 {
+        0 => 1,
+        1 => bytes.len(),
+        _ => 1 + rng.next() as usize % bytes.len(),
+    };
+    let rights = fds.len();
+    let chunk = bytes[..sent].to_vec();
+    // Model sendmsg ownership: the receiver gets new tokens for the same rights,
+    // then consume_sent drops all sender tokens attached to this send.
+    let mut incoming = fds.iter().map(|(id, _)| (*id, FdToken::new(live))).collect();
+    assert!(encoder.consume_sent(sent, rights));
+    let mut cursor = chunk.as_slice();
+    while let Some(mut message) = client.next(&mut cursor, &mut incoming).unwrap() {
+        let (id, sequence, array_len) = expected.pop_front().expect("unexpected frame");
+        assert_eq!(message.object.id, id);
+        match id {
+            2 => {
+                assert_eq!(message.take_fd(1).unwrap().0, sequence);
+                assert_eq!(message.uint(2).unwrap(), sequence);
+                *delivered_fds += 1;
+            }
+            3 => assert_eq!(message.uint(0).unwrap(), sequence),
+            4 => {
+                assert_eq!(message.int(0).unwrap(), sequence as i32);
+                let array = message.array(2).unwrap();
+                assert_eq!(array.len(), array_len);
+                assert!(array.iter().all(|byte| *byte == 7));
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(cursor.is_empty());
+    assert!(incoming.is_empty());
 }

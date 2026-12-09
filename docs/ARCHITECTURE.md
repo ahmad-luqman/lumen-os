@@ -17662,9 +17662,14 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
       sent);
     - `xdg_toplevel.configure_bounds` (v4) and `wm_capabilities` (v5);
     - `wl_shm.format` (all versions).
-- **The object map** (`ObjectMap`) holds at most 4096 live objects per
-  client. **Lumen departs:** libwayland's cap is `WL_MAP_MAX_OBJECTS`
+- **The object map** (`ObjectMap`) holds at most 4096 slots per client,
+  counting live objects, reserved new_ids, and retired ids still awaiting
+  `delete_id`. **Lumen departs:** libwayland's cap is `WL_MAP_MAX_OBJECTS`
   (0xf00000). Past 4096, the client gets `no_memory`.
+  - Lifecycle calls for W2: a client object is retired and freed with
+    `Encoder::delete_id` (one atomic step: check, queue `wl_display.delete_id`,
+    free). A server object (`new_server_id`) is freed at once by
+    `ObjectMap::destroy`, with no event.
   - Client ids run from 1 to 0xfeffffff, server ids from 0xff000000.
   - A `new_id` may take any free slot up to one past a high-water mark that
     never shrinks, as libwayland's `wl_map_reserve_new` allows
@@ -17694,16 +17699,26 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
     event. libwayland would stall there forever and never answer either;
   - **Lumen departs:** a title or app id must be valid UTF-8 (otherwise
     `invalid_method` "invalid arguments"), at most 256 bytes (longer is
-    cut at a character boundary), with control characters replaced by
-    U+FFFD;
+    cut at a character boundary), with control characters, bidi
+    controls and invisible formatting characters (the limits table lists
+    them) replaced by U+FFFD;
   - at most 28 descriptors per receive (`MAX_FDS_OUT`). More closes the
     connection with no error event, as libwayland does (`decode_cmsg`
     returns `EOVERFLOW` and the client is destroyed,
     `wayland-server.c:373-376`).
 - **Encoding.** `Encoder` writes events into a bounded outgoing buffer
   (64 KiB per client) and queues their descriptors.
-  - When the buffer is full, the call returns `WireError::Backlog`, and the
-    server ends the connection with one `WARN`.
+  - When the buffer is full, the call returns `EncodeError::Backlog`, and
+    the server ends the connection with one `WARN`. Any other encode error
+    is `EncodeError::Bug`: a server bug, logged and the client closed, never
+    posted to the client as its error.
+  - **Lumen departs:** up to 64 descriptors are queued, but they are sent in
+    frame-aligned batches. `batch()` yields the longest run of whole frames
+    whose descriptors total at most 28, so a frame's bytes never leave
+    before its descriptors. After a send, `consume_sent(bytes, fds)` takes
+    every descriptor of the batch whenever any byte went (Linux attaches a
+    sendmsg's rights to its first byte). libwayland instead flushes while
+    marshalling once 28 are queued.
   - libwayland also ends a client whose outgoing buffer fills. Either way,
     a client that stops reading can't make the kernel allocate without
     bound.
@@ -18154,7 +18169,7 @@ read outside its pool, or block another client or the compositor.
 | Outgoing buffer | 64 KiB per client | `Encoder` (`Backlog`) | closed, `WARN` |
 | Outstanding configures | 16 per client | configure send | coalesced, never an error |
 | Region and damage | 32 rects, then their bounding box | `damage::Region` | merged, never an error |
-| Title and app id | 256 bytes, UTF-8, no control characters, bidi controls (U+202A-202E, U+2066-2069) or zero-width characters (U+200B-200F) | `set_title`, `set_app_id` | cut, or replaced with U+FFFD; bad UTF-8 is `invalid_method` |
+| Title and app id | 256 bytes, UTF-8, no control characters, bidi controls (U+061C, U+200E-200F, U+202A-202E, U+2066-2069), zero-width or invisible characters (U+200B-200D, U+2060-2064, U+FEFF) or line/paragraph separators (U+2028-2029) | `set_title`, `set_app_id` | cut, or replaced with U+FFFD; bad UTF-8 is `invalid_method` |
 | Windows | 4 per client, 8 per uid, 16 in all; 1024 opens per connection | `Desktop::open_window_in` | `no_memory` |
 | Surface memory | 32 MiB per uid, 64 MiB in all (both surfaces of each window, and W4's per-surface copies); one window no bigger than the screen | `Desktop::open_window_in` and `resize` (`try_reserve`) | `no_memory` |
 | Keyboards, pointers | 4 each per client (W3) | `get_keyboard`, `get_pointer` | `no_memory` |

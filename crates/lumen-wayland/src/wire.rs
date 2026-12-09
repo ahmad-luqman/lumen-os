@@ -1,5 +1,6 @@
 use crate::{
     EncodeError, MAX_FDS, MAX_MESSAGE, MAX_OUTGOING, MAX_RECEIVE_FDS, MapError, Object, ObjectMap, WireError,
+    object::DISPLAY_ID,
     protocol::{ArgType, Direction, MessageSpec},
     sanitize_text,
 };
@@ -90,7 +91,7 @@ impl<F> Message<F> {
 /// One bounded partial frame and a FIFO of owned descriptor tokens. next takes
 /// *fresh* bytes through a cursor, advances it, and drains a single receive's
 /// descriptor queue. Remaining cursor bytes must be passed again (with an empty
-/// receive queue). Dispatch/bind the returned message before calling next again.
+/// receive queue).
 /// Ok(None) means the input cursor is used up. Titles and app IDs are already
 /// sanitised. Dispatch each message before decoding the next: it may create an
 /// object needed by that next message. Destructors do not change the map: the
@@ -276,17 +277,33 @@ fn take_word(bytes: &mut &[u8]) -> Option<u32> {
     Some(value)
 }
 
+const FD_BITS: u32 = 7;
+const DELETE_ID_EVENT: u16 = 1; // wl_display.delete_id
+
+fn frame_end(frame: u32) -> usize {
+    (frame >> FD_BITS) as usize
+}
+fn frame_fds(frame: u32) -> usize {
+    (frame & ((1 << FD_BITS) - 1)) as usize
+}
+
 /// A bounded, transactional event queue. An unsuccessful encode leaves queued
 /// bytes/fds unchanged and drops the supplied arguments. Events pass the version
 /// gate before any bytes are queued. Use batch() for a nonblocking send,
-/// then consume_sent only for the bytes and rights actually accepted by it.
+/// then acknowledge it with consume_sent. Only unsent fds count toward MAX_FDS;
+/// rights sent with a partial frame no longer count. As in libwayland, a slow
+/// reader can hold more than MAX_FDS rights while their frames remain incomplete.
 #[derive(Debug)]
 pub struct Encoder<F = u32> {
     bytes: Vec<u8>,
     head: usize,
     fds: Vec<F>,
-    // Packed frame end (upper bits) and unsent fd count (low seven bits).
-    // There are at most MAX_OUTGOING / 8 frames; each entry costs four bytes.
+    // Packed absolute frame end (upper bits) and unsent fd count (FD_BITS low bits).
+    // Ends are > head; compact rebases them. Their maximum is MAX_OUTGOING,
+    // which fits above FD_BITS in u32. Counts are <= MAX_RECEIVE_FDS < 1 << FD_BITS,
+    // checked before packing, and sum to fds.len(). Completed frames are removed.
+    // At most ceil(unsent bytes / 8) frames (only the first may be partial),
+    // bounded by MAX_OUTGOING / 8; each entry costs four bytes.
     frames: VecDeque<u32>,
 }
 impl<F> Default for Encoder<F> {
@@ -314,11 +331,11 @@ impl<F> Encoder<F> {
         let mut end = self.head;
         let mut count = 0;
         for frame in &self.frames {
-            let next = count + (frame & 127) as usize;
+            let next = count + frame_fds(*frame);
             if next > MAX_RECEIVE_FDS {
                 break;
             }
-            end = (frame >> 7) as usize;
+            end = frame_end(*frame);
             count = next;
         }
         (&self.bytes[self.head..end], &self.fds[..count])
@@ -327,7 +344,7 @@ impl<F> Encoder<F> {
     /// Failure leaves both the map and queue unchanged. Server IDs use destroy.
     pub fn delete_id(&mut self, objects: &mut ObjectMap, id: u32) -> Result<(), EncodeError> {
         objects.deletable(id).map_err(WireError::from)?;
-        self.event(objects, 1, 1, alloc::vec![Argument::Uint(id)])?;
+        self.event(objects, DISPLAY_ID, DELETE_ID_EVENT, alloc::vec![Argument::Uint(id)])?;
         objects.release(id);
         Ok(())
     }
@@ -380,8 +397,7 @@ impl<F> Encoder<F> {
                     4
                 }
                 (Argument::NewId(id), ArgType::NewId) => {
-                    if *id == 0
-                        || !objects.check_object_arg(*id, ty)
+                    if !objects.check_object_arg(*id, ty)
                         || (direction == Direction::Event && *id < crate::object::SERVER_ID_START)
                     {
                         return Err(invalid());
@@ -406,6 +422,9 @@ impl<F> Encoder<F> {
             if size > MAX_MESSAGE {
                 return Err(WireError::OversizedMessage.into());
             }
+        }
+        if fd_count > MAX_RECEIVE_FDS {
+            return Err(invalid());
         }
         if size > MAX_OUTGOING - (self.bytes.len() - self.head) || fd_count > MAX_FDS - self.fds.len() {
             return Err(EncodeError::Backlog);
@@ -435,7 +454,9 @@ impl<F> Encoder<F> {
                 Argument::TakenFd => unreachable!("validated before encoding"),
             }
         }
-        self.frames.push_back(((self.bytes.len() as u32) << 7) | fd_count as u32);
+        debug_assert!(fd_count < (1 << FD_BITS));
+        debug_assert!(self.bytes.len() <= (u32::MAX >> FD_BITS) as usize);
+        self.frames.push_back(((self.bytes.len() as u32) << FD_BITS) | fd_count as u32);
         Ok(())
     }
     fn put(&mut self, value: u32) {
@@ -450,25 +471,29 @@ impl<F> Encoder<F> {
         self.bytes.copy_within(self.head.., 0);
         self.bytes.truncate(self.bytes.len() - self.head);
         for frame in &mut self.frames {
-            *frame -= (self.head as u32) << 7;
+            debug_assert!(frame_end(*frame) > self.head);
+            *frame -= (self.head as u32) << FD_BITS;
         }
         self.head = 0;
     }
-    /// Invalid acknowledgements leave all queues unchanged. A partial send may
-    /// transfer every fd attached from batch(), even those for later frames;
-    /// never attach those again. Completed frames must have all their fds sent.
+    /// Acknowledge a send of batch(). Whenever bytes > 0, fds must equal
+    /// batch().1.len(): Linux attaches all of a sendmsg's rights to its first byte,
+    /// including rights for later frames. Never attach those rights again.
+    /// With zero bytes, fds must be zero. Invalid acknowledgements return false
+    /// and leave all queues unchanged; callers must handle that failure.
+    #[must_use]
     pub fn consume_sent(&mut self, bytes: usize, fds: usize) -> bool {
         let (batch_bytes, batch_fds) = self.batch();
-        if bytes > batch_bytes.len() || fds > batch_fds.len() || (bytes == 0 && fds != 0) {
+        if bytes > batch_bytes.len()
+            || fds > batch_fds.len()
+            || (bytes == 0 && fds != 0)
+            || (bytes > 0 && fds != batch_fds.len())
+        {
             return false;
         }
         let end = self.head + bytes;
-        let needed: usize = self
-            .frames
-            .iter()
-            .take_while(|frame| (**frame >> 7) as usize <= end)
-            .map(|frame| (frame & 127) as usize)
-            .sum();
+        let needed: usize =
+            self.frames.iter().take_while(|frame| frame_end(**frame) <= end).map(|frame| frame_fds(*frame)).sum();
         if fds < needed {
             return false;
         }
@@ -477,13 +502,13 @@ impl<F> Encoder<F> {
             if remaining == 0 {
                 break;
             }
-            let sent = remaining.min((*frame & 127) as usize);
+            let sent = remaining.min(frame_fds(*frame));
             *frame -= sent as u32;
             remaining -= sent;
         }
         self.fds.drain(..fds);
         self.head = end;
-        while self.frames.front().is_some_and(|frame| (frame >> 7) as usize <= end) {
+        while self.frames.front().is_some_and(|frame| frame_end(*frame) <= end) {
             self.frames.pop_front();
         }
         if self.head > self.bytes.len() / 2 {

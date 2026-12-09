@@ -1424,8 +1424,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the metadata and typed enum/error values). `lumen_wayland::{Decoder, Encoder}`
   owns partial frames and FIFO descriptor tokens, checks requests in libwayland's
   order, gates event versions/deprecations, and bounds messages (4096 bytes),
-  decoder and encoder rights (64 each, at most 28 per receive/send batch), and
+  queued decoder and unsent encoder rights (64 each, at most 28 per frame and
+  receive/send batch; already-sent rights can accumulate at a slow reader), and
   outgoing bytes (64 KiB). `Encoder::batch` couples frame bytes to their rights;
+  `consume_sent` requires the full batch fd count whenever any byte was sent.
   `Encoder::delete_id` atomically queues client-ID release. `ObjectMap` stores
   bound versions, typed reserved/retired IDs and nonshrinking high-water marks in
   at most 4096 sorted, preallocated slots with binary search; server IDs are
@@ -1438,9 +1440,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sanitize_text` validate pool ranges, inverse transforms/scales, clipped
   bounded damage and client strings. Host tests cover every generated message
   and event gate, errors/lifetimes/limits, helper boundaries, 10,000 seeded
-  streams with allocator accounting, and 20,000 fd-conservation streams;
-  `tests/harness/test_wayland_tables.py` checks regeneration. Kernel server state
-  and input remain W2/W3's owners.
+  streams with allocator accounting, 20,000 fd-conservation streams, and seeded
+  encoder partial sends through a client decoder, including frame rebasing and
+  allocation-free queue compaction. `tests/harness/test_wayland_tables.py` checks
+  regeneration and rejects over-28-fd signatures and deprecated requests. Kernel
+  server state and input remain W2/W3's owners.
 - `crates/lumen-wm`: the desktop's window-manager logic (#152): frame
   geometry (`Metrics`: title bar, close and minimize boxes, client, borders; `Part`),
   minimize/restore and panels (#157: `open_panel`, frameless, kept in front, never

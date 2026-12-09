@@ -7,6 +7,8 @@ use crate::{
 };
 use alloc::vec::Vec;
 
+pub(crate) const DISPLAY_ID: u32 = 1;
+
 /// First server-created object ID, from the Wayland wire ID partition.
 pub const SERVER_ID_START: u32 = 0xff00_0000;
 
@@ -28,6 +30,8 @@ impl Object {
         if spec.since > self.version {
             return Err(WireError::Version { object: self, opcode, since: spec.since });
         }
+        // Deliberately event-only: neither pinned XML has deprecated requests,
+        // and the generator rejects them rather than silently extending this gate.
         if direction == Direction::Event && spec.deprecated_since.is_some_and(|v| self.version >= v) {
             return Err(WireError::InvalidMethod { object: self, opcode });
         }
@@ -76,8 +80,11 @@ impl Default for ObjectMap {
 impl ObjectMap {
     pub fn new() -> Self {
         let mut slots = Vec::with_capacity(MAX_OBJECTS);
-        slots.push(Slot { id: 1, state: State::Live(Object { id: 1, interface: &tables::WL_DISPLAY, version: 1 }) });
-        Self { slots, client_high: 1, server_high: SERVER_ID_START - 1 }
+        slots.push(Slot {
+            id: DISPLAY_ID,
+            state: State::Live(Object { id: DISPLAY_ID, interface: &tables::WL_DISPLAY, version: 1 }),
+        });
+        Self { slots, client_high: DISPLAY_ID, server_high: SERVER_ID_START - 1 }
     }
     /// Counts display, live, reserved and retired slots.
     pub fn len(&self) -> usize {
@@ -106,9 +113,12 @@ impl ObjectMap {
         }
         self.get(id).is_some_and(|object| arg.interface.is_none_or(|name| name == object.interface.name))
     }
+    /// Validate a fresh ID without reserving it: the direction selects the client
+    /// or server range, the ID must be free and at most high_water + 1, and a slot
+    /// must remain. Reserved and retired IDs are occupied and cannot pass.
     pub fn check_new_id(&self, id: u32, direction: Direction) -> Result<(), MapError> {
         let high = match direction {
-            Direction::Request if (1..SERVER_ID_START).contains(&id) => self.client_high,
+            Direction::Request if (DISPLAY_ID..SERVER_ID_START).contains(&id) => self.client_high,
             Direction::Event if id >= SERVER_ID_START => self.server_high,
             _ => return Err(MapError::InvalidId),
         };
@@ -125,7 +135,7 @@ impl ObjectMap {
         id: u32,
         direction: Direction,
         interface: Option<&'static str>,
-    ) -> Result<(), MapError> {
+    ) -> Result<usize, MapError> {
         self.check_new_id(id, direction)?;
         let index = self.index(id).unwrap_err();
         self.slots.insert(index, Slot { id, state: State::Reserved(interface) });
@@ -134,10 +144,12 @@ impl ObjectMap {
         } else {
             self.server_high = self.server_high.max(id);
         }
-        Ok(())
+        Ok(index)
     }
-    /// Bind a reserved new_id, or insert a valid fresh ID. Version zero and
-    /// versions above the protocol's maximum are refused without changing state.
+    /// Bind a reserved new_id, or validate and insert a fresh ID in its ID range.
+    /// Typed reservations require the same interface; untyped registry binds may
+    /// select any interface. Live and retired IDs cannot be rebound. Version zero
+    /// and versions above the interface maximum fail without changing the map.
     pub fn insert(&mut self, id: u32, interface: &'static Interface, version: u32) -> Result<(), MapError> {
         if version == 0 || version > interface.version {
             return Err(MapError::InvalidVersion);
@@ -150,10 +162,9 @@ impl ObjectMap {
                 }
                 index
             }
-            Err(index) => {
+            Err(_) => {
                 let direction = if id < SERVER_ID_START { Direction::Request } else { Direction::Event };
-                self.reserve(id, direction, Some(interface.name))?;
-                index
+                self.reserve(id, direction, Some(interface.name))?
             }
         };
         self.slots[index].state = State::Live(Object { id, interface, version });
@@ -181,7 +192,7 @@ impl ObjectMap {
     /// Retire a client object pending delete_id, or free a server ID immediately.
     /// Encoder::delete_id can also retire a live client object atomically.
     pub fn destroy(&mut self, id: u32) -> Result<(), MapError> {
-        if id == 1 {
+        if id == DISPLAY_ID {
             return Err(MapError::InvalidId);
         }
         let index = self.index(id).map_err(|_| MapError::InvalidId)?;
@@ -197,7 +208,7 @@ impl ObjectMap {
     }
     pub(crate) fn deletable(&self, id: u32) -> Result<(), MapError> {
         let index = self.index(id).map_err(|_| MapError::InvalidId)?;
-        if !(2..SERVER_ID_START).contains(&id) || matches!(self.slots[index].state, State::Reserved(_)) {
+        if !(DISPLAY_ID + 1..SERVER_ID_START).contains(&id) || matches!(self.slots[index].state, State::Reserved(_)) {
             return Err(MapError::InvalidId);
         }
         Ok(())

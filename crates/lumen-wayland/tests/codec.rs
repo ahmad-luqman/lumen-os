@@ -70,12 +70,10 @@ fn every_argument_type_round_trips_every_message() {
             for (opcode, spec) in interface.messages(direction).iter().enumerate() {
                 for null in [false, true] {
                     let mut decoder = Decoder::with_direction(direction);
-                    decoder
-                        .objects_mut()
-                        .insert(2, interface, spec.deprecated_since.map_or(interface.version, |v| v - 1))
-                        .unwrap();
+                    let version = spec.deprecated_since.map_or(interface.version, |v| v - 1);
+                    decoder.objects_mut().insert(2, interface, version).unwrap();
                     let mut sender = ObjectMap::new();
-                    sender.insert(2, interface, spec.deprecated_since.map_or(interface.version, |v| v - 1)).unwrap();
+                    sender.insert(2, interface, version).unwrap();
                     let args = sample_args(&mut sender, spec, direction, null);
                     for (arg, ty) in args.iter().zip(spec.args) {
                         if let A::Object(id) = arg
@@ -96,14 +94,12 @@ fn every_argument_type_round_trips_every_message() {
                         Direction::Event => encoder.event(&sender, 2, opcode as u16, args.clone()),
                     }
                     .unwrap();
-                    assert_eq!(&encoder.batch().0[..4], &2u32.to_le_bytes());
-                    assert_eq!(u16::from_le_bytes(encoder.batch().0[4..6].try_into().unwrap()), opcode as u16);
-                    assert_eq!(
-                        u16::from_le_bytes(encoder.batch().0[6..8].try_into().unwrap()) as usize,
-                        encoder.batch().0.len()
-                    );
-                    let mut fds = encoder.batch().1.iter().copied().collect();
-                    let decoded = decoder.next(&mut encoder.batch().0, &mut fds).unwrap().unwrap();
+                    let (mut bytes, fds) = encoder.batch();
+                    assert_eq!(&bytes[..4], &2u32.to_le_bytes());
+                    assert_eq!(u16::from_le_bytes(bytes[4..6].try_into().unwrap()), opcode as u16);
+                    assert_eq!(u16::from_le_bytes(bytes[6..8].try_into().unwrap()) as usize, bytes.len());
+                    let mut fds = fds.iter().copied().collect();
+                    let decoded = decoder.next(&mut bytes, &mut fds).unwrap().unwrap();
                     assert_eq!(decoded.args, args, "{}.{}, {direction:?}", interface.name, spec.name);
                     assert_eq!(decoded.opcode, opcode as u16);
                     decoder.finish().unwrap();
@@ -372,6 +368,7 @@ fn object_high_water_reuse_versions_and_cap() {
     assert_eq!(map.get(4).unwrap().version, 1);
     for id in [3, 4] {
         map.destroy(id).unwrap();
+        assert_eq!(map.destroy(id), Err(MapError::InvalidId));
         assert!(map.get(id).is_none());
         assert_eq!(map.insert(id, &WL_SURFACE, 1), Err(MapError::InvalidId));
         Encoder::<u32>::new().delete_id(&mut map, id).unwrap();
@@ -399,7 +396,8 @@ fn object_high_water_reuse_versions_and_cap() {
 #[test]
 fn reserved_ids_cannot_be_reused_and_capacity_is_a_wire_error() {
     let mut decoder = Decoder::new();
-    decode(&mut decoder, &frame(1, 0, &[2])).unwrap();
+    decode(&mut decoder, &frame(1, 1, &[2])).unwrap(); // get_registry reserves a typed ID
+    assert_eq!(decoder.objects_mut().destroy(2), Err(MapError::InvalidId));
     assert!(decoder.objects().get(2).is_none());
     assert!(matches!(decode(&mut decoder, &frame(1, 0, &[2])), Err(WireError::InvalidArguments { .. })));
     let mut decoder = Decoder::new();
@@ -486,6 +484,10 @@ fn encoder_backlog_is_bounded_transactional_and_drains_partial_sends() {
     assert_eq!(encoder.batch().0, &before[3..]);
     assert_eq!(encoder.event(&map, 2, 1, vec![]), Err(EncodeError::Backlog));
     assert!(encoder.consume_sent(5, 0));
+    assert_eq!(encoder.batch().0.len(), 65_528);
+    let before = encoder.batch().0.to_vec();
+    assert_eq!(encoder.event(&map, 1, 1, vec![A::Uint(2)]), Err(EncodeError::Backlog));
+    assert_eq!(encoder.batch().0, before);
     encoder.event(&map, 2, 1, vec![]).unwrap();
     assert!(encoder.consume_sent(MAX_OUTGOING, 0));
     assert!(encoder.batch().0.is_empty());
@@ -596,7 +598,7 @@ fn fd_batches_preserve_frames_for_29_and_64_keymaps() {
             assert_eq!(encoder.batch().0.len(), 28 * 16);
             assert_eq!(encoder.batch().1.len(), 28);
             let before = (encoder.batch().0.to_vec(), encoder.batch().1.to_vec());
-            for (bytes, fds) in [(count as usize * 16, 28), (1, 29), (0, 1), (28 * 16, 27)] {
+            for (bytes, fds) in [(count as usize * 16, 28), (1, 29), (0, 1), (1, 0), (1, 27), (28 * 16, 27)] {
                 assert!(!encoder.consume_sent(bytes, fds));
                 assert_eq!(encoder.batch(), (before.0.as_slice(), before.1.as_slice()));
             }
@@ -739,8 +741,8 @@ fn encoder_negative_arguments_leave_bytes_and_fds_unchanged() {
     map.insert(4, &WL_DATA_OFFER, 1).unwrap();
     map.insert(5, &XDG_TOPLEVEL, 1).unwrap();
     let server_wrong = map.new_server_id(&WL_SURFACE, 1).unwrap();
-    let retired = map.new_server_id(&WL_DATA_OFFER, 1).unwrap();
-    map.destroy(retired).unwrap();
+    let freed = map.new_server_id(&WL_DATA_OFFER, 1).unwrap();
+    map.destroy(freed).unwrap();
     let mut encoder = Encoder::new();
     encoder.event(&map, 2, 0, vec![A::Uint(1), A::Fd(7), A::Uint(1)]).unwrap();
     let before = (encoder.batch().0.to_vec(), encoder.batch().1.to_vec());
@@ -751,7 +753,7 @@ fn encoder_negative_arguments_leave_bytes_and_fds_unchanged() {
         (3, 0, vec![A::NewId(0)]),
         (3, 0, vec![A::NewId(999)]),
         (3, 0, vec![A::NewId(server_wrong)]),
-        (3, 0, vec![A::NewId(retired)]),
+        (3, 0, vec![A::NewId(freed)]),
         (3, 0, vec![A::NewId(4)]), // event NewId cannot use client range
         (1, 0, vec![A::Object(1), A::Uint(1), A::String(None)]),
         (1, 0, vec![A::Object(1), A::Uint(1), A::String(Some(b"a\0b".to_vec()))]),
@@ -852,4 +854,126 @@ fn registry_bind_strings_remain_raw() {
         .unwrap();
         assert_eq!(message.string(1), Ok(Some(text)));
     }
+}
+
+#[test]
+fn compaction_with_more_than_28_fds_keeps_frames() {
+    let mut decoder = Decoder::with_direction(Direction::Event);
+    decoder.objects_mut().insert(2, &WL_KEYBOARD, 1).unwrap();
+    decoder.objects_mut().insert(3, &XDG_TOPLEVEL, 1).unwrap();
+    let mut encoder = Encoder::new();
+    // A large no-fd frame, then 63 keymaps (64-fd queue cap minus nothing).
+    encoder.event(decoder.objects(), 3, 0, vec![A::Int(1), A::Int(1), A::Array(vec![0; 4000])]).unwrap();
+    for n in 0..63u32 {
+        encoder.event(decoder.objects(), 2, 0, vec![A::Uint(1), A::Fd(n), A::Uint(1)]).unwrap();
+    }
+    let mut delivered = 0;
+    let mut first = true;
+    while !encoder.batch().0.is_empty() {
+        let (bytes, fds) = encoder.batch();
+        // sendmsg: first byte carries every attached right; the first send stops after the big frame.
+        let sent = if first { 4020 } else { bytes.len() };
+        first = false;
+        let rights = fds.len();
+        let mut cursor = &bytes[..sent];
+        let mut incoming: VecDeque<u32> = fds.iter().copied().collect();
+        while let Some(mut m) = decoder.next(&mut cursor, &mut incoming).unwrap() {
+            if m.object.id == 2 {
+                assert_eq!(m.take_fd(1).unwrap(), delivered);
+                delivered += 1;
+            }
+        }
+        assert!(encoder.consume_sent(sent, rights));
+    }
+    assert_eq!(delivered, 63);
+    decoder.finish().unwrap();
+}
+
+#[test]
+fn frames_survive_compaction_with_more_than_28_fds() {
+    // The hostile probe stops inside a no-fd frame. The second case forces
+    // encode-side compaction while 36 fds are still unsent (head < len / 2).
+    for (large_frames, first_send, append) in [(10, 30_000, false), (16, 5000, true)] {
+        let mut client = Decoder::<u32>::with_direction(Direction::Event);
+        client.objects_mut().insert(2, &WL_KEYBOARD, 1).unwrap();
+        client.objects_mut().insert(3, &XDG_TOPLEVEL, 1).unwrap();
+        let mut encoder = Encoder::new();
+        for _ in 0..large_frames {
+            encoder.event(client.objects(), 3, 0, vec![A::Int(1), A::Int(1), A::Array(vec![7; 4000])]).unwrap();
+        }
+        for n in 0..64 {
+            encoder.event(client.objects(), 2, 0, vec![A::Uint(1), A::Fd(n), A::Uint(n)]).unwrap();
+        }
+        let mut delivered = 0;
+        let mut configures = 0;
+        let mut first = true;
+        while !encoder.batch().0.is_empty() {
+            let (bytes, fds) = encoder.batch();
+            assert!(fds.len() <= MAX_RECEIVE_FDS);
+            let sent = if first { first_send } else { bytes.len() };
+            let rights = fds.len();
+            let mut cursor = &bytes[..sent];
+            let mut incoming = fds.iter().copied().collect();
+            while let Some(mut message) = client.next(&mut cursor, &mut incoming).unwrap() {
+                if message.object.id == 2 {
+                    assert_eq!(message.take_fd(1).unwrap(), delivered);
+                    assert_eq!(message.uint(2).unwrap(), delivered);
+                    delivered += 1;
+                } else {
+                    assert_eq!(message.array(2).unwrap(), &[7; 4000]);
+                    configures += 1;
+                }
+            }
+            assert!(encoder.consume_sent(sent, rights));
+            if first && append {
+                encoder.event(client.objects(), 3, 0, vec![A::Int(1), A::Int(1), A::Array(vec![7; 4000])]).unwrap();
+            }
+            first = false;
+        }
+        assert_eq!(delivered, 64);
+        assert_eq!(configures, large_frames + usize::from(append));
+        client.finish().unwrap();
+    }
+}
+
+#[test]
+fn oversized_fd_frame_is_a_bug_and_leaves_queue_unchanged() {
+    const FD: protocol::ArgSpec =
+        protocol::ArgSpec { name: "fd", kind: ArgType::Fd, nullable: false, interface: None, enumeration: None };
+    static INTERFACE: protocol::Interface = protocol::Interface {
+        name: "fd_limit",
+        version: 1,
+        requests: &[],
+        enums: &[],
+        events: &[
+            MessageSpec {
+                name: "limit",
+                signature: "hhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+                since: 1,
+                deprecated_since: None,
+                destructor: false,
+                args: &[FD; 28],
+            },
+            MessageSpec {
+                name: "excess",
+                signature: "hhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+                since: 1,
+                deprecated_since: None,
+                destructor: false,
+                args: &[FD; 29],
+            },
+        ],
+    };
+    let mut map = ObjectMap::new();
+    map.insert(2, &INTERFACE, 1).unwrap();
+    let mut encoder = Encoder::new();
+    encoder.event(&map, 2, 0, (0..28).map(A::Fd).collect()).unwrap();
+    let before = (encoder.batch().0.to_vec(), encoder.batch().1.to_vec());
+    assert!(matches!(
+        encoder.event(&map, 2, 1, (28..57).map(A::Fd).collect()),
+        Err(EncodeError::Bug(WireError::InvalidArguments { .. }))
+    ));
+    assert_eq!(encoder.batch(), (before.0.as_slice(), before.1.as_slice()));
+    assert!(encoder.consume_sent(8, 28));
+    assert!(encoder.batch().0.is_empty());
 }

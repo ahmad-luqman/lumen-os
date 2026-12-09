@@ -115,7 +115,11 @@ def generate():
                         enum = f"{name}.{enum}"
                     args.append((arg.attrib["name"], kind, nullable, arg.get("interface"), enum))
                     signature += ("?" if nullable else "") + sig
+                if signature.count("h") > 28:
+                    raise ValueError(f"{name}.{message.attrib['name']}: more than 28 fds")
                 deprecated = message.get("deprecated-since")
+                if direction == "request" and deprecated is not None:
+                    raise ValueError(f"{name}.{message.attrib['name']}: deprecated request")
                 deprecated = "None" if deprecated is None else f"Some({int(deprecated)})"
                 destructor = str(message.get("type") == "destructor").lower()
                 lines.append(

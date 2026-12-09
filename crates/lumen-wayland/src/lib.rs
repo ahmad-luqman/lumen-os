@@ -3,7 +3,8 @@
 //! No kernel types or I/O live here. Descriptor tokens are owned and generic;
 //! dropping a decoder, message or encoder drops every token it still owns.
 //! Callers must dispatch each decoded message before decoding the next one,
-//! bind its reserved IDs, and queue destruction through Encoder::delete_id.
+//! bind its reserved IDs, and release client IDs through Encoder::delete_id.
+//! Server IDs are freed immediately through ObjectMap::destroy.
 //! Codec storage is about 200 KiB per client (roughly 228 KiB including frame
 //! metadata, plus descriptor tokens and transient message arguments).
 //! All large buffers are heap allocated; protocol limits are checked before growth.
@@ -34,7 +35,9 @@ pub const MAX_MESSAGE: usize = 4096;
 pub const MAX_OBJECTS: usize = 4096;
 /// Rights per receive/send batch: libwayland MAX_FDS_OUT; excess receive closes without an event.
 pub const MAX_RECEIVE_FDS: usize = 28;
-/// Decoder queue cap (NoMemory) and encoder queue cap (Backlog); W1 descriptors-held budget.
+/// Decoder queue cap (NoMemory) and unsent encoder fd cap (Backlog).
+/// Already-sent rights do not count: as in libwayland, a slow reader can hold
+/// more while frames remain incomplete. W2 separately enforces its held-fd budget.
 pub const MAX_FDS: usize = 64;
 /// Unsent byte budget per client (64 KiB), from ARCHITECTURE §11 W1.
 pub const MAX_OUTGOING: usize = 64 * 1024;
@@ -70,7 +73,7 @@ pub fn sanitize_text(bytes: &[u8]) -> Result<alloc::string::String, InvalidText>
     let mut result = alloc::string::String::with_capacity(MAX_TEXT);
     for c in text.chars() {
         let c = if c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
         {
             '\u{fffd}'
         } else {

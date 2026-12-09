@@ -80,16 +80,11 @@ fn all_eight_inverse_transforms_match_hand_worked_rectangles() {
         Rect::new(2, 3, 2, 2),
     ];
     for t in 0..8 {
-        assert_eq!(
-            to_surface(Rect::new(2, 1, 3, 2), check_transform(t).unwrap(), 1, (12, 8)),
-            Ok(expected[t as usize])
-        );
-        assert_eq!(to_surface(Rect::new(2, 1, 3, 2), check_transform(t).unwrap(), 2, (12, 8)), Ok(scaled[t as usize]));
+        let transform = check_transform(t).unwrap();
+        assert_eq!(to_surface(Rect::new(2, 1, 3, 2), transform, 1, (12, 8)), Ok(expected[t as usize]));
+        assert_eq!(to_surface(Rect::new(2, 1, 3, 2), transform, 2, (12, 8)), Ok(scaled[t as usize]));
         let size = if t % 2 == 0 { (6, 4) } else { (4, 6) };
-        assert_eq!(
-            to_surface(Rect::new(-2, -3, 100, 100), check_transform(t).unwrap(), 2, (12, 8)),
-            Ok(Rect::new(0, 0, size.0, size.1))
-        );
+        assert_eq!(to_surface(Rect::new(-2, -3, 100, 100), transform, 2, (12, 8)), Ok(Rect::new(0, 0, size.0, size.1)));
     }
 }
 
@@ -113,17 +108,13 @@ fn transform_validation_and_extremes_never_overflow() {
     check_size(2, (4, 6)).unwrap();
     assert_eq!(check_size(0, (1, 1)), Err(TransformError::Scale(0)));
     for t in 0..8 {
+        let transform = check_transform(t).unwrap();
         assert_eq!(
-            to_surface(
-                Rect::new(0, 0, i32::MAX, i32::MAX),
-                check_transform(t).unwrap(),
-                i32::MAX,
-                (i32::MAX, i32::MAX)
-            ),
+            to_surface(Rect::new(0, 0, i32::MAX, i32::MAX), transform, i32::MAX, (i32::MAX, i32::MAX)),
             Ok(Rect::new(0, 0, 1, 1))
         );
         assert_eq!(
-            to_surface(Rect::new(i32::MAX, i32::MIN, i32::MAX, i32::MAX), check_transform(t).unwrap(), 1, (12, 8)),
+            to_surface(Rect::new(i32::MAX, i32::MIN, i32::MAX, i32::MAX), transform, 1, (12, 8)),
             Ok(Rect::default())
         );
     }
@@ -189,7 +180,9 @@ fn serial_wrap_and_utf8_sanitizing_boundaries() {
 #[test]
 fn text_replaces_bidi_and_zero_width_characters_only_in_named_ranges() {
     // Kills omission of any A11 range and over-broad replacement of neighbours.
-    for (first, last) in [(0x200b, 0x200f), (0x202a, 0x202e), (0x2066, 0x2069)] {
+    for (first, last) in
+        [(0x061c, 0x061c), (0x200b, 0x200f), (0x2028, 0x202e), (0x2060, 0x2064), (0x2066, 0x2069), (0xfeff, 0xfeff)]
+    {
         for value in first..=last {
             let c = char::from_u32(value).unwrap();
             assert_eq!(sanitize_text(format!("a{c}b").as_bytes()).unwrap(), "a\u{fffd}b");
