@@ -5,6 +5,12 @@ import { open, writeFile } from 'node:fs/promises';
 import { readSync, writeSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 
+// ES module imports run before module body statements; the pinned SDK does no
+// file work at import. Set umask 002 before any write_file or run child so
+// default-mode files (0664) and directories (02775 under setgid /srv/agent)
+// stay group-writable for later sessions.
+process.umask(0o002);
+
 const LIMIT = 4096;
 function control(request) {
   const line = Buffer.from(JSON.stringify(request) + '\n');

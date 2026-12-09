@@ -280,8 +280,9 @@ pipe/socket buffers, unmapped page cache or tmpfs contents. Without
 The default uid is 100000 plus the sandbox number; the gid defaults to that
 uid and supplementary groups are empty. Sandbox numbers restart each boot;
 with a persistent disk, sandbox N can access files left by sandbox N from
-an earlier boot. UID 0, gids below 1000, and a uid
-held by another live process are refused. Capabilities default to empty;
+an earlier boot. UID 0, gids below 1000, gid 99000 (reserved for agent
+sessions, including when implied by `--uid 99000` without `--gid`), and a
+uid held by another live process are refused. Capabilities default to empty;
 only `net_bind_service` and `ipc_lock` may be granted. The grant survives
 exec, while `no_new_privs` prevents set-user-ID programs from raising
 privilege. Without `--root`, a fresh tmpfs root contains read-only binds of
@@ -533,15 +534,33 @@ A hung store may block an audit append indefinitely, as with `audit` itself;
 agent holds the launch lock across `session_start` so a hung store blocks
 `sandbox` and `agent` as well.
 
-The agent runs in the background with a new uid, no capabilities, no new
-privileges, private mount/network namespaces and a default 512 MiB memory
-budget. `/srv/agent` is its writable `/`; `/bin`, `/lib`, `/usr`, and `/etc/ssl`
-are read-only binds. Its stdin is `/dev/null`, and stdout/stderr are prefixed
-`[agent N]` with control bytes escaped. It has no controlling terminal. Its
-private fd 3 is closed on exec and cannot be reopened through procfs.
-Only one agent may be active against this shared workspace; because each
-session has its own uid, a later agent can read but not change or delete files
-an earlier agent created (the user can, and `agent undo` restores them).
+The agent runs in the background with a new uid and the shared primary group
+`99000`, no capabilities, no new privileges, private mount/network namespaces
+and a default 512 MiB memory budget. `/srv/agent` is its writable `/`; `/bin`,
+`/lib`, `/usr`, and `/etc/ssl` are read-only binds. Its stdin is `/dev/null`,
+and stdout/stderr are prefixed `[agent N]` with control bytes escaped. It has
+no controlling terminal. Its private fd 3 is closed on exec and cannot be
+reopened through procfs.
+
+Only one agent may be active against this shared workspace. At launch
+`/srv/agent` is set to `uid:99000` mode `02775` and `agent.mjs` sets umask
+`002`, so files created with default modes are `0664` and directories `02775`
+inheriting group `99000`. Later sessions can edit, rename and delete them,
+while isolation outside `/srv/agent` is unchanged.
+
+An entry a tool creates or chmods without group write (`mktemp -p .`,
+`mkdir -m 700`, an unpacked archive) cannot be modified in place by later
+sessions, and a later session, not being the owner, cannot chmod it. Launch
+does not walk or re-chown existing entries either: files and directories
+created by a Lumen build without the shared agent group (`uidN:uidN`,
+`0644`/`0755`) keep their owner and mode. A later session can rename, remove
+or replace such a file where it sits in a group-writable directory (the
+workspace root has no sticky bit); such a directory can be removed only when
+empty. The user can hand these entries to group `99000` from the kernel shell
+with busybox `chgrp`/`chmod`, and must leave the root-owned directories at
+the workspace root (`bin`, `lib`, `usr`, `etc`, `tmp`, `proc`, `dev`) as they
+are.
+
 `agent stop` and agent exit kill every live process carrying that session's
 sandbox uid (including `setsid` descendants) before releasing the slot.
 `agent undo` uses the most recent session's step snapshots and always restores
