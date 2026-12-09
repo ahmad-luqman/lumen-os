@@ -19,12 +19,11 @@ lumen_py() {
 }
 
 lumen_harness_py() {
+    local pp="$ROOT/tools/harness${PYTHONPATH:+:$PYTHONPATH}"
     if [[ -n "${LUMEN_PYTHON:-}" ]]; then
-        PYTHONPATH="$ROOT/tools/harness${PYTHONPATH:+:$PYTHONPATH}" \
-            "$LUMEN_PYTHON" -m lumen_harness.rootfs "$@"
+        PYTHONPATH="$pp" "$LUMEN_PYTHON" -m lumen_harness.rootfs "$@"
     else
-        PYTHONPATH="$ROOT/tools/harness${PYTHONPATH:+:$PYTHONPATH}" \
-            uv run --frozen --project "$ROOT" python -m lumen_harness.rootfs "$@"
+        PYTHONPATH="$pp" uv run --frozen --project "$ROOT" python -m lumen_harness.rootfs "$@"
     fi
 }
 

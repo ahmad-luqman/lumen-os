@@ -24,6 +24,11 @@ IMAGE_NAME=mkrootfs-gui
 source "$ROOT/tools/alpine-image-lib.sh"
 require_minirootfs
 
+if [[ ! -f "$WL_PROBE" ]]; then
+    echo "mkrootfs-gui: $WL_PROBE not found; build it with \`make rootfs-gui\`" >&2
+    exit 1
+fi
+
 "$ROOT/tools/ext4-image.sh" --check
 
 # Check the host prerequisite before allocating a staging tree or image.
@@ -36,13 +41,8 @@ trap 'chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"' EXIT
 
 stage_alpine
 
-if [[ ! -f "$WL_PROBE" ]]; then
-    echo "mkrootfs-gui: $WL_PROBE not found; build it with \`make rootfs-gui\`" >&2
-    exit 1
-fi
 install -d -m 0755 "$STAGE/usr/local/bin"
-cp "$WL_PROBE" "$STAGE/usr/local/bin/wl_probe"
-chmod 0755 "$STAGE/usr/local/bin/wl_probe"
+install -m 0755 "$WL_PROBE" "$STAGE/usr/local/bin/wl_probe"
 lumen_harness_py "$STAGE/usr/local/bin/wl_probe" --rootfs-dir "$STAGE" --no-interp
 lumen_harness_py "$STAGE/usr/bin/weston-simple-shm" --rootfs-dir "$STAGE" --transitive
 

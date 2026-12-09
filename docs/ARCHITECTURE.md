@@ -17778,8 +17778,10 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
     so the binary's real needs (`wayland-libs-client`, `libffi`) are named
     on their own lines. A filtered package that another package needs whole
     is an error.
-  - **The check:** a harness test resolves every ELF in the staged image
-    through its transitive `DT_NEEDED` closure (`rootfs.resolve_soname`).
+  - **The check:** `mkrootfs-gui.sh` resolves `weston-simple-shm`'s
+    transitive `DT_NEEDED` closure at build time, and a harness test
+    resolves every ELF in the staged image the same way
+    (`rootfs.resolve_soname`).
     That way, the filter can't drop a library the binary needs.
 - **The plumbing I owns:**
   - `make deps-gui` and `build/deps/alpine-gui`, plus the lock-to-apk-dir
@@ -17788,7 +17790,7 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
   - `ci.yml`: a third mirror `check` line, the apk cache, and `make
     rootfs-gui` in both scenario shards;
   - `require_gui_rootfs()` in the harness and a copy helper in `rootfs.py`;
-  - `make run GUI=1` (attaches the image);
+  - `make run GUI=1` (boots a fresh copy, `build/run/alpine-gui.ext4`);
   - the Makefile's zig rule for `wl_probe` and its lint lists;
   - CLAUDE.md's command list;
   - `test_ci_config.py`.
@@ -17808,12 +17810,15 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
       waits for its first frame callback, then prints `ready wl_probe`,
       then waits until its socket closes, its toplevel gets `close`, or it
       gets `SIGHUP` (closing its PTY window), each exiting 0. A protocol or
-      read error exits 1. On `SIGUSR1` it repaints the top-left quadrant
-      (32x24) in `#ffff00`, damages only that rectangle with
-      `damage_buffer`, commits with a frame callback, and prints
-      `wl_probe: damaged` once the callback is done (#700).
+      read error exits 1, a malformed event 2. On `SIGUSR1` it repaints the
+      top-left quadrant (32x24) in `#ffff00` and the bottom-right one in
+      `#ff00ff`, damages only the top-left rectangle with `damage_buffer`,
+      commits with a frame callback, and prints `wl_probe: damaged` once the
+      callback is done (#700). The bottom-right lies outside every damaged
+      row, so a server that copies more than the damage shows it.
     - `wl_probe frames N`: commits N frames, each one after the previous
-      frame's callback, then prints `frames N` and exits 0.
+      frame's callback and its buffer's `wl_buffer.release`, then prints
+      `frames N` and exits 0.
     - `wl_probe bad <case>`: sends one bad request (table below), then
       `wl_display.sync`, and prints the `wl_display.error` it gets back as
       `error <iface>#<id> <code> <message>`, then exits 0. A close with no
@@ -18429,8 +18434,9 @@ never a time bound. Features go in `tests/features/wayland.toml`.
   pixels differ on every run.
 - **W2:** `scenario:test_wayland::test_probe_pixels_and_protocol_errors`.
   - `wl_probe paint` gives exact pixels at the four quadrants' centres.
-    After `kill -USR1` and `wl_probe: damaged`, only the top-left
-    quadrant's pixels have changed.
+    After `kill -USR1` and `wl_probe: damaged`, the top-left quadrant reads
+    `#ffff00` and the bottom-right one still reads `#ffffff` (the probe
+    repainted it but didn't damage it).
   - `linux /usr/local/bin/wl_probe frames 3` prints `frames 3` and exits
     0.
   - Each `wl_probe bad <case>` prints its table line, and the

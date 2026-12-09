@@ -385,6 +385,7 @@ def test_stage_refuses_missing_or_directory_filtered_path(tmp_path):
             ("usr/bin/weston-simple-shm", "f", b"\x7fELFshm", 0o755),
             ("usr/bin/weston-sym", "l", "weston-simple-shm", 0o777),
             ("usr/bin/weston-hard", "h", "usr/bin/weston-simple-shm", 0o755),
+            ("usr/bin/weston-fifo", "p", None, 0o644),
         ]
     )
     sha = hashlib.sha256(weston_apk).hexdigest()
@@ -400,6 +401,10 @@ def test_stage_refuses_missing_or_directory_filtered_path(tmp_path):
         (
             "usr/bin/weston-hard",
             "filtered path 'usr/bin/weston-hard' is a hardlink, list its target instead",
+        ),
+        (
+            "usr/bin/weston-fifo",
+            "filtered path 'usr/bin/weston-fifo' is not a regular file",
         ),
     ]
     for idx, (listed, why) in enumerate(cases):
@@ -479,6 +484,7 @@ def test_cmd_lock_checks_filtered_paths_and_writes_lock(tmp_path):
             ("usr/bin/weston-simple-shm", "f", b"\x7fELFshm", 0o755),
             ("usr/bin/weston-sym", "l", "weston-simple-shm", 0o777),
             ("usr/bin/weston-hard", "h", "usr/bin/weston-simple-shm", 0o755),
+            ("usr/bin/weston-fifo", "p", None, 0o644),
         ]
     )
     lib = _apk(
@@ -515,7 +521,7 @@ def test_cmd_lock_checks_filtered_paths_and_writes_lock(tmp_path):
     lines = [line.split() for line in files_proc.stdout.splitlines()]
     assert len(lines) == 2 and all(len(cols) == 3 for cols in lines)
 
-    # Missing, directory, symlink and hardlink filtered paths fail at lock time too.
+    # Missing, directory, symlink, hardlink and FIFO filtered paths fail at lock time too.
     bad_cases = [
         ("usr/bin/does-not-exist", "filtered path(s) not found in .apk: usr/bin/does-not-exist"),
         ("usr/bin", "filtered path 'usr/bin' is a directory, list its files"),
@@ -526,6 +532,10 @@ def test_cmd_lock_checks_filtered_paths_and_writes_lock(tmp_path):
         (
             "usr/bin/weston-hard",
             "filtered path 'usr/bin/weston-hard' is a hardlink, list its target instead",
+        ),
+        (
+            "usr/bin/weston-fifo",
+            "filtered path 'usr/bin/weston-fifo' is not a regular file",
         ),
     ]
     for listed, why in bad_cases:
@@ -603,6 +613,27 @@ def test_transitive_dt_needed_check_catches_dropped_library(tmp_path, capsys):
     assert rootfs.main([str(app), "--rootfs-dir", str(root), "--transitive"]) == 0
     assert "weston-simple-shm ok (transitive needed=[])" in capsys.readouterr().out
 
+    # Empty tree and non-regular explicit `elfs=` target are refused.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="no ELF files found"):
+        rootfs.check_transitive_dt_needed(empty, read_elf=table.__getitem__)
+    with pytest.raises(ValueError, match="not a regular file"):
+        rootfs.check_transitive_dt_needed(
+            root, elfs=[root / "lib/libc.musl-x86_64.so.1"], read_elf=table.__getitem__
+        )
+
+    # Missing PT_INTERP is refused when required (and by CLI `--transitive`)
+    # unless `--no-interp` is given.
+    with pytest.raises(ValueError, match="missing PT_INTERP"):
+        rootfs.check_transitive_dt_needed(
+            root, elfs=[ld], require_interp=True, read_elf=table.__getitem__
+        )
+    assert rootfs.main([str(ld), "--rootfs-dir", str(root), "--transitive"]) == 1
+    assert "missing PT_INTERP" in capsys.readouterr().err
+    assert rootfs.main([str(ld), "--rootfs-dir", str(root), "--transitive", "--no-interp"]) == 0
+    assert "ld-musl-x86_64.so.1 ok (transitive needed=[])" in capsys.readouterr().out
+
     # Dropping a transitive library (libffi) must fail loudly.
     (root / "usr/lib/libffi.so.8").unlink()
     with pytest.raises(ValueError, match="unresolved transitive DT_NEEDED 'libffi.so.8'"):
@@ -629,8 +660,13 @@ def test_wl_probe_bad_cases_match_architecture_table():
         re.DOTALL,
     )
     assert block is not None, "BAD_CASES[] table not found in wl_probe.c"
-    probe_cases = re.findall(r'\{\s*"([^"]+)"\s*,', block[1])
-    assert probe_cases and len(probe_cases) == len(set(probe_cases))
+    body = re.sub(r"/\*.*?\*/|//[^\n]*", "", block[1], flags=re.DOTALL)
+    rows = re.findall(r'\{\s*"(\w+)"\s*,\s*(\w+)\s*,\s*(?:true|false)\s*\}', body)
+    assert rows
+    probe_cases = [name for name, _ in rows]
+    assert len(probe_cases) == len(set(probe_cases))
+    for name, handler in rows:
+        assert handler == f"bad_{name}", (name, handler)
 
     arch = ARCH_DOC.read_text()
     section = re.search(
@@ -786,7 +822,7 @@ def test_make_gui_targets_and_run_gui_switch():
         check=False,
     )
     assert run_gui.returncode == 0, run_gui.stderr
-    assert "cp build/alpine-gui.ext4 build/run/alpine-gui.ext4" in run_gui.stdout
+    assert "cp build/alpine-gui.ext4 build/run/alpine-gui.ext4" in run_gui.stdout.splitlines()
     assert "--rootfs build/run/alpine-gui.ext4" in run_gui.stdout
     assert "--rootfs build/alpine-gui.ext4" not in run_gui.stdout
 
@@ -946,6 +982,14 @@ def test_mkrootfs_gui_builds_the_same_image_twice_from_fixtures(tmp_path):
     bad_shm = _mkrootfs_dev(bad_repo, tmp_path / "bad-shm.ext4", tmp_path, script="mkrootfs-gui.sh")
     assert bad_shm.returncode != 0
     assert "unresolved PT_INTERP" in bad_shm.stderr
+
+    # Missing PT_INTERP on weston-simple-shm also fails the build-time --transitive check.
+    static_repo = _mkrootfs_gui_tree(tmp_path / "static-shm", shm_bytes=_minimal_static_elf64())
+    static_shm = _mkrootfs_dev(
+        static_repo, tmp_path / "static-shm.ext4", tmp_path, script="mkrootfs-gui.sh"
+    )
+    assert static_shm.returncode != 0
+    assert "missing PT_INTERP" in static_shm.stderr
 
 
 # --- Determinism test 2 & ELF closure on the built image ----------------------

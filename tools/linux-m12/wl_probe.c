@@ -10,14 +10,18 @@
  *   wl_probe paint       64x48 XRGB8888 toplevel titled "wl_probe" in four
  *                        solid quadrants (#ff0000, #00ff00, #0000ff, #ffffff);
  *                        waits for the first frame callback, prints
- *                        "ready wl_probe", then waits until socket EOF,
+ *                        "ready wl_probe", then waits until socket EOF, peer
+ *                        reset (EPIPE/ECONNRESET on send or receive),
  *                        xdg_toplevel.close, or SIGHUP/SIGTERM/SIGINT (exit 0).
- *                        On SIGUSR1 after ready, repaints the top-left
- *                        quadrant (32x24) in #ffff00, damages only that
- *                        rectangle with damage_buffer, commits with a frame
- *                        callback, and prints "wl_probe: damaged" once done.
- *                        Exits 1 on setup, protocol, poll, read, or send
- *                        error; exits 2 on a malformed incoming event.
+ *                        On SIGUSR1 (an early SIGUSR1 arriving before ready is
+ *                        kept pending and handled after it), repaints the
+ *                        top-left quadrant (32x24) in #ffff00 and the
+ *                        bottom-right quadrant (32x24 at 32,24) in #ff00ff,
+ *                        damages only the top-left rectangle with
+ *                        damage_buffer, commits with a frame callback, and
+ *                        prints "wl_probe: damaged" once done.
+ *                        Exits 1 on setup, protocol, poll, read, or any other
+ *                        send error; exits 2 on a malformed incoming event.
  *   wl_probe frames N    commits N frames, waiting for both the frame callback
  *                        and wl_buffer.release before rewriting the buffer,
  *                        then prints "frames N" and exits 0. Exits 1 on
@@ -32,7 +36,8 @@
  *                          "error ...", "closed", or "no configure" and exits 1.
  *                        - all cases: exits 1 on connection or setup failure;
  *                          exits 2 on usage error, malformed incoming event,
- *                          or an incomplete sync wait (poll error or signal).
+ *                          local send error, or an incomplete sync wait (poll
+ *                          error or signal).
  *
  * `seat` (W3) and `sub` (W4) are later lanes' modes.
  */
@@ -135,8 +140,8 @@ static bool install_signal_handlers(void) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_stop_signal;
     sigemptyset(&sa.sa_mask);
-    /* Do not set SA_RESTART: Linux never restarts ppoll() regardless, and
-     * recvmsg() must return EINTR rather than restarting on a signal. */
+    /* SA_RESTART is irrelevant: ppoll() is never restarted, and recvmsg()
+     * runs only with signals blocked. */
     sa.sa_flags = 0;
     const int stop_sigs[] = {SIGHUP, SIGTERM, SIGINT};
     for (size_t i = 0; i < sizeof(stop_sigs) / sizeof(stop_sigs[0]); i++) {
@@ -393,16 +398,24 @@ static void client_init(struct wl_client *c, int fd) {
     c->iface_by_id[WL_DISPLAY_ID] = "wl_display";
     c->next_id = 2U;
     c->globals[GLOBAL_COMPOSITOR] = (struct global){
-        "wl_compositor", VER_WL_COMPOSITOR, true, false, 0, 0, 0
+        .iface = "wl_compositor",
+        .max_ver = VER_WL_COMPOSITOR,
+        .required = true,
     };
     c->globals[GLOBAL_SHM] = (struct global){
-        "wl_shm", VER_WL_SHM, true, false, 0, 0, 0
+        .iface = "wl_shm",
+        .max_ver = VER_WL_SHM,
+        .required = true,
     };
     c->globals[GLOBAL_XDG_WM_BASE] = (struct global){
-        "xdg_wm_base", VER_XDG_WM_BASE, true, false, 0, 0, 0
+        .iface = "xdg_wm_base",
+        .max_ver = VER_XDG_WM_BASE,
+        .required = true,
     };
     c->globals[GLOBAL_OUTPUT] = (struct global){
-        "wl_output", VER_WL_OUTPUT, false, false, 0, 0, 0
+        .iface = "wl_output",
+        .max_ver = VER_WL_OUTPUT,
+        .required = false,
     };
 }
 
@@ -451,6 +464,31 @@ static void report_setup_failure(const struct wl_client *c, const char *what) {
     } else if (c->send_errno != 0) {
         fprintf(stderr, "wl_probe: sendmsg failed: errno=%d\n", c->send_errno);
     }
+}
+
+static int setup_failed(const struct wl_client *c, const char *what) {
+    report_setup_failure(c, what);
+    return c->malformed ? 2 : 1;
+}
+
+static int report_incomplete(const struct wl_client *c, const char *what) {
+    if (c->poll_errno != 0) {
+        /* Already printed to stderr in pump_once(). */
+    } else if (g_stop_signal) {
+        fprintf(stderr, "wl_probe: interrupted by signal\n");
+    } else {
+        fprintf(stderr, "wl_probe: %s did not complete\n", what);
+    }
+    return 2;
+}
+
+static void mark_closed(struct wl_client *c) {
+    c->closed = true;
+    c->rx_drain_on_close = false;
+}
+
+static bool is_local_send_error(const struct wl_client *c) {
+    return c->send_errno != 0 && c->send_errno != EPIPE && c->send_errno != ECONNRESET;
 }
 
 static void mark_malformed(
@@ -913,8 +951,7 @@ static void drain_buffered_events(struct wl_client *c) {
  *      c->poll_errno and prints to stderr). */
 static int pump_once(struct wl_client *c, const sigset_t *wait_mask) {
     if (c->rx_len >= sizeof(c->rx)) {
-        c->closed = true;
-        c->rx_drain_on_close = false;
+        mark_closed(c);
         return 0;
     }
 
@@ -932,7 +969,6 @@ static int pump_once(struct wl_client *c, const sigset_t *wait_mask) {
         return -1;
     }
     if (g_stop_signal) {
-        errno = EINTR;
         return -1;
     }
 
@@ -958,8 +994,7 @@ static int pump_once(struct wl_client *c, const sigset_t *wait_mask) {
             return -1;
         }
         int err = errno;
-        c->closed = true;
-        c->rx_drain_on_close = false;
+        mark_closed(c);
         if (err != ECONNRESET && err != EPIPE) {
             c->recv_errno = err;
             fprintf(stderr, "wl_probe: recvmsg failed: errno=%d\n", err);
@@ -999,8 +1034,7 @@ static int pump_once(struct wl_client *c, const sigset_t *wait_mask) {
     }
 
     if (n == 0) {
-        c->closed = true;
-        c->rx_drain_on_close = false;
+        mark_closed(c);
         return 0;
     }
     c->rx_len += (size_t)n;
@@ -1349,20 +1383,32 @@ static int run_paint(void) {
         return rc;
     }
 
-    g_usr1_signal = 0;
+    /* SIGUSR1 stays blocked until the idle ppoll() below, so an early SIGUSR1
+     * is kept pending and handled after "ready wl_probe". */
     printf("ready wl_probe\n");
 
-    while (!g_stop_signal && !c.closed && !c.got_error && !c.malformed && !c.toplevel_closed) {
+    while (!g_stop_signal
+           && (!c.closed || c.rx_drain_on_close)
+           && !c.got_error
+           && !c.malformed
+           && !c.toplevel_closed) {
         int rc = pump_once(&c, &g_paint_wait_mask);
-        if (g_stop_signal || c.closed || c.got_error || c.malformed || c.toplevel_closed) {
+        if (g_stop_signal
+            || (c.closed && !c.rx_drain_on_close)
+            || c.got_error
+            || c.malformed
+            || c.toplevel_closed) {
             break;
         }
-        if (g_usr1_signal) {
+        if (g_usr1_signal && !c.closed) {
             g_usr1_signal = 0;
             if (!c.watch_buf_released && !pump_until(&c, pred_buf_released)) {
                 break;
             }
             fill_rect(buf.pixels, 64, 0, 0, 32, 24, 0x00ffff00U);
+            /* Also repaint bottom-right (rows 24..47, outside every damaged
+             * row) with #ff00ff so W2 can prove the server honoured damage. */
+            fill_rect(buf.pixels, 64, 32, 24, 32, 24, 0x00ff00ffU);
             c.watch_buf_released = false;
             uint32_t dmg_cb = commit_buffer_rect(&c, win.surf_id, buf.buf_id, 0, 0, 32, 24, true);
             if (!wait_callback(&c, dmg_cb)) {
@@ -1385,7 +1431,7 @@ static int run_paint(void) {
     } else if (c.poll_errno != 0 || c.recv_errno != 0) {
         /* Already printed to stderr in pump_once(). */
         exit_rc = 1;
-    } else if (c.send_errno != 0 && c.send_errno != EPIPE && c.send_errno != ECONNRESET) {
+    } else if (is_local_send_error(&c)) {
         fprintf(stderr, "wl_probe: sendmsg failed: errno=%d\n", c.send_errno);
         exit_rc = 1;
     }
@@ -1463,6 +1509,10 @@ static int wait_bad_result(struct wl_client *c) {
         return 0;
     }
     if (c->closed) {
+        if (is_local_send_error(c)) {
+            fprintf(stderr, "wl_probe: sendmsg failed: errno=%d\n", c->send_errno);
+            return 2;
+        }
         printf("closed\n");
         return 0;
     }
@@ -1470,14 +1520,7 @@ static int wait_bad_result(struct wl_client *c) {
         printf("no error\n");
         return 1;
     }
-    if (c->poll_errno != 0) {
-        /* Already printed to stderr in pump_once(). */
-    } else if (g_stop_signal) {
-        fprintf(stderr, "wl_probe: interrupted by signal\n");
-    } else {
-        fprintf(stderr, "wl_probe: sync did not complete\n");
-    }
-    return 2;
+    return report_incomplete(c, "sync");
 }
 
 static int bad_opcode(struct wl_client *c) {
@@ -1519,17 +1562,11 @@ static int bad_huge(struct wl_client *c) {
 }
 
 static int bad_fd(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     (void)req_shm_create_pool(c, -1, 4096);
     return wait_bad_result(c);
 }
 
 static int bad_pipe(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     int pfd[2];
     if (pipe(pfd) < 0) {
         fprintf(stderr, "wl_probe: pipe failed: errno=%d\n", errno);
@@ -1542,9 +1579,6 @@ static int bad_pipe(struct wl_client *c) {
 }
 
 static int bad_stride(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     uint32_t pool = pool_from_memfd(c, 4096, NULL);
     if (pool == 0) {
         return 1;
@@ -1554,9 +1588,6 @@ static int bad_stride(struct wl_client *c) {
 }
 
 static int bad_format(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     uint32_t pool = pool_from_memfd(c, 4096, NULL);
     if (pool == 0) {
         return 1;
@@ -1566,9 +1597,6 @@ static int bad_format(struct wl_client *c) {
 }
 
 static int bad_shrink(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     uint32_t pool = pool_from_memfd(c, 8192, NULL);
     if (pool == 0) {
         return 1;
@@ -1578,13 +1606,9 @@ static int bad_shrink(struct wl_client *c) {
 }
 
 static int bad_truncate(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     struct toplevel_window win;
     if (!create_configured_toplevel(c, "wl_probe", &win)) {
-        report_setup_failure(c, "truncate configure failed");
-        return c->malformed ? 2 : 1;
+        return setup_failed(c, "truncate configure failed");
     }
     int mfd = -1;
     uint32_t pool = pool_from_memfd(c, 4096, &mfd);
@@ -1595,9 +1619,8 @@ static int bad_truncate(struct wl_client *c) {
     /* Ensure create_pool + create_buffer succeeded while the memfd is 4096
      * bytes before truncating under the live buffer. */
     if (!roundtrip(c)) {
-        report_setup_failure(c, "truncate pool/buffer setup failed");
         close(mfd);
-        return c->malformed ? 2 : 1;
+        return setup_failed(c, "truncate pool/buffer setup failed");
     }
     if (ftruncate(mfd, 0) < 0) {
         fprintf(stderr, "wl_probe: ftruncate(0) failed: errno=%d\n", errno);
@@ -1610,27 +1633,18 @@ static int bad_truncate(struct wl_client *c) {
 }
 
 static int bad_scale(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     uint32_t surf = req_compositor_create_surface(c);
     req_surface_set_buffer_scale(c, surf, 0);
     return wait_bad_result(c);
 }
 
 static int bad_transform(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     uint32_t surf = req_compositor_create_surface(c);
     req_surface_set_buffer_transform(c, surf, -1);
     return wait_bad_result(c);
 }
 
 static int bad_unconfigured(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     uint32_t surf = req_compositor_create_surface(c);
     uint32_t xdg_surf = req_xdg_get_surface(c, surf);
     (void)req_xdg_surface_get_toplevel(c, xdg_surf);
@@ -1645,9 +1659,6 @@ static int bad_unconfigured(struct wl_client *c) {
 }
 
 static int bad_serial(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     uint32_t surf = req_compositor_create_surface(c);
     uint32_t xdg_surf = req_xdg_get_surface(c, surf);
     (void)req_xdg_surface_get_toplevel(c, xdg_surf);
@@ -1656,13 +1667,9 @@ static int bad_serial(struct wl_client *c) {
 }
 
 static int bad_remap(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     struct toplevel_window win;
     if (!create_configured_toplevel(c, "wl_probe", &win)) {
-        report_setup_failure(c, "remap initial configure failed");
-        return c->malformed ? 2 : 1;
+        return setup_failed(c, "remap initial configure failed");
     }
     struct shm_buffer buf;
     if (!create_shm_buffer(c, 64, 48, &buf)) {
@@ -1673,18 +1680,16 @@ static int bad_remap(struct wl_client *c) {
     /* 1. Map the window. */
     (void)commit_buffer(c, win.surf_id, buf.buf_id, 64, 48, false);
     if (!roundtrip(c)) {
-        report_setup_failure(c, "remap map roundtrip failed");
         destroy_shm_buffer_local(&buf);
-        return c->malformed ? 2 : 1;
+        return setup_failed(c, "remap map roundtrip failed");
     }
 
     /* 2. Unmap via null-attach + commit, then sync to drain any prior configures. */
     req_surface_attach(c, win.surf_id, 0, 0, 0);
     req_surface_commit(c, win.surf_id);
     if (!roundtrip(c)) {
-        report_setup_failure(c, "remap unmap roundtrip failed");
         destroy_shm_buffer_local(&buf);
-        return c->malformed ? 2 : 1;
+        return setup_failed(c, "remap unmap roundtrip failed");
     }
 
     /* 3. Bufferless commit must elicit a fresh configure. */
@@ -1707,6 +1712,10 @@ static int bad_remap(struct wl_client *c) {
         return 1;
     }
     if (c->closed) {
+        if (is_local_send_error(c)) {
+            fprintf(stderr, "wl_probe: sendmsg failed: errno=%d\n", c->send_errno);
+            return 2;
+        }
         printf("closed\n");
         return 1;
     }
@@ -1719,20 +1728,10 @@ static int bad_remap(struct wl_client *c) {
         printf("no configure\n");
         return 1;
     }
-    if (c->poll_errno != 0) {
-        /* Already printed to stderr in pump_once(). */
-    } else if (g_stop_signal) {
-        fprintf(stderr, "wl_probe: interrupted by signal\n");
-    } else {
-        fprintf(stderr, "wl_probe: remap wait did not complete\n");
-    }
-    return 2;
+    return report_incomplete(c, "remap wait");
 }
 
 static int bad_windows(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     struct shm_buffer buf;
     if (!create_shm_buffer(c, 32, 32, &buf)) {
         return 1;
@@ -1744,25 +1743,22 @@ static int bad_windows(struct wl_client *c) {
         if (!create_configured_toplevel(c, "wl_probe", &w)) {
             char msg[64];
             snprintf(msg, sizeof(msg), "window %d configure failed", i + 1);
-            report_setup_failure(c, msg);
             destroy_shm_buffer_local(&buf);
-            return c->malformed ? 2 : 1;
+            return setup_failed(c, msg);
         }
         (void)commit_buffer(c, w.surf_id, buf.buf_id, 32, 32, false);
         if (!roundtrip(c)) {
             char msg[64];
             snprintf(msg, sizeof(msg), "window %d map failed", i + 1);
-            report_setup_failure(c, msg);
             destroy_shm_buffer_local(&buf);
-            return c->malformed ? 2 : 1;
+            return setup_failed(c, msg);
         }
     }
 
     struct toplevel_window w5;
     if (!create_configured_toplevel(c, "wl_probe", &w5)) {
-        report_setup_failure(c, "window 5 configure failed");
         destroy_shm_buffer_local(&buf);
-        return c->malformed ? 2 : 1;
+        return setup_failed(c, "window 5 configure failed");
     }
     (void)commit_buffer(c, w5.surf_id, buf.buf_id, 32, 32, false);
     int rc = wait_bad_result(c);
@@ -1771,9 +1767,6 @@ static int bad_windows(struct wl_client *c) {
 }
 
 static int bad_fds(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     /* Each pool gets its own memfd so the limit trips whether the server
      * counts descriptors or distinct referenced files. Sync after each pool
      * to stay under the 28-fd-per-receive cap. */
@@ -1784,8 +1777,7 @@ static int bad_fds(struct wl_client *c) {
         if (!roundtrip(c)) {
             char msg[64];
             snprintf(msg, sizeof(msg), "pool %d failed early", i + 1);
-            report_setup_failure(c, msg);
-            return c->malformed ? 2 : 1;
+            return setup_failed(c, msg);
         }
     }
     if (pool_from_memfd(c, 4096, NULL) == 0) {
@@ -1795,9 +1787,6 @@ static int bad_fds(struct wl_client *c) {
 }
 
 static int bad_big(struct wl_client *c) {
-    if (!bind_globals(c)) {
-        return c->malformed ? 2 : 1;
-    }
     if (!c->has_output_mode) {
         fprintf(stderr, "wl_probe: no output mode\n");
         return 1;
@@ -1806,8 +1795,7 @@ static int bad_big(struct wl_client *c) {
     int32_t bh = 16;
     struct toplevel_window win;
     if (!create_configured_toplevel(c, "wl_probe", &win)) {
-        report_setup_failure(c, "big configure failed");
-        return c->malformed ? 2 : 1;
+        return setup_failed(c, "big configure failed");
     }
     struct shm_buffer buf;
     if (!create_shm_buffer(c, bw, bh, &buf)) {
@@ -1823,28 +1811,29 @@ static int bad_big(struct wl_client *c) {
 struct bad_case {
     const char *name;
     int (*run)(struct wl_client *c);
+    bool needs_globals;
 };
 
 static const struct bad_case BAD_CASES[] = {
-    {"opcode", bad_opcode},
-    {"object", bad_object},
-    {"newid", bad_newid},
-    {"fd", bad_fd},
-    {"pipe", bad_pipe},
-    {"size", bad_size},
-    {"huge", bad_huge},
-    {"stride", bad_stride},
-    {"format", bad_format},
-    {"shrink", bad_shrink},
-    {"truncate", bad_truncate},
-    {"scale", bad_scale},
-    {"transform", bad_transform},
-    {"unconfigured", bad_unconfigured},
-    {"serial", bad_serial},
-    {"remap", bad_remap},
-    {"windows", bad_windows},
-    {"fds", bad_fds},
-    {"big", bad_big},
+    {"opcode", bad_opcode, false},
+    {"object", bad_object, false},
+    {"newid", bad_newid, false},
+    {"fd", bad_fd, true},
+    {"pipe", bad_pipe, true},
+    {"size", bad_size, false},
+    {"huge", bad_huge, false},
+    {"stride", bad_stride, true},
+    {"format", bad_format, true},
+    {"shrink", bad_shrink, true},
+    {"truncate", bad_truncate, true},
+    {"scale", bad_scale, true},
+    {"transform", bad_transform, true},
+    {"unconfigured", bad_unconfigured, true},
+    {"serial", bad_serial, true},
+    {"remap", bad_remap, true},
+    {"windows", bad_windows, true},
+    {"fds", bad_fds, true},
+    {"big", bad_big, true},
 };
 
 static int run_bad(const char *kind) {
@@ -1866,7 +1855,12 @@ static int run_bad(const char *kind) {
     }
     struct wl_client c;
     client_init(&c, fd);
-    int rc = selected->run(&c);
+    int rc;
+    if (selected->needs_globals && !bind_globals(&c)) {
+        rc = c.malformed ? 2 : 1;
+    } else {
+        rc = selected->run(&c);
+    }
     close(fd);
     return rc;
 }

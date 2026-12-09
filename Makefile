@@ -429,7 +429,8 @@ $(BUILD)/alpine-agent.ext4: tools/lumen-agent/mkrootfs.sh tools/lumen-agent/agen
 rootfs-agent: $(BUILD)/alpine-agent.ext4 ## Build the deterministic runtime image with the userspace agent
 
 # M12 GUI image (#695): the minirootfs plus tools/alpine-gui.lock (filtered
-# weston-simple-shm and its library closure) and /usr/local/bin/wl_probe.
+# weston-simple-shm and the libraries alpine-gui.txt names for it) and
+# /usr/local/bin/wl_probe.
 .PHONY: deps-gui rootfs-gui
 $(BUILD)/deps/alpine-gui/.lock: tools/alpine-gui.lock tools/fetch-alpine-packages.sh tools/alpine-lock.py
 	tools/fetch-alpine-packages.sh tools/alpine-gui.lock $(BUILD)/deps/alpine-gui

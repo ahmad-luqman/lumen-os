@@ -357,11 +357,13 @@ def check_transitive_dt_needed(
     root: Path,
     *,
     elfs: Collection[Path] | None = None,
+    require_interp: bool = False,
     read_elf: Callable[[Path], tuple[str | None, tuple[str, ...]]] = read_dynamic_elf,
 ) -> dict[str, set[str]]:
     """Verify every ELF in `root` (or the given `elfs`) resolves its `PT_INTERP`
     and full transitive `DT_NEEDED` closure strictly inside `root` via
-    `resolve_soname`."""
+    `resolve_soname`. When `require_interp` is true, refuse an ELF that has no
+    `PT_INTERP`."""
     if elfs is None:
         targets: list[Path] = []
         for path in sorted(root.rglob("*")):
@@ -393,7 +395,10 @@ def check_transitive_dt_needed(
     closures: dict[str, set[str]] = {}
     for elf in targets:
         interp, needed = inspect(elf)
-        if interp is not None and _resolve_in_rootfs(root, interp) is None:
+        if interp is None:
+            if require_interp:
+                raise ValueError(f"{label(elf)}: missing PT_INTERP")
+        elif _resolve_in_rootfs(root, interp) is None:
             raise ValueError(f"{label(elf)}: unresolved PT_INTERP {interp!r}")
         visited: set[Path] = {elf}
         queue: deque[tuple[Path, str]] = deque((elf, lib) for lib in needed)
@@ -433,13 +438,11 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     try:
         if a.transitive:
-            closures = check_transitive_dt_needed(a.rootfs_dir, elfs=[a.elf])
-            key = (
-                a.elf.relative_to(a.rootfs_dir).as_posix()
-                if a.elf.is_relative_to(a.rootfs_dir)
-                else str(a.elf)
+            closures = check_transitive_dt_needed(
+                a.rootfs_dir, elfs=[a.elf], require_interp=not a.no_interp
             )
-            print(f"rootfs check-elf: {a.elf.name} ok (transitive needed={sorted(closures[key])})")
+            (needed_names,) = closures.values()
+            print(f"rootfs check-elf: {a.elf.name} ok (transitive needed={sorted(needed_names)})")
             return 0
         interp, needed = validate_dynamic_elf(a.elf, a.rootfs_dir, expect_interp=not a.no_interp)
     except (RuntimeError, ValueError, OSError) as exc:

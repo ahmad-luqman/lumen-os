@@ -406,23 +406,19 @@ def resolve(
         if name in seen_wanted:
             raise LockError(f"{packages_file}: {name} listed twice")
         seen_wanted.add(name)
-        if paths:
-            if name in installed:
+        if name in installed:
+            if paths:
                 raise LockError(
                     f"{packages_file} filters {name}, which is already in the minirootfs"
                 )
-            if name not in available:
-                providers = sorted(p.name for p in available.values() if p.satisfies(Dep(name)))
-                hint = f" ({', '.join(providers)} provide it: name one)" if providers else ""
-                raise LockError(f"{packages_file} names {name}, which the index lacks{hint}")
-            filtered[name] = tuple(sorted(paths))
-            continue
-        if name in installed:
             continue
         if name not in available:
             providers = sorted(p.name for p in available.values() if p.satisfies(Dep(name)))
             hint = f" ({', '.join(providers)} provide it: name one)" if providers else ""
             raise LockError(f"{packages_file} names {name}, which the index lacks{hint}")
+        if paths:
+            filtered[name] = tuple(sorted(paths))
+            continue
         choose(available[name])
     drain()
 

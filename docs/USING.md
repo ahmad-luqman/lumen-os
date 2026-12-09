@@ -31,7 +31,7 @@ included, so leave a switch out to keep it off:
 |---|---|
 | `DESKTOP=1` | boot straight into the desktop (`build/lumen-desktop.iso`) |
 | `ROOTFS=1` | attach the Alpine root filesystem (`make rootfs` builds it first; see [Linux programs](#linux-programs)) |
-| `GUI=1` | attach the M12 GUI root filesystem (`build/alpine-gui.ext4`, built by `make rootfs-gui`; cannot be combined with `ROOTFS=1`) |
+| `GUI=1` | boot a fresh copy of the M12 GUI root filesystem (`build/alpine-gui.ext4` copied to `build/run/` on every run, so the guest's changes don't persist; built by `make rootfs-gui`; cannot be combined with `ROOTFS=1`) |
 | `SNAP=1` | attach a 256 MiB snapshot store (`build/lumen-snapstore.img`, created by `tools/mksnapstore.py`) for `snap` and `undo` |
 | `SOUND=1` | add virtio-sound on the host's audio, for `beep` and `play` (QEMU 8.2 or later; `LUMEN_AUDIO=<driver>` picks the audio driver) |
 | `HEADLESS=1` | no window; use the serial shell only (over SSH, for example) |

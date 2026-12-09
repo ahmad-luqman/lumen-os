@@ -2682,8 +2682,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tools/linux-m8/`, `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the
   shared deterministic ext4 image builder (`--check` for matched e2fsprogs
   discovery, bottom-up fixed-epoch mtimes, #248 `mke2fs` flags with optional
-  `-N` inode count,
-  `tools/ext4-signed-hash.sh` #308 signed directory hashes, `debugfs` inode
+  `-N` inode count, `tools/ext4-signed-hash.sh` #308 signed directory hashes, `debugfs` inode
   uid/gid/ctime/atime normalization, `e2fsck -fn` with the #308 hint, and
   atomic rename) called by `tools/mkrootfs.sh` (`build/alpine-rootfs.ext4`),
   `tools/mkrootfs-gvisor.sh` (`build/alpine-gvisor.ext4`), and

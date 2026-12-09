@@ -70,8 +70,8 @@ def _no_durable_mirror(monkeypatch):
 def _tar(entries, *, eof: bool) -> bytes:
     """A tar of `entries`: (name, kind, payload, mode) with kind `f` (payload:
     bytes), `d`, `l` (symlink; payload: target), `h` (hard link; payload:
-    the linked name) or `c` (a character device). Without `eof`, the
-    end-of-archive blocks are cut off, as apk writes its first segments."""
+    the linked name), `c` (a character device) or `p` (a FIFO). Without `eof`,
+    the end-of-archive blocks are cut off, as apk writes its first segments."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for name, kind, payload, mode in entries:
@@ -87,6 +87,7 @@ def _tar(entries, *, eof: bool) -> bytes:
                 "l": tarfile.SYMTYPE,
                 "h": tarfile.LNKTYPE,
                 "c": tarfile.CHRTYPE,
+                "p": tarfile.FIFOTYPE,
             }[kind]
             if kind in "lh":
                 info.linkname = payload
