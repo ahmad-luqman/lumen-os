@@ -398,7 +398,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `madvise_preserves_elf_image_bytes_and_execution` (FIXED destination image trim),
   `stack_growth_denied_for_gup_paths`,
   `mremap_moved_stack_preserves_accounting_and_stops_growth`,
-  `stack_growth_past_a_moved_page_charges_only_the_stack`,
+  `stack_growth_past_a_moved_page_charges_only_the_reservation`,
   `mremap_fixed_unmap_order_and_dontunmap_rejection`),
   `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
   `mprotect_with_limits`/`brk_with_limits`, and `mremap` growth checks (#598);

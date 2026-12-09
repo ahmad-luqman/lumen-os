@@ -364,5 +364,5 @@ name = "Demand stack growth charges only StackRole::Reservation pieces against R
 milestone = "post-M11"
 tests = [
     "cargo:lumen-vm",
-    "ktest:lumen_kernel::mm::user_vm::stack_growth_past_a_moved_page_charges_only_the_stack",
+    "ktest:lumen_kernel::mm::user_vm::stack_growth_past_a_moved_page_charges_only_the_reservation",
 ]
