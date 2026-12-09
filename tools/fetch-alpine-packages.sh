@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch every .apk in the selected lock, sha256-checked, into the selected directory.
-# The default directory follows the lock: build/deps/alpine-packages or alpine-runtimes.
+# The default directory follows the lock: build/deps/alpine-packages, alpine-runtimes or alpine-gui.
 #
 #   tools/fetch-alpine-packages.sh [lock [apk-dir]] (defaults: `make deps-dev`)
 #
@@ -57,7 +57,10 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 LOCK=${1:-$ROOT/tools/alpine-packages.lock}
 APK_DEFAULT=alpine-packages
-[[ "$LOCK" != *alpine-runtimes.lock ]] || APK_DEFAULT=alpine-runtimes
+case "$LOCK" in
+*alpine-runtimes.lock) APK_DEFAULT=alpine-runtimes ;;
+*alpine-gui.lock) APK_DEFAULT=alpine-gui ;;
+esac
 DIR=${2:-$ROOT/build/deps/$APK_DEFAULT}
 # tools/mirror-alpine-packages.sh uploads to this release (its REPO and TAG);
 # tests/harness/test_rootfs_dev.py checks the two agree.

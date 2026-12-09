@@ -150,6 +150,13 @@ $(BUILD)/linux/m11_xray: tools/linux-m11/m11_xray.c
 	@mkdir -p $(BUILD)/linux
 	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -pthread -Wall -Wextra -Werror $< -o $@
 
+# M12 (#695): static Wayland wire-protocol probe, staged in alpine-gui.ext4.
+# Not under build/linux: mkrootfs.sh and mkrootfs-dev.sh copy all of
+# build/linux/*, so a probe built there would change those images.
+$(BUILD)/gui/wl_probe: tools/linux-m12/wl_probe.c
+	@mkdir -p $(BUILD)/gui
+	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
+
 LINUX_TEST_BINS := $(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_xray $(BUILD)/linux/m11_undo $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7_vfs $(BUILD)/linux/libm7.so $(M8_LINUX_OUT) $(BUILD)/linux/m8_post_m10 $(M9_LINUX_OUT) $(M11_LINUX_OUT) $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem
 
 # Two kernels: the normal one (the shells) and the in-kernel test build.
@@ -220,12 +227,20 @@ $(BUILD)/lumen-snapstore.img: | tools/mksnapstore.py
 
 # `make run DESKTOP=1`: the same kernel with `lumen.desktop` (the desktop
 # shown from the boot on).
+ifneq ($(and $(GUI),$(ROOTFS)),)
+$(error set either ROOTFS or GUI, not both)
+endif
 RUN_ISO := $(if $(DESKTOP),$(BUILD)/lumen-desktop.iso,$(BUILD)/lumen.iso)
-RUN_ROOTFS := $(if $(ROOTFS),$(BUILD)/alpine-rootfs.ext4)
+RUN_ROOTFS := $(if $(GUI),$(BUILD)/alpine-gui.ext4,$(if $(ROOTFS),$(BUILD)/alpine-rootfs.ext4))
+RUN_ROOTFS_ARG := $(if $(GUI),$(BUILD)/run/alpine-gui.ext4,$(RUN_ROOTFS))
 RUN_SNAPSTORE := $(if $(SNAP),$(BUILD)/lumen-snapstore.img)
 
-run: $(RUN_ISO) $(RUN_ROOTFS) $(RUN_SNAPSTORE) ## Boot in QEMU with a window; serial on this terminal (HEADLESS=1: no window; SOUND=1: virtio-sound on the host's audio; DESKTOP=1: start the desktop; ROOTFS=1: attach build/alpine-rootfs.ext4 via virtio-blk; SNAP=1: attach build/lumen-snapstore.img as the snapshot store; any value counts, 0 too)
-	$(HARNESS) run --iso $< $(if $(HEADLESS),--headless) $(if $(SOUND),--sound) $(if $(ROOTFS),--rootfs $(RUN_ROOTFS)) $(if $(SNAP),--snapstore $(RUN_SNAPSTORE))
+run: $(RUN_ISO) $(RUN_ROOTFS) $(RUN_SNAPSTORE) ## Boot in QEMU with a window; serial on this terminal (HEADLESS=1: no window; SOUND=1: virtio-sound on the host's audio; DESKTOP=1: start the desktop; ROOTFS=1: attach build/alpine-rootfs.ext4 via virtio-blk; GUI=1: boot a copy of build/alpine-gui.ext4 via virtio-blk; SNAP=1: attach build/lumen-snapstore.img as the snapshot store; any value counts, 0 too)
+ifdef GUI
+	@mkdir -p $(BUILD)/run
+	cp $(BUILD)/alpine-gui.ext4 $(BUILD)/run/alpine-gui.ext4
+endif
+	$(HARNESS) run --iso $< $(if $(HEADLESS),--headless) $(if $(SOUND),--sound) $(if $(RUN_ROOTFS_ARG),--rootfs $(RUN_ROOTFS_ARG)) $(if $(SNAP),--snapstore $(RUN_SNAPSTORE))
 
 debug: $(BUILD)/lumen.iso ## Boot paused with a gdb stub on :1234, then attach gdb (stops at kmain)
 	$(HARNESS) debug --iso $< --kernel $(BUILD)/lumen-kernel
@@ -412,3 +427,20 @@ $(BUILD)/alpine-agent.ext4: tools/lumen-agent/mkrootfs.sh tools/lumen-agent/agen
 	bash tools/lumen-agent/mkrootfs.sh $@
 
 rootfs-agent: $(BUILD)/alpine-agent.ext4 ## Build the deterministic runtime image with the userspace agent
+
+# M12 GUI image (#695): the minirootfs plus tools/alpine-gui.lock (filtered
+# weston-simple-shm and the libraries alpine-gui.txt names for it) and
+# /usr/local/bin/wl_probe.
+.PHONY: deps-gui rootfs-gui
+$(BUILD)/deps/alpine-gui/.lock: tools/alpine-gui.lock tools/fetch-alpine-packages.sh tools/alpine-lock.py
+	tools/fetch-alpine-packages.sh tools/alpine-gui.lock $(BUILD)/deps/alpine-gui
+	cp tools/alpine-gui.lock $@
+
+deps-gui: ## Download the Alpine GUI image's pinned packages (tools/alpine-gui.lock, sha256-checked)
+	tools/fetch-alpine-packages.sh tools/alpine-gui.lock $(BUILD)/deps/alpine-gui
+	@cmp -s tools/alpine-gui.lock $(BUILD)/deps/alpine-gui/.lock || cp tools/alpine-gui.lock $(BUILD)/deps/alpine-gui/.lock
+
+$(BUILD)/alpine-gui.ext4: tools/mkrootfs-gui.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-gui/.lock $(BUILD)/deps/alpine-minirootfs/.version $(BUILD)/gui/wl_probe
+	tools/mkrootfs-gui.sh $@
+
+rootfs-gui: $(BUILD)/alpine-gui.ext4 ## Build the deterministic Alpine GUI image (weston-simple-shm, wl_probe) for M12

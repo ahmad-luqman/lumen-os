@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sys
 from collections import deque
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -353,6 +353,74 @@ def validate_dynamic_elf(
     return interp, needed
 
 
+def check_transitive_dt_needed(
+    root: Path,
+    *,
+    elfs: Collection[Path] | None = None,
+    require_interp: bool = False,
+    read_elf: Callable[[Path], tuple[str | None, tuple[str, ...]]] = read_dynamic_elf,
+) -> dict[str, set[str]]:
+    """Verify every ELF in `root` (or the given `elfs`) resolves its `PT_INTERP`
+    and full transitive `DT_NEEDED` closure strictly inside `root` via
+    `resolve_soname`. When `require_interp` is true, refuse an ELF that has no
+    `PT_INTERP`."""
+    if elfs is None:
+        targets: list[Path] = []
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            with open(path, "rb") as f:
+                if f.read(4) == b"\x7fELF":
+                    targets.append(path)
+        if not targets:
+            raise ValueError(f"no ELF files found in {root}")
+    else:
+        targets = list(elfs)
+        if not targets:
+            raise ValueError("no ELF files specified")
+        for path in targets:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"{path}: not a regular file")
+
+    def label(path: Path) -> str:
+        return path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+
+    cache: dict[Path, tuple[str | None, tuple[str, ...]]] = {}
+
+    def inspect(elf: Path) -> tuple[str | None, tuple[str, ...]]:
+        if elf not in cache:
+            cache[elf] = read_elf(elf)
+        return cache[elf]
+
+    closures: dict[str, set[str]] = {}
+    for elf in targets:
+        interp, needed = inspect(elf)
+        if interp is None:
+            if require_interp:
+                raise ValueError(f"{label(elf)}: missing PT_INTERP")
+        elif _resolve_in_rootfs(root, interp) is None:
+            raise ValueError(f"{label(elf)}: unresolved PT_INTERP {interp!r}")
+        visited: set[Path] = {elf}
+        queue: deque[tuple[Path, str]] = deque((elf, lib) for lib in needed)
+        resolved_names: set[str] = set()
+        while queue:
+            owner, soname = queue.popleft()
+            target = resolve_soname(root, soname)
+            if target is None:
+                raise ValueError(
+                    f"{label(elf)}: unresolved transitive DT_NEEDED "
+                    f"{soname!r} (needed by {label(owner)})"
+                )
+            resolved_names.add(soname)
+            if target not in visited:
+                visited.add(target)
+                _, sub_needed = inspect(target)
+                for sub in sub_needed:
+                    queue.append((target, sub))
+        closures[label(elf)] = resolved_names
+    return closures
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="lumen_harness.rootfs")
     p.add_argument("elf", type=Path, help="ELF binary or shared object to inspect")
@@ -362,8 +430,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="expect no PT_INTERP (for shared libraries / cdylib)",
     )
+    p.add_argument(
+        "--transitive",
+        action="store_true",
+        help="validate PT_INTERP and the full transitive DT_NEEDED closure inside --rootfs-dir",
+    )
     a = p.parse_args(argv)
     try:
+        if a.transitive:
+            closures = check_transitive_dt_needed(
+                a.rootfs_dir, elfs=[a.elf], require_interp=not a.no_interp
+            )
+            (needed_names,) = closures.values()
+            print(f"rootfs check-elf: {a.elf.name} ok (transitive needed={sorted(needed_names)})")
+            return 0
         interp, needed = validate_dynamic_elf(a.elf, a.rootfs_dir, expect_interp=not a.no_interp)
     except (RuntimeError, ValueError, OSError) as exc:
         print(f"rootfs check-elf: {exc}", file=sys.stderr)
@@ -410,6 +490,17 @@ def copy_dev_rootfs(
     finally:
         tmp.unlink(missing_ok=True)
     return dest
+
+
+def copy_gui_rootfs(
+    dest_dir: Path, *, src: Path | None = None, name: str = "alpine-gui.ext4"
+) -> Path:
+    """Copy the master `alpine-gui.ext4` (#695, `make rootfs-gui`) into a
+    writable per-test path, using a filesystem clone when available."""
+    master = BUILD_DIR / "alpine-gui.ext4" if src is None else src
+    if not master.is_file():
+        raise FileNotFoundError(f"rootfs image not found: {master} (run `make rootfs-gui` first)")
+    return copy_dev_rootfs(dest_dir, src=master, name=name)
 
 
 if __name__ == "__main__":

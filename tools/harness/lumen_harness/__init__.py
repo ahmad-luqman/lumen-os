@@ -83,6 +83,11 @@ def require_dev_rootfs() -> Path:
     return require_image(BUILD_DIR / "alpine-dev.ext4", "make rootfs-dev")
 
 
+def require_gui_rootfs() -> Path:
+    """Skip locally when `build/alpine-gui.ext4` hasn't been built; fail on Linux CI."""
+    return require_image(BUILD_DIR / "alpine-gui.ext4", "make rootfs-gui")
+
+
 def require_runtime_rootfs(path: Path | None = None) -> Path:
     """Skip locally when `build/alpine-runtimes.ext4` hasn't been built; fail on Linux CI."""
     return require_image(

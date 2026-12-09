@@ -1,0 +1,11 @@
+# tools/alpine-gui.lock: written by tools/alpine-lock.py; do not edit.
+# Alpine v3.21 x86_64, the closure of tools/alpine-gui.txt less the
+# minirootfs' 15 packages, resolved from:
+#   community/x86_64/APKINDEX.tar.gz v3.21.10-90-gcfcd27a9df3 sha256 385a6883eb2d954fa5f537d0065174d684364cf30f3203b5cef9dcc379b4c71d
+#   main/x86_64/APKINDEX.tar.gz v3.21.10-97-g72d3c0c786a sha256 51704e77e7577775de68b206a25c3e7ef21fb9a9e42204df0e519378defd746a
+# filtered packages contribute only their listed paths
+# minirootfs 3.21.10
+# name version repo sha256 [paths=a,b]
+libffi 3.8.2-r0 main 58a53efb17ce950a65818b6fb22b8a548d88c0b2347c4a7ceb815b879e65c425
+wayland-libs-client 1.23.1-r0 main a64b3a0f7d084dfb9897e564c64d7d3a50191e7b671852d5b8037544bb750d6e
+weston-clients 14.0.0-r1 community e6f853a01c8f79d76141e1c07f0b12a7c971edcf0892f55dcae1fde398e57324 paths=usr/bin/weston-simple-shm
