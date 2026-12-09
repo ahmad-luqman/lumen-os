@@ -17594,7 +17594,8 @@ binaries (dynamic symbols and interface strings), not from recall.
     `crates/lumen-app-api/src/tree.rs` (its match over roles) (W2);
   - its `type`/`key` actions (W3).
 - **W3 and W4 outside their own files:**
-  - W3: `crates/lumen-input` (the layout names move there),
+  - W3: `crates/lumen-wm` and `desktop.rs` for hover (below),
+    `crates/lumen-input` (the layout names move there),
     `kernel/src/keyboard.rs`'s layout table, `lumen-wayland` (`keymap.rs`,
     the character table), `wl_probe.c` (the `seat` mode), and W2's global
     list;
@@ -18287,8 +18288,17 @@ read outside its pool, or block another client or the compositor.
     its surfaces still entered. It also sends `leave` on `FocusLost`,
     `Lost` and unmap.
 
-  Lumen's events have no wheel, so there is no `axis`. Its pointer events
-  go to the window under the pointer or the grab, as M4's do.
+  Lumen's events have no wheel, so there is no `axis`.
+- **Hover is new in W3.** Today `Wm::pointer` (`wm.rs:686-695`) delivers
+  motion only during a grab, so a window gets no `PointerMove` until a
+  button is pressed. W3 adds ungrabbed routing: with no button held,
+  motion is hit-tested and delivered to the window under the pointer. A
+  new `PointerEnter`/`PointerLeave` pair is delivered when the window under
+  the pointer changes. That changes lumen-wm's `Delivery`, the event queue's
+  entries, and `WindowEvent`. M4's existing owners ignore the new events,
+  and the hover moves follow the queue's existing ration (a move replaces a
+  move at the tail). With these, the server's `wl_pointer.enter`/`leave`
+  follow the real pointer, not the rule above.
 - **Cursors:** `set_cursor` is accepted, and its surface gets the cursor
   role. Its commits are released without being drawn, because Lumen draws
   its own pointer.
