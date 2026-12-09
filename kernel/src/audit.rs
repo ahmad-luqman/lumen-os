@@ -882,7 +882,10 @@ crate::ktest!(
             kassert!(fs.read_only());
             kassert_eq!(fs.trip_cause(), Some(TripCause::Device));
             store.clear_logs();
-            kassert_eq!(fs.root_inode().create(b"after-audit-failure", 0o644).err(), Some(VfsError::RoFs));
+            kassert_eq!(
+                fs.root_inode().create(b"after-audit-failure", lumen_vfs::NewInode::root(0o644)).err(),
+                Some(VfsError::RoFs)
+            );
             kassert!(store.write_log().is_empty());
         }
         {

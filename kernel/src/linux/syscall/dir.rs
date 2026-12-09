@@ -649,13 +649,14 @@ crate::ktest!(
             // ext4: a fresh volume (not mounted), its root opened directly.
             let efs = crate::vfs::ktest_ext4(252)?;
             let root = efs.root_inode();
-            root.create(b"file", 0o644).map_err(|_| "ext4 create")?;
-            root.mkdir(b"sub", 0o755).map_err(|_| "ext4 mkdir")?;
-            root.symlink(b"link", b"file").map_err(|_| "ext4 symlink")?;
+            root.create(b"file", lumen_vfs::NewInode::root(0o644)).map_err(|_| "ext4 create")?;
+            root.mkdir(b"sub", lumen_vfs::NewInode::root(0o755)).map_err(|_| "ext4 mkdir")?;
+            root.symlink(b"link", b"file", lumen_vfs::NewInode::root(0o777)).map_err(|_| "ext4 symlink")?;
             // Names of 2 to 9 bytes: more than one call's worth, within the
             // test volume's one directory block.
             for i in 0..12usize {
-                root.create(format!("e{i}{}", "y".repeat(i % 8)).as_bytes(), 0o644).map_err(|_| "ext4 create")?;
+                root.create(format!("e{i}{}", "y".repeat(i % 8)).as_bytes(), lumen_vfs::NewInode::root(0o644))
+                    .map_err(|_| "ext4 create")?;
             }
             let mut truth = Vec::new();
             root.readdir(0, &mut truth, 10_000).map_err(|_| "ext4 readdir")?;
@@ -987,8 +988,8 @@ type KtestDirAndFile = (Arc<dyn VfsInode>, Arc<dyn VfsInode>);
 #[cfg(feature = "ktest")]
 fn ktest_churn_dir(parent: &Arc<dyn VfsInode>, name: &str) -> Result<KtestDirAndFile, &'static str> {
     use alloc::format;
-    let dir = parent.mkdir(name.as_bytes(), 0o755).map_err(|_| "mkdir")?;
-    let file = dir.create(b"entry-000", 0o644).map_err(|_| "create")?;
+    let dir = parent.mkdir(name.as_bytes(), lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir")?;
+    let file = dir.create(b"entry-000", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
     for i in 1..KTEST_CHURN_ENTRIES {
         dir.link(format!("entry-{i:03}").as_bytes(), &file).map_err(|_| "link")?;
     }
@@ -1141,7 +1142,7 @@ crate::ktest!(
         process::in_test_process(|_| {
             let efs = crate::vfs::ktest_ext4(243)?;
             let root = efs.root_inode();
-            let file = root.create(b"a0", 0o644).map_err(|_| "create a0")?;
+            let file = root.create(b"a0", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create a0")?;
             for name in [b"a1", b"a2", b"a3", b"a4", b"a5"] {
                 root.link(name, &file).map_err(|_| "link")?;
             }
@@ -1213,7 +1214,7 @@ crate::ktest!(
 
             let efs = crate::vfs::ktest_ext4(255)?;
             let root = efs.root_inode();
-            let gone = root.mkdir(b"gone", 0o755).map_err(|_| "ext4 mkdir")?;
+            let gone = root.mkdir(b"gone", lumen_vfs::NewInode::root(0o755)).map_err(|_| "ext4 mkdir")?;
             let fd = ktest_install(&gone, b"/gone", KTEST_DIR_FLAGS)?;
             root.rmdir(b"gone").map_err(|_| "ext4 rmdir")?;
             kassert_eq!(ktest_getdents(fd, 4096), 0);
@@ -1390,9 +1391,9 @@ crate::ktest!(
         process::in_test_process(|_| {
             let tmpfs = TmpfsVolume::new(260, 64 * 4096);
             let root = &tmpfs.root;
-            root.create(b"x", 0o644).map_err(|_| "create")?;
+            root.create(b"x", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
             root.unlink(b"x").map_err(|_| "unlink")?;
-            root.create(b"x", 0o644).map_err(|_| "create again")?;
+            root.create(b"x", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create again")?;
             let fd = ktest_install(root, b"/again", KTEST_DIR_FLAGS)?;
             let got = ktest_list(fd, 4096)?;
             kassert_eq!(got.iter().filter(|r| r.name == "x").count(), 1);
@@ -1416,7 +1417,7 @@ crate::ktest!(
                 let tmpfs = TmpfsVolume::new(minor, 64 * 4096);
                 let root = &tmpfs.root;
                 for name in ["a", "b", "c", "d", "e"] {
-                    root.create(name.as_bytes(), 0o644).map_err(|_| "create")?;
+                    root.create(name.as_bytes(), lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
                 }
                 let fd = ktest_install(root, b"/renames", KTEST_DIR_FLAGS)?;
                 // ".", "..", "a", "b": past "b".

@@ -445,7 +445,6 @@ fn memfd_create(name: UserPtr, flags: u32) -> Result<u64, u32> {
     };
     let cloexec = flags & general::MFD_CLOEXEC != 0;
     let inode = tmpfs::new_memfd(&name, sealing).map_err(|e| e.to_errno())?;
-    crate::vfs::cred::init_owner(&*inode, None).map_err(|e| e.to_errno())?;
     let file = KernelFile::new_memfd(inode).map_err(|e| e.to_errno())?;
     let fd = slot.install(file, cloexec);
     Ok(fd as u64)

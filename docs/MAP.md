@@ -545,6 +545,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sound.rs`: the virtio-sound driver (its `sound` thread owns the device,
   playing `lumen-synth` sources paced by the device), `beep`, `play`,
   `volume` and `sound`.
+  #667: `cred::{new_inode,owner}` computes final identities before creation;
+  ext4 `new_inode` and tmpfs `new_child` store uid/gid/mode from their first
+  write/construction, including `new_memfd`; the combined ownership ktest
+  also reads ext4's first constructor write and fresh lookup metadata.
   `vfs/` (M7, #253; M11 N1, #655; M11 N2, #658; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
   tables (`KernelVfsTables`: lumen-vfs's `VfsTables` on `SleepMutex`;
   `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (recognises snapshot stores by
@@ -1555,7 +1559,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `vfs/page_cache.rs`, leaf-selective `invalidate_file_cache_mappings` in
   `mm/user_vm.rs`, and `prepare_stale_detach`/`detach_stale_mounts_with` in
   `vfs/namespace.rs`).
-- `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9): the
+- `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9):
+  #667: `fs::NewInode` carries final uid/gid/mode into create/mkdir/mknod/symlink.
+  `VfsCacheOps::new_inode` computes identity before `ops::create_owned` calls
+  the filesystem once; no ownership fixup or rollback. The host regression
+  records all four creation arguments, refuses metadata setters and proves
+  hook errors cannot reach the filesystem. The
   M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
   `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
   bind/recursive-bind, namespace copy, remount, detach and pivot topology
@@ -1880,9 +1889,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   groups and rlimits; `futex.rs` gates robust-list reads. `exec.rs`,
   `syscall/task.rs` and `mm/user_vm.rs` apply exec credentials and auxv IDs,
   noexec mapping restrictions and shared-write set-ID removal.
-  `vfs/cred.rs` supplies the required paired VFS permission/init_owner hooks; host `lumen-vfs`'s resolve,
+  `vfs/cred.rs` supplies the required paired VFS permission/new_inode hooks; host `lumen-vfs`'s resolve,
   ops and mount modules handle directory search, namespace mutations, mount
-  flags, create_owned rollback and MountPolicy's writer bound. Metadata/access calls check
+  flags, pre-create ownership and MountPolicy's writer bound. Metadata/access calls check
   DAC and ownership; tmpfs/ext4 strip set-ID bits before data changes.
   `vfs/procfs.rs` exposes IDs, capability sets and nsfs identities with
   ptrace checks; `devpts.rs` assigns slave ownership. Networking call sites

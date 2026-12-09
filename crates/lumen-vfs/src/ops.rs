@@ -568,7 +568,9 @@ fn open_once<'s>(
                             creation_writer = parent_writer(env, &target)?;
                             let eff_mode = (mode & 0o7777) & !umask;
                             let (dentry_gen, inode_gen) = env.cache_gens();
-                            match create_owned(env, target.parent(), name, || target.parent().create(name, eff_mode)) {
+                            match create_owned(env, target.parent(), eff_mode, false, |owner| {
+                                target.parent().create(name, owner)
+                            }) {
                                 Ok(created) => {
                                     let created = publish_created_inode(
                                         env,
@@ -804,7 +806,7 @@ pub fn mkdir_at<'s>(
     let mut created_dir: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let dir = create_owned(env, target.parent(), name, || target.parent().mkdir(name, eff_mode))?;
+        let dir = create_owned(env, target.parent(), eff_mode, true, |owner| target.parent().mkdir(name, owner))?;
         created_dir = Some(publish_created_inode(env, target.parent(), name, dir, dentry_gen, inode_gen));
         Ok(())
     };
@@ -850,8 +852,9 @@ pub fn mknod_at<'s>(
     let mut created_node: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let node =
-            create_owned(env, target.parent(), name, || target.parent().mknod(name, inode_type, eff_mode, rdev))?;
+        let node = create_owned(env, target.parent(), eff_mode, false, |owner| {
+            target.parent().mknod(name, inode_type, owner, rdev)
+        })?;
         created_node = Some(publish_created_inode(env, target.parent(), name, node, dentry_gen, inode_gen));
         Ok(())
     };
@@ -1151,7 +1154,8 @@ pub fn symlink_at<'s>(
     let mut created_sym: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let sym = create_owned(env, parent.parent(), name, || parent.parent().symlink(name, target))?;
+        let sym =
+            create_owned(env, parent.parent(), 0o777, false, |owner| parent.parent().symlink(name, target, owner))?;
         created_sym = Some(publish_created_inode(env, parent.parent(), name, sym, dentry_gen, inode_gen));
         Ok(())
     };
@@ -1570,25 +1574,17 @@ pub fn rename_at2<'s>(
     Ok(())
 }
 
-/// Roll back failed ownership initialization under the rename lock. A dcache
-/// miss can observe default 0:0 ownership before initialization; a failed
-/// rollback leaves that entry and is logged without hiding the original error.
+/// Check parent access and compute the final identity before filesystem creation.
 fn create_owned(
     env: &dyn VfsCacheOps,
     parent: &Arc<dyn VfsInode>,
-    name: &[u8],
-    create: impl FnOnce() -> Result<Arc<dyn VfsInode>, VfsError>,
+    mode: u16,
+    directory: bool,
+    create: impl FnOnce(crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError>,
 ) -> Result<Arc<dyn VfsInode>, VfsError> {
     env.permission(&**parent, Permission::Access(3))?;
-    let inode = create()?;
-    if let Err(error) = env.init_owner(&*inode, &**parent) {
-        let rollback = if inode.inode_type() == InodeType::Dir { parent.rmdir(name) } else { parent.unlink(name) };
-        if let Err(rollback) = rollback {
-            log::error!("ownership initialization failed ({error:?}); rollback failed ({rollback:?})");
-        }
-        return Err(error);
-    }
-    Ok(inode)
+    let owner = env.new_inode(&**parent, mode, directory)?;
+    create(owner)
 }
 
 fn parent_fs(env: &dyn VfsCacheOps, parent: &crate::resolve::ParentTarget<'_>) -> Option<Arc<dyn crate::FileSystem>> {

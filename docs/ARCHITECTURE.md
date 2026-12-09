@@ -8579,7 +8579,7 @@ call sites below.
 | `chown`/`lchown`/`fchown` | uid change: never without the cap; gid change: owner and member of the new gid; non-directory SUID and executable SGID cleared; non-executable SGID also cleared for non-members without FSETID (`Creds::mode_after_chown`) | `CAP_CHOWN` |
 | `write`, `pwrite`, `writev`, `truncate`/`ftruncate`, `fallocate`, `copy_file_range`/`sendfile` into a file, and the first write fault on a shared writable mapping | `file_remove_privs` / `setattr_should_drop_suidgid` (`fs/attr.c`): clear SUID, and SGID when group-execute is set or the writer is outside the file's group; after type/EROFS/EFBIG validation and before data changes | `CAP_FSETID` keeps them |
 | `utimensat` | explicit times: owner; `NULL` or `UTIME_NOW`: owner or write permission | `CAP_FOWNER` (explicit), `CAP_DAC_OVERRIDE` (now) |
-| new file, directory, node, symlink | `init_owner`: fsuid, fsgid or the SGID parent's gid; inherit directory SGID, strip executable non-directory SGID for a non-member without FSETID; mkdir masks argument SUID/SGID before parent inheritance; failed initialization attempts rollback, logging any rollback error while returning the original error. Memfds pass no parent | `CAP_FSETID` |
+| new file, directory, node, symlink | `new_inode`: compute fsuid, fsgid or the SGID parent's gid before creation; inherit directory SGID, strip executable non-directory SGID for a non-member without FSETID; mkdir masks argument SUID/SGID before parent inheritance. The filesystem receives `NewInode { uid, gid, mode }` and stores it in its first inode write; symlinks always use 0777. Memfds compute ownership without a parent | `CAP_FSETID` |
 | a devpts slave at allocation | owner = the opener's fsuid, group `tty` (5), mode 0620, as Linux's devpts mounted `gid=5,mode=620` (`devpts_pty_new`) | none |
 | `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` | same thread group, or the caller's uid or euid equals the target's uid or suid (`kill_ok_by_cred`, `kernel/signal.c:814`); `SIGCONT` within the session always (`:849`). Signal 0 runs the same check; tty and orphaned-group kernel delivery use a privileged sender | `CAP_KILL` |
 | `setpriority`, `sched_setaffinity`, `sched_setscheduler`, `sched_setparam` on another process; lowering nice | the caller's euid equals the target's uid or euid; lowering past `RLIMIT_NICE` → `EACCES` (`can_nice`) | `CAP_SYS_NICE` |
@@ -8611,14 +8611,19 @@ call sites below.
    namespaces own nothing.
 
 **Creation and write ownership.** VFS tables require the permission and
-init_owner hooks together. `create_owned` holds the rename lock through
-creation and ownership initialization, before dentry publication. A dcache
-miss can briefly see the filesystem's default 0:0 owner. On initialization
-failure, rollback is attempted; a failed unlink/rmdir is logged and the
-original error is returned. Passing ownership into the filesystem create
-interfaces is a separate follow-up PR. Writable filesystems own set-ID
-removal in write/truncate/fallocate; the shared write-fault path retains
-remove_privs because it bypasses filesystem writes.
+pure `new_inode(parent, mode, directory)` hooks together. `create_owned`
+holds the rename lock, checks parent write+search access, computes the final
+`NewInode { uid: u32, gid: u32, mode: u16 }` through `Creds::init_owner`,
+and calls the filesystem once. `VfsInode::create(name, owner)`,
+`mkdir(name, owner)`, `mknod(name, inode_type, owner, rdev)` and
+`symlink(name, target, owner)` receive that value. Every filesystem stores
+uid, gid and mode before publishing the inode and in its first inode write;
+symlinks ignore the supplied mode and stay 0777. A failed ownership
+computation creates no entry; there is no ownership fixup or rollback.
+Memfd construction computes the same identity without a parent. Kernel
+creates outside a Linux process use initial root credentials.
+Writable filesystems own set-ID removal in write/truncate/fallocate; the
+shared write-fault path retains remove_privs because it bypasses filesystem writes.
 Anonymous pipe and socket inodes take the creator's fsuid/fsgid directly in
 their constructors, before descriptor installation, as Linux's `get_pipe_inode`
 and `sock_alloc` do. This covers `pipe2`, `socket`, both `socketpair` ends and
@@ -13916,9 +13921,10 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     non-`cacheable()` one (below), so hard links and multiple open FDs share
     one inode, one `PageCache`, one `AdvisoryLocks`
     table protected under the inode lock or a leaf `SleepMutex`, and one
-    metadata lock): `stat()`, `lookup(name)`, `create(...)`, `mkdir(...)`,
+    metadata lock): `stat()`, `lookup(name)`, `create(name, owner)`, `mkdir(name, owner)`,
+    `mknod(name, inode_type, owner, rdev)`,
     `unlink(name)`, `rmdir(name)`, `link(name, target)`, `symlink(name,
-    target)`, `readlink()`, `rename(...)`, `readdir(cursor)` (the cursor
+    target, owner)`, `readlink()`, `rename(...)`, `readdir(cursor)` (the cursor
     opaque, any value taken without harm, each entry's `next_cursor` past
     the one before, and **stable as entries come and go**: a listing
     resumed after removals or additions lists every entry that stayed

@@ -835,7 +835,7 @@ mod tests {
                 // Each inode a temporary, dropped at the end of its install's
                 // statement, so closing `fd` drops the inode's last reference.
                 let fd = ktest_install(
-                    &vol.root.create(b"big", 0o644).map_err(|_| "create on ext4")?,
+                    &vol.root.create(b"big", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create on ext4")?,
                     b"/big-rw",
                     OpenFlags::O_RDWR,
                 )?;
@@ -872,7 +872,7 @@ mod tests {
             use lumen_vfs::FileSystem;
             process::in_test_process(|_| {
                 let m = fault_ext4(203)?;
-                let f = m.root.create(b"suid", 0o644).map_err(|_| "create on ext4")?;
+                let f = m.root.create(b"suid", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create on ext4")?;
                 f.set_mode(0o4755).map_err(|_| "set_mode")?;
                 let fd = ktest_install(&f, b"/suid", OpenFlags::O_RDWR)?;
                 let disk = |minor| {
@@ -913,7 +913,7 @@ mod tests {
             use lumen_vfs::VfsError;
 
             let vol = Ext4Volume::new(418)?;
-            let f = vol.root.create(b"stat-error", 0o644).map_err(|_| "create")?;
+            let f = vol.root.create(b"stat-error", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
             kassert_eq!(f.write_at(0, &[0x5a; 8192]), Ok(8192));
             let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
             let va = space
@@ -1012,7 +1012,7 @@ mod tests {
                 remove(&[b"/tmp/meta-ktest-map"]);
                 // ext4, by descriptor (`ftruncate`).
                 let vol = Ext4Volume::new(202)?;
-                let f = vol.root.create(b"map", 0o644).map_err(|_| "create on ext4")?;
+                let f = vol.root.create(b"map", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create on ext4")?;
                 kassert_eq!(f.write_at(0, &data), Ok(data.len()));
                 let fd = ktest_install(&f, b"/map", OpenFlags::O_RDWR)?;
                 shrink_unmaps(&f, || sys_ftruncate(fd, P + 10))
@@ -1127,7 +1127,8 @@ mod tests {
 
                 // 2. `sys_ftruncate` on ext4.
                 let vol = Ext4Volume::new(203)?;
-                let f = vol.root.create(b"b7-ftrunc", 0o644).map_err(|_| "create on ext4")?;
+                let f =
+                    vol.root.create(b"b7-ftrunc", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create on ext4")?;
                 kassert_eq!(f.write_at(0, &data), Ok(data.len()));
                 let fd = ktest_install(&f, b"/b7-ftrunc", OpenFlags::O_RDWR)?;
                 check_second_space(&f, 2, || {

@@ -5368,7 +5368,7 @@ crate::ktest!(
         const KERNEL_STORE: u64 = 1 << 1;
         const USER_LOAD: u64 = 1 << 2;
         let vol = TmpfsVolume::new(178, 2 * P as usize);
-        let f = vol.root.create(b"holes.bin", 0o644).map_err(|_| "create")?;
+        let f = vol.root.create(b"holes.bin", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
         f.truncate(4 * P).map_err(|_| "truncate")?; // four holes, room for two pages
         let ino = f.ino();
         let warning = alloc::format!("inode {:?}:{ino} can't be mapped (NoSpc): bus error", f.dev_id());
@@ -8865,7 +8865,7 @@ crate::ktest!(
         use linux_raw_sys::general;
 
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 225)?;
-        let file = m.root.create(b"retry-file", 0o644).map_err(|_| "create")?;
+        let file = m.root.create(b"retry-file", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
         let buf = alloc::vec![0x5au8; 5 * PAGE_SIZE as usize];
         file.write_at(0, &buf).map_err(|_| "write")?;
         file.sync(false).map_err(|_| "sync")?;
@@ -8980,7 +8980,7 @@ crate::ktest!(
             .map_err(|_| "mount")?;
 
         let root = fs.root_inode();
-        let file = root.create(b"shared", 0o644).map_err(|_| "create")?;
+        let file = root.create(b"shared", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
         file.write_at(0, &[b'A'; PAGE_SIZE as usize]).map_err(|_| "write A")?;
         fs.sync().map_err(|_| "sync A")?;
 

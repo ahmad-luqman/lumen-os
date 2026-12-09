@@ -44,6 +44,10 @@ impl<T> VfsLock<T> for StdLock<T> {
 type InodeRegistry = Arc<Mutex<BTreeMap<u64, Weak<MemInode>>>>;
 
 struct MemInodeData {
+    created_with: Option<NewInode>,
+    create_calls: usize,
+    refuse_fixup: bool,
+    fixup_calls: usize,
     mode: u16,
     nlink: u32,
     uid: u32,
@@ -101,6 +105,10 @@ impl MemInode {
             magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
+                created_with: None,
+                create_calls: 0,
+                refuse_fixup: false,
+                fixup_calls: 0,
                 mode,
                 nlink: 2,
                 uid: 0,
@@ -134,6 +142,10 @@ impl MemInode {
             magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
+                created_with: None,
+                create_calls: 0,
+                refuse_fixup: false,
+                fixup_calls: 0,
                 mode,
                 nlink: 1,
                 uid: 0,
@@ -178,6 +190,10 @@ impl MemInode {
             magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
+                created_with: None,
+                create_calls: 0,
+                refuse_fixup: false,
+                fixup_calls: 0,
                 mode,
                 nlink: 1,
                 uid: 0,
@@ -217,6 +233,10 @@ impl MemInode {
             magic_path: Mutex::new(None),
             locks: Mutex::new(AdvisoryLocks::new()),
             inner: Mutex::new(MemInodeData {
+                created_with: None,
+                create_calls: 0,
+                refuse_fixup: false,
+                fixup_calls: 0,
                 mode: 0o777,
                 nlink: 1,
                 uid: 0,
@@ -435,7 +455,8 @@ impl VfsInode for MemInode {
         g.children.get(name).map(|c| Arc::clone(c) as Arc<dyn VfsInode>).ok_or(VfsError::NoEnt)
     }
 
-    fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.lock().unwrap().create_calls += 1;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -449,15 +470,23 @@ impl VfsInode for MemInode {
         let file = MemInode::new_file(
             self.dev,
             self.alloc_ino(),
-            mode & 0o7777,
+            mode.mode & 0o7777,
             Arc::clone(&self.registry),
             Arc::clone(&self.next_ino),
         );
+        {
+            let mut child = file.inner.lock().unwrap();
+            child.uid = mode.uid;
+            child.gid = mode.gid;
+            child.created_with = Some(mode);
+            child.refuse_fixup = g.refuse_fixup;
+        }
         g.children.insert(name.to_vec(), Arc::clone(&file));
         Ok(file)
     }
 
-    fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.lock().unwrap().create_calls += 1;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -471,17 +500,31 @@ impl VfsInode for MemInode {
         let dir = MemInode::new_dir(
             self.dev,
             self.alloc_ino(),
-            mode & 0o7777,
+            mode.mode & 0o7777,
             Some(self.self_weak.clone()),
             Arc::clone(&self.registry),
             Arc::clone(&self.next_ino),
         );
+        {
+            let mut child = dir.inner.lock().unwrap();
+            child.uid = mode.uid;
+            child.gid = mode.gid;
+            child.created_with = Some(mode);
+            child.refuse_fixup = g.refuse_fixup;
+        }
         g.children.insert(name.to_vec(), Arc::clone(&dir));
         g.nlink += 1;
         Ok(dir)
     }
 
-    fn mknod(&self, name: &[u8], inode_type: InodeType, mode: u16, rdev: DevId) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn mknod(
+        &self,
+        name: &[u8],
+        inode_type: InodeType,
+        mode: crate::NewInode,
+        rdev: DevId,
+    ) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.lock().unwrap().create_calls += 1;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -499,7 +542,7 @@ impl VfsInode for MemInode {
             InodeType::File => MemInode::new_file(
                 self.dev,
                 self.alloc_ino(),
-                mode & 0o7777,
+                mode.mode & 0o7777,
                 Arc::clone(&self.registry),
                 Arc::clone(&self.next_ino),
             ),
@@ -507,12 +550,19 @@ impl VfsInode for MemInode {
                 self.dev,
                 self.alloc_ino(),
                 inode_type,
-                mode & 0o7777,
+                mode.mode & 0o7777,
                 rdev,
                 Arc::clone(&self.registry),
                 Arc::clone(&self.next_ino),
             ),
         };
+        {
+            let mut child = node.inner.lock().unwrap();
+            child.uid = mode.uid;
+            child.gid = mode.gid;
+            child.created_with = Some(mode);
+            child.refuse_fixup = g.refuse_fixup;
+        }
         g.children.insert(name.to_vec(), Arc::clone(&node));
         Ok(node)
     }
@@ -595,7 +645,8 @@ impl VfsInode for MemInode {
         Ok(())
     }
 
-    fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.lock().unwrap().create_calls += 1;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -613,6 +664,13 @@ impl VfsInode for MemInode {
             Arc::clone(&self.registry),
             Arc::clone(&self.next_ino),
         );
+        {
+            let mut child = sym.inner.lock().unwrap();
+            child.uid = owner.uid;
+            child.gid = owner.gid;
+            child.created_with = Some(owner);
+            child.refuse_fixup = g.refuse_fixup;
+        }
         g.children.insert(name.to_vec(), Arc::clone(&sym));
         Ok(sym)
     }
@@ -772,12 +830,21 @@ impl VfsInode for MemInode {
     }
 
     fn set_mode(&self, mode: u16) -> Result<(), VfsError> {
-        self.inner.lock().unwrap().mode = mode & 0o7777;
+        let mut g = self.inner.lock().unwrap();
+        g.fixup_calls += 1;
+        if g.refuse_fixup {
+            return Err(VfsError::Io);
+        }
+        g.mode = mode & 0o7777;
         Ok(())
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
         let mut g = self.inner.lock().unwrap();
+        g.fixup_calls += 1;
+        if g.refuse_fixup {
+            return Err(VfsError::Io);
+        }
         if let Some(u) = uid {
             g.uid = u;
         }
@@ -858,7 +925,7 @@ impl VfsInode for MemInode {
 }
 
 fn setup_vfs() -> (TestTables, Arc<MemFs>) {
-    let tables = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
+    let tables = TestTables::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode)));
     let root_fs = MemFs::new(DevId::ROOT, "ext4", false);
     tables.mount_root(root_fs.clone()).unwrap();
     (tables, root_fs)
@@ -2075,11 +2142,11 @@ fn lock9_is_never_held_during_inode_calls() {
             assert_test_lock9_free();
             self.inner.lookup(name)
         }
-        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             assert_test_lock9_free();
             self.inner.create(name, mode)
         }
-        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             assert_test_lock9_free();
             self.inner.mkdir(name, mode)
         }
@@ -2087,7 +2154,7 @@ fn lock9_is_never_held_during_inode_calls() {
             &self,
             name: &[u8],
             inode_type: InodeType,
-            mode: u16,
+            mode: crate::NewInode,
             rdev: DevId,
         ) -> Result<Arc<dyn VfsInode>, VfsError> {
             assert_test_lock9_free();
@@ -2105,9 +2172,9 @@ fn lock9_is_never_held_during_inode_calls() {
             assert_test_lock9_free();
             self.inner.link(name, target)
         }
-        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             assert_test_lock9_free();
-            self.inner.symlink(name, target)
+            self.inner.symlink(name, target, owner)
         }
         fn readlink(&self) -> Result<Vec<u8>, VfsError> {
             assert_test_lock9_free();
@@ -2225,11 +2292,11 @@ fn dotdot_unifies_through_inode_cache_and_crosses_stacked_mounts() {
             let child = self.inner.lookup(name)?;
             Ok(Arc::new(FreshDotDotInode { inner: child }))
         }
-        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             let child = self.inner.create(name, mode)?;
             Ok(Arc::new(FreshDotDotInode { inner: child }))
         }
-        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             let child = self.inner.mkdir(name, mode)?;
             Ok(Arc::new(FreshDotDotInode { inner: child }))
         }
@@ -2237,7 +2304,7 @@ fn dotdot_unifies_through_inode_cache_and_crosses_stacked_mounts() {
             &self,
             name: &[u8],
             inode_type: InodeType,
-            mode: u16,
+            mode: crate::NewInode,
             rdev: DevId,
         ) -> Result<Arc<dyn VfsInode>, VfsError> {
             let child = self.inner.mknod(name, inode_type, mode, rdev)?;
@@ -2252,8 +2319,8 @@ fn dotdot_unifies_through_inode_cache_and_crosses_stacked_mounts() {
         fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
             self.inner.link(name, target)
         }
-        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-            let child = self.inner.symlink(name, target)?;
+        fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+            let child = self.inner.symlink(name, target, owner)?;
             Ok(Arc::new(FreshDotDotInode { inner: child }))
         }
         fn readlink(&self) -> Result<Vec<u8>, VfsError> {
@@ -2328,7 +2395,7 @@ fn dotdot_unifies_through_inode_cache_and_crosses_stacked_mounts() {
         }
     }
 
-    let env = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
+    let env = TestTables::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode)));
     let mem_fs = MemFs::new(DevId::ROOT, "fresh", false);
     let fresh_fs = Arc::new(FreshRootFs { inner: Arc::clone(&mem_fs) });
     env.mount_root(fresh_fs).unwrap();
@@ -2654,7 +2721,7 @@ fn post_mutation_dentry_invalidation_and_fd_ref_sync() {
 
     impl SpyEnv {
         fn new(root: Arc<MemFs>) -> Self {
-            let inner = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
+            let inner = TestTables::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode)));
             inner.mount_root(root).unwrap();
             Self { inner, invalidations: AtomicU32::new(0), dir_invalidations: AtomicU32::new(0) }
         }
@@ -3132,17 +3199,17 @@ fn lookup_component_does_not_resurrect_dentry_across_concurrent_rename_unlink_or
             }
             res
         }
-        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.create(name, mode)
         }
-        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mkdir(name, mode)
         }
         fn mknod(
             &self,
             name: &[u8],
             inode_type: InodeType,
-            mode: u16,
+            mode: crate::NewInode,
             rdev: DevId,
         ) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mknod(name, inode_type, mode, rdev)
@@ -3156,8 +3223,8 @@ fn lookup_component_does_not_resurrect_dentry_across_concurrent_rename_unlink_or
         fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
             self.inner.link(name, target)
         }
-        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-            self.inner.symlink(name, target)
+        fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.symlink(name, target, owner)
         }
         fn readlink(&self) -> Result<Vec<u8>, VfsError> {
             self.inner.readlink()
@@ -3269,7 +3336,7 @@ fn lookup_component_does_not_resurrect_dentry_across_concurrent_rename_unlink_or
     env.dentry_invalidate(mp_dir.dev_id(), mp_dir.ino(), b"under_mp");
 
     let child_fs = MemFs::new(DevId::TMPFS, "tmpfs", false);
-    let inside = child_fs.root.create(b"inside_mount", 0o644).unwrap();
+    let inside = child_fs.root.create(b"inside_mount", crate::NewInode::root(0o644)).unwrap();
     inside.write_at(0, b"mounted").unwrap();
 
     let env_for_mnt = Arc::clone(&env);
@@ -3355,20 +3422,20 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
             }
             self.inner.lookup(name)
         }
-        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             if let Some(mut hook) = self.pre_create.lock().unwrap().take() {
                 hook(&self.inner);
             }
             self.inner.create(name, mode)
         }
-        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mkdir(name, mode)
         }
         fn mknod(
             &self,
             name: &[u8],
             inode_type: InodeType,
-            mode: u16,
+            mode: crate::NewInode,
             rdev: DevId,
         ) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mknod(name, inode_type, mode, rdev)
@@ -3382,8 +3449,8 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
         fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
             self.inner.link(name, target)
         }
-        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-            self.inner.symlink(name, target)
+        fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.symlink(name, target, owner)
         }
         fn readlink(&self) -> Result<Vec<u8>, VfsError> {
             self.inner.readlink()
@@ -3439,7 +3506,7 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
 
     // (a) Winner creates a regular file -> non-exclusive O_CREAT retries and opens it (preserving data without O_TRUNC).
     race_dir.arm_pre_create(Box::new(|dir| {
-        let winner = dir.create(b"reg_keep", 0o644).unwrap();
+        let winner = dir.create(b"reg_keep", crate::NewInode::root(0o644)).unwrap();
         winner.write_at(0, b"winner").unwrap();
     }));
     let (opened_keep, _) =
@@ -3451,7 +3518,7 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
 
     // (a1) Winner creates a regular file and caller specified O_TRUNC -> truncated to 0.
     race_dir.arm_pre_create(Box::new(|dir| {
-        let winner = dir.create(b"reg_trunc", 0o644).unwrap();
+        let winner = dir.create(b"reg_trunc", crate::NewInode::root(0o644)).unwrap();
         winner.write_at(0, b"winner").unwrap();
     }));
     let (opened_trunc, _) = open_inode(
@@ -3467,7 +3534,7 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
 
     // (a2) Same creation race with O_CREAT | O_EXCL -> still returns Exist.
     race_dir.arm_pre_create(Box::new(|dir| {
-        let _ = dir.create(b"reg_excl", 0o644).unwrap();
+        let _ = dir.create(b"reg_excl", crate::NewInode::root(0o644)).unwrap();
     }));
     assert_eq!(
         open_inode(
@@ -3484,7 +3551,7 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
 
     // (b) Winner creates a directory -> returns IsDir even with O_RDONLY.
     race_dir.arm_pre_create(Box::new(|dir| {
-        let _ = dir.mkdir(b"dir_winner", 0o755).unwrap();
+        let _ = dir.mkdir(b"dir_winner", crate::NewInode::root(0o755)).unwrap();
     }));
     assert_eq!(
         open_inode(&env, Some(&race_dyn), b"dir_winner", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDONLY), 0o644, 0)
@@ -3494,7 +3561,7 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
 
     // (c1) Winner creates a symlink and caller specified O_NOFOLLOW -> returns Loop.
     race_dir.arm_pre_create(Box::new(|dir| {
-        let _ = dir.symlink(b"sym_nf", b"tgt").unwrap();
+        let _ = dir.symlink(b"sym_nf", b"tgt", crate::NewInode::root(0o777)).unwrap();
     }));
     assert_eq!(
         open_inode(
@@ -3511,9 +3578,9 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
 
     // (c2) Winner creates a symlink to a regular file -> follows symlink and applies O_TRUNC.
     race_dir.arm_pre_create(Box::new(|dir| {
-        let real = dir.create(b"real_tgt", 0o644).unwrap();
+        let real = dir.create(b"real_tgt", crate::NewInode::root(0o644)).unwrap();
         real.write_at(0, b"old_data").unwrap();
-        let _ = dir.symlink(b"sym_follow", b"real_tgt").unwrap();
+        let _ = dir.symlink(b"sym_follow", b"real_tgt", crate::NewInode::root(0o777)).unwrap();
     }));
     let (followed, _) = open_inode(
         &env,
@@ -3540,7 +3607,7 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
         symlink_at(&env, tgt.as_bytes(), None, name.as_bytes()).unwrap();
     }
     deep_race.arm_pre_create(Box::new(|dir| {
-        let winner = dir.create(b"raced_deep", 0o644).unwrap();
+        let winner = dir.create(b"raced_deep", crate::NewInode::root(0o644)).unwrap();
         winner.write_at(0, b"deep_ok").unwrap();
     }));
     let (deep_opened, _) =
@@ -3552,7 +3619,7 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
     // (d) Winner creates `"ephem"` then unlinks it before retry `lookup` -> retries `create` and succeeds.
     let race_dir_clone = Arc::clone(&race_dir);
     race_dir.arm_pre_create(Box::new(move |dir| {
-        let _ = dir.create(b"ephem", 0o644).unwrap();
+        let _ = dir.create(b"ephem", crate::NewInode::root(0o644)).unwrap();
         race_dir_clone.arm_pre_lookup(Box::new(|d| {
             d.unlink(b"ephem").unwrap();
         }));
@@ -3566,7 +3633,7 @@ fn open_creat_retries_on_concurrent_exist_race_across_winner_types() {
     fn arm_endless_churn(race_dir: &Arc<RaceCreateDirInode>) {
         let dir_for_lookup = Arc::clone(race_dir);
         race_dir.arm_pre_create(Box::new(move |dir| {
-            let _ = dir.create(b"churn", 0o644).unwrap();
+            let _ = dir.create(b"churn", crate::NewInode::root(0o644)).unwrap();
             let dir_for_next = Arc::clone(&dir_for_lookup);
             dir_for_lookup.arm_pre_lookup(Box::new(move |d| {
                 d.unlink(b"churn").unwrap();
@@ -3726,7 +3793,7 @@ type TestTables = VfsTables<TestLocks>;
 /// Tables built as the kernel's are (`VfsTables::new`), with `root`
 /// mounted at `/`.
 fn mounted_tables(root: Arc<dyn FileSystem>) -> Arc<TestTables> {
-    let env = Arc::new(TestTables::new(|_, _| Ok(()), |_, _| Ok(())));
+    let env = Arc::new(TestTables::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode))));
     env.mount_root(root).unwrap();
     env
 }
@@ -3739,7 +3806,7 @@ fn mounted_tables_with(root: Arc<dyn FileSystem>, dentry_capacity: usize, remova
         TestLock::new(DentryCache::new(dentry_capacity)),
         TestLock::new(InodeCache::with_removal_history(removal_history)),
         |_, _| Ok(()),
-        |_, _| Ok(()),
+        |_, mode, _| Ok(crate::NewInode::root(mode)),
     ));
     env.mount_root(root).unwrap();
     env
@@ -4126,7 +4193,7 @@ impl VfsInode for ReusingHandle {
         }
         res
     }
-    fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         assert_test_lock9_free();
         if self.meta.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
@@ -4159,7 +4226,7 @@ impl VfsInode for ReusingHandle {
                 ino,
                 ReusingNodeBody {
                     meta: Arc::clone(&meta),
-                    mode: mode & 0o7777,
+                    mode: mode.mode & 0o7777,
                     nlink: 1,
                     data: Vec::new(),
                     symlink_target: Vec::new(),
@@ -4176,7 +4243,7 @@ impl VfsInode for ReusingHandle {
         }
         res
     }
-    fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         assert_test_lock9_free();
         if self.meta.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
@@ -4209,7 +4276,7 @@ impl VfsInode for ReusingHandle {
                 ino,
                 ReusingNodeBody {
                     meta: Arc::clone(&meta),
-                    mode: mode & 0o7777,
+                    mode: mode.mode & 0o7777,
                     nlink: 2,
                     data: Vec::new(),
                     symlink_target: Vec::new(),
@@ -4232,7 +4299,7 @@ impl VfsInode for ReusingHandle {
         &self,
         _name: &[u8],
         _inode_type: InodeType,
-        _mode: u16,
+        _mode: crate::NewInode,
         _rdev: DevId,
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
         Err(VfsError::Perm)
@@ -4347,7 +4414,7 @@ impl VfsInode for ReusingHandle {
         state.inodes.get_mut(&self.meta.orig_ino).unwrap().children.insert(name.to_vec(), target_ino);
         Ok(())
     }
-    fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn symlink(&self, name: &[u8], target: &[u8], _owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         assert_test_lock9_free();
         if self.meta.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
@@ -4624,10 +4691,10 @@ fn inode_cache_removal_ring_bounded_and_overflow_safe() {
     let mut cache = InodeCache::with_removal_history(4);
 
     let g0 = cache.removal_gen();
-    let f10 = fs.root_inode().create(b"f10", 0o644).unwrap();
-    let f11 = fs.root_inode().create(b"f11", 0o644).unwrap();
+    let f10 = fs.root_inode().create(b"f10", crate::NewInode::root(0o644)).unwrap();
+    let f11 = fs.root_inode().create(b"f11", crate::NewInode::root(0o644)).unwrap();
     let ino10 = f10.ino();
-    let tmp_f = tmpfs.root_inode().create(b"tf", 0o644).unwrap();
+    let tmp_f = tmpfs.root_inode().create(b"tf", crate::NewInode::root(0o644)).unwrap();
     let tmp_ino = tmp_f.ino();
 
     assert!(cache.get_or_insert_if_fresh(Arc::clone(&f10), g0, &mut Released::new()).is_ok());
@@ -4656,7 +4723,7 @@ fn inode_cache_removal_ring_bounded_and_overflow_safe() {
 
     // Eager detached-entry eviction in `get`, `get_if_fresh`, `get_or_insert`, and `get_or_insert_if_fresh`.
     let mem = MemFs::new(DevId::makedev(0, 55), "mem", false);
-    let mf = mem.root_inode().create(b"mf", 0o644).unwrap();
+    let mf = mem.root_inode().create(b"mf", crate::NewInode::root(0o644)).unwrap();
     let mf_ino = mf.ino();
     let mf_guard = OpenGuard::new_unchecked(Arc::clone(&mf));
     let g_before_mf = cache.removal_gen();
@@ -4670,18 +4737,18 @@ fn inode_cache_removal_ring_bounded_and_overflow_safe() {
     assert!(cache.get(mem.dev_id(), mf_ino).is_none());
 
     // Simulate a cached entry that becomes detached while still in `inodes` (e.g. direct backend detach).
-    let mf2 = mem.root_inode().create(b"mf2", 0o644).unwrap();
+    let mf2 = mem.root_inode().create(b"mf2", crate::NewInode::root(0o644)).unwrap();
     let mf2_ino = mf2.ino();
     let mf2_guard = OpenGuard::new_unchecked(Arc::clone(&mf2));
     let g_mf2 = cache.removal_gen();
     assert!(cache.get_or_insert_if_fresh(Arc::clone(&mf2), g_mf2, &mut Released::new()).is_ok());
     mem.root_inode().unlink(b"mf2").unwrap();
     // Force a fresh live inode with same `(dev, mf2_ino)` using a mock wrapper or check `get_or_insert_if_fresh` eviction.
-    let mf2_fresh = mem.root_inode().create(b"mf2_other", 0o644).unwrap();
+    let mf2_fresh = mem.root_inode().create(b"mf2_other", crate::NewInode::root(0o644)).unwrap();
     let _ = mf2_fresh;
     assert!(cache.get_if_fresh(mem.dev_id(), mf2_ino, g_mf2, &mut Released::new()).is_none());
     // Now `get_or_insert` on a fresh non-detached inode when a detached one was cached evicts the stale one.
-    let mf3 = mem.root_inode().create(b"mf3", 0o644).unwrap();
+    let mf3 = mem.root_inode().create(b"mf3", crate::NewInode::root(0o644)).unwrap();
     let mf3_ino = mf3.ino();
     let mf3_guard = OpenGuard::new_unchecked(Arc::clone(&mf3));
     cache.get_or_insert(Arc::clone(&mf3), &mut Released::new());
@@ -4698,7 +4765,7 @@ fn inode_cache_removal_ring_bounded_and_overflow_safe() {
         let _ = cache.remove(DevId::ROOT, k);
     }
     assert!(cache.oldest_tracked_gen() > g_pre_overflow);
-    let f200 = fs.root_inode().create(b"f200", 0o644).unwrap();
+    let f200 = fs.root_inode().create(b"f200", crate::NewInode::root(0o644)).unwrap();
     assert!(cache.get_or_insert_if_fresh(Arc::clone(&f200), g_pre_overflow, &mut Released::new()).is_err());
     assert!(cache.get_if_fresh(DevId::ROOT, ino10, g_pre_overflow, &mut Released::new()).is_none());
     let g_oldest = cache.oldest_tracked_gen();
@@ -5254,7 +5321,7 @@ fn umount_drops_the_evicted_inodes_after_releasing_lock9() {
 fn umount_drops_the_unmounted_mountpoint_after_releasing_lock9() {
     let root_fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let env = mounted_tables(Arc::clone(&root_fs) as Arc<dyn FileSystem>);
-    let mp = root_fs.root_inode().mkdir(b"mnt", 0o755).unwrap();
+    let mp = root_fs.root_inode().mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let (mp_dev, mp_ino) = (mp.dev_id(), mp.ino());
     env.mount(mp, "/mnt", MemFs::new(DevId::TMPFS, "tmpfs", false) as Arc<dyn FileSystem>).unwrap();
     root_fs.inner.handle_drops.expect(1, "umount's mountpoint", || env.umount(mp_dev, mp_ino).unwrap());
@@ -5268,8 +5335,8 @@ fn umount_drops_the_unmounted_mountpoint_after_releasing_lock9() {
 fn refused_mounts_drop_their_arcs_after_releasing_lock9() {
     let root_fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let root = root_fs.root_inode();
-    root.mkdir(b"d", 0o755).unwrap();
-    root.create(b"f", 0o644).unwrap();
+    root.mkdir(b"d", crate::NewInode::root(0o755)).unwrap();
+    root.create(b"f", crate::NewInode::root(0o644)).unwrap();
     // `mount`'s refusals, each with a new filesystem of device `fs_dev`.
     let refused = |what: &str, env: &TestTables, mp: Arc<dyn VfsInode>, fs_dev: DevId, expected: VfsError| {
         let fs = FreshArcReusingFs::new(fs_dev, "fresh-tmpfs", false, true);
@@ -5283,7 +5350,7 @@ fn refused_mounts_drop_their_arcs_after_releasing_lock9() {
 
     refused(
         "no root mounted",
-        &TestTables::new(|_, _| Ok(()), |_, _| Ok(())),
+        &TestTables::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode))),
         fresh(b"d"),
         DevId::TMPFS,
         VfsError::NoEnt,
@@ -5306,7 +5373,7 @@ fn refused_mounts_drop_their_arcs_after_releasing_lock9() {
 fn mount_asks_the_mountpoints_type_before_taking_lock9() {
     let root_fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let env = mounted_tables(Arc::clone(&root_fs) as Arc<dyn FileSystem>);
-    let mp = root_fs.root_inode().mkdir(b"mnt", 0o755).unwrap();
+    let mp = root_fs.root_inode().mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let mp_ino = mp.ino();
     env.mount(mp, "/mnt", MemFs::new(DevId::TMPFS, "tmpfs", false) as Arc<dyn FileSystem>).unwrap();
     assert!(env.mount_at(DevId::ROOT, mp_ino).is_some(), "not mounted");
@@ -5322,7 +5389,7 @@ fn mount_asks_the_mountpoints_type_before_taking_lock9() {
 fn mount_seeds_losing_to_a_cached_root_drop_after_releasing_lock9() {
     let root_fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let env = mounted_tables(Arc::clone(&root_fs) as Arc<dyn FileSystem>);
-    let mp = root_fs.root_inode().mkdir(b"mnt", 0o755).unwrap();
+    let mp = root_fs.root_inode().mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let fs = FreshArcReusingFs::new(DevId::TMPFS, "fresh-tmpfs", false, true);
     let inner = Arc::clone(&fs.inner);
     let root = fs.root_inode();
@@ -5330,7 +5397,7 @@ fn mount_seeds_losing_to_a_cached_root_drop_after_releasing_lock9() {
     inner.handle_drops.expect(1, "mount's losing root", || env.mount(mp, "/mnt", fs as Arc<dyn FileSystem>).unwrap());
     assert!(Arc::ptr_eq(&env.inode_get(DevId::TMPFS, seeded.ino()).unwrap(), &seeded), "mount: the cached root lost");
 
-    let env = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
+    let env = TestTables::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode)));
     let fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let inner = Arc::clone(&fs.inner);
     let root = fs.root_inode();
@@ -5349,7 +5416,7 @@ fn mount_seeds_losing_to_a_cached_root_drop_after_releasing_lock9() {
 fn refused_get_or_insert_if_mounted_drops_the_inode_after_releasing_lock9() {
     let root_fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let env = mounted_tables(Arc::clone(&root_fs) as Arc<dyn FileSystem>);
-    let mp = root_fs.root_inode().mkdir(b"mnt", 0o755).unwrap();
+    let mp = root_fs.root_inode().mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let (mp_dev, mp_ino) = (mp.dev_id(), mp.ino());
     env.mount(mp, "/mnt", MemFs::new(DevId::TMPFS, "tmpfs", false) as Arc<dyn FileSystem>).unwrap();
     let (_, mount_id) = env.mount_at_with_id(mp_dev, mp_ino).unwrap();
@@ -5368,7 +5435,7 @@ fn refused_get_or_insert_if_mounted_drops_the_inode_after_releasing_lock9() {
 fn a_released_reused_for_a_second_arc_panics() {
     let fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let root = fs.root_inode();
-    let f = root.create(b"f", 0o644).unwrap();
+    let f = root.create(b"f", crate::NewInode::root(0o644)).unwrap();
     let mut cache = InodeCache::new();
     let mut released = Released::new();
     drop(cache.get_or_insert(Arc::clone(&f), &mut released));
@@ -5390,9 +5457,9 @@ fn get_or_insert_losers_dropped_after_releasing_lock9() {
     let env = mounted_tables(Arc::clone(&root_fs) as Arc<dyn FileSystem>);
     let root = root_fs.root_inode();
     let (rdev, rino) = (root.dev_id(), root.ino());
-    let cached = root.create(b"f", 0o644).unwrap();
+    let cached = root.create(b"f", crate::NewInode::root(0o644)).unwrap();
     drop(env.inode_get_or_insert(Arc::clone(&cached)));
-    let mp = root.mkdir(b"mnt", 0o755).unwrap();
+    let mp = root.mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let (mp_dev, mp_ino) = (mp.dev_id(), mp.ino());
     env.mount(mp, "/mnt", MemFs::new(DevId::TMPFS, "tmpfs", false) as Arc<dyn FileSystem>).unwrap();
     let (_, mount_id) = env.mount_at_with_id(mp_dev, mp_ino).unwrap();
@@ -5428,7 +5495,7 @@ fn stale_cache_entries_dropped_after_releasing_lock9() {
     let env = mounted_tables(Arc::clone(&root_fs) as Arc<dyn FileSystem>);
     let root = root_fs.root_inode();
     let (rdev, rino) = (root.dev_id(), root.ino());
-    let mp = root.mkdir(b"mnt", 0o755).unwrap();
+    let mp = root.mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let (mp_dev, mp_ino) = (mp.dev_id(), mp.ino());
     env.mount(mp, "/mnt", MemFs::new(DevId::TMPFS, "tmpfs", false) as Arc<dyn FileSystem>).unwrap();
     let (_, mount_id) = env.mount_at_with_id(mp_dev, mp_ino).unwrap();
@@ -5441,7 +5508,7 @@ fn stale_cache_entries_dropped_after_releasing_lock9() {
     // A stale entry, and with `reuse` a new file with its number.
     let stale = |reuse: bool| -> (Ino, Option<Arc<dyn VfsInode>>) {
         let name = next_name();
-        let h = root.create(&name, 0o644).unwrap();
+        let h = root.create(&name, crate::NewInode::root(0o644)).unwrap();
         let ino = h.ino();
         drop(env.inode_get_or_insert(Arc::clone(&h)));
         h.inc_open_count();
@@ -5450,7 +5517,7 @@ fn stale_cache_entries_dropped_after_releasing_lock9() {
         // Closed: its number is the next file's.
         h.dec_open_count();
         drop(h);
-        let reuser = reuse.then(|| root.create(&next_name(), 0o644).unwrap());
+        let reuser = reuse.then(|| root.create(&next_name(), crate::NewInode::root(0o644)).unwrap());
         assert!(reuser.as_ref().is_none_or(|r| r.ino() == ino), "number not reused");
         (ino, reuser)
     };
@@ -5503,7 +5570,7 @@ fn mount_root_and_mount_seed_their_roots_into_inode_cache() {
     let root = root_fs.root_inode();
     assert!(Arc::ptr_eq(&env.inode_get(root.dev_id(), root.ino()).expect("mount_root seeds /"), &root));
 
-    let mp = root.mkdir(b"mnt", 0o755).unwrap();
+    let mp = root.mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let tmp_fs = MemFs::new(DevId::TMPFS, "tmpfs", false);
     env.mount(mp, "/mnt", Arc::clone(&tmp_fs) as Arc<dyn FileSystem>).unwrap();
     let tmp_root = tmp_fs.root_inode();
@@ -5516,7 +5583,7 @@ fn list_mounts_and_mounts_with_fs_ask_the_filesystems_after_releasing_lock9() {
     // assert Lock 9 is free); `mounts_with_fs` pairs each with the
     // filesystem mounted there itself.
     let (env, root_fs) = setup_vfs();
-    let mp = root_fs.root_inode().mkdir(b"mnt", 0o755).unwrap();
+    let mp = root_fs.root_inode().mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let tmp_fs = MemFs::new(DevId::TMPFS, "tmpfs", true);
     env.mount(mp, "/mnt", Arc::clone(&tmp_fs) as Arc<dyn FileSystem>).unwrap();
     let info = |dev_id, fs_name, mount_path: &str, read_only, errored| MountInfo {
@@ -5553,7 +5620,7 @@ fn probes_refuse_inodes_of_unmounted_filesystems() {
     let refused = |fs: &Arc<MemFs>, what: &str| {
         // Current generations: only the mount check stands in the way.
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let child = fs.root.mkdir(b"child", 0o755).unwrap();
+        let child = fs.root.mkdir(b"child", crate::NewInode::root(0o755)).unwrap();
         let ino = child.ino();
         assert!(
             env.publish_lookup_inode(rdev, rino, b"x", Arc::clone(&child), dentry_gen, inode_gen).is_err(),
@@ -5572,20 +5639,20 @@ fn probes_refuse_inodes_of_unmounted_filesystems() {
     refused(&MemFs::new(DevId::TMPFS, "tmpfs", false), "a filesystem never mounted");
     // One unmounted since: a lookup that raced `umount`.
     let gone = MemFs::new(DevId::TMPFS, "tmpfs", false);
-    let mp = root.mkdir(b"mnt", 0o755).unwrap();
+    let mp = root.mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     env.mount(Arc::clone(&mp), "/mnt", Arc::clone(&gone) as Arc<dyn FileSystem>).unwrap();
     drop(env.umount(mp.dev_id(), mp.ino()).unwrap());
     refused(&gone, "a filesystem unmounted");
 
     let (dentry_gen, inode_gen) = env.cache_gens();
     // The same calls with the mounted root filesystem's inodes are taken.
-    let a = root.create(b"a", 0o644).unwrap();
+    let a = root.create(b"a", crate::NewInode::root(0o644)).unwrap();
     assert!(env.publish_lookup_inode(rdev, rino, b"a", Arc::clone(&a), dentry_gen, inode_gen).is_ok(), "lookup");
     assert!(env.inode_get(rdev, a.ino()).is_some(), "publish_lookup_inode");
-    let b = root.create(b"b", 0o644).unwrap();
+    let b = root.create(b"b", crate::NewInode::root(0o644)).unwrap();
     assert!(env.publish_created_inode(rdev, rino, b"b", Arc::clone(&b), dentry_gen, inode_gen).is_ok(), "created");
     assert!(env.inode_get(rdev, b.ino()).is_some(), "publish_created_inode");
-    let c = root.create(b"c", 0o644).unwrap();
+    let c = root.create(b"c", crate::NewInode::root(0o644)).unwrap();
     assert!(env.inode_get_or_insert_if_fresh(Arc::clone(&c), inode_gen).is_ok(), "inode_get_or_insert_if_fresh");
     assert!(env.inode_get(rdev, c.ino()).is_some(), "inode_get_or_insert_if_fresh");
 }
@@ -5598,7 +5665,7 @@ fn probes_refuse_inodes_of_unmounted_filesystems() {
 fn umount_forgets_the_unmounted_filesystems_names() {
     let (env, root_fs) = setup_vfs();
     let nofollow = ResolveFlags { follow_final: false, ..ResolveFlags::default() };
-    let mp = root_fs.root_inode().mkdir(b"mnt", 0o755).unwrap();
+    let mp = root_fs.root_inode().mkdir(b"mnt", crate::NewInode::root(0o755)).unwrap();
     let first = MemFs::new(DevId::TMPFS, "tmpfs", false);
     env.mount(Arc::clone(&mp), "/mnt", first as Arc<dyn FileSystem>).unwrap();
     let d_ino = mkdir_at(&env, None, b"/mnt/d", 0o755, 0).unwrap().ino();
@@ -5627,7 +5694,7 @@ fn table_probes_keep_their_generation_and_identity_rules() {
     let root = root_fs.root_inode();
     let (rdev, rino) = (root.dev_id(), root.ino());
 
-    let a = env.inode_get_or_insert(root.create(b"a", 0o644).unwrap());
+    let a = env.inode_get_or_insert(root.create(b"a", crate::NewInode::root(0o644)).unwrap());
     env.dentry_insert(rdev, rino, b"a", DentryTarget { dev: a.dev_id(), ino: a.ino() });
     env.dentry_invalidate_dir(rdev, rino);
     assert!(env.dentry_get(rdev, rino, b"a").is_none(), "dentry_invalidate_dir");
@@ -5635,17 +5702,17 @@ fn table_probes_keep_their_generation_and_identity_rules() {
     // A dentry generation from before an invalidation.
     let (dentry_gen, inode_gen) = env.cache_gens();
     env.dentry_invalidate_dir(rdev, rino);
-    let b = root.create(b"b", 0o644).unwrap();
+    let b = root.create(b"b", crate::NewInode::root(0o644)).unwrap();
     assert!(env.publish_created_inode(rdev, rino, b"b", b, dentry_gen, inode_gen).is_ok());
     assert!(env.dentry_get(rdev, rino, b"b").is_none(), "a stale dentry generation");
 
     let (dentry_gen, inode_gen) = env.cache_gens();
-    let c = env.inode_get_or_insert(root.create(b"c", 0o644).unwrap());
+    let c = env.inode_get_or_insert(root.create(b"c", crate::NewInode::root(0o644)).unwrap());
     assert!(env.publish_created_inode(rdev, rino, b"c", c, dentry_gen, inode_gen).is_ok());
     assert!(env.dentry_get(rdev, rino, b"c").is_none(), "an inode cached already");
 
     // An inode removed since `since`: neither looked up nor removed again.
-    let d = env.inode_get_or_insert(root.create(b"d", 0o644).unwrap());
+    let d = env.inode_get_or_insert(root.create(b"d", crate::NewInode::root(0o644)).unwrap());
     let (_, since) = env.cache_gens();
     let _ = env.inode_record_removal(rdev, d.ino());
     assert!(env.inode_get(rdev, d.ino()).is_some());
@@ -5655,7 +5722,7 @@ fn table_probes_keep_their_generation_and_identity_rules() {
     assert!(env.inode_get(rdev, d.ino()).is_some(), "inode_begin_removal");
     let _ = env.inode_end_removal(rdev, d.ino());
 
-    let f = env.inode_get_or_insert(root.create(b"f", 0o644).unwrap());
+    let f = env.inode_get_or_insert(root.create(b"f", crate::NewInode::root(0o644)).unwrap());
     let f_ino = f.ino();
     f.inc_open_count();
     root.unlink(b"f").unwrap();
@@ -5666,7 +5733,7 @@ fn table_probes_keep_their_generation_and_identity_rules() {
     let fresh = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let env = mounted_tables(Arc::clone(&fresh) as Arc<dyn FileSystem>);
     let root = fresh.root_inode();
-    let e = env.inode_get_or_insert(root.create(b"e", 0o644).unwrap());
+    let e = env.inode_get_or_insert(root.create(b"e", crate::NewInode::root(0o644)).unwrap());
     let twin = root.lookup(b"e").unwrap();
     assert!(twin.ino() == e.ino() && !Arc::ptr_eq(&twin, &e));
     assert!(env.inode_remove_if_same(rdev, e.ino(), &twin).is_none());
@@ -6820,17 +6887,17 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
         fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.lookup(name)
         }
-        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.create(name, mode)
         }
-        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mkdir(name, mode)
         }
         fn mknod(
             &self,
             name: &[u8],
             inode_type: InodeType,
-            mode: u16,
+            mode: crate::NewInode,
             rdev: DevId,
         ) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mknod(name, inode_type, mode, rdev)
@@ -6844,8 +6911,8 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
         fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
             self.inner.link(name, target)
         }
-        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-            self.inner.symlink(name, target)
+        fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.symlink(name, target, owner)
         }
         fn readlink(&self) -> Result<Vec<u8>, VfsError> {
             self.inner.readlink()
@@ -6932,17 +6999,17 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
         fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.children.lock().unwrap().get(name).cloned().ok_or(VfsError::NoEnt)
         }
-        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.create(name, mode)
         }
-        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mkdir(name, mode)
         }
         fn mknod(
             &self,
             name: &[u8],
             inode_type: InodeType,
-            mode: u16,
+            mode: crate::NewInode,
             rdev: DevId,
         ) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mknod(name, inode_type, mode, rdev)
@@ -6956,8 +7023,8 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
         fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
             self.inner.link(name, target)
         }
-        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-            self.inner.symlink(name, target)
+        fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.symlink(name, target, owner)
         }
         fn readlink(&self) -> Result<Vec<u8>, VfsError> {
             self.inner.readlink()
@@ -7045,7 +7112,7 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
     let env_m = Arc::clone(&env);
     let raw_r = Arc::clone(&raw_root_fs);
     let mut overflow_calls = 0usize;
-    let m_sym1 = proc_backing.root_inode().symlink(b"m_over", b"/target").unwrap();
+    let m_sym1 = proc_backing.root_inode().symlink(b"m_over", b"/target", crate::NewInode::root(0o777)).unwrap();
     let m_link_overflow = Arc::new(HookMagicInode {
         inner: m_sym1,
         on_resolve: Mutex::new(Some(alloc::boxed::Box::new(move || {
@@ -7089,7 +7156,7 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
     let new_mt_holder: Arc<Mutex<Option<Arc<dyn VfsInode>>>> = Arc::new(Mutex::new(None));
     let new_mt_holder_c = Arc::clone(&new_mt_holder);
     let mut reuse_calls = 0usize;
-    let m_sym2 = proc_backing.root_inode().symlink(b"m_reuse", b"/target").unwrap();
+    let m_sym2 = proc_backing.root_inode().symlink(b"m_reuse", b"/target", crate::NewInode::root(0o777)).unwrap();
     let m_link_reuse = Arc::new(HookMagicInode {
         inner: m_sym2,
         on_resolve: Mutex::new(Some(alloc::boxed::Box::new(move || {
@@ -7143,7 +7210,7 @@ fn overflow_and_magic_link_race_retries_preserve_unification() {
     let det_calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let det_calls_c = Arc::clone(&det_calls);
     let det_clone = Arc::clone(&det_mt);
-    let m_sym3 = proc_backing.root_inode().symlink(b"m_det", b"/target").unwrap();
+    let m_sym3 = proc_backing.root_inode().symlink(b"m_det", b"/target", crate::NewInode::root(0o777)).unwrap();
     let m_link_det = Arc::new(HookMagicInode {
         inner: m_sym3,
         on_resolve: Mutex::new(Some(alloc::boxed::Box::new(move || {
@@ -8154,16 +8221,19 @@ fn fixed_namespace_ops_refuse_each_change_with_erofs() {
     let (_env, _dynfs, proc_root) = setup_dynfs();
     let other: Arc<dyn VfsInode> = proc_root.clone();
     let rofs = Err(VfsError::RoFs);
-    assert_eq!(proc_root.create(b"n", 0o644).map(|_| ()), rofs);
-    assert_eq!(proc_root.mknod(b"n", InodeType::Fifo, 0o600, DevId::default()).map(|_| ()), rofs);
-    assert_eq!(proc_root.mkdir(b"n", 0o755).map(|_| ()), rofs);
+    assert_eq!(proc_root.create(b"n", crate::NewInode::root(0o644)).map(|_| ()), rofs);
+    assert_eq!(
+        proc_root.mknod(b"n", InodeType::Fifo, crate::NewInode::root(0o600), DevId::default()).map(|_| ()),
+        rofs
+    );
+    assert_eq!(proc_root.mkdir(b"n", crate::NewInode::root(0o755)).map(|_| ()), rofs);
     assert!(proc_root.lookup(b"version").is_ok());
-    assert_eq!(proc_root.mkdir(b"version", 0o755).map(|_| ()), rofs);
+    assert_eq!(proc_root.mkdir(b"version", crate::NewInode::root(0o755)).map(|_| ()), rofs);
     assert_eq!(proc_root.unlink(b"version"), rofs);
     assert_eq!(proc_root.rmdir(b"version"), rofs);
     assert_eq!(proc_root.link(b"n", &other), rofs);
-    assert_eq!(proc_root.symlink(b"n", b"version").map(|_| ()), rofs);
-    assert_eq!(proc_root.symlink(b"version", b"n").map(|_| ()), rofs);
+    assert_eq!(proc_root.symlink(b"n", b"version", crate::NewInode::root(0o777)).map(|_| ()), rofs);
+    assert_eq!(proc_root.symlink(b"version", b"n", crate::NewInode::root(0o777)).map(|_| ()), rofs);
     assert_eq!(proc_root.rename(b"version", &other, b"n", RenameFlags(0)), rofs);
     assert_eq!(proc_root.rename(b"version", &other, b"n", RenameFlags(RenameFlags::EXCHANGE)), rofs);
 }
@@ -8471,7 +8541,7 @@ impl VfsInode for GateInode {
         self.run(|h| h.after_lookup.take_if(|(n, _)| n == name).map(|(_, hook)| hook));
         found.map(|c| c as Arc<dyn VfsInode>).ok_or(VfsError::NoEnt)
     }
-    fn create(&self, name: &[u8], _mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn create(&self, name: &[u8], _mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         let mut g = self.state.lock().unwrap();
         if g.children.contains_key(name) {
             return Err(VfsError::Exist);
@@ -8480,14 +8550,14 @@ impl VfsInode for GateInode {
         g.children.insert(name.to_vec(), Arc::clone(&f));
         Ok(f)
     }
-    fn mkdir(&self, _name: &[u8], _mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn mkdir(&self, _name: &[u8], _mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         Err(VfsError::Perm)
     }
     fn mknod(
         &self,
         _name: &[u8],
         _inode_type: InodeType,
-        _mode: u16,
+        _mode: crate::NewInode,
         _rdev: DevId,
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
         Err(VfsError::Perm)
@@ -8515,7 +8585,7 @@ impl VfsInode for GateInode {
     fn link(&self, _name: &[u8], _target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
         Err(VfsError::Perm)
     }
-    fn symlink(&self, _name: &[u8], _target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn symlink(&self, _name: &[u8], _target: &[u8], _owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         Err(VfsError::Perm)
     }
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
@@ -8634,7 +8704,7 @@ fn gate_vfs(names: &[&str]) -> Gate {
         })
         .collect();
     let rename_lock = Arc::new(Mutex::new(()));
-    let env = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
+    let env = TestTables::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode)));
     env.mount_root(Arc::new(GateFs { root: Arc::clone(&root), rename_lock: Arc::clone(&rename_lock) })).unwrap();
     Gate { env, root, files, rename_lock }
 }
@@ -9018,7 +9088,7 @@ fn not_a_name_errno_per_operation_ahead_of_erofs() {
     open_inode(&env, None, b"/f", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
     let ro_mp = mkdir_at(&env, None, b"/ro", 0o755, 0).unwrap();
     env.mount(ro_mp, "/ro", MemFs::new(DevId::makedev(0, 72), "rofs", true)).unwrap();
-    let ro_root = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
+    let ro_root = TestTables::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode)));
     ro_root.mount_root(MemFs::new(DevId::ROOT, "ext4", true)).unwrap();
 
     let creat = OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDONLY);
@@ -9907,13 +9977,19 @@ impl VfsInode for SpecialPolicyInode {
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
         self.inner.lookup(name)
     }
-    fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         self.inner.create(name, mode)
     }
-    fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         self.inner.mkdir(name, mode)
     }
-    fn mknod(&self, name: &[u8], inode_type: InodeType, mode: u16, rdev: DevId) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn mknod(
+        &self,
+        name: &[u8],
+        inode_type: InodeType,
+        mode: crate::NewInode,
+        rdev: DevId,
+    ) -> Result<Arc<dyn VfsInode>, VfsError> {
         self.inner.mknod(name, inode_type, mode, rdev)
     }
     fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
@@ -9925,8 +10001,8 @@ impl VfsInode for SpecialPolicyInode {
     fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
         self.inner.link(name, target)
     }
-    fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-        self.inner.symlink(name, target)
+    fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.symlink(name, target, owner)
     }
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
         self.readlink_calls.fetch_add(1, Ordering::Relaxed);
@@ -10345,8 +10421,11 @@ fn fsnotify_ops_and_umount_hooks() {
         LOG.with(|log| core::mem::take(&mut *log.borrow_mut()))
     }
 
-    let env =
-        VfsTables::<TestLocks>::with_hooks(FsNotifyHooks { next_cookie, emit: record }, |_, _| Ok(()), |_, _| Ok(()));
+    let env = VfsTables::<TestLocks>::with_hooks(
+        FsNotifyHooks { next_cookie, emit: record },
+        |_, _| Ok(()),
+        |_, mode, _| Ok(crate::NewInode::root(mode)),
+    );
     let root_fs = MemFs::new(DevId::makedev(0, 1), "memfs", false);
     env.mount_root(Arc::clone(&root_fs) as Arc<dyn FileSystem>).unwrap();
     let root_id = root_fs.root_inode().lock_id();
@@ -10649,17 +10728,17 @@ fn fsnotify_post_removal_error_still_emits_and_checks_delete() {
         fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.0.lookup(name)
         }
-        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.0.create(name, mode)
         }
-        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.0.mkdir(name, mode)
         }
         fn mknod(
             &self,
             name: &[u8],
             inode_type: InodeType,
-            mode: u16,
+            mode: crate::NewInode,
             rdev: DevId,
         ) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.0.mknod(name, inode_type, mode, rdev)
@@ -10675,8 +10754,8 @@ fn fsnotify_post_removal_error_still_emits_and_checks_delete() {
         fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
             self.0.link(name, target)
         }
-        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-            self.0.symlink(name, target)
+        fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.0.symlink(name, target, owner)
         }
         fn rename(
             &self,
@@ -10780,8 +10859,11 @@ fn fsnotify_post_removal_error_still_emits_and_checks_delete() {
         LOG.with(|log| core::mem::take(&mut *log.borrow_mut()))
     }
 
-    let env =
-        VfsTables::<TestLocks>::with_hooks(FsNotifyHooks { next_cookie: || 1, emit }, |_, _| Ok(()), |_, _| Ok(()));
+    let env = VfsTables::<TestLocks>::with_hooks(
+        FsNotifyHooks { next_cookie: || 1, emit },
+        |_, _| Ok(()),
+        |_, mode, _| Ok(crate::NewInode::root(mode)),
+    );
     let inner = MemFs::new(DevId::makedev(0, 77), "memfs", false);
     let root: Arc<dyn VfsInode> = Arc::new(PostErrDir(inner.root_inode()));
     let root_id = root.lock_id();
@@ -10840,9 +10922,9 @@ fn fsnotify_post_removal_error_still_emits_and_checks_delete() {
 }
 
 #[test]
-fn creation_failure_unlinks_every_entry_kind() {
+fn creation_hook_failure_leaves_no_entry() {
     let (env, root) = setup_vfs();
-    let env = env.with_credentials(|_, _| Ok(()), |_, _| Err(VfsError::Perm));
+    let env = env.with_credentials(|_, _| Ok(()), |_, _, _| Err(VfsError::Perm));
     assert_eq!(open_inode(&env, None, b"/file", OpenFlags(OpenFlags::O_CREAT), 0o755, 0).err(), Some(VfsError::Perm));
     assert_eq!(mkdir_at(&env, None, b"/dir", 0o755, 0).err(), Some(VfsError::Perm));
     assert_eq!(mknod_at(&env, None, b"/node", InodeType::File, 0o755, 0, DevId::default()).err(), Some(VfsError::Perm));
@@ -10868,7 +10950,7 @@ fn final_parent_search_and_cross_directory_rename_permissions() {
             };
             if inode.stat()?.mode & u16::from(mask) == u16::from(mask) { Ok(()) } else { Err(VfsError::Acces) }
         },
-        |_, _| Ok(()),
+        |_, mode, _| Ok(crate::NewInode::root(mode)),
     );
     assert_eq!(rename_at2(&env, None, b"/a/child", None, b"/b/child", RenameFlags(0)), Err(VfsError::Acces));
     child.set_mode(0o777).unwrap();
@@ -10889,7 +10971,7 @@ fn final_parent_search_and_cross_directory_rename_permissions() {
     assert_eq!(mkdir_at(&env, None, b"/a/child", 0o755, 0).err(), Some(VfsError::Acces));
     let env = env.with_credentials(
         |_, op| if matches!(op, Permission::AccessReal(_)) { Err(VfsError::Acces) } else { Ok(()) },
-        |_, _| Ok(()),
+        |_, mode, _| Ok(crate::NewInode::root(mode)),
     );
     assert!(resolve_parent(&env, Some(&a), b"child").is_ok());
     assert_eq!(crate::resolve_parent_real_access(&env, Some(&a), b"child").err(), Some(VfsError::Acces));
@@ -10909,7 +10991,7 @@ fn creating_linking_and_renaming_into_a_directory_need_its_write_and_search() {
             };
             if inode.stat()?.mode & u16::from(mask) == u16::from(mask) { Ok(()) } else { Err(VfsError::Acces) }
         },
-        |_, _| Ok(()),
+        |_, mode, _| Ok(crate::NewInode::root(mode)),
     );
     assert_eq!(open_inode(&env, None, b"/ro/x", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).err(), Some(VfsError::Acces));
     assert_eq!(mkdir_at(&env, None, b"/ro/d", 0o755, 0).err(), Some(VfsError::Acces));
@@ -10922,22 +11004,6 @@ fn mkdir_masks_requested_setid_bits() {
     let (env, _) = setup_vfs();
     let dir = mkdir_at(&env, None, b"/masked", 0o7777, 0).unwrap();
     assert_eq!(dir.stat().unwrap().mode & 0o7777, 0o1777);
-}
-
-#[test]
-fn creation_rollback_error_preserves_initialization_error() {
-    let (env, root) = setup_vfs();
-    // Remove the name during the initialization failure, so the rollback's
-    // unlink fails with ENOENT. The caller must still receive the initial EPERM.
-    let env = env.with_credentials(
-        |_, _| Ok(()),
-        |_, parent| {
-            parent.unlink(b"failed")?;
-            Err(VfsError::Perm)
-        },
-    );
-    assert_eq!(open_inode(&env, None, b"/failed", OpenFlags(OpenFlags::O_CREAT), 0o755, 0).err(), Some(VfsError::Perm));
-    assert_eq!(root.root.lookup(b"failed").err(), Some(VfsError::NoEnt));
 }
 
 #[test]
@@ -10992,13 +11058,19 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
             }
             self.inner.lookup(name)
         }
-        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn create(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.create(name, mode)
         }
-        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mkdir(&self, name: &[u8], mode: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mkdir(name, mode)
         }
-        fn mknod(&self, name: &[u8], t: InodeType, mode: u16, rdev: DevId) -> Result<Arc<dyn VfsInode>, VfsError> {
+        fn mknod(
+            &self,
+            name: &[u8],
+            t: InodeType,
+            mode: crate::NewInode,
+            rdev: DevId,
+        ) -> Result<Arc<dyn VfsInode>, VfsError> {
             self.inner.mknod(name, t, mode, rdev)
         }
         fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
@@ -11010,8 +11082,8 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
         fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
             self.inner.link(name, target)
         }
-        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-            self.inner.symlink(name, target)
+        fn symlink(&self, name: &[u8], target: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.symlink(name, target, owner)
         }
         fn readlink(&self) -> Result<Vec<u8>, VfsError> {
             self.inner.readlink()
@@ -11113,9 +11185,9 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
         let mut ic = crate::cache::InodeCache::new();
         let dev = DevId::makedev(0, 77);
         let ov_fs = MemFs::new(dev, "ov", false);
-        let f1 = ov_fs.root_inode().create(b"f1", 0o644).unwrap();
-        let f2 = ov_fs.root_inode().create(b"f2", 0o644).unwrap();
-        let f3 = ov_fs.root_inode().create(b"f3", 0o644).unwrap();
+        let f1 = ov_fs.root_inode().create(b"f1", crate::NewInode::root(0o644)).unwrap();
+        let f2 = ov_fs.root_inode().create(b"f2", crate::NewInode::root(0o644)).unwrap();
+        let f3 = ov_fs.root_inode().create(b"f3", crate::NewInode::root(0o644)).unwrap();
         let mut rel = crate::cache::Released::new();
         let _ = ic.get_or_insert(f1.clone(), &mut rel);
         let _ = ic.get_or_insert(f2.clone(), &mut rel);
@@ -11144,12 +11216,12 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
     let child_fs = MemFs::new(DevId::makedev(0, 73), "child", false);
     let keep_fs = MemFs::new(DevId::makedev(0, 74), "keep", false);
 
-    let mp_raw = root_fs.root_inode().mkdir(b"stale_mp", 0o755).unwrap();
-    let bind_src_raw = root_fs.root_inode().mkdir(b"stale_bind", 0o755).unwrap();
-    let bind_dst_raw = root_fs.root_inode().mkdir(b"bind_dst", 0o755).unwrap();
-    let keep_mp_raw = root_fs.root_inode().mkdir(b"keep_mp", 0o755).unwrap();
-    let stale_file_raw = root_fs.root_inode().create(b"stale_file", 0o644).unwrap();
-    let _ = sub_fs1.root_inode().mkdir(b"nested", 0o755).unwrap();
+    let mp_raw = root_fs.root_inode().mkdir(b"stale_mp", crate::NewInode::root(0o755)).unwrap();
+    let bind_src_raw = root_fs.root_inode().mkdir(b"stale_bind", crate::NewInode::root(0o755)).unwrap();
+    let bind_dst_raw = root_fs.root_inode().mkdir(b"bind_dst", crate::NewInode::root(0o755)).unwrap();
+    let keep_mp_raw = root_fs.root_inode().mkdir(b"keep_mp", crate::NewInode::root(0o755)).unwrap();
+    let stale_file_raw = root_fs.root_inode().create(b"stale_file", crate::NewInode::root(0o644)).unwrap();
+    let _ = sub_fs1.root_inode().mkdir(b"nested", crate::NewInode::root(0o755)).unwrap();
 
     let stale_mp_flag = Arc::new(AtomicBool::new(false));
     let stale_bind_flag = Arc::new(AtomicBool::new(false));
@@ -11164,7 +11236,7 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
 
     let ns = MntNamespace::<TestLocks>::new(root_fs.clone(), 0).unwrap();
     let ns_root = ns.root().unwrap();
-    let tables = VfsTables::<TestLocks>::new(|_, _| Ok(()), |_, _| Ok(()));
+    let tables = VfsTables::<TestLocks>::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode)));
     let lookup = CachedLookup { caches: &tables, real_access: false };
 
     let mp_path = ns_root.mount().filesystem_path(stale_mp_node.clone()).unwrap();
@@ -11319,13 +11391,19 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
                 }
                 res
             }
-            fn create(&self, n: &[u8], m: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+            fn create(&self, n: &[u8], m: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
                 self.inner.create(n, m)
             }
-            fn mkdir(&self, n: &[u8], m: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+            fn mkdir(&self, n: &[u8], m: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
                 self.inner.mkdir(n, m)
             }
-            fn mknod(&self, n: &[u8], t: InodeType, m: u16, r: DevId) -> Result<Arc<dyn VfsInode>, VfsError> {
+            fn mknod(
+                &self,
+                n: &[u8],
+                t: InodeType,
+                m: crate::NewInode,
+                r: DevId,
+            ) -> Result<Arc<dyn VfsInode>, VfsError> {
                 self.inner.mknod(n, t, m, r)
             }
             fn unlink(&self, n: &[u8]) -> Result<(), VfsError> {
@@ -11337,8 +11415,8 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
             fn link(&self, n: &[u8], t: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
                 self.inner.link(n, t)
             }
-            fn symlink(&self, n: &[u8], t: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
-                self.inner.symlink(n, t)
+            fn symlink(&self, n: &[u8], t: &[u8], owner: crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+                self.inner.symlink(n, t, owner)
             }
             fn readlink(&self) -> Result<Vec<u8>, VfsError> {
                 self.inner.readlink()
@@ -11380,10 +11458,64 @@ fn stale_error_cache_invalidation_and_namespace_mount_detach() {
                 self.inner.with_locks_mut(f)
             }
         }
-        let race_dir_raw = root_fs.root_inode().mkdir(b"race_dir", 0o755).unwrap();
+        let race_dir_raw = root_fs.root_inode().mkdir(b"race_dir", crate::NewInode::root(0o755)).unwrap();
         let race_dir: Arc<dyn VfsInode> =
             Arc::new(FlipOnDotDotInode { inner: race_dir_raw, stale: AtomicBool::new(false) });
         let race_path = ns_root.mount().filesystem_path(race_dir).unwrap();
         assert_eq!(ns_cwd(&lookup, &ns_root, &race_path), Err(VfsError::NoEnt));
     }
+}
+
+#[test]
+fn create_passes_the_final_owner_and_never_fixes_it_up() {
+    fn identity(_: &dyn VfsInode, mode: u16, directory: bool) -> Result<NewInode, VfsError> {
+        Ok(NewInode { uid: 1000, gid: 42, mode: if directory { mode | 0o2000 } else { mode & !0o2000 } })
+    }
+    let (env, fs) = setup_vfs();
+    fs.root.inner.lock().unwrap().refuse_fixup = true;
+    let env = env.with_credentials(|_, _| Ok(()), identity);
+    let file = open_inode(&env, None, b"/file", OpenFlags(OpenFlags::O_CREAT), 0o2755, 0).unwrap().0;
+    let dir = mkdir_at(&env, None, b"/dir", 0o2755, 0).unwrap();
+    let node = mknod_at(&env, None, b"/node", InodeType::Fifo, 0o2755, 0, DevId::default()).unwrap();
+    let link = symlink_at(&env, b"target", None, b"/link").unwrap();
+    for (name, inode, mode, kind) in [
+        (b"file".as_slice(), file, 0o755, InodeType::File),
+        (b"dir", dir, 0o2755, InodeType::Dir),
+        (b"node", node, 0o755, InodeType::Fifo),
+        (b"link", link, 0o777, InodeType::Symlink),
+    ] {
+        let expected = NewInode { uid: 1000, gid: 42, mode };
+        {
+            let root = fs.root.inner.lock().unwrap();
+            let child = root.children[name].inner.lock().unwrap();
+            assert_eq!(child.created_with, Some(expected));
+            assert_eq!(child.fixup_calls, 0, "even ignored fixup errors violate creation's contract");
+        }
+        assert_eq!(inode.inode_type(), kind);
+        // These errors make any post-create metadata fixup fail the real operation.
+        assert_eq!(inode.set_owner(Some(1000), Some(42)), Err(VfsError::Io));
+        assert_eq!(inode.set_mode(mode), Err(VfsError::Io));
+        let found = fs.root.lookup(name).unwrap().stat().unwrap();
+        assert_eq!((found.uid, found.gid, found.mode), (expected.uid, expected.gid, expected.mode));
+        assert_eq!(found.ino, inode.ino());
+    }
+    assert_eq!(fs.root.inner.lock().unwrap().children.len(), 4);
+    assert_eq!(fs.root.inner.lock().unwrap().create_calls, 4);
+
+    let env = env.with_credentials(|_, _| Ok(()), |_, _, _| Err(VfsError::Perm));
+    assert_eq!(
+        open_inode(&env, None, b"/failed-file", OpenFlags(OpenFlags::O_CREAT), 0o755, 0).err(),
+        Some(VfsError::Perm)
+    );
+    assert_eq!(mkdir_at(&env, None, b"/failed-dir", 0o755, 0).err(), Some(VfsError::Perm));
+    assert_eq!(
+        mknod_at(&env, None, b"/failed-node", InodeType::Fifo, 0o755, 0, DevId::default()).err(),
+        Some(VfsError::Perm)
+    );
+    assert_eq!(symlink_at(&env, b"target", None, b"/failed-link").err(), Some(VfsError::Perm));
+    for name in [b"failed-file".as_slice(), b"failed-dir", b"failed-node", b"failed-link"] {
+        assert_eq!(fs.root.lookup(name).err(), Some(VfsError::NoEnt));
+    }
+    assert_eq!(fs.root.inner.lock().unwrap().create_calls, 4, "hook failures must not reach the filesystem");
+    assert_eq!(fs.root.inner.lock().unwrap().children.len(), 4);
 }

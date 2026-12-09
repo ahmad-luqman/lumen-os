@@ -4778,7 +4778,10 @@ crate::ktest!(
         use lumen_vfs::{FileSystem, VfsLock};
         in_test_process(|_| {
             let fs = crate::vfs::tmpfs::Tmpfs::new(lumen_vfs::DevId::makedev(0, 379), 64 * 4096);
-            let inode = fs.root_inode().create(b"position", 0o600).map_err(|_| "create position file")?;
+            let inode = fs
+                .root_inode()
+                .create(b"position", lumen_vfs::NewInode::root(0o600))
+                .map_err(|_| "create position file")?;
             let pattern: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
             kassert_eq!(inode.write_at(0, &pattern), Ok(pattern.len()));
             let regular = KernelFile::new_unchecked_flags(
@@ -4892,7 +4895,7 @@ crate::ktest!(
             let fs = crate::vfs::tmpfs::Tmpfs::new(lumen_vfs::DevId::makedev(0, 380), 64 * 4096);
             let root = fs.root_inode();
             for name in [b"a", b"b", b"c"] {
-                root.create(name, 0o600).map_err(|_| "create listed file")?;
+                root.create(name, lumen_vfs::NewInode::root(0o600)).map_err(|_| "create listed file")?;
             }
             let opened = KernelFile::new_unchecked_flags(
                 root,
@@ -4945,7 +4948,7 @@ fn duplicate_racing_close_keeps_flock() -> crate::ktest::TestResult {
     use crate::{kassert, kassert_eq};
     use lumen_vfs::{FileSystem, FlockKind, FlockOp, FlockOutcome};
     let fs = crate::vfs::tmpfs::Tmpfs::new(lumen_vfs::DevId::makedev(0, 381), 64 * 4096);
-    let inode = fs.root_inode().create(b"dup", 0o600).map_err(|_| "create dup file")?;
+    let inode = fs.root_inode().create(b"dup", lumen_vfs::NewInode::root(0o600)).map_err(|_| "create dup file")?;
     for lowest in [false, true] {
         let file = KernelFile::new_unchecked_flags(
             Arc::clone(&inode),

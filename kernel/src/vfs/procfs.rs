@@ -1836,7 +1836,7 @@ crate::ktest!(
             kassert_eq!(super::resolve_path_from_root("/proc/self/exe").err(), Some(VfsError::Loop));
             // An ordinary symlink in the recorded identity must share the budget too.
             let tmp = super::resolve_path_from_root("/tmp").map_err(|_| "tmp")?;
-            tmp.symlink(b"exe-cycle", b"/proc/self/exe").map_err(|_| "symlink")?;
+            tmp.symlink(b"exe-cycle", b"/proc/self/exe", lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink")?;
             process::set_exe_path(Some(Arc::from(b"/tmp/exe-cycle".as_slice())));
             let error = super::resolve_path_from_root("/proc/self/exe").err();
             lumen_vfs::unlink_at(super::tables(), None, b"/tmp/exe-cycle", false).map_err(|_| "unlink")?;

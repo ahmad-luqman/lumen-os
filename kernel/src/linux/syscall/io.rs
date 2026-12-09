@@ -980,7 +980,7 @@ crate::ktest!(
         process::in_test_process(|_| {
             let base = process::KTEST_USER_VA;
             let vol = Ext4Volume::new(193)?;
-            let inode = vol.root.create(b"f", 0o644).map_err(|_| "ext4 create")?;
+            let inode = vol.root.create(b"f", lumen_vfs::NewInode::root(0o644)).map_err(|_| "ext4 create")?;
             let pattern = ktest_pattern(8192, 1);
             kassert_eq!(inode.write_at(0, &pattern), Ok(8192));
             inode.sync(false).map_err(|_| "sync the ext4 file")?;
@@ -998,7 +998,7 @@ crate::ktest!(
             // A tmpfs of two pages: 12000 bytes write the first 8192 (two
             // whole chunks), then nothing fits.
             let tmpfs = TmpfsVolume::new(195, 2 * 4096);
-            let small = tmpfs.root.create(b"f", 0o644).map_err(|_| "tmpfs create")?;
+            let small = tmpfs.root.create(b"f", lumen_vfs::NewInode::root(0o644)).map_err(|_| "tmpfs create")?;
             let fd = ktest_install(&small, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
             let big = ktest_pattern(12_000, 2);
             copy_to_user(base, &big).map_err(|_| "copy the pattern")?;
@@ -1031,7 +1031,7 @@ crate::ktest!(
         process::in_test_process(|_| {
             let base = process::KTEST_USER_VA;
             let vol = Ext4Volume::new(186)?;
-            let inode = vol.root.create(b"f", 0o644).map_err(|_| "ext4 create")?;
+            let inode = vol.root.create(b"f", lumen_vfs::NewInode::root(0o644)).map_err(|_| "ext4 create")?;
             let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
             let on_device = |minor: u32| ktest_on_device(&vol, minor, "f");
             let pattern = ktest_pattern(LEN, 9);
@@ -1042,7 +1042,7 @@ crate::ktest!(
             kassert_eq!(on_device(188)?, Some(pattern.clone()));
             // Open, written, then unlinked: detached, so `fsync` has nothing
             // to write and is 0 (ARCHITECTURE section 8, `fsync`).
-            let gone = vol.root.create(b"g", 0o644).map_err(|_| "ext4 create g")?;
+            let gone = vol.root.create(b"g", lumen_vfs::NewInode::root(0o644)).map_err(|_| "ext4 create g")?;
             let gone_fd = ktest_install(&gone, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
             kassert_eq!(sys_pwrite64(gone_fd, at::reg(base), 100, 0), 100);
             vol.root.unlink(b"g").map_err(|_| "unlink g")?;
@@ -1068,7 +1068,7 @@ crate::ktest!(
             // volume is read-only after it all the same.
             let vol = Ext4Volume::new(352)?;
             let on_device = |minor: u32| ktest_on_device(&vol, minor, "f");
-            let inode = vol.root.create(b"f", 0o644).map_err(|_| "ext4 create")?;
+            let inode = vol.root.create(b"f", lumen_vfs::NewInode::root(0o644)).map_err(|_| "ext4 create")?;
             let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
             copy_to_user(base, &pattern).map_err(|_| "copy the pattern")?;
             kassert_eq!(sys_pwrite64(fd, at::reg(base), LEN as u64, 0), LEN as u64);
@@ -1377,7 +1377,7 @@ crate::ktest!(
             // Real partial sendfile hitting ENOSPC midway in one call: 1 free page -> returns 4096,
             // advances *offset to 4096; next call returns -ENOSPC leaving *offset untouched.
             let tiny_sf = TmpfsVolume::new(201, 4096);
-            let sf_dst = tiny_sf.root.create(b"out", 0o644).map_err(|_| "create sf_dst")?;
+            let sf_dst = tiny_sf.root.create(b"out", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create sf_dst")?;
             let sf_out = ktest_install(&sf_dst, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
             copy_to_user(off_va, &0i64.to_ne_bytes()).map_err(|_| "sf enospc off")?;
             kassert_eq!(sys_sendfile(sf_out, src, at::reg(off_va), LEN as u64), 4096);
@@ -1534,8 +1534,8 @@ crate::ktest!(
             // 2 used by t_src (8192 bytes), 1 free (4096 bytes) -> len=8192 returns 4096 and
             // moves both offsets by 4096; next call returns -ENOSPC leaving offsets untouched.
             let tiny = TmpfsVolume::new(199, 3 * 4096);
-            let t_src = tiny.root.create(b"a", 0o644).map_err(|_| "create a")?;
-            let t_dst = tiny.root.create(b"b", 0o644).map_err(|_| "create b")?;
+            let t_src = tiny.root.create(b"a", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create a")?;
+            let t_dst = tiny.root.create(b"b", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create b")?;
             let two_pages = ktest_pattern(8192, 7);
             kassert_eq!(t_src.write_at(0, &two_pages), Ok(8192));
             let t_in = ktest_install(&t_src, KTEST_VOLUME_FILE, OpenFlags::O_RDONLY)?;
@@ -1854,7 +1854,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         process::in_test_process(|_| {
             let volume = Ext4Volume::new(602)?;
-            let inode = volume.root.create(b"allocation", 0o600).map_err(|_| "create")?;
+            let inode = volume.root.create(b"allocation", lumen_vfs::NewInode::root(0o600)).map_err(|_| "create")?;
             let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
             kassert_eq!(inode.write_at(0, b"kept"), Ok(4));
             kassert_eq!(sys_fallocate(fd, 0, 0, 8193), 0);
@@ -1877,7 +1877,7 @@ crate::ktest!(
             }
             kassert_eq!(sys_close(fd), 0);
             let tiny = TmpfsVolume::new(604, 4096);
-            let inode = tiny.root.create(b"allocation", 0o600).map_err(|_| "create tiny")?;
+            let inode = tiny.root.create(b"allocation", lumen_vfs::NewInode::root(0o600)).map_err(|_| "create tiny")?;
             let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
             kassert_eq!(sys_fallocate(fd, 0, 0, 8192), neg_errno(errno::ENOSPC));
             kassert_eq!(inode.stat().map_err(|_| "stat")?.size, 0);
@@ -1885,7 +1885,7 @@ crate::ktest!(
             // Only the requested range needs a frame; the preceding gap is a
             // zero-reading hole, so a one-page quota can extend to a distant EOF.
             let sparse = TmpfsVolume::new(605, 4096);
-            let inode = sparse.root.create(b"hole", 0o600).map_err(|_| "create sparse")?;
+            let inode = sparse.root.create(b"hole", lumen_vfs::NewInode::root(0o600)).map_err(|_| "create sparse")?;
             let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
             kassert_eq!(sys_fallocate(fd, 0, 65536, 4096), 0);
             let mut gap = [255; 8];
@@ -2192,10 +2192,11 @@ crate::ktest!(
                 [(0, RWF_DSYNC), (0, RWF_SYNC), (u64::MAX, RWF_DSYNC), (u64::MAX, RWF_SYNC)].into_iter().enumerate()
             {
                 let volume = Ext4Volume::new(670 + index as u32)?;
-                let inode = volume.root.create(b"written", 0o600).map_err(|_| "ext4")?;
+                let inode = volume.root.create(b"written", lumen_vfs::NewInode::root(0o600)).map_err(|_| "ext4")?;
                 let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
                 let tmp = TmpfsVolume::new(680 + index as u32, 4096);
-                let replacement = tmp.root.create(b"replacement", 0o600).map_err(|_| "tmpfs")?;
+                let replacement =
+                    tmp.root.create(b"replacement", lumen_vfs::NewInode::root(0o600)).map_err(|_| "tmpfs")?;
                 let other = ktest_install(&replacement, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
                 let mut swapped = u64::MAX;
                 let result = pwritev2(fd, at::reg(base + 16), 1, offset, flags, || {
@@ -2227,7 +2228,7 @@ crate::ktest!(
         process::in_test_process(|_| {
             let base = process::KTEST_USER_VA;
             let vol = Ext4Volume::new(703)?;
-            let ext4 = vol.root.create(b"source", 0o600).map_err(|_| "ext4")?;
+            let ext4 = vol.root.create(b"source", lumen_vfs::NewInode::root(0o600)).map_err(|_| "ext4")?;
             let memfd = new_memfd(b"source", MemfdSealing::AllowSealing).map_err(|_| "memfd")?;
             let data = ktest_pattern(70000, 17);
             for (inode, capacity, expected) in [(ext4, 4096, 3996usize), (memfd, 8192, 8092)] {

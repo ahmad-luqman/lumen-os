@@ -556,15 +556,15 @@ impl MountTable {
 /// calls them only when the inode was unified with an already cached one,
 /// which a non-cacheable inode never is; `link_at` is safe only because no
 /// writable filesystem has non-cacheable inodes.)
-/// Credential checks run without cache-table locks. The paired init_owner hook
-/// runs under the rename lock before dentry publication.
+/// Credential checks run without cache-table locks. The paired new_inode hook
+/// computes the final identity under the rename lock before filesystem creation.
 #[derive(Clone, Copy)]
 pub enum Permission<'a> {
     Access(u8),
     AccessReal(u8),
     Delete(&'a dyn VfsInode),
 }
-type InitOwnerHook = fn(&dyn VfsInode, &dyn VfsInode) -> Result<(), VfsError>;
+type NewInodeHook = fn(&dyn VfsInode, u16, bool) -> Result<crate::NewInode, VfsError>;
 type PermissionHook = for<'a> fn(&dyn VfsInode, Permission<'a>) -> Result<(), VfsError>;
 
 pub trait VfsCacheOps {
@@ -590,8 +590,10 @@ pub trait VfsCacheOps {
         Ok(None)
     }
 
-    fn init_owner(&self, _inode: &dyn VfsInode, _parent: &dyn VfsInode) -> Result<(), VfsError> {
-        Ok(())
+    /// Compute final identity before creation; errors must leave the namespace untouched.
+    /// The default is root ownership for standalone host fixtures.
+    fn new_inode(&self, _parent: &dyn VfsInode, mode: u16, _directory: bool) -> Result<crate::NewInode, VfsError> {
+        Ok(crate::NewInode::root(mode))
     }
 
     fn mount_policy(&self, _dev: DevId) -> Option<Arc<MountPolicy>> {
@@ -777,7 +779,7 @@ pub struct VfsTables<F: LockFamily> {
     inodes: F::Lock<InodeCache>,
     hooks: Option<FsNotifyHooks>,
     permission: PermissionHook,
-    init_owner: InitOwnerHook,
+    new_inode: NewInodeHook,
 }
 
 /// Pre-allocated scratch storage for [`VfsTables::invalidate_fs_caches_with`]
@@ -809,15 +811,15 @@ impl<F: LockFamily> VfsTables<F> {
         inodes: F::Lock<InodeCache>,
         hooks: FsNotifyHooks,
         permission: PermissionHook,
-        init_owner: InitOwnerHook,
+        new_inode: NewInodeHook,
     ) -> Self {
-        Self { backend: Backend::Namespace(backend), dentries, inodes, hooks: Some(hooks), permission, init_owner }
+        Self { backend: Backend::Namespace(backend), dentries, inodes, hooks: Some(hooks), permission, new_inode }
     }
 
     /// Replace both credential hooks together; constructors require both too.
-    pub const fn with_credentials(mut self, permission: PermissionHook, init_owner: InitOwnerHook) -> Self {
+    pub const fn with_credentials(mut self, permission: PermissionHook, new_inode: NewInodeHook) -> Self {
         self.permission = permission;
-        self.init_owner = init_owner;
+        self.new_inode = new_inode;
         self
     }
 
@@ -828,16 +830,9 @@ impl<F: LockFamily> VfsTables<F> {
         dentries: F::Lock<DentryCache>,
         inodes: F::Lock<InodeCache>,
         permission: PermissionHook,
-        init_owner: InitOwnerHook,
+        new_inode: NewInodeHook,
     ) -> Self {
-        Self {
-            backend: Backend::Legacy(LegacyMounts { mounts }),
-            dentries,
-            inodes,
-            hooks: None,
-            permission,
-            init_owner,
-        }
+        Self { backend: Backend::Legacy(LegacyMounts { mounts }), dentries, inodes, hooks: None, permission, new_inode }
     }
 
     /// Like [`from_locks`](Self::from_locks), installing post-lock filesystem
@@ -848,7 +843,7 @@ impl<F: LockFamily> VfsTables<F> {
         inodes: F::Lock<InodeCache>,
         hooks: FsNotifyHooks,
         permission: PermissionHook,
-        init_owner: InitOwnerHook,
+        new_inode: NewInodeHook,
     ) -> Self {
         Self {
             backend: Backend::Legacy(LegacyMounts { mounts }),
@@ -856,32 +851,32 @@ impl<F: LockFamily> VfsTables<F> {
             inodes,
             hooks: Some(hooks),
             permission,
-            init_owner,
+            new_inode,
         }
     }
 
     /// Empty legacy fixture tables with [`DentryCache::DEFAULT_CAPACITY`]
     /// names and [`InodeCache::DEFAULT_REMOVAL_HISTORY`] tracked removals,
     /// using the same constructors as [`Self::from_locks`] fixtures.
-    pub fn new(permission: PermissionHook, init_owner: InitOwnerHook) -> Self {
+    pub fn new(permission: PermissionHook, new_inode: NewInodeHook) -> Self {
         Self::from_locks(
             F::Lock::new(MountTable::new()),
             F::Lock::new(DentryCache::with_default_capacity()),
             F::Lock::new(InodeCache::new()),
             permission,
-            init_owner,
+            new_inode,
         )
     }
 
     /// Empty tables with post-lock filesystem notification hooks installed.
-    pub fn with_hooks(hooks: FsNotifyHooks, permission: PermissionHook, init_owner: InitOwnerHook) -> Self {
+    pub fn with_hooks(hooks: FsNotifyHooks, permission: PermissionHook, new_inode: NewInodeHook) -> Self {
         Self::from_locks_with_hooks(
             F::Lock::new(MountTable::new()),
             F::Lock::new(DentryCache::with_default_capacity()),
             F::Lock::new(InodeCache::new()),
             hooks,
             permission,
-            init_owner,
+            new_inode,
         )
     }
 
@@ -1042,8 +1037,8 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         self.backend.get().inode_path(inode)
     }
 
-    fn init_owner(&self, inode: &dyn VfsInode, parent: &dyn VfsInode) -> Result<(), VfsError> {
-        (self.init_owner)(inode, parent)
+    fn new_inode(&self, parent: &dyn VfsInode, mode: u16, directory: bool) -> Result<crate::NewInode, VfsError> {
+        (self.new_inode)(parent, mode, directory)
     }
 
     fn mount_policy(&self, dev: DevId) -> Option<Arc<MountPolicy>> {
