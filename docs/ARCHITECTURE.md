@@ -16186,7 +16186,7 @@ anonymous inodes (`anon_inode:[eventfd]`, `anon_inode:[timerfd]`).
   `ktest:lumen_kernel::linux::evfd::eventfd_and_timerfd_syscall_edges_and_faults`
   and `scenario:test_linux_io::test_eventfd_and_timerfd` (section 15).
 
-## 11. GUI and the automation API (built in M4: designed in #146, built by #147 to #157; the Wayland bridge designed in #PRNUM, M12)
+## 11. GUI and the automation API (built in M4: designed in #146, built by #147 to #157; the Wayland bridge designed in #693, M12)
 
 The desktop compositor and built-in toolkit windows run in the kernel on kernel
 threads (`kernel/src/desktop.rs`, `kernel/src/ui.rs`), and M5 WASM apps render
@@ -17481,7 +17481,7 @@ Cost, for example (one TCG run on the text console; the times vary): about
 encoding, 31 to 40 ms sending 47 to 63 KB of PNG. QEMU's UART doesn't pace
 output at the baud rate.
 
-### The Wayland bridge (M12, designed in #PRNUM)
+### The Wayland bridge (M12, designed in #693)
 
 Unmodified Linux GUI programs draw in Lumen windows through a Wayland server
 that runs **in the kernel**, beside the compositor it feeds. It is the same

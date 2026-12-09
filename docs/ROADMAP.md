@@ -397,7 +397,7 @@ move to a backlog issue.
 
 M12 has two halves: the Wayland bridge first, then the real-hardware half.
 The bridge's design is ARCHITECTURE section 11's "The Wayland bridge"
-(#PRNUM).
+(#693).
 
 The two choices, made by the user on 2026-12-09:
 
