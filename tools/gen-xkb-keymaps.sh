@@ -40,9 +40,11 @@ tar -xJf "$WORK/xkeyboard-config-$SRCVER.tar.xz" -C "$WORK" "xkeyboard-config-$S
 cp "$WORK/xkeyboard-config-$SRCVER/COPYING" "$OUT/LICENSE"
 
 # lumen name, --model, --layout, --variant, --options (ARCHITECTURE's table).
-# colemak gets lv3:ralt_alt: us(colemak) makes Right Alt ISO_Level3_Shift, but
-# Lumen's colemak has no AltGr layer and reports Right Alt as Alt (Mod1).
-LAYOUTS="us:pc105:us:: uk:pc105:gb:: de:pc105:de:: fr:pc105:fr:: no:pc105:no:: se:pc105:se:: jp:jp106:jp:: dvorak:pc105:us:dvorak: colemak:pc105:us:colemak:lv3:ralt_alt"
+# colemak gets lv3:ralt_alt,caps:capslock: us(colemak) makes Right Alt
+# ISO_Level3_Shift and Caps Lock BackSpace, but
+# Lumen's colemak has no AltGr layer, reports Right Alt as Alt (Mod1) and
+# toggles Caps Lock.
+LAYOUTS="us:pc105:us:: uk:pc105:gb:: de:pc105:de:: fr:pc105:fr:: no:pc105:no:: se:pc105:se:: jp:jp106:jp:: dvorak:pc105:us:dvorak: colemak:pc105:us:colemak:lv3:ralt_alt,caps:capslock"
 
 docker run --rm --platform linux/amd64 \
     -v "$PWD/$WORK:/work" -v "$PWD/$OUT:/out" \

@@ -18349,11 +18349,12 @@ libwayland would post on the dead object, which the encoder refuses).
     | `se` | `pc105` | `se` | | |
     | `jp` | `jp106` | `jp` | | |
     | `dvorak` | `pc105` | `us` | `dvorak` | |
-    | `colemak` | `pc105` | `us` | `colemak` | `lv3:ralt_alt` |
+    | `colemak` | `pc105` | `us` | `colemak` | `lv3:ralt_alt,caps:capslock` |
 
-  - colemak gets `lv3:ralt_alt`: xkeyboard-config's `us(colemak)` makes
-    Right Alt `ISO_Level3_Shift`, but Lumen's colemak has no AltGr layer and
-    reports Right Alt as Mod1, so the keymap must agree.
+  - colemak gets `lv3:ralt_alt,caps:capslock`: xkeyboard-config's
+    `us(colemak)` makes Right Alt `ISO_Level3_Shift` and Caps Lock a second
+    BackSpace, but Lumen's colemak has no AltGr layer, reports Right Alt as
+    Mod1 and toggles Caps Lock, so the keymap must agree.
   - The lead generates each keymap on Linux, before W3 starts, with
     `tools/gen-xkb-keymaps.sh` (owned by W3): `xkbcli compile-keymap
     --rules evdev` with the table's model, layout and variant, from the
