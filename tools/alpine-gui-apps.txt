@@ -1,0 +1,6 @@
+# The Alpine 3.21 GUI apps image's top-level packages (#698, M12 W4): one per
+# line, with their full closure (heavy scenarios only). Re-run
+# tools/alpine-lock.py after editing this file.
+foot
+font-dejavu
+gtk+3.0-demo

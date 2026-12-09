@@ -1,0 +1,29 @@
+# tools/gui-apps-caches: written by tools/gen-gtk-caches.sh; do not edit.
+# From Alpine v3.21 x86_64 apks in tools/alpine-gui-apps.lock (sha256 a5b033c2bac805ec52eba8e71fbf0241fd964965e6fe2f4d7caa4822f1c77e8c),
+# run in docker.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab with --network none; font directories at mtime 1700000000.
+# font-dejavu 2.37-r5
+# fontconfig 2.15.0-r1
+# gdk-pixbuf 2.42.12-r1
+# glib 2.82.5-r0
+# gtk+3.0 3.24.49-r0
+# shared-mime-info 2.4-r2
+1ef7f14cc41b91fc3ccc20fe587acdc4479a7e1a6ad7f1c5da9eb608be19e48b  usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache
+da994eb07aa5ea04d2052ac0fa5f86a7e896a494b6190473422b1e728f04580a  usr/lib/gtk-3.0/3.0.0/immodules.cache
+c6189d07ef374fe95bb5b9430efd3ed8ee8461b961cc5b93fe8d87796746f4f2  usr/share/glib-2.0/schemas/gschemas.compiled
+d97a8183776529a4f4d195a151dc4d51367aad2528d695aefcc6c43eb243ba30  usr/share/mime/XMLnamespaces
+07071fcfb96c22031047437ac5b61e0a539872b609fcac373539b8dc173c3c94  usr/share/mime/aliases
+74a06c9aaffe0d91c2dbd55da210e956c72f4e012b398f2ab47948c6536e26d3  usr/share/mime/generic-icons
+65c29fcf96bdfd9c95f686bfc2d8243a0d42ad80f5ffe579e20126ce70bbeb9a  usr/share/mime/globs
+71dfea6c934d1198ba00fbac98d3cb8c67a1b4ba877da75924ffd81a9e162d9b  usr/share/mime/globs2
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  usr/share/mime/icons
+60e7a356ea1581c1ce5a63dfea6ffaef0885d08cab0ce23e0a03a5a844ccefc6  usr/share/mime/magic
+6fd7ef67f7be559e85ccc71d8fad9ce2d14840bbfc6eedfdf0a2fcf1d22ac94d  usr/share/mime/mime.cache
+5fec93e235f1ad86c66d4834474a6bcbcbdea039ecac53a918f5b067a39eeb80  usr/share/mime/subclasses
+63e723921c89d14e8fc95c851b9f3a29af0b52aee3cb7ead2c6862eaa49881b6  usr/share/mime/treemagic
+2bd8b359ba031fed16d205ead18431ac8f94b76d896e071b04fa0938553ac8b1  usr/share/mime/types
+25905ca7fb1df06eed3712da6495f854ea1f8fbbc3b101a37fbe6822ee802297  usr/share/mime/version
+6bc836e018afe4bfe501fbb523a3e8d313428f86e02c4e33e00780ef9aa82d38  var/cache/fontconfig/12b26b760a24f8b4feb03ad48a333a72-le64.cache-9
+be0cd607b9ba4e2790af9b3d59906306a4dd0899290de75f1591887c58617d4f  var/cache/fontconfig/3830d5c3ddfd5cd38a049b759396e72e-le64.cache-9
+ccd3cdb4c2833a6e62159a261061e78ec21b70268d0d9c8820046f808c455601  var/cache/fontconfig/5ca8086aeacc9c68e81a71e7ef846b3b-le64.cache-9
+05e7633fb31bf1f6f8d89020c16b9f24587fdf7638e951c9745b192f5fc3b682  var/cache/fontconfig/CACHEDIR.TAG
+3b5c3ca2e6b5ffc9ecadfe742ce710ce7eca253a2a4a9c952adf1b2c7fa87c73  var/cache/fontconfig/a1c95d6dfc9a7b34f44445cf81166004-le64.cache-9
