@@ -5,6 +5,10 @@ import { open, writeFile } from 'node:fs/promises';
 import { readSync, writeSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 
+// Group-writable files (0664) and directories (02775 under setgid /srv/agent)
+// so later agent sessions in the shared agent group can edit and remove them.
+process.umask(0o002);
+
 const LIMIT = 4096;
 function control(request) {
   const line = Buffer.from(JSON.stringify(request) + '\n');

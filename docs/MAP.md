@@ -2865,7 +2865,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux/sandbox.rs::launch_agent` reuses `setup_mounts`, `uid_in_use` and
   `load_initial`, refuses while any earlier agent UID is live, validates
   `/etc/lumen-agent.env` via `check_env_metadata` and
-  `lumen_shell::agent::parse_env`, keeps `dumpable` at 0, creates a session
+  `lumen_shell::agent::parse_env`, builds session credentials with the shared
+  primary group `AGENT_GID` (`99000`, via `agent_creds`), sets `/srv/agent` to
+  `uid:AGENT_GID` mode `02775` without walking existing children (via
+  `prepare_agent_workspace`, #676), keeps `dumpable` at 0, creates a session
   without a controlling tty and installs CLOEXEC fd 3 after loading node.
   `Stdio::agent` gives it only null stdin and an output pipe.
   `crates/lumen-shell/src/agent.rs` owns the dependency-free protocol parser,
@@ -2880,13 +2883,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   per-thread `poll`/`fionread`, exec/procfs, terminal isolation, grant allow/
   multi-grant widening, killable grant interruption (stop/exit/release vs
   non-fatal kick), real `setsid` descendant teardown, one-active-agent gate,
-  `active` clearing after started `done`/exit, and env-file metadata checks.
-- `tools/lumen-agent/` (#661) holds the SDK-based `agent.mjs` (with
-  `read_file` capped at a single 64 KiB read and 16384 result characters, stripping
-  `ANTHROPIC_*` from `run` child environments, answering unknown tools locally
-  without a step, default model `claude-sonnet-5-5`), `sdk.lock`, verified
-  registry/mirror fetch (`fetch.py`, `make deps-agent`) and deterministic
-  runtime-closure image staging (`mkrootfs.sh`, `make rootfs-agent`).
+  `active` clearing after started `done`/exit, env-file metadata checks, and
+  shared-group workspace collaboration across sessions on ext4
+  (`sandbox_agent_workspace_shared_group_allows_later_session_writes`, #676).
+- `tools/lumen-agent/` (#661, #676) holds the SDK-based `agent.mjs` (setting
+  `process.umask(0o002)` at startup so new files are `0664` and `run` children
+  inherit it, with `read_file` capped at a single 64 KiB read and 16384 result
+  characters, stripping `ANTHROPIC_*` from `run` child environments, answering
+  unknown tools locally without a step, default model `claude-sonnet-5-5`),
+  `sdk.lock`, verified registry/mirror fetch (`fetch.py`, `make deps-agent`)
+  and deterministic runtime-closure image staging (`mkrootfs.sh`,
+  `make rootfs-agent`).
   The image installs `/usr/lib/lumen-agent` read-only and stages `/srv/agent`.
   `tools/harness/lumen_harness/mock_claude.py` owns the four-step Messages script;
   `netfix.py` supplies additional named handler-backed HTTPS ports and an IP SAN.
@@ -2897,8 +2904,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   offline mirror fallback/error paths; `test_agent_program.py` drives the real
   JS loop with an SDK test double and confirms a refused step cannot execute
   its write tool, `run` children see no `ANTHROPIC_*` env vars, unknown tools
-  skip `step`, `request_grant` forwards the reply, and large-file/`/dev/zero` reads
-  return bounded UTF-8 results. `tests/scenarios/test_agent.py`
+  skip `step`, `request_grant` forwards the reply, large-file/`/dev/zero` reads
+  return bounded UTF-8 results, and startup `process.umask(0o002)` applies to
+  the first write and `run` children (#676). `tests/scenarios/test_agent.py`
   adds `test_userspace_agent_undo_and_capability_denial` (placed on heavy shard
   4; ~20.3-minute worst-case watchdog sum), registered as the `agent-heavy` gate
   in `tests/features/agent.toml` alongside the C2 host, ktest and harness rows.

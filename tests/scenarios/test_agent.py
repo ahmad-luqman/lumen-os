@@ -191,7 +191,8 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
                 f"Answer: agent allow {request['request']} 10.0.2.100:80"
                 f" | agent deny {request['request']}" in m.output[start:]
             ), m.output[start:]
-            assert "NoEnt" not in agent_run("vfstest stat /srv/agent/hello.txt")
+            hello_stat = agent_run("vfstest stat /srv/agent/hello.txt")
+            assert "NoEnt" not in hello_stat and "mode=0664" in hello_stat, hello_stat
             assert "hello from Claude" in agent_run("vfstest cat /srv/agent/hello.txt")
             assert "peer does not match" in agent_run(
                 f"agent allow {request['request']} 10.0.2.100:81"

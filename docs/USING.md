@@ -533,15 +533,26 @@ A hung store may block an audit append indefinitely, as with `audit` itself;
 agent holds the launch lock across `session_start` so a hung store blocks
 `sandbox` and `agent` as well.
 
-The agent runs in the background with a new uid, no capabilities, no new
-privileges, private mount/network namespaces and a default 512 MiB memory
-budget. `/srv/agent` is its writable `/`; `/bin`, `/lib`, `/usr`, and `/etc/ssl`
-are read-only binds. Its stdin is `/dev/null`, and stdout/stderr are prefixed
-`[agent N]` with control bytes escaped. It has no controlling terminal. Its
-private fd 3 is closed on exec and cannot be reopened through procfs.
-Only one agent may be active against this shared workspace; because each
-session has its own uid, a later agent can read but not change or delete files
-an earlier agent created (the user can, and `agent undo` restores them).
+The agent runs in the background with a new uid and the shared primary group
+`99000`, no capabilities, no new privileges, private mount/network namespaces
+and a default 512 MiB memory budget. `/srv/agent` is its writable `/` (owned
+`uid:99000`, mode `02775` at launch, with `agent.mjs` setting umask `002` so
+new files are `0664` and subdirectories `02775` inheriting group `99000`);
+`/bin`, `/lib`, `/usr`, and `/etc/ssl` are read-only binds. Its stdin is
+`/dev/null`, and stdout/stderr are prefixed `[agent N]` with control bytes
+escaped. It has no controlling terminal. Its private fd 3 is closed on exec and
+cannot be reopened through procfs. Only one agent may be active against this
+shared workspace; later sessions can edit, rename and delete files earlier
+sessions created in `/srv/agent`, while still running as distinct uids (they
+cannot signal or read another session's processes, and isolation outside
+`/srv/agent` is unchanged). Launch does not walk or re-chown existing files, so
+any files created before #676 (owned `uidN:uidN`, mode `0644`) stay unwritable
+for later sessions unless you hand the workspace to group `99000` from the
+kernel shell:
+
+```text
+linux /bin/sh -c 'chgrp -Rh 99000 /srv/agent && chmod -R g+rwX /srv/agent && find /srv/agent -type d -exec chmod g+s {} +'
+```
 `agent stop` and agent exit kill every live process carrying that session's
 sandbox uid (including `setsid` descendants) before releasing the slot.
 `agent undo` uses the most recent session's step snapshots and always restores

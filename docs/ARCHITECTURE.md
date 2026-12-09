@@ -10171,10 +10171,19 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     active slot; `agent stop` is synchronous and waits until the agent leaves a
     hung audit append; `launch_agent` refuses while any process of an earlier
     agent's UID is alive.
-- **C2 implementation bounds (#661):** one agent is active at a time against
-  the shared `/srv/agent` workspace; each session has its own uid, so a later
-  agent can read but not change or delete files an earlier agent created (the
-  user can, and `agent undo` restores them). `agent undo` addresses the most
+- **C2 implementation bounds (#661, #676):** one agent is active at a time
+  against the shared `/srv/agent` workspace. Each session gets its own uid and
+  carries the fixed primary group `AGENT_GID` (`99000`); at launch `/srv/agent`
+  is owned `uid:99000` with mode `02775` (setgid and group-writable) and
+  `agent.mjs` sets umask `002`, so new files are `0664` and directories
+  `02775` inheriting group `99000` and later sessions can edit, rename and
+  delete files earlier sessions created. Sessions therefore no longer protect
+  their files from each other inside `/srv/agent`; isolation between an agent
+  and everything outside `/srv/agent` is unchanged, and a session still cannot
+  signal or read another session's processes (different uids). Launch does not
+  walk or re-chown existing workspace entries, so files that predate #676
+  (owned `uidN:uidN`, mode `0644`) remain unwritable by later sessions until
+  the user hands them to group `99000`. `agent undo` addresses the most
   recent session, whose step mapping is retained in memory until the next
   launch or reboot. Sandbox ids restart each boot, so the persistent audit
   log's `agent` field is unique only within a boot. The kernel shell has no
@@ -10195,10 +10204,10 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     mid-line is pruned so it cannot wedge the channel. Node's synchronous use
     is unaffected.
 - **What `agent` passes to `sandbox`:**
-  - a new uid;
-  - the agent workspace `/srv/agent` as the read-write root, with `/bin`,
-    `/lib`, `/usr` and `/etc/ssl` bound read-only, plus the new `/dev`,
-    `/proc` and `/tmp`;
+  - a new uid and the shared primary group `AGENT_GID` (`99000`);
+  - the agent workspace `/srv/agent` (owned `uid:99000`, mode `02775`) as the
+    read-write root, with `/bin`, `/lib`, `/usr` and `/etc/ssl` bound
+    read-only, plus the new `/dev`, `/proc` and `/tmp`;
   - `--net allow=A:P`;
   - `--mem`, default 512 MiB;
   - no capabilities, and `no_new_privs`.

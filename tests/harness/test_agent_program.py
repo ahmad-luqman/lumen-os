@@ -58,6 +58,7 @@ def _stage_agent(tmp_path, sdk_index):
     wrapper = tmp_path / "launch.mjs"
     wrapper.write_text("""
 import {spawn} from 'node:child_process';
+if (process.env.INITIAL_UMASK) process.umask(parseInt(process.env.INITIAL_UMASK, 8));
 const child = spawn(process.execPath, [process.argv[2], 'task'], {
   stdio: ['ignore', 'inherit', 'inherit', Number(process.env.CONTROL_FD)]
 });
@@ -237,6 +238,61 @@ export default class Anthropic {
         assert grant_req == {"op": "grant", "kind": "net", "peer": "10.0.2.100:80"}
         parent.sendall(b'{"ok":true,"granted":true}\n')
         assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
+        parent.sendall(b'{"ok":true}\n')
+        stdout, stderr = process.communicate(timeout=10)
+        assert process.returncode == 0, (stdout, stderr)
+
+
+def test_agent_program_sets_umask_002_before_first_write_and_run_children(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("host node unavailable; guest Node is covered by agent-heavy")
+    wrapper, script = _stage_agent(
+        tmp_path,
+        """
+export default class Anthropic {
+  constructor() {
+    let n = 0;
+    this.messages = { create: async (request) => {
+      if (n === 0) {
+        n++;
+        return { stop_reason: 'tool_use', content: [
+          {type:'tool_use', id:'w1', name:'write_file', input:{path:'first.txt',content:'hi'}}] };
+      }
+      if (n === 1) {
+        n++;
+        const r = JSON.parse(request.messages.at(-1).content[0].content);
+        if (r !== 'written') throw Error('expected written: ' + JSON.stringify(r));
+        return { stop_reason: 'tool_use', content: [
+          {type:'tool_use', id:'r1', name:'run',
+           input:{command:'umask && mkdir sub && : > sub/child.txt'}}] };
+      }
+      const r = JSON.parse(request.messages.at(-1).content[0].content);
+      if (r.code !== 0) throw Error('run failed: ' + JSON.stringify(r));
+      if (parseInt(r.output.trim(), 8) !== 0o002)
+        throw Error('expected umask 002: ' + JSON.stringify(r.output));
+      return {stop_reason:'end_turn',content:[]};
+    }};
+  }
+}
+""",
+    )
+    # Start with a restrictive umask so passing proves agent.mjs itself sets 002.
+    with _launch(node, wrapper, script, tmp_path, {"INITIAL_UMASK": "077"}) as (
+        process,
+        parent,
+        stream,
+    ):
+        step1 = json.loads(stream.readline())
+        assert step1["op"] == "step" and step1["tool"] == "write_file"
+        parent.sendall(b'{"ok":true,"snapshot":1}\n')
+        step2 = json.loads(stream.readline())
+        assert step2["op"] == "step" and step2["tool"] == "run"
+        assert (tmp_path / "first.txt").stat().st_mode & 0o777 == 0o664
+        parent.sendall(b'{"ok":true,"snapshot":2}\n')
+        assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
+        assert (tmp_path / "sub").stat().st_mode & 0o777 == 0o775
+        assert (tmp_path / "sub" / "child.txt").stat().st_mode & 0o777 == 0o664
         parent.sendall(b'{"ok":true}\n')
         stdout, stderr = process.communicate(timeout=10)
         assert process.returncode == 0, (stdout, stderr)

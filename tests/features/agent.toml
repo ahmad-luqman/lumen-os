@@ -77,3 +77,11 @@ name = "agent-heavy"
 milestone = "M11"
 tier = "heavy"
 tests = ["scenario:test_agent::test_userspace_agent_undo_and_capability_denial"]
+
+[[feature]]
+name = "Shared agent workspace group and umask 002 across sessions (#676)"
+milestone = "post-M11"
+tests = [
+    "ktest:lumen_kernel::linux::sandbox::sandbox_agent_workspace_shared_group_allows_later_session_writes",
+    "harness:test_agent_program::test_agent_program_sets_umask_002_before_first_write_and_run_children",
+]
