@@ -1508,10 +1508,10 @@ crate::ktest!(
         // two open file descriptions on one inode, on tmpfs and on ext4.
         use lumen_vfs::FileSystem;
         let tfs = crate::vfs::tmpfs::Tmpfs::new(DevId::makedev(0, 124), 64 * 4096);
-        let t = tfs.root_inode().create(b"append", 0o644).map_err(|_| "tmpfs create")?;
+        let t = tfs.root_inode().create(b"append", lumen_vfs::NewInode::root(0o644)).map_err(|_| "tmpfs create")?;
         ktest_append_from_every_cpu(&t)?;
         let efs = crate::vfs::ktest_ext4(142)?;
-        let e = efs.root_inode().create(b"append", 0o644).map_err(|_| "ext4 create")?;
+        let e = efs.root_inode().create(b"append", lumen_vfs::NewInode::root(0o644)).map_err(|_| "ext4 create")?;
         ktest_append_from_every_cpu(&e)
     }
 );
@@ -2095,7 +2095,7 @@ crate::ktest!(
                 let changed = process::in_test_process(move |_| {
                     let minor = 414 + case + 10 * u32::from(use_ftruncate);
                     let m = if case == 2 { mount(build_1k_blockmap_image(256), minor)? } else { fault_ext4(minor)? };
-                    let f = m.root.create(b"mapped", 0o644).map_err(|_| "create")?;
+                    let f = m.root.create(b"mapped", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
                     kassert_eq!(f.write_at(0, &[0x5a; 8192]), Ok(8192));
                     f.sync(false).map_err(|_| "sync")?;
                     let ino = u32::try_from(f.ino()).map_err(|_| "ino")?;

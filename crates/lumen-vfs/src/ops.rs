@@ -41,7 +41,7 @@ use alloc::vec::Vec;
 
 use crate::cache::DentryTarget;
 use crate::error::VfsError;
-use crate::fs::{OpenGuard, Refused, VfsInode};
+use crate::fs::{NewInode, OpenGuard, Refused, VfsInode};
 use crate::fsnotify::{self, FsEvent, ResolvedParent, WatchParent};
 use crate::mount::VfsCacheOps;
 use crate::resolve::{
@@ -566,9 +566,10 @@ fn open_once<'s>(
                                 return Err(VfsError::NotDir);
                             }
                             creation_writer = parent_writer(env, &target)?;
-                            let eff_mode = (mode & 0o7777) & !umask;
                             let (dentry_gen, inode_gen) = env.cache_gens();
-                            match create_owned(env, target.parent(), name, || target.parent().create(name, eff_mode)) {
+                            match create_owned(env, target.parent(), mode, umask, false, |owner| {
+                                target.parent().create(name, owner)
+                            }) {
                                 Ok(created) => {
                                     let created = publish_created_inode(
                                         env,
@@ -780,10 +781,9 @@ fn open_once<'s>(
     Ok(Some((guard, path_str, watch_parent)))
 }
 
-/// `mkdirat(2)`: create a directory with `(mode & 0o7777) & !umask`. The
-/// kernel's `mkdirat` hands it `Mode::dir_perm` (`mode & 0o1777`: no setuid
-/// or setgid, as Linux's `vfs_mkdir`), so only sticky survives of the
-/// special bits there.
+/// `mkdirat(2)`: create a directory from `mode & 0o1777`. The ownership hook
+/// inherits SGID from an SGID parent, then `create_owned` applies
+/// `& !(umask & 0o777)`. Requested setuid and setgid bits are discarded.
 pub fn mkdir_at<'s>(
     env: &dyn VfsCacheOps,
     start_dir: impl Into<LookupStart<'s>>,
@@ -799,12 +799,11 @@ pub fn mkdir_at<'s>(
         Final::Name(name) => name,
     };
     let _writer = parent_writer(env, &target)?;
-    let eff_mode = (mode & 0o1777) & !umask;
     let fs_opt = parent_fs(env, &target);
     let mut created_dir: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let dir = create_owned(env, target.parent(), name, || target.parent().mkdir(name, eff_mode))?;
+        let dir = create_owned(env, target.parent(), mode, umask, true, |owner| target.parent().mkdir(name, owner))?;
         created_dir = Some(publish_created_inode(env, target.parent(), name, dir, dentry_gen, inode_gen));
         Ok(())
     };
@@ -816,7 +815,9 @@ pub fn mkdir_at<'s>(
     Ok(created_dir.expect("mkdir run returns Ok only after setting created_dir"))
 }
 
-/// `mknodat(2)`: create a special or regular node with `(mode & 0o1777) & !umask`.
+/// `mknodat(2)`: create a special or regular node from `mode & 0o7777`.
+/// The ownership hook strips unauthorized SGID, then `create_owned` applies
+/// `& !(umask & 0o777)`.
 ///
 /// Serializes under Lock 3 (`FileSystem::with_rename_lock`) and publishes the
 /// new inode into `InodeCache`/`DentryCache`. A trailing slash returns `EEXIST`
@@ -845,13 +846,13 @@ pub fn mknod_at<'s>(
         };
     }
     let _writer = parent_writer(env, &target)?;
-    let eff_mode = (mode & 0o7777) & !umask;
     let fs_opt = parent_fs(env, &target);
     let mut created_node: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let node =
-            create_owned(env, target.parent(), name, || target.parent().mknod(name, inode_type, eff_mode, rdev))?;
+        let node = create_owned(env, target.parent(), mode, umask, false, |owner| {
+            target.parent().mknod(name, inode_type, owner, rdev)
+        })?;
         created_node = Some(publish_created_inode(env, target.parent(), name, node, dentry_gen, inode_gen));
         Ok(())
     };
@@ -1151,7 +1152,8 @@ pub fn symlink_at<'s>(
     let mut created_sym: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let sym = create_owned(env, parent.parent(), name, || parent.parent().symlink(name, target))?;
+        let sym =
+            create_owned(env, parent.parent(), 0o777, 0, false, |owner| parent.parent().symlink(name, target, owner))?;
         created_sym = Some(publish_created_inode(env, parent.parent(), name, sym, dentry_gen, inode_gen));
         Ok(())
     };
@@ -1570,25 +1572,22 @@ pub fn rename_at2<'s>(
     Ok(())
 }
 
-/// Roll back failed ownership initialization under the rename lock. A dcache
-/// miss can observe default 0:0 ownership before initialization; a failed
-/// rollback leaves that entry and is logged without hiding the original error.
+/// Check parent access and compute the final identity before filesystem creation.
 fn create_owned(
     env: &dyn VfsCacheOps,
     parent: &Arc<dyn VfsInode>,
-    name: &[u8],
-    create: impl FnOnce() -> Result<Arc<dyn VfsInode>, VfsError>,
+    mode: u16,
+    umask: u16,
+    directory: bool,
+    create: impl FnOnce(NewInode) -> Result<Arc<dyn VfsInode>, VfsError>,
 ) -> Result<Arc<dyn VfsInode>, VfsError> {
     env.permission(&**parent, Permission::Access(3))?;
-    let inode = create()?;
-    if let Err(error) = env.init_owner(&*inode, &**parent) {
-        let rollback = if inode.inode_type() == InodeType::Dir { parent.rmdir(name) } else { parent.unlink(name) };
-        if let Err(rollback) = rollback {
-            log::error!("ownership initialization failed ({error:?}); rollback failed ({rollback:?})");
-        }
-        return Err(error);
-    }
-    Ok(inode)
+    // Linux vfs_prepare_mode strips SGID before masking group execute away.
+    // mkdir discards requested set-ID bits; the hook inherits directory SGID.
+    let mode = mode & if directory { 0o1777 } else { 0o7777 };
+    let mut owner = env.new_inode(&**parent, mode, directory)?;
+    owner.mode &= !(umask & 0o777);
+    create(owner)
 }
 
 fn parent_fs(env: &dyn VfsCacheOps, parent: &crate::resolve::ParentTarget<'_>) -> Option<Arc<dyn crate::FileSystem>> {

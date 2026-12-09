@@ -1039,7 +1039,7 @@ pub(crate) mod ktest_files {
 
     /// A file named `name` in `dir` holding `data`.
     pub(crate) fn file(dir: &Arc<dyn VfsInode>, name: &str, data: &[u8]) -> Result<Arc<dyn VfsInode>, &'static str> {
-        let f = dir.create(name.as_bytes(), 0o644).map_err(|_| "create")?;
+        let f = dir.create(name.as_bytes(), lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
         if f.write_at(0, data).map_err(|_| "write_at")? != data.len() {
             return Err("short write");
         }
@@ -2336,7 +2336,7 @@ crate::ktest!(
         use core::sync::atomic::AtomicU8;
         use lumen_vfs::{DevId, FileSystem};
         let fs = super::tmpfs::Tmpfs::new(DevId::makedev(0, 128), 4 * PAGE_SIZE);
-        let f = fs.root_inode().create(b"cow.bin", 0o644).map_err(|_| "create")?;
+        let f = fs.root_inode().create(b"cow.bin", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
         let bytes: Vec<u8> = (0..PAGE_SIZE + 1000).map(|i| (i % 251) as u8 | 1).collect();
         kassert_eq!(f.write_at(0, &bytes).map_err(|_| "write")?, bytes.len());
         let mapped = mmap_page(&f, 0).map_err(|_| "map")?;

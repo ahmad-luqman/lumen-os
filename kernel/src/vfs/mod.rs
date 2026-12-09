@@ -168,7 +168,7 @@ static TABLES: KernelVfsTables = KernelVfsTables::from_namespace_backend(
     KernelVfsLock::new_const(InodeCache::new()),
     lumen_vfs::FsNotifyHooks { next_cookie: inotify::next_cookie, emit: inotify::emit_from_vfs },
     cred::permission,
-    cred::created,
+    cred::new_inode,
 );
 /// Mounted ext4 filesystems (including ktest/procfs volumes) for the
 /// page-cache reclaimer (#579). (`sync_all` uses `snapshot_filesystems`.)
@@ -289,7 +289,7 @@ fn ensure_mountpoint(
 ) -> Result<Arc<dyn VfsInode>, VfsError> {
     match root.lookup(name) {
         Ok(dir) => Ok(dir),
-        Err(VfsError::NoEnt) if !root_ro => root.mkdir(name, mode),
+        Err(VfsError::NoEnt) if !root_ro => root.mkdir(name, lumen_vfs::NewInode::root(mode)),
         Err(e) => Err(e),
     }
 }
@@ -1990,7 +1990,7 @@ pub(crate) fn ktest_ext4(dev_minor: u32) -> Result<Arc<ext4::Ext4FileSystem>, &'
 pub(crate) fn ktest_ext4_non_utf8(minor: u32) -> Result<Arc<ext4::Ext4FileSystem>, &'static str> {
     use ext4::ktest_util::{ROOT_DIR_BLOCK_4K, image, mount, mount_ro_image};
     let m = mount(build_minimal_ext4_image_blocks(256), minor)?;
-    let file = m.root.create(b"a0", 0o644).map_err(|_| "create a0")?;
+    let file = m.root.create(b"a0", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create a0")?;
     for name in ["a1", "a2", "a3", "a4", "a5"] {
         m.root.link(name.as_bytes(), &file).map_err(|_| "link")?;
     }
@@ -2292,7 +2292,7 @@ crate::ktest!(
         ));
         let ro_fs = mount_ext4_with_outcome(0, ro_cache, DevId::makedev(0, 227), &o5).map_err(|_| "mount ro")?;
         kassert!(ro_fs.read_only());
-        kassert_eq!(ro_fs.root_inode().create(b"denied", 0o644).err(), Some(VfsError::RoFs));
+        kassert_eq!(ro_fs.root_inode().create(b"denied", lumen_vfs::NewInode::root(0o644)).err(), Some(VfsError::RoFs));
 
         // 7. Verify all three snap ERROR lines were logged as pinned by `test_klog.py`.
         let mut log_buf = alloc::vec![0u8; crate::klog::RING_BYTES];

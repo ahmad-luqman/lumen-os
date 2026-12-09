@@ -66,16 +66,15 @@ pub(crate) fn path(inode: &dyn VfsInode) -> lumen_vfs::mount::InodeMountView<'_>
     lumen_vfs::mount::InodeMountView { inode, mounts: super::tables() }
 }
 
-/// Apply ownership under the rename lock before publishing the dentry.
-/// A dcache miss can still see the filesystem's temporary default ownership.
-pub(crate) fn init_owner(inode: &dyn VfsInode, parent: Option<File>) -> Result<(), VfsError> {
-    let lumen_cred::Owner { uid, gid, mode } =
-        current().init_owner(parent, inode.stat()?.mode, inode.inode_type() == InodeType::Dir);
-    inode.set_owner(Some(uid), Some(gid))?;
-    if inode.inode_type() != InodeType::Symlink {
-        inode.set_mode(mode)?;
-    }
-    Ok(())
+/// Compute ownership and SGID bits before the umask and inode allocation.
+pub(crate) fn new_inode(parent: &dyn VfsInode, mode: u16, directory: bool) -> Result<lumen_vfs::NewInode, VfsError> {
+    Ok(owner(Some(file(&parent.stat()?)), mode, directory))
+}
+
+/// Identity and SGID inheritance for named and anonymous creation using the current authority.
+pub(crate) fn owner(parent: Option<File>, mode: u16, directory: bool) -> lumen_vfs::NewInode {
+    let lumen_cred::Owner { uid, gid, mode } = current().init_owner(parent, mode, directory);
+    lumen_vfs::NewInode { uid, gid, mode }
 }
 
 crate::ktest!(
@@ -115,11 +114,11 @@ crate::ktest!(
                 ops::mkdir_at(super::tables(), None, b"/tmp/cred-create-parent/x", 0o755, 0).err(),
                 Some(VfsError::Acces)
             );
-            // Anonymous creation uses the same pure ownership rule.
+            // Anonymous creation uses the same side-effect free ownership rule.
             let memfd = super::tmpfs::new_memfd(b"cred-owner", super::tmpfs::MemfdSealing::AllowSealing)
                 .map_err(|_| "memfd")?;
-            init_owner(&*memfd, None).map_err(|_| "memfd owner")?;
-            kassert_eq!(memfd.stat().map_err(|_| "memfd stat")?.uid, 1000);
+            let meta = memfd.stat().map_err(|_| "memfd stat")?;
+            kassert_eq!((meta.uid, meta.gid, meta.mode), (1000, 1000, 0o777));
             kassert_eq!(current().chmod(file(&memfd.stat().unwrap()), 0o600), Ok(0o600));
             p.update_creds(|_| Ok((Creds::root(), ()))).map_err(|_| "restore")?;
             drop(opened);
@@ -129,7 +128,3 @@ crate::ktest!(
         })?
     }
 );
-
-pub(crate) fn created(inode: &dyn VfsInode, parent: &dyn VfsInode) -> Result<(), VfsError> {
-    init_owner(inode, Some(file(&parent.stat()?)))
-}

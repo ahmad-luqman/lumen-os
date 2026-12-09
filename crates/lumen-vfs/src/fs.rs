@@ -65,6 +65,24 @@ pub trait FileSystem: Send + Sync {
     }
 }
 
+/// Final identity that the filesystem must store in the inode's first write,
+/// before publication. `mode` contains permission and set-ID bits only; the
+/// filesystem adds the type bits and masks these bits with `& 0o7777`.
+/// Symlinks use `uid` and `gid` but ignore `mode`, retaining 0777.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewInode {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+}
+
+impl NewInode {
+    /// Explicit root ownership for kernel-internal and fixture creation.
+    pub const fn root(mode: u16) -> Self {
+        Self { uid: 0, gid: 0, mode }
+    }
+}
+
 /// Virtual filesystem inode interface.
 ///
 /// Implementations must ensure `Drop` NEVER acquires a sleeping lock (Lock 10
@@ -220,13 +238,23 @@ pub trait VfsInode: Send + Sync {
     /// A filesystem stores and compares them as given, never through a
     /// lossy conversion.
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError>;
-    fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError>;
-    fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError>;
-    fn mknod(&self, name: &[u8], inode_type: InodeType, mode: u16, rdev: DevId) -> Result<Arc<dyn VfsInode>, VfsError>;
+    /// Store the supplied identity in the first inode write, before publication.
+    fn create(&self, name: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError>;
+    /// Store the final identity in the first inode write, before publication.
+    fn mkdir(&self, name: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError>;
+    /// Store the final identity in the first inode write, before publication.
+    fn mknod(
+        &self,
+        name: &[u8],
+        inode_type: InodeType,
+        owner: NewInode,
+        rdev: DevId,
+    ) -> Result<Arc<dyn VfsInode>, VfsError>;
     fn unlink(&self, name: &[u8]) -> Result<(), VfsError>;
     fn rmdir(&self, name: &[u8]) -> Result<(), VfsError>;
     fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError>;
-    fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError>;
+    /// Store uid/gid before publication; ignore the supplied mode and use 0777.
+    fn symlink(&self, name: &[u8], target: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError>;
     fn readlink(&self) -> Result<Vec<u8>, VfsError>;
     fn rename(
         &self,

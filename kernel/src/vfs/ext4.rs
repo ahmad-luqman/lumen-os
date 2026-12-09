@@ -26,6 +26,7 @@ use ext4plus::file::{read_at as ext4_read_at, truncate as ext4_truncate, write_a
 use ext4plus::inode::{Inode, InodeFlags, InodeMode};
 use ext4plus::{DirEntryName, Ext4, Ext4Read, Ext4Write, FileType, IncompatibleFeatures};
 use lumen_bcache::{BlockCache, BlockDevice, BlockError};
+use lumen_vfs::NewInode;
 use lumen_vfs::ext4::{BitmapBit, BlockMapError, Geometry, first_block_freed, rdev_from_i_block};
 use lumen_vfs::nlink::NlinkBounds;
 use lumen_vfs::page;
@@ -885,8 +886,8 @@ mod times {
     use ext4plus::error::Ext4Error;
     use ext4plus::inode::{Inode, InodeCreationOptions, InodeFlags, InodeMode};
     use ext4plus::{Ext4, FileType};
-    use lumen_vfs::Timespec;
     use lumen_vfs::ext4::{time_from_disk, time_to_disk, truncate_time};
+    use lumen_vfs::{NewInode, Timespec};
 
     /// Which of an inode's times have their extra field (nanoseconds and the
     /// epoch bits that carry a time past 2038).
@@ -926,18 +927,19 @@ mod times {
     /// 0x90, by `128 + i_extra_isize`, still 0 then, so it stayed 0, read as
     /// 1970 by Linux's `statx`; #303). They are set again here; the caller's next write of the inode
     /// stores them, before the inode is linked. Lumen itself reports no
-    /// btime.
+    /// btime. The uid, gid and mode are already final in `create_inode`'s own write (#667).
     pub(super) fn new_inode(
         ext4: &Ext4,
         file_type: FileType,
-        mode: InodeMode,
+        type_mode: InodeMode,
+        owner: NewInode,
         now: Timespec,
     ) -> Result<Inode, Ext4Error> {
         let mut disk = ext4.create_inode(InodeCreationOptions {
             file_type,
-            mode,
-            uid: 0,
-            gid: 0,
+            mode: type_mode | InodeMode::from_bits_retain(owner.mode & 0o7777),
+            uid: owner.uid,
+            gid: owner.gid,
             time: Duration::ZERO,
             flags: InodeFlags::empty(),
         })?;
@@ -5528,7 +5530,7 @@ impl VfsInode for Ext4Inode {
         Ok(child as Arc<dyn VfsInode>)
     }
 
-    fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn create(&self, name: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.shared.writable_op("create")?;
@@ -5552,8 +5554,8 @@ impl VfsInode for Ext4Inode {
             ensure_absent(&parent_dir, dname)?;
             ensure_create_reserve(&inner.ext4)?;
 
-            let mode = InodeMode::S_IFREG | InodeMode::from_bits_retain(mode & 0o7777);
-            let mut child_disk = new_inode(&inner.ext4, FileType::Regular, mode, now_ts).map_err(map_ext4_err)?;
+            let mut child_disk =
+                new_inode(&inner.ext4, FileType::Regular, InodeMode::S_IFREG, owner, now_ts).map_err(map_ext4_err)?;
             inner.clear_nlink_bounds(child_disk.index.get());
             if let Err(e) = parent_dir.link(dname, &mut child_disk) {
                 discard_orphan(&mut inner, self.disk_inode_index(), dname, child_disk.index, "after a failed create");
@@ -5572,7 +5574,7 @@ impl VfsInode for Ext4Inode {
         &self,
         name: &[u8],
         inode_type: InodeType,
-        mode: u16,
+        owner: NewInode,
         _rdev: DevId,
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.enter_gate()?;
@@ -5604,8 +5606,7 @@ impl VfsInode for Ext4Inode {
             ensure_absent(&parent_dir, dname)?;
             ensure_create_reserve(&inner.ext4)?;
 
-            let mode = mode_type | InodeMode::from_bits_retain(mode & 0o7777);
-            let mut child_disk = new_inode(&inner.ext4, file_type, mode, now_ts).map_err(map_ext4_err)?;
+            let mut child_disk = new_inode(&inner.ext4, file_type, mode_type, owner, now_ts).map_err(map_ext4_err)?;
             inner.clear_nlink_bounds(child_disk.index.get());
             // Special files must not carry EXTENTS or a non-zero i_block
             // (e2fsck rejects them); with the extents feature,
@@ -5652,7 +5653,7 @@ impl VfsInode for Ext4Inode {
         })())
     }
 
-    fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn mkdir(&self, name: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.shared.writable_op("mkdir")?;
@@ -5686,8 +5687,8 @@ impl VfsInode for Ext4Inode {
                 return Err(VfsError::NoSpc);
             }
 
-            let mode = InodeMode::S_IFDIR | InodeMode::from_bits_retain(mode & 0o7777);
-            let sub_raw = new_inode(&inner.ext4, FileType::Directory, mode, now_ts).map_err(map_ext4_err)?;
+            let sub_raw =
+                new_inode(&inner.ext4, FileType::Directory, InodeMode::S_IFDIR, owner, now_ts).map_err(map_ext4_err)?;
             inner.clear_nlink_bounds(sub_raw.index.get());
             let sub_ino = sub_raw.index;
             let linked = Dir::init(inner.ext4.clone(), sub_raw, self.disk_inode_index()).and_then(|sub_dir| {
@@ -5979,7 +5980,7 @@ impl VfsInode for Ext4Inode {
         })())
     }
 
-    fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn symlink(&self, name: &[u8], target: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.enter_gate()?;
         self.ensure_fresh()?;
         let op = self.shared.writable_op("symlink")?;
@@ -6009,8 +6010,14 @@ impl VfsInode for Ext4Inode {
             ensure_absent(&parent_dir, dname)?;
             ensure_create_reserve(&inner.ext4)?;
 
-            let mode = InodeMode::S_IFLNK | InodeMode::from_bits_retain(0o777);
-            let mut sym = new_inode(&inner.ext4, FileType::Symlink, mode, now_ts).map_err(map_ext4_err)?;
+            let mut sym = new_inode(
+                &inner.ext4,
+                FileType::Symlink,
+                InodeMode::S_IFLNK,
+                NewInode { mode: 0o777, ..owner },
+                now_ts,
+            )
+            .map_err(map_ext4_err)?;
             let sym_ino = sym.index;
             inner.clear_nlink_bounds(sym_ino.get());
             // A target of up to 59 bytes is stored inline in `i_block` (a fast
@@ -6621,6 +6628,7 @@ pub(crate) fn snap_gate_of(inode: &dyn VfsInode) -> Option<Arc<SnapGate>> {
 /// faults, and mount, remount and image helpers.
 #[cfg(feature = "ktest")]
 pub(crate) mod ktest_util {
+    use alloc::collections::BTreeMap;
     use alloc::sync::Arc;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -6629,7 +6637,7 @@ pub(crate) mod ktest_util {
     use lumen_bcache::{BlockCache, BlockError};
     use lumen_vfs::{DevId, FileSystem, VfsInode};
 
-    use super::{BlockCacheBackend, Ext4FileSystem, LatchableCache};
+    use super::{BlockCacheBackend, Ext4FileSystem, LatchableCache, NewInode};
     use crate::sync::SleepMutex;
     use crate::vfs::{KernelVfsTables, MemBlkDev};
 
@@ -6679,6 +6687,9 @@ pub(crate) mod ktest_util {
         pub(in crate::vfs) dev: MemBlkDev,
         /// Optional raw bytes captured just before an injected read error.
         pub read_failure_snapshot: SleepMutex<Option<(u64, [u8; 128])>>,
+        /// When armed, retain the first successful cache write at each offset.
+        /// Later writes cannot hide an inode created with a temporary identity.
+        pub first_writes: SleepMutex<Option<BTreeMap<u64, Vec<u8>>>>,
         pub reads: AtomicUsize,
         pub writes: AtomicUsize,
         /// `sync` calls, failed ones included.
@@ -6919,7 +6930,11 @@ pub(crate) mod ktest_util {
                 self.inject_failure();
                 return Err(BlockError::Io);
             }
-            self.inner.lock().write_at(byte_off, src)
+            self.inner.lock().write_at(byte_off, src)?;
+            if let Some(writes) = self.first_writes.lock().as_mut() {
+                writes.entry(byte_off).or_insert_with(|| src.to_vec());
+            }
+            Ok(())
         }
 
         fn sync(&self) -> Result<(), BlockError> {
@@ -7014,6 +7029,7 @@ pub(crate) mod ktest_util {
             inner: SleepMutex::new(BlockCache::new(dev.clone(), 64).map_err(|_| "bcache")?),
             dev,
             read_failure_snapshot: SleepMutex::new(None),
+            first_writes: SleepMutex::new(None),
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             syncs: AtomicUsize::new(0),
@@ -7041,7 +7057,7 @@ pub(crate) mod ktest_util {
         let backend: Arc<dyn LatchableCache> = Arc::clone(&cache) as Arc<dyn LatchableCache>;
         let fs = Ext4FileSystem::mount(backend, DevId::makedev(0, minor), false).map_err(|_| "ext4 mount")?;
         let root = fs.root_inode();
-        let tables = KernelVfsTables::new(crate::vfs::cred::permission, crate::vfs::cred::created);
+        let tables = KernelVfsTables::new(crate::vfs::cred::permission, crate::vfs::cred::new_inode);
         tables.mount_root(Arc::clone(&fs) as Arc<dyn FileSystem>).map_err(|_| "mount_root")?;
         Ok(Mnt { cache, fs, root, tables })
     }
@@ -7085,7 +7101,7 @@ pub(crate) mod ktest_util {
         m.fs.errored()
             && m.fs.read_only()
             && m.cache.frozen()
-            && m.root.create(b"after-the-fault", 0o644).err() == Some(lumen_vfs::VfsError::RoFs)
+            && m.root.create(b"after-the-fault", NewInode::root(0o644)).err() == Some(lumen_vfs::VfsError::RoFs)
     }
 
     /// After a sweep's fault: whether a write failed, so the volume went
@@ -7323,12 +7339,12 @@ pub(crate) mod ktest_util {
         pool_blocks: usize,
     ) -> Result<StoreFullFixtures, &'static str> {
         let root = fs.root_inode();
-        let big = root.create(b"big", 0o644).map_err(|_| "create big")?;
+        let big = root.create(b"big", NewInode::root(0o644)).map_err(|_| "create big")?;
         big.write_at(0, &vec![0x11u8; pool_blocks * super::PAGE_SIZE]).map_err(|_| "write big")?;
         let mut hi = big.clone();
         for i in 0..6u32 {
             let name = alloc::format!("p{i}");
-            hi = root.create(name.as_bytes(), 0o644).map_err(|_| "create p")?;
+            hi = root.create(name.as_bytes(), NewInode::root(0o644)).map_err(|_| "create p")?;
         }
         fs.sync().map_err(|_| "sync store_full fixtures")?;
         Ok(StoreFullFixtures { big, hi })
@@ -7590,12 +7606,12 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::kassert_eq;
         let m = mount(build_1k_blockmap_image(512), 200)?;
-        let f = m.root.create(b"pages.bin", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"pages.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         let data = pattern(2 * PAGE_SIZE + 300, 7);
         kassert_eq!(f.write_at(0, &data).map_err(|_| "write")?, data.len());
         f.sync(false).map_err(|_| "sync")?;
         let target: alloc::string::String = core::iter::repeat_n('t', 2000).collect();
-        m.root.symlink(b"long", target.as_bytes()).map_err(|_| "symlink")?;
+        m.root.symlink(b"long", target.as_bytes(), NewInode::root(0o777)).map_err(|_| "symlink")?;
         let ro = remount_ro(&m, 201)?;
         let got = read_all(&ro.root_inode().lookup(b"pages.bin").map_err(|_| "ro lookup")?)?;
         kassert_eq!(got, data);
@@ -7616,13 +7632,13 @@ crate::ktest!(
         let mut kept = alloc::vec::Vec::new();
 
         // A bystander file takes the target's first temporary name.
-        let target = m.root.create(b"t", 0o644).map_err(|_| "create t")?;
+        let target = m.root.create(b"t", NewInode::root(0o644)).map_err(|_| "create t")?;
         target.write_at(0, b"old").map_err(|_| "write t")?;
         let name = alloc::format!(".lumen-rename-{}", target.ino());
-        let bystander = m.root.create(name.as_bytes(), 0o644).map_err(|_| "create bystander")?;
+        let bystander = m.root.create(name.as_bytes(), NewInode::root(0o644)).map_err(|_| "create bystander")?;
         bystander.write_at(0, b"mine").map_err(|_| "write bystander")?;
         kept.push((name, b"mine".to_vec()));
-        let s = m.root.create(b"s", 0o644).map_err(|_| "create s")?;
+        let s = m.root.create(b"s", NewInode::root(0o644)).map_err(|_| "create s")?;
         s.write_at(0, b"new").map_err(|_| "write s")?;
         // Outside the VFS's inode cache a dropped inode's dirty pages go
         // with it, so each file is written back before its handle drops.
@@ -7638,12 +7654,12 @@ crate::ktest!(
         // The rename's own destination is the target's temporary name. In
         // a directory of its own: the freed target's number is reused, and
         // its temporary name would be the bystander's above.
-        let d = m.root.mkdir(b"d", 0o755).map_err(|_| "mkdir d")?;
-        let a = d.create(b"a", 0o644).map_err(|_| "create a")?;
+        let d = m.root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir d")?;
+        let a = d.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
         let own = alloc::format!(".lumen-rename-{}", a.ino());
         drop(a);
         d.rename(b"a", &d, own.as_bytes(), RenameFlags(0)).map_err(|_| "rename a")?;
-        let b = d.create(b"b", 0o644).map_err(|_| "create b")?;
+        let b = d.create(b"b", NewInode::root(0o644)).map_err(|_| "create b")?;
         b.write_at(0, b"bee").map_err(|_| "write b")?;
         b.sync(false).map_err(|_| "sync b")?;
         drop(b);
@@ -7673,7 +7689,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image(), 207)?;
-        let f = m.root.create(b"sparse", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"sparse", NewInode::root(0o644)).map_err(|_| "create")?;
         let blocks = |f: &Arc<dyn VfsInode>| f.stat().map(|s| s.blocks).map_err(|_| "stat");
         f.truncate(1 << 30).map_err(|_| "truncate")?;
         kassert_eq!(blocks(&f)?, 0);
@@ -7698,11 +7714,11 @@ fn ktest_unlink_device(with_xattr: bool) -> crate::ktest::TestResult {
     use self::ktest_util::*;
     use crate::{kassert, kassert_eq};
     let m = mount(build_1k_blockmap_image(512), 202)?;
-    let keep = m.root.create(b"keep.bin", 0o644).map_err(|_| "create keep")?;
+    let keep = m.root.create(b"keep.bin", NewInode::root(0o644)).map_err(|_| "create keep")?;
     let data = pattern(BS, 3);
     kassert_eq!(keep.write_at(0, &data).map_err(|_| "write keep")?, data.len());
     keep.sync(false).map_err(|_| "sync keep")?;
-    let dev = m.root.create(b"null", 0o644).map_err(|_| "create node")?;
+    let dev = m.root.create(b"null", NewInode::root(0o644)).map_err(|_| "create node")?;
     if with_xattr {
         // Allocate the future external xattr block through the ordinary
         // allocator, then import its pointer in i_file_acl below.
@@ -7780,7 +7796,7 @@ crate::ktest!(
         let m = mount(build_1k_blockmap_image(128), 205)?;
         let mut inos = Vec::new();
         for name in ["null", "wide", "sda1", "plain"] {
-            inos.push(m.root.create(name.as_bytes(), 0o644).map_err(|_| "create")?.ino());
+            inos.push(m.root.create(name.as_bytes(), NewInode::root(0o644)).map_err(|_| "create")?.ino());
         }
         let plain = m.root.lookup(b"plain").map_err(|_| "lookup plain")?;
         plain.write_at(0, b"x").map_err(|_| "write plain")?;
@@ -7853,7 +7869,7 @@ crate::ktest!(
             ("e", (ts(TIME_MIN, 9), ts(TIME_MAX_EXTRA, 9)), None),
         ];
         for (name, (atime, mtime), held) in cases {
-            let f = m.root.create(name.as_bytes(), 0o644).map_err(|_| "create")?;
+            let f = m.root.create(name.as_bytes(), NewInode::root(0o644)).map_err(|_| "create")?;
             f.set_times(SetTime::Set(atime), SetTime::Set(mtime)).map_err(|_| "set_times")?;
             kassert_eq!(times(&f)?, held.unwrap_or((atime, mtime)));
         }
@@ -7900,7 +7916,7 @@ crate::ktest!(
         let ts = |sec: i64, nsec: i64| Timespec { sec, nsec };
         let times = |i: &Arc<dyn VfsInode>| i.stat().map(|st| (st.atime, st.mtime)).map_err(|_| "stat");
         let m = mount(build_1k_blockmap_image(128), 182)?;
-        let f = m.root.create(b"t", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"t", NewInode::root(0o644)).map_err(|_| "create")?;
         let (atime, mtime) = (ts(-946_771_200, 123_456_789), ts(0x2_0000_0005, 42));
         f.set_times(SetTime::Set(atime), SetTime::Set(mtime)).map_err(|_| "set")?;
         let (now1, now2) = (ts(1_700_000_000, 111), ts(1_800_000_000, 222));
@@ -7942,7 +7958,7 @@ crate::ktest!(
             for k in 0..cases.len() {
                 inos.push((
                     extra_isize,
-                    m.root.create(name(extra_isize, k).as_bytes(), 0o644).map_err(|_| "create")?.ino(),
+                    m.root.create(name(extra_isize, k).as_bytes(), NewInode::root(0o644)).map_err(|_| "create")?.ino(),
                 ));
             }
         }
@@ -8007,15 +8023,15 @@ crate::ktest!(
         let m = mount(build_1k_blockmap_image(128), 216)?;
         let mut inos = Vec::new();
         for name in files {
-            inos.push(m.root.create(name.as_bytes(), 0o644).map_err(|_| "create")?.ino());
+            inos.push(m.root.create(name.as_bytes(), NewInode::root(0o644)).map_err(|_| "create")?.ino());
         }
         for name in dirs {
-            inos.push(m.root.mkdir(name.as_bytes(), 0o755).map_err(|_| "mkdir")?.ino());
+            inos.push(m.root.mkdir(name.as_bytes(), NewInode::root(0o755)).map_err(|_| "mkdir")?.ino());
         }
         // What the rename, unlink and rmdir steps take away.
-        m.root.lookup(b"rename").and_then(|d| d.create(b"c", 0o644)).map_err(|_| "create rename/c")?;
-        m.root.lookup(b"unlink").and_then(|d| d.create(b"c", 0o644)).map_err(|_| "create unlink/c")?;
-        m.root.lookup(b"rmdir").and_then(|d| d.mkdir(b"sub", 0o755)).map_err(|_| "mkdir rmdir/sub")?;
+        m.root.lookup(b"rename").and_then(|d| d.create(b"c", NewInode::root(0o644))).map_err(|_| "create rename/c")?;
+        m.root.lookup(b"unlink").and_then(|d| d.create(b"c", NewInode::root(0o644))).map_err(|_| "create unlink/c")?;
+        m.root.lookup(b"rmdir").and_then(|d| d.mkdir(b"sub", NewInode::root(0o755))).map_err(|_| "mkdir rmdir/sub")?;
         m.fs.sync().map_err(|_| "fs sync")?;
         let mut img = image(&m)?;
         drop(m);
@@ -8032,12 +8048,12 @@ crate::ktest!(
             ("chown", false, &|i| i.set_owner(Some(1), Some(1))),
             ("truncate", true, &|i| i.truncate(3)),
             ("link", false, &|i| m.root.link(b"linked", i)),
-            ("create", true, &|d| d.create(b"c", 0o644).map(drop)),
+            ("create", true, &|d| d.create(b"c", NewInode::root(0o644)).map(drop)),
             ("rename", true, &|d| d.rename(b"c", d, b"c2", RenameFlags(0))),
             ("unlink", true, &|d| d.unlink(b"c")),
-            ("mkdir", true, &|d| d.mkdir(b"sub", 0o755).map(drop)),
+            ("mkdir", true, &|d| d.mkdir(b"sub", NewInode::root(0o755)).map(drop)),
             ("rmdir", true, &|d| d.rmdir(b"sub")),
-            ("symlink", true, &|d| d.symlink(b"s", b"c").map(drop)),
+            ("symlink", true, &|d| d.symlink(b"s", b"c", NewInode::root(0o777)).map(drop)),
         ];
         let mut done = Vec::new();
         let mut wrong: Vec<&str> = Vec::new();
@@ -8087,18 +8103,18 @@ crate::ktest!(
         let at = |k: i64| Timespec { sec: 1_800_000_000 + 10 * k, nsec: 0 };
         let m = mount(build_1k_blockmap_image(128), 280)?;
         set_clock(&m.fs, Some(at(0)));
-        let d = m.root.mkdir(b"d", 0o755).map_err(|_| "mkdir d")?;
-        let u = m.root.create(b"u", 0o644).map_err(|_| "create u")?;
+        let d = m.root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir d")?;
+        let u = m.root.create(b"u", NewInode::root(0o644)).map_err(|_| "create u")?;
         m.root.link(b"u2", &u).map_err(|_| "link u2")?;
-        let mv = m.root.create(b"mv", 0o644).map_err(|_| "create mv")?;
-        let rn = m.root.create(b"rn", 0o644).map_err(|_| "create rn")?;
-        let md = m.root.mkdir(b"md", 0o755).map_err(|_| "mkdir md")?;
-        let rd = m.root.mkdir(b"rd", 0o755).map_err(|_| "mkdir rd")?;
-        let x = m.root.create(b"x", 0o644).map_err(|_| "create x")?;
-        let y = d.mkdir(b"y", 0o755).map_err(|_| "mkdir d/y")?;
-        let t = m.root.create(b"t", 0o644).map_err(|_| "create t")?;
+        let mv = m.root.create(b"mv", NewInode::root(0o644)).map_err(|_| "create mv")?;
+        let rn = m.root.create(b"rn", NewInode::root(0o644)).map_err(|_| "create rn")?;
+        let md = m.root.mkdir(b"md", NewInode::root(0o755)).map_err(|_| "mkdir md")?;
+        let rd = m.root.mkdir(b"rd", NewInode::root(0o755)).map_err(|_| "mkdir rd")?;
+        let x = m.root.create(b"x", NewInode::root(0o644)).map_err(|_| "create x")?;
+        let y = d.mkdir(b"y", NewInode::root(0o755)).map_err(|_| "mkdir d/y")?;
+        let t = m.root.create(b"t", NewInode::root(0o644)).map_err(|_| "create t")?;
         m.root.link(b"t2", &t).map_err(|_| "link t2")?;
-        let o = m.root.create(b"o", 0o644).map_err(|_| "create o")?;
+        let o = m.root.create(b"o", NewInode::root(0o644)).map_err(|_| "create o")?;
 
         // Each step, and the children it stamps with the paths they end at.
         type Step<'a> = &'a dyn Fn() -> Result<(), VfsError>;
@@ -8178,10 +8194,10 @@ crate::ktest!(
         set_clock(&m.fs, Some(now));
         let long: alloc::string::String = core::iter::repeat_n('t', 100).collect();
         let made = [
-            ("f", m.root.create(b"f", 0o644).map_err(|_| "create")?),
-            ("d", m.root.mkdir(b"d", 0o755).map_err(|_| "mkdir")?),
-            ("s", m.root.symlink(b"s", b"f").map_err(|_| "symlink")?),
-            ("l", m.root.symlink(b"l", long.as_bytes()).map_err(|_| "long symlink")?),
+            ("f", m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create")?),
+            ("d", m.root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir")?),
+            ("s", m.root.symlink(b"s", b"f", NewInode::root(0o777)).map_err(|_| "symlink")?),
+            ("l", m.root.symlink(b"l", long.as_bytes(), NewInode::root(0o777)).map_err(|_| "long symlink")?),
         ];
         for (_, inode) in &made {
             let st = inode.stat().map_err(|_| "stat")?;
@@ -8215,10 +8231,10 @@ crate::ktest!(
         set_clock(&m.fs, Some(now));
         let long: alloc::string::String = core::iter::repeat_n('t', 100).collect();
         let made = [
-            m.root.create(b"f", 0o644).map_err(|_| "create")?.ino(),
-            m.root.mkdir(b"d", 0o755).map_err(|_| "mkdir")?.ino(),
-            m.root.symlink(b"s", b"f").map_err(|_| "symlink")?.ino(),
-            m.root.symlink(b"l", long.as_bytes()).map_err(|_| "long symlink")?.ino(),
+            m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create")?.ino(),
+            m.root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir")?.ino(),
+            m.root.symlink(b"s", b"f", NewInode::root(0o777)).map_err(|_| "symlink")?.ino(),
+            m.root.symlink(b"l", long.as_bytes(), NewInode::root(0o777)).map_err(|_| "long symlink")?.ino(),
         ];
         // `i_crtime` and `i_crtime_extra` as stored: the base word signed,
         // the extra word's epoch bits above it and its nanoseconds.
@@ -8239,7 +8255,7 @@ crate::ktest!(
         let f = m.root.lookup(b"f").map_err(|_| "lookup f")?;
         f.write_at(0, b"data").map_err(|_| "write")?;
         f.set_mode(0o600).map_err(|_| "chmod")?;
-        m.root.lookup(b"d").and_then(|d| d.create(b"inner", 0o644)).map_err(|_| "create d/inner")?;
+        m.root.lookup(b"d").and_then(|d| d.create(b"inner", NewInode::root(0o644))).map_err(|_| "create d/inner")?;
         m.root.link(b"f2", &f).map_err(|_| "link")?;
         m.fs.sync().map_err(|_| "fs sync again")?;
         let img = image(&m)?;
@@ -8301,7 +8317,7 @@ crate::ktest!(
         img[1024 + 0x64..1024 + 0x68].copy_from_slice(&(ro_compat | 0x1000).to_le_bytes());
         let m = self::ktest_util::mount(img, 202)?;
         kassert!(m.fs.read_only());
-        kassert_eq!(m.root.create(b"x", 0o644).err(), Some(VfsError::RoFs));
+        kassert_eq!(m.root.create(b"x", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
         Ok(())
     }
 );
@@ -8311,11 +8327,11 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 203)?;
-        m.root.create(b"f", 0o644).map_err(|_| "create f")?;
-        let d = m.root.mkdir(b"d", 0o755).map_err(|_| "mkdir d")?;
+        m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
+        let d = m.root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir d")?;
         let d_ino = d.ino();
         m.root.rmdir(b"d").map_err(|_| "rmdir d")?;
-        let e = m.root.mkdir(b"e", 0o755).map_err(|_| "mkdir e")?;
+        let e = m.root.mkdir(b"e", NewInode::root(0o755)).map_err(|_| "mkdir e")?;
         kassert_eq!(e.ino(), d_ino); // the number was reused
         // A rename resolved against the old `/d` must not land in `/e`.
         kassert_eq!(m.root.rename(b"f", &d, b"g", RenameFlags(0)).err(), Some(VfsError::NoEnt));
@@ -8332,15 +8348,15 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::kassert_eq;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 204)?;
-        m.root.create(b"dup", 0o644).map_err(|_| "create dup")?;
+        m.root.create(b"dup", NewInode::root(0o644)).map_err(|_| "create dup")?;
         let before = free_inodes(&m.fs);
         let blk = ROOT_DIR_BLOCK_4K * 4096;
         m.cache.fail_reads_in(blk, blk + 4096, 1);
-        kassert_eq!(m.root.create(b"dup", 0o644).err(), Some(VfsError::Io));
+        kassert_eq!(m.root.create(b"dup", NewInode::root(0o644)).err(), Some(VfsError::Io));
         m.cache.fail_reads_in(blk, blk + 4096, 1);
-        kassert_eq!(m.root.mkdir(b"dup2", 0o755).err(), Some(VfsError::Io));
+        kassert_eq!(m.root.mkdir(b"dup2", NewInode::root(0o755)).err(), Some(VfsError::Io));
         m.cache.fail_reads_in(blk, blk + 4096, 1);
-        kassert_eq!(m.root.symlink(b"dup3", b"t").err(), Some(VfsError::Io));
+        kassert_eq!(m.root.symlink(b"dup3", b"t", NewInode::root(0o777)).err(), Some(VfsError::Io));
         // `link` adds no inode, but must not take the read error for "absent"
         // either (ext4plus would then answer EEXIST, not EIO).
         let target = m.root.lookup(b"dup").map_err(|_| "lookup dup")?;
@@ -8371,7 +8387,7 @@ crate::ktest!(
                 root.write(&inner.ext4).map_err(|_| "write root")?;
             }
             let (inodes, blocks) = (free_inodes(&m.fs), free_blocks(&m.fs));
-            kassert_eq!(m.root.mkdir(b"sub", 0o755).err(), Some(VfsError::NoSpc));
+            kassert_eq!(m.root.mkdir(b"sub", NewInode::root(0o755)).err(), Some(VfsError::NoSpc));
             kassert_eq!((free_inodes(&m.fs), free_blocks(&m.fs)), (inodes, blocks));
             kassert_eq!(m.root.lookup(b"sub").err(), Some(VfsError::NoEnt));
         }
@@ -8425,10 +8441,10 @@ crate::ktest!(
                 let root_nlink = m.root.stat().map_err(|_| "stat root")?.nlink;
                 m.cache.arm_write(k);
                 let res = match kind {
-                    "file" => m.root.create(b"new", 0o644).map(drop),
-                    "dir" => m.root.mkdir(b"new", 0o755).map(drop),
-                    "short-symlink" => m.root.symlink(b"new", b"short/target").map(drop),
-                    _ => m.root.symlink(b"new", long.as_bytes()).map(drop),
+                    "file" => m.root.create(b"new", NewInode::root(0o644)).map(drop),
+                    "dir" => m.root.mkdir(b"new", NewInode::root(0o755)).map(drop),
+                    "short-symlink" => m.root.symlink(b"new", b"short/target", NewInode::root(0o777)).map(drop),
+                    _ => m.root.symlink(b"new", long.as_bytes(), NewInode::root(0o777)).map(drop),
                 };
                 let reached = m.cache.writes.load(Ordering::Acquire) >= k;
                 m.cache.clear();
@@ -8474,7 +8490,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 215)?;
-        let big = m.root.create(b"big", 0o644).map_err(|_| "create big")?;
+        let big = m.root.create(b"big", NewInode::root(0o644)).map_err(|_| "create big")?;
         let long = |i: u8| -> alloc::string::String {
             let mut s: alloc::string::String = core::iter::repeat_n('n', 254).collect();
             s.push((b'a' + i) as char);
@@ -8494,8 +8510,8 @@ crate::ktest!(
         kassert!(!m.fs.errored());
         kassert!(free_blocks(&m.fs) < CREATE_RESERVE_BLOCKS);
         let before = free_inodes(&m.fs);
-        kassert_eq!(m.root.create(long(20).as_bytes(), 0o644).err(), Some(VfsError::NoSpc));
-        kassert_eq!(m.root.mkdir(long(21).as_bytes(), 0o755).err(), Some(VfsError::NoSpc));
+        kassert_eq!(m.root.create(long(20).as_bytes(), NewInode::root(0o644)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(m.root.mkdir(long(21).as_bytes(), NewInode::root(0o755)).err(), Some(VfsError::NoSpc));
         kassert_eq!(free_inodes(&m.fs), before);
         Ok(())
     }
@@ -8512,8 +8528,8 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use core::sync::atomic::Ordering as O;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 216)?;
-        let a = m.root.create(b"a", 0o644).map_err(|_| "create a")?;
-        let b = m.root.create(b"b", 0o644).map_err(|_| "create b")?;
+        let a = m.root.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
+        let b = m.root.create(b"b", NewInode::root(0o644)).map_err(|_| "create b")?;
         kassert!(a.ino() < b.ino()); // `a` is flushed first
         m.fs.sync().map_err(|_| "first sync")?; // nothing else (the root) left to write
         a.write_at(0, &pattern(PAGE_SIZE, 1)).map_err(|_| "write a")?;
@@ -8561,14 +8577,14 @@ crate::ktest!(
         let root = fs.root_inode();
         let cold_data = pattern(4 * PAGE_SIZE, 9);
         {
-            let sub = root.mkdir(b"sub", 0o755).map_err(|_| "mkdir sub")?;
-            let cold = sub.create(b"cold", 0o644).map_err(|_| "create cold")?;
+            let sub = root.mkdir(b"sub", NewInode::root(0o755)).map_err(|_| "mkdir sub")?;
+            let cold = sub.create(b"cold", NewInode::root(0o644)).map_err(|_| "create cold")?;
             kassert_eq!(cold.write_at(0, &cold_data).map_err(|_| "write cold")?, cold_data.len());
             fs.sync().map_err(|_| "sync cold")?;
         }
         let mut files = Vec::new();
         for (i, name) in [&b"f0"[..], b"f1", b"f2"].into_iter().enumerate() {
-            let f = root.create(name, 0o644).map_err(|_| "create")?;
+            let f = root.create(name, NewInode::root(0o644)).map_err(|_| "create")?;
             let data = pattern(16 * PAGE_SIZE, i as u8 + 1);
             kassert_eq!(f.write_at(0, &data).map_err(|_| "write")?, data.len());
             files.push((f, data));
@@ -8590,7 +8606,7 @@ crate::ktest!(
         let cold = sub.lookup(b"cold").map_err(|_| "lookup cold")?;
         kassert!(read_all(&cold)? == cold_data);
         kassert_eq!(fs.sync(), Err(VfsError::Io));
-        kassert_eq!(root.create(b"n", 0o644).err(), Some(VfsError::RoFs));
+        kassert_eq!(root.create(b"n", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
         kassert_eq!(dev.writes(), writes);
         kassert!(dev.bytes() == bytes);
         Ok(())
@@ -8626,9 +8642,9 @@ crate::ktest!(
         // An fsync's block-cache sync fails.
         let (dev, bcache, fs) = volume(64, 272)?;
         let root = fs.root_inode();
-        let f = root.create(b"f", 0o644).map_err(|_| "create f")?;
+        let f = root.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
         kassert_eq!(f.write_at(0, &pattern(2 * PAGE_SIZE, 3)).map_err(|_| "write f")?, 2 * PAGE_SIZE);
-        let g = root.create(b"g", 0o644).map_err(|_| "create g")?;
+        let g = root.create(b"g", NewInode::root(0o644)).map_err(|_| "create g")?;
         kassert_eq!(g.write_at(0, &pattern(PAGE_SIZE, 4)).map_err(|_| "write g")?, PAGE_SIZE);
         fs.sync().map_err(|_| "first sync")?;
         drop(f);
@@ -8646,7 +8662,7 @@ crate::ktest!(
         kassert_eq!(fs.sync(), Err(VfsError::Io));
         dev.fail_device_writes(false);
         kassert_eq!(fs.sync(), Err(VfsError::Io));
-        kassert_eq!(root.create(b"h", 0o644).err(), Some(VfsError::RoFs));
+        kassert_eq!(root.create(b"h", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
         kassert_eq!(g.write_at(0, b"x").err(), Some(VfsError::RoFs));
         kassert!(bcache.lock().stats().dirty > 0);
         kassert!(dev.bytes() == on_disk);
@@ -8658,14 +8674,14 @@ crate::ktest!(
         let (dev, bcache, fs) = volume(16, 278)?;
         let root = fs.root_inode();
         let big = pattern(40 * PAGE_SIZE, 7);
-        let b = root.create(b"big", 0o644).map_err(|_| "create big")?;
+        let b = root.create(b"big", NewInode::root(0o644)).map_err(|_| "create big")?;
         kassert_eq!(b.write_at(0, &big).map_err(|_| "write big")?, big.len());
-        let d = root.mkdir(b"d", 0o755).map_err(|_| "mkdir d")?;
+        let d = root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir d")?;
         fs.sync().map_err(|_| "sync big")?;
         let b4 = b.as_any().and_then(|a| a.downcast_ref::<Ext4Inode>()).ok_or("ext4 inode")?;
         kassert_eq!(b4.reclaim_clean_pages(usize::MAX), 40);
         // Dirty blocks no read of `big` touches: they go cold, then evicted.
-        drop(d.create(b"x", 0o644).map_err(|_| "create d/x")?);
+        drop(d.create(b"x", NewInode::root(0o644)).map_err(|_| "create d/x")?);
         let on_disk = dev.bytes();
         dev.fail_device_writes(true);
         let failures = bcache.lock().writeback_failures();
@@ -8684,8 +8700,8 @@ crate::ktest!(
         // only when the unlink ends, and the line names it.
         let (dev, bcache, fs) = volume(16, 277)?;
         let root = fs.root_inode();
-        drop(root.create(b"v", 0o644).map_err(|_| "create v")?);
-        let b = root.create(b"big", 0o644).map_err(|_| "create big")?;
+        drop(root.create(b"v", NewInode::root(0o644)).map_err(|_| "create v")?);
+        let b = root.create(b"big", NewInode::root(0o644)).map_err(|_| "create big")?;
         fs.sync().map_err(|_| "sync v")?;
         // Write `big` back into the cache: its blocks fill every slot,
         // dirty, and the root's directory block goes.
@@ -8713,17 +8729,17 @@ crate::ktest!(
         let primed = |minor: u32| -> Result<_, &'static str> {
             let (dev, bcache, fs) = volume(16, minor)?;
             let root = fs.root_inode();
-            let f = root.create(b"f", 0o644).map_err(|_| "create f")?;
+            let f = root.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
             kassert_eq!(f.write_at(0, &pattern(2 * PAGE_SIZE, 9)).map_err(|_| "write f")?, 2 * PAGE_SIZE);
-            let d = root.mkdir(b"d", 0o755).map_err(|_| "mkdir d")?;
-            let b = root.create(b"big", 0o644).map_err(|_| "create big")?;
+            let d = root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir d")?;
+            let b = root.create(b"big", NewInode::root(0o644)).map_err(|_| "create big")?;
             kassert_eq!(b.write_at(0, &big).map_err(|_| "write big")?, big.len());
             fs.sync().map_err(|_| "sync")?;
             for file in [&f, &b] {
                 let e4 = file.as_any().and_then(|a| a.downcast_ref::<Ext4Inode>()).ok_or("ext4 inode")?;
                 e4.reclaim_clean_pages(usize::MAX);
             }
-            drop(d.create(b"x", 0o644).map_err(|_| "create d/x")?);
+            drop(d.create(b"x", NewInode::root(0o644)).map_err(|_| "create d/x")?);
             let dirty = bcache.lock().stats().dirty;
             kassert!(dirty > 0 && dirty < 16);
             let mut page = vec![0u8; PAGE_SIZE];
@@ -8812,7 +8828,7 @@ crate::ktest!(
         use core::sync::atomic::Ordering as O;
         let setup = {
             let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 274)?;
-            let f = m.root.create(b"f", 0o644).map_err(|_| "create f")?;
+            let f = m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
             kassert_eq!(f.write_at(0, &pattern(2 * PAGE_SIZE, 6)).map_err(|_| "write f")?, 2 * PAGE_SIZE);
             m.fs.sync().map_err(|_| "sync")?;
             drop(f);
@@ -8903,7 +8919,7 @@ crate::ktest!(
         use core::sync::atomic::Ordering as O;
         let setup = {
             let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 276)?;
-            m.root.create(b"f", 0o644).map_err(|_| "create f")?;
+            m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
             m.fs.sync().map_err(|_| "sync")?;
             image(&m)?
         };
@@ -8980,7 +8996,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::kassert_eq;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 217)?;
-        let f = m.root.create(b"edge", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"edge", NewInode::root(0o644)).map_err(|_| "create")?;
         let max = m.fs.shared.max_file_size;
         kassert_eq!(max, ((1u64 << 32) - 1) * 4096);
         let node = f.as_any().and_then(|a| a.downcast_ref::<Ext4Inode>()).ok_or("ext4 inode")?;
@@ -9000,7 +9016,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::kassert_eq;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 218)?;
-        let f = m.root.create(b"capped", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"capped", NewInode::root(0o644)).map_err(|_| "create")?;
         // This filesystem isn't in `EXT4_FILESYSTEMS`, so reclaim can't
         // free its pages: three more pages reach the limit.
         let cur = page_cache::ext4_cached_pages();
@@ -9026,7 +9042,7 @@ crate::ktest!(
         // fault-in rolled back when the next page exceeds the quota. This is
         // the heavy pressure guest's open-unlink failure, scaled to two pages.
         for cold in [false, true] {
-            let f = m.root.create(b"quota", 0o644).map_err(|_| "create")?;
+            let f = m.root.create(b"quota", NewInode::root(0o644)).map_err(|_| "create")?;
             let data = pattern(2 * PAGE_SIZE, 7);
             f.write_at(0, &data).map_err(|_| "write")?;
             f.sync(false).map_err(|_| "sync")?;
@@ -9087,7 +9103,7 @@ crate::ktest!(
         use core::sync::atomic::Ordering as O;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 219)?;
         // 64 MiB apparent, one byte of data at the start.
-        let f = m.root.create(b"sparse", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"sparse", NewInode::root(0o644)).map_err(|_| "create")?;
         f.write_at(0, b"S").map_err(|_| "write")?;
         f.truncate(64 << 20).map_err(|_| "extend")?;
         f.sync(false).map_err(|_| "sync")?;
@@ -9105,7 +9121,7 @@ crate::ktest!(
         kassert_eq!(&b, b"S\0");
         // Larger than the scan limit, data only at the start: the stop once
         // the data blocks are covered ends the scan long before the limit.
-        let big = m.root.create(b"sparse_big", 0o644).map_err(|_| "create big")?;
+        let big = m.root.create(b"sparse_big", NewInode::root(0o644)).map_err(|_| "create big")?;
         big.write_at(0, b"B").map_err(|_| "write big")?;
         big.truncate((DETACHED_SCAN_LIMIT_PAGES as u64 + 1024) * PAGE_SIZE as u64).map_err(|_| "extend big")?;
         big.sync(false).map_err(|_| "sync big")?;
@@ -9119,7 +9135,7 @@ crate::ktest!(
         f.dec_open_count();
 
         // Data past the scan limit: refused rather than scanned for good.
-        let g = m.root.create(b"far", 0o644).map_err(|_| "create far")?;
+        let g = m.root.create(b"far", NewInode::root(0o644)).map_err(|_| "create far")?;
         let far = (DETACHED_SCAN_LIMIT_PAGES as u64 + 16) * PAGE_SIZE as u64;
         g.write_at(far, b"F").map_err(|_| "write far")?;
         g.sync(false).map_err(|_| "sync far")?;
@@ -9192,8 +9208,8 @@ crate::ktest!(
 
         // A writable volume whose `d/zqxj` is renamed on disk to `ff fe x j`.
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 244)?;
-        let d = m.root.mkdir(b"d", 0o755).map_err(|_| "mkdir d")?;
-        let f = d.create(b"zqxj", 0o644).map_err(|_| "create")?;
+        let d = m.root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir d")?;
+        let f = d.create(b"zqxj", NewInode::root(0o644)).map_err(|_| "create")?;
         f.write_at(0, b"odd").map_err(|_| "write")?;
         f.sync(false).map_err(|_| "sync")?;
         drop((f, d));
@@ -9296,14 +9312,14 @@ crate::ktest!(
         let size_before = d.stat().map_err(|_| "stat d")?.size;
         for (i, name) in split_names.iter().enumerate() {
             kassert_eq!(name.len(), 110);
-            let f = d.create(name, 0o644).map_err(|_| "create a name with high bytes")?;
+            let f = d.create(name, NewInode::root(0o644)).map_err(|_| "create a name with high bytes")?;
             f.write_at(0, &[b'0' + i as u8]).map_err(|_| "write")?;
             f.sync(false).map_err(|_| "sync")?;
         }
         let size_after = d.stat().map_err(|_| "stat d after")?.size;
         crate::ktest::diag(format_args!("/d grew from {size_before} to {size_after} bytes"));
         kassert_eq!(size_after, size_before + 1024);
-        let sub = d.mkdir(b"\x80-dir", 0o755).map_err(|_| "mkdir a name with high bytes")?;
+        let sub = d.mkdir(b"\x80-dir", NewInode::root(0o755)).map_err(|_| "mkdir a name with high bytes")?;
         kassert_eq!(d.lookup(b"\x80-dir").map_err(|_| "lookup the new directory")?.ino(), sub.ino());
         drop(sub);
         finds_all(&d, &out, "an old name isn't found after the split")?;
@@ -9384,7 +9400,7 @@ crate::ktest!(
         kassert_eq!(d.lookup(b"\xff\xfe-odd").err(), Some(VfsError::Io));
         m.cache.clear();
         kassert_eq!(m.root.rmdir(b"d").err(), Some(VfsError::RoFs));
-        kassert_eq!(d.create(b"new", 0o644).err(), Some(VfsError::RoFs));
+        kassert_eq!(d.create(b"new", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
         drop((d, m));
 
         // Neither flag without `dir_index` mounts writable, warning nothing.
@@ -9423,7 +9439,7 @@ crate::ktest!(
         kassert!(d.lookup(b"entry-number-42").is_ok());
         // In `/`, not `/d`: a name added to `/d` would be filed by the signed
         // hash in a directory indexed by the unsigned one.
-        m.root.create(b"new", 0o644).map_err(|_| "create on the signed volume")?;
+        m.root.create(b"new", NewInode::root(0o644)).map_err(|_| "create on the signed volume")?;
         Ok(())
     }
 );
@@ -9487,15 +9503,15 @@ crate::ktest!(
         let long = |c: u8| [&[c][..], &[b'x'; 254][..]].concat();
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 357)?;
         // Hard links (the image has few free inodes): 16 grow `lin`.
-        let lin = m.root.mkdir(b"lin", 0o755).map_err(|_| "mkdir lin")?;
-        let f = m.root.create(b"f", 0o644).map_err(|_| "create f")?;
+        let lin = m.root.mkdir(b"lin", NewInode::root(0o755)).map_err(|_| "mkdir lin")?;
+        let f = m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
         let before = by_stat(&lin)?;
         for c in b'a'..b'a' + 16 {
             lin.link(&long(c), &f).map_err(|_| "link")?;
         }
         grew_by_a_block(&m, &lin, b"lin", before, 4096, 358)?;
         // Renames into `ren`: 16 of `lin`'s links, moved.
-        let ren = m.root.mkdir(b"ren", 0o755).map_err(|_| "mkdir ren")?;
+        let ren = m.root.mkdir(b"ren", NewInode::root(0o755)).map_err(|_| "mkdir ren")?;
         let before = by_stat(&ren)?;
         for c in b'a'..b'a' + 16 {
             lin.rename(&long(c), &ren, &long(c), RenameFlags(0)).map_err(|_| "rename")?;
@@ -9503,25 +9519,25 @@ crate::ktest!(
         grew_by_a_block(&m, &ren, b"ren", before, 4096, 359)?;
         // 15 links, then a mkdir grows `mk`; then a symlink grows `sy`.
         for (dir_name, last) in [(&b"mk"[..], 0u8), (b"sy", 1)] {
-            let dir = m.root.mkdir(dir_name, 0o755).map_err(|_| "mkdir")?;
+            let dir = m.root.mkdir(dir_name, NewInode::root(0o755)).map_err(|_| "mkdir")?;
             for c in b'a'..b'a' + 15 {
                 dir.link(&long(c), &f).map_err(|_| "link")?;
             }
             let before = by_stat(&dir)?;
             if last == 0 {
-                dir.mkdir(&long(b'z'), 0o755).map_err(|_| "mkdir the 16th")?;
+                dir.mkdir(&long(b'z'), NewInode::root(0o755)).map_err(|_| "mkdir the 16th")?;
             } else {
-                dir.symlink(&long(b'z'), b"f").map_err(|_| "symlink the 16th")?;
+                dir.symlink(&long(b'z'), b"f", NewInode::root(0o777)).map_err(|_| "symlink the 16th")?;
             }
             grew_by_a_block(&m, &dir, dir_name, before, 4096, 360 + u32::from(last))?;
         }
 
         // A removed directory still held: `stat` keeps its own values, even
         // once a new file takes its inode number.
-        let gone = m.root.mkdir(b"gone", 0o755).map_err(|_| "mkdir gone")?;
+        let gone = m.root.mkdir(b"gone", NewInode::root(0o755)).map_err(|_| "mkdir gone")?;
         let held = by_stat(&gone)?;
         m.root.rmdir(b"gone").map_err(|_| "rmdir gone")?;
-        let reuse = m.root.create(b"reuse", 0o644).map_err(|_| "create reuse")?;
+        let reuse = m.root.create(b"reuse", NewInode::root(0o644)).map_err(|_| "create reuse")?;
         kassert_eq!(ext4_inode(&reuse)?.disk_ino, ext4_inode(&gone)?.disk_ino);
         kassert_eq!(by_stat(&gone)?, held);
         kassert_eq!(gone.stat().map_err(|_| "stat gone")?.inode_type, InodeType::Dir);
@@ -9535,7 +9551,7 @@ crate::ktest!(
         let d = m.root.lookup(b"d").map_err(|_| "lookup d")?;
         let before = by_stat(&d)?;
         for name in unsigned_hash_split_names() {
-            d.create(&name, 0o644).map_err(|_| "create")?;
+            d.create(&name, NewInode::root(0o644)).map_err(|_| "create")?;
         }
         grew_by_a_block(&m, &d, b"d", before, 1024, 363)?;
         stats_from_memory(&m, &d)?;
@@ -9551,7 +9567,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::kassert_eq;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 239)?;
-        let f = m.root.create(b"pages", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"pages", NewInode::root(0o644)).map_err(|_| "create")?;
         let data = pattern(3 * PAGE_SIZE, 5);
         f.write_at(0, &data).map_err(|_| "write")?;
         m.cache.arm_write(1); // the first page's block allocation, as it happens
@@ -9585,7 +9601,7 @@ crate::ktest!(
         use crate::kassert_eq;
         use core::sync::atomic::Ordering as O;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 222)?;
-        let f = m.root.create(b"r", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"r", NewInode::root(0o644)).map_err(|_| "create")?;
         let data = pattern(2 * PAGE_SIZE, 9);
         f.write_at(0, &data).map_err(|_| "write")?;
         let f4 = m.fs.lookup_live_by_lock_id(f.lock_id()).ok_or("live")?;
@@ -9608,7 +9624,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 224)?;
-        let f = m.root.create(b"t", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"t", NewInode::root(0o644)).map_err(|_| "create")?;
         f.sync(false).map_err(|_| "sync 1")?;
         let created = f.stat().map_err(|_| "stat 1")?.mtime;
         crate::time::sleep(2_000_000);
@@ -9628,9 +9644,9 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::kassert_eq;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 226)?;
-        let a = m.root.mkdir(b"a", 0o755).map_err(|_| "mkdir a")?;
-        let b = m.root.mkdir(b"b", 0o755).map_err(|_| "mkdir b")?;
-        a.mkdir(b"sub", 0o755).map_err(|_| "mkdir sub")?;
+        let a = m.root.mkdir(b"a", NewInode::root(0o755)).map_err(|_| "mkdir a")?;
+        let b = m.root.mkdir(b"b", NewInode::root(0o755)).map_err(|_| "mkdir b")?;
+        a.mkdir(b"sub", NewInode::root(0o755)).map_err(|_| "mkdir sub")?;
         kassert_eq!(a.stat().map_err(|_| "stat a")?.nlink, 3);
         a.rename(b"sub", &b, b"sub", RenameFlags(0)).map_err(|_| "rename")?;
         kassert_eq!(a.stat().map_err(|_| "stat a")?.nlink, 2);
@@ -9670,7 +9686,7 @@ crate::ktest!(
             data: &[u8],
             keep: &mut Vec<Arc<dyn VfsInode>>,
         ) -> Result<(), &'static str> {
-            let f = dir.create(name.as_bytes(), 0o644).map_err(|_| "create")?;
+            let f = dir.create(name.as_bytes(), NewInode::root(0o644)).map_err(|_| "create")?;
             kassert_eq!(f.write_at(0, data).map_err(|_| "write")?, data.len());
             keep.push(f);
             Ok(())
@@ -9711,19 +9727,19 @@ crate::ktest!(
             let img = {
                 let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), minor)?;
                 if kind.starts_with("cross") {
-                    m.root.mkdir(b"a", 0o755).map_err(|_| "mkdir a")?;
-                    m.root.mkdir(b"b", 0o755).map_err(|_| "mkdir b")?;
+                    m.root.mkdir(b"a", NewInode::root(0o755)).map_err(|_| "mkdir a")?;
+                    m.root.mkdir(b"b", NewInode::root(0o755)).map_err(|_| "mkdir b")?;
                 }
                 let (sp, dp) = parents(&m.root, kind)?;
                 let mut keep = Vec::new();
                 if is_dir {
-                    let src = sp.mkdir(b"src", 0o755).map_err(|_| "mkdir src")?;
+                    let src = sp.mkdir(b"src", NewInode::root(0o755)).map_err(|_| "mkdir src")?;
                     file(&src, "inner", SRC, &mut keep)?;
-                    dp.mkdir(b"dst", 0o755).map_err(|_| "mkdir dst")?;
+                    dp.mkdir(b"dst", NewInode::root(0o755)).map_err(|_| "mkdir dst")?;
                 } else {
                     file(&sp, "src", SRC, &mut keep)?;
                     if kind == "symlink" {
-                        dp.symlink(b"dst", LINK).map_err(|_| "symlink")?;
+                        dp.symlink(b"dst", LINK, NewInode::root(0o777)).map_err(|_| "symlink")?;
                     } else {
                         file(&dp, "dst", DST, &mut keep)?;
                     }
@@ -9856,20 +9872,20 @@ const SWEPT_RENAMES: [(&str, bool, &[u8], bool); 6] = [
 fn swept_rename_image(is_dir: bool, target: bool, minor: u32) -> Result<Vec<u8>, &'static str> {
     use self::ktest_util::*;
     let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), minor)?;
-    let a = m.root.mkdir(b"a", 0o755).map_err(|_| "mkdir a")?;
-    let b = m.root.mkdir(b"b", 0o755).map_err(|_| "mkdir b")?;
+    let a = m.root.mkdir(b"a", NewInode::root(0o755)).map_err(|_| "mkdir a")?;
+    let b = m.root.mkdir(b"b", NewInode::root(0o755)).map_err(|_| "mkdir b")?;
     let mut keep = Vec::new();
     let file = |dir: &Arc<dyn VfsInode>, name: &[u8], data: &[u8]| -> Result<Arc<dyn VfsInode>, &'static str> {
-        let f = dir.create(name, 0o644).map_err(|_| "create")?;
+        let f = dir.create(name, NewInode::root(0o644)).map_err(|_| "create")?;
         crate::kassert_eq!(f.write_at(0, data).map_err(|_| "write")?, data.len());
         Ok(f)
     };
     if is_dir {
-        let s = a.mkdir(b"s", 0o755).map_err(|_| "mkdir s")?;
+        let s = a.mkdir(b"s", NewInode::root(0o755)).map_err(|_| "mkdir s")?;
         keep.push(file(&s, b"inner", SWEPT_SRC)?);
         keep.push(s);
         if target {
-            keep.push(b.mkdir(b"t", 0o755).map_err(|_| "mkdir t")?);
+            keep.push(b.mkdir(b"t", NewInode::root(0o755)).map_err(|_| "mkdir t")?);
         }
     } else {
         keep.push(file(&a, b"s", SWEPT_SRC)?);
@@ -10409,8 +10425,8 @@ crate::ktest!(
         use core::sync::atomic::Ordering as O;
         let img = {
             let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 262)?;
-            let a = m.root.mkdir(b"a", 0o755).map_err(|_| "mkdir a")?;
-            a.mkdir(b"sub", 0o755).map_err(|_| "mkdir sub")?;
+            let a = m.root.mkdir(b"a", NewInode::root(0o755)).map_err(|_| "mkdir a")?;
+            a.mkdir(b"sub", NewInode::root(0o755)).map_err(|_| "mkdir sub")?;
             m.fs.sync().map_err(|_| "sync")?;
             drop(a);
             image(&m)?
@@ -10531,8 +10547,8 @@ crate::ktest!(
                 // and so is a create in `sub`.
                 aliasing_checked += 1;
                 blocks_freed += usize::from(forgot_for_blocks);
-                kassert_eq!(m.root.mkdir(b"x", 0o755).err(), Some(VfsError::RoFs));
-                kassert!(sub.create(b"evil", 0o644).is_err());
+                kassert_eq!(m.root.mkdir(b"x", NewInode::root(0o755)).err(), Some(VfsError::RoFs));
+                kassert!(sub.create(b"evil", NewInode::root(0o644)).is_err());
             }
             drop((a, sub, ro_a, ro, m));
         }
@@ -10662,8 +10678,8 @@ crate::ktest!(
         /// `i_block` and whether it has the `EXTENTS` flag.
         fn setup(img: Vec<u8>, pieces: Pieces) -> Result<(Vec<u8>, [u8; 60], bool), &'static str> {
             let m = mount(img, 265)?;
-            let a = m.root.mkdir(b"a", 0o755).map_err(|_| "mkdir a")?;
-            let f = a.create(b"f", 0o644).map_err(|_| "create f")?;
+            let a = m.root.mkdir(b"a", NewInode::root(0o755)).map_err(|_| "mkdir a")?;
+            let f = a.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
             for (i, &(off, len)) in pieces.iter().enumerate() {
                 kassert_eq!(f.write_at(off, &pattern(len, 7 + i as u8)).map_err(|_| "write f")?, len);
             }
@@ -10769,7 +10785,7 @@ crate::ktest!(
                     kassert!(!f_kept || free_after <= free_before);
                     // A file made now could get blocks `f` had (#330), but
                     // nothing is made now: the volume is read-only (#349).
-                    kassert_eq!(m.root.create(b"g", 0o644).err(), Some(VfsError::RoFs));
+                    kassert_eq!(m.root.create(b"g", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
                     let mut wrote = true;
                     for &(off, len) in leg.pieces {
                         wrote &= f.write_at(off, &pattern(len, 99)) == Ok(len);
@@ -10843,8 +10859,8 @@ crate::ktest!(
         let data = pattern(PAGE_SIZE, 3);
         let img = {
             let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 267)?;
-            let a = m.root.mkdir(b"a", 0o755).map_err(|_| "mkdir a")?;
-            let f = a.create(b"f", 0o644).map_err(|_| "create f")?;
+            let a = m.root.mkdir(b"a", NewInode::root(0o755)).map_err(|_| "mkdir a")?;
+            let f = a.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
             kassert_eq!(f.write_at(0, &data).map_err(|_| "write f")?, data.len());
             a.link(b"f2", &f).map_err(|_| "link f2")?;
             m.fs.sync().map_err(|_| "sync")?;
@@ -10912,7 +10928,7 @@ crate::ktest!(
         put(&mut big, 0x24, 8 * 4096); // clusters per group: one bitmap block's bits
         let m = self::ktest_util::mount(big, 270)?;
         kassert!(m.fs.read_only());
-        kassert_eq!(m.root.create(b"x", 0o644).err(), Some(VfsError::RoFs));
+        kassert_eq!(m.root.create(b"x", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
         Ok(())
     }
 );
@@ -10931,7 +10947,7 @@ crate::ktest!(
         let mut survived = 0;
         loop {
             let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 228)?;
-            m.root.symlink(b"s", b"inline/target").map_err(|_| "symlink")?;
+            m.root.symlink(b"s", b"inline/target", NewInode::root(0o777)).map_err(|_| "symlink")?;
             m.cache.arm_write(k);
             m.cache.reads_fail_after_write_fault.store(true, O::Release);
             let res = m.root.unlink(b"s");
@@ -10971,7 +10987,7 @@ crate::ktest!(
         let (mut k, mut survived, mut gone) = (1, 0, 0);
         loop {
             let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 236)?;
-            m.root.symlink(b"s", b"inline/target").map_err(|_| "symlink")?;
+            m.root.symlink(b"s", b"inline/target", NewInode::root(0o777)).map_err(|_| "symlink")?;
             let ino = u32::try_from(m.root.lookup(b"s").map_err(|_| "lookup")?.ino()).map_err(|_| "ino")?;
             m.cache.fail_reads_in(dir_block, dir_block + 4096, 0);
             m.cache.arm_write(k);
@@ -11014,7 +11030,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 245)?;
         let data = pattern(PAGE_SIZE + 1000, 3);
-        let f = m.root.create(b"map.bin", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"map.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         kassert_eq!(f.write_at(0, &data).map_err(|_| "write")?, data.len());
         f.sync(false).map_err(|_| "sync")?;
         // A fresh mount of the disk: nothing cached, so the pages are filled
@@ -11065,7 +11081,7 @@ crate::ktest!(
         kassert_eq!(mmap_page(&g, 1 << 52).err(), Some(VfsError::Range));
         kassert_eq!(mmap_page(&g, u64::MAX).err(), Some(VfsError::Range));
         kassert_eq!(mmap_page(&m2.root, 0).err(), Some(VfsError::NoDev));
-        let link = m2.root.symlink(b"link", b"map.bin").map_err(|_| "symlink")?;
+        let link = m2.root.symlink(b"link", b"map.bin", NewInode::root(0o777)).map_err(|_| "symlink")?;
         kassert_eq!(mmap_page(&link, 0).err(), Some(VfsError::NoDev));
         Ok(())
     }
@@ -11080,7 +11096,7 @@ crate::ktest!(
         use crate::vfs::mmap_page;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 249)?;
-        let f = m.root.create(b"gone.bin", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"gone.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         kassert_eq!(f.write_at(0, &pattern(PAGE_SIZE, 5)).map_err(|_| "write")?, PAGE_SIZE);
         f.sync(false).map_err(|_| "sync")?;
         ext4_inode(&f)?.pages.lock().remove_from(0); // nothing cached to hand out
@@ -11106,7 +11122,7 @@ crate::ktest!(
         use core::sync::atomic::Ordering as O;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 250)?;
         let data = pattern(2 * PAGE_SIZE, 9);
-        let f = m.root.create(b"bad.bin", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"bad.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         kassert_eq!(f.write_at(0, &data).map_err(|_| "write")?, data.len());
         f.sync(false).map_err(|_| "sync")?;
         let e = ext4_inode(&f)?;
@@ -11147,7 +11163,7 @@ crate::ktest!(
         use core::sync::atomic::Ordering as O;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 199)?;
         let data = pattern(PAGE_SIZE + 5, 17);
-        let f = m.root.create(b"fill.bin", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"fill.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         kassert_eq!(f.write_at(0, &data).map_err(|_| "write")?, data.len());
         f.sync(false).map_err(|_| "sync")?;
         let e = ext4_inode(&f)?;
@@ -11191,7 +11207,7 @@ crate::ktest!(
         use page_cache::{DETACHED_QUOTA, DETACHED_QUOTA_PAGES, DetachedQuotaGuard, detached_cached_pages};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 251)?;
         let data = pattern(PAGE_SIZE, 13);
-        let f = m.root.create(b"sparse.bin", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"sparse.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         kassert_eq!(f.write_at(0, &data).map_err(|_| "write")?, PAGE_SIZE);
         f.truncate(4 * PAGE_SIZE as u64).map_err(|_| "truncate")?; // pages 1-3: holes
         f.sync(false).map_err(|_| "sync")?;
@@ -11247,7 +11263,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 247)?;
         let old = pattern(PAGE_SIZE, 11);
-        let f = m.root.create(b"shared.bin", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"shared.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         kassert_eq!(f.write_at(0, &old).map_err(|_| "write")?, PAGE_SIZE);
         f.sync(false).map_err(|_| "sync")?; // on disk, and the page clean
         let mapped = mmap_page(&f, 0).map_err(|_| "map")?;
@@ -11303,7 +11319,7 @@ crate::ktest!(
         let tables = &m.tables;
         let data = pattern(2 * PAGE_SIZE + 100, 9);
         for name in ["kept", "freed"] {
-            let f = m.root.create(name.as_bytes(), 0o644).map_err(why("create"))?;
+            let f = m.root.create(name.as_bytes(), NewInode::root(0o644)).map_err(why("create"))?;
             kassert_eq!(f.write_at(0, &data).map_err(why("write"))?, data.len());
             f.sync(false).map_err(why("sync"))?;
         }
@@ -11355,7 +11371,7 @@ crate::ktest!(
         kassert!(!m.cache.frozen() && !m.fs.shared.cache.frozen());
         // An operation through the public API is refused meanwhile, and
         // doesn't settle it either.
-        kassert_eq!(m.root.create(b"late", 0o644).err(), Some(VfsError::RoFs));
+        kassert_eq!(m.root.create(b"late", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
         kassert!(!m.cache.frozen() && !m.fs.shared.cache.frozen());
         // The cache still takes the running operation's writes.
         kassert!(m.fs.shared.state.lock().bcache.write_at(off, &[0u8; 4]).is_ok());
@@ -11379,7 +11395,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 383)?;
-        let f = m.root.create(b"f", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create")?;
         m.root.link(b"g", &f).map_err(|_| "link")?;
         let ino = u32::try_from(f.ino()).map_err(|_| "ino")?;
         let off = inode_offset(&m.fs, ino)?;
@@ -11405,14 +11421,14 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 360)?;
-        let f = m.root.create(b"f", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create")?;
         m.cache.fail_writes_uncounted.store(true, Ordering::Release);
         let res = f.set_mode(0o600);
         m.cache.clear();
         kassert_eq!(res, Err(VfsError::Io));
         kassert!(!m.fs.errored() && !m.fs.read_only());
         f.set_mode(0o600).map_err(|_| "chmod after")?;
-        m.root.create(b"g", 0o644).map_err(|_| "create after")?;
+        m.root.create(b"g", NewInode::root(0o644)).map_err(|_| "create after")?;
         Ok(())
     }
 );
@@ -11427,9 +11443,9 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 361)?;
         let res = page_cache::with_reclaim_visible(&m.fs, || -> Result<Result<usize, VfsError>, &'static str> {
-            let a = m.root.create(b"a", 0o644).map_err(|_| "create a")?;
+            let a = m.root.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
             kassert_eq!(a.write_at(0, &pattern(4 * PAGE_SIZE, 3)).map_err(|_| "write a")?, 4 * PAGE_SIZE);
-            let b = m.root.create(b"b", 0o644).map_err(|_| "create b")?;
+            let b = m.root.create(b"b", NewInode::root(0o644)).map_err(|_| "create b")?;
             // Reclaim to nothing: `a`'s dirty pages are written back first.
             page_cache::set_ext4_limits_for_test(Some((0, usize::MAX)));
             m.cache.arm_write(1);
@@ -11489,21 +11505,21 @@ crate::ktest!(
         for (op, minor) in [("unlink", 349u32), ("rename", 350), ("rmdir", 351)] {
             let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), minor)?;
             let t = &m.tables;
-            let victim = m.root.create(b"victim", 0o644).map_err(why("create victim"))?;
-            let keep = m.root.create(b"keep", 0o644).map_err(why("create keep"))?;
+            let victim = m.root.create(b"victim", NewInode::root(0o644)).map_err(why("create victim"))?;
+            let keep = m.root.create(b"keep", NewInode::root(0o644)).map_err(why("create keep"))?;
             kassert_eq!(keep.write_at(0, b"kept").map_err(why("write keep"))?, 4);
-            let b = m.root.create(b"big", 0o644).map_err(why("create big"))?;
+            let b = m.root.create(b"big", NewInode::root(0o644)).map_err(why("create big"))?;
             kassert_eq!(b.write_at(0, &big).map_err(why("write big"))?, big.len());
-            let other = m.root.mkdir(b"other", 0o755).map_err(why("mkdir other"))?;
-            drop(m.root.mkdir(b"empty", 0o755).map_err(why("mkdir empty"))?);
-            drop(m.root.mkdir(b"dir", 0o755).map_err(why("mkdir dir"))?);
+            let other = m.root.mkdir(b"other", NewInode::root(0o755)).map_err(why("mkdir other"))?;
+            drop(m.root.mkdir(b"empty", NewInode::root(0o755)).map_err(why("mkdir empty"))?);
+            drop(m.root.mkdir(b"dir", NewInode::root(0o755)).map_err(why("mkdir dir"))?);
             m.fs.sync().map_err(why("sync"))?;
             // Dirty state the device hasn't got: a page and the times of
             // `keep`, and a create's blocks (its directory block, bitmap,
             // descriptor and superblock: blocks reading `big` doesn't
             // touch, so they go cold in the cache).
             kassert_eq!(keep.write_at(0, b"KEPT").map_err(why("rewrite keep"))?, 4);
-            drop(other.create(b"x", 0o644).map_err(why("create other/x"))?);
+            drop(other.create(b"x", NewInode::root(0o644)).map_err(why("create other/x"))?);
             kassert_eq!(ext4(&b)?.reclaim_clean_pages(usize::MAX), 80);
             kassert!(!m.fs.read_only() && !m.fs.errored());
             kassert_eq!(mode_cell(&m), Value::Text(String::from("rw")));
@@ -11546,9 +11562,9 @@ crate::ktest!(
             // The adapter's own checks, and an inode open before.
             let r = &m.root;
             let refused: [(&str, Result<(), VfsError>); 13] = [
-                ("create", r.create(b"n", 0o644).map(drop)),
-                ("mkdir", r.mkdir(b"n", 0o755).map(drop)),
-                ("symlink", r.symlink(b"n", b"/keep").map(drop)),
+                ("create", r.create(b"n", NewInode::root(0o644)).map(drop)),
+                ("mkdir", r.mkdir(b"n", NewInode::root(0o755)).map(drop)),
+                ("symlink", r.symlink(b"n", b"/keep", NewInode::root(0o777)).map(drop)),
                 ("link", r.link(b"n", &keep)),
                 ("unlink", r.unlink(b"keep")),
                 ("rmdir", r.rmdir(b"empty")),
@@ -11630,7 +11646,7 @@ crate::ktest!(
             let off = inode_offset(&m.fs, 11)?;
             *m.cache.read_failure_snapshot.lock() = Some((off, [0; 128]));
             m.cache.fail_reads_in_after(4096, 4160, skip, 1);
-            let result = m.root.mknod(b"fifo", InodeType::Fifo, 0o600, DevId::default());
+            let result = m.root.mknod(b"fifo", InodeType::Fifo, NewInode::root(0o600), DevId::default());
             let hit = m.cache.range_reads_left() == 0;
             kassert!(!hit || result.is_err());
             m.cache.clear();
@@ -11759,7 +11775,7 @@ fn check_block_bitmap_mismatch(img: Vec<u8>, padding: Option<usize>) -> Result<(
     let m = mount(img, 350)?;
     let bs = m.fs.shared.state.lock().layout.block_size() as usize;
     let bitmap = block_bitmap_offset(&m.fs)?;
-    m.root.create(b"f", 0o644).map_err(|_| "create before corruption")?;
+    m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create before corruption")?;
     m.fs.sync().map_err(|_| "sync before corruption")?;
     let mut img = image(&m)?;
     let bits = &mut img[bitmap as usize..bitmap as usize + bs];
@@ -11830,7 +11846,7 @@ crate::ktest!(
         kassert!(!m.fs.read_only());
         kassert!(free_inodes(&m.fs) > 0);
         guard_bitmap_scans(&m, 3 * 4096, 4096, 4096);
-        kassert_eq!(m.root.create(b"cannot-create", 0o644).err(), Some(VfsError::Io));
+        kassert_eq!(m.root.create(b"cannot-create", NewInode::root(0o644)).err(), Some(VfsError::Io));
         kassert_eq!(m.cache.range_reads_left(), usize::MAX);
         kassert_eq!(m.cache.range_skip_left(), 0);
         kassert!(went_read_only(&m));
@@ -11849,7 +11865,7 @@ crate::ktest!(
         // A page needs four blocks. With no adjacent free bits, requests
         // are 4,3,2,1, then 3,2,1, then 2,1, then 1 (#350).
         let m = mount(allocation_test_image(false, true), 352)?;
-        let f = m.root.create(b"fragmented", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"fragmented", NewInode::root(0o644)).map_err(|_| "create")?;
         let before = image(&m)?;
         let bitmap = block_bitmap_offset(&m.fs)?;
         // Six full run scans; free-bit probes read 13 bytes, successful run
@@ -11892,7 +11908,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(allocation_test_image(true, true), 354)?;
-        let f = m.root.create(b"wrap", 0o644).map_err(|_| "create in group 1")?;
+        let f = m.root.create(b"wrap", NewInode::root(0o644)).map_err(|_| "create in group 1")?;
         kassert_eq!(f.ino(), 33);
         let before = image(&m)?;
         let bitmap = inode_group_bitmap(&m, &f)?;
@@ -11929,7 +11945,7 @@ crate::ktest!(
         w16(&mut img, 2 * 1024 + 32 + 0x0c, 1); // group 1 free blocks
         w32(&mut img, 1024 + 0x0c, 17); // total free blocks
         let m = mount(img, 356)?;
-        let f = m.root.create(b"wrap-map", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"wrap-map", NewInode::root(0o644)).map_err(|_| "create")?;
         kassert_eq!(f.ino(), 33);
         let bitmap = inode_group_bitmap(&m, &f)?;
         // Two scan reads, the set's pre-read, and one checksum read.
@@ -11966,7 +11982,7 @@ crate::ktest!(
         // block count; its undo must still write into the stopped cache.
         // Dir::init scans once; undo frees the inode without allocating a block.
         guard_bitmap_scans(&m, bitmap, 4096, 4096);
-        kassert_eq!(m.root.mkdir(b"failed-dir", 0o755).err(), Some(VfsError::Io));
+        kassert_eq!(m.root.mkdir(b"failed-dir", NewInode::root(0o755)).err(), Some(VfsError::Io));
         kassert!(m.cache.writes.load(Ordering::Acquire) > 4);
         kassert!(went_read_only(&m));
         kassert_eq!(m.cache.range_skip_left(), 0);
@@ -11990,7 +12006,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         for device_first in [true, false] {
             let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 359)?;
-            let f = m.root.create(b"f", 0o644).map_err(|_| "create")?;
+            let f = m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create")?;
             let ino = NonZeroU32::new(f.ino() as u32).ok_or("ino")?;
             let bitmap = block_bitmap_offset(&m.fs)?;
             let mut img = image(&m)?;
@@ -12041,7 +12057,7 @@ crate::ktest!(
         // write must return its EIO, not retry three blocks and succeed.
         for kind in 0..3 {
             let m = mount(allocation_test_image(true, true), 350)?;
-            let f = m.root.create(b"f", 0o644).map_err(|_| "create")?;
+            let f = m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create")?;
             let ino = NonZeroU32::new(f.ino() as u32).ok_or("ino")?;
             // Group 0 has the contiguous run after group 1 is searched.
             let bitmap = block_bitmap_offset(&m.fs)?;
@@ -12091,7 +12107,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 360)?;
-        let f = m.root.create(b"f", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create")?;
         m.fs.sync().map_err(|_| "sync setup")?;
         let dev_before = m.dev_bytes();
         // Model the interval between trip_corrupt's stop_writeback and
@@ -12133,7 +12149,7 @@ fn assert_mount_forced_ro(img: Vec<u8>, minor: u32, why: &str) -> Result<(), &'s
     let m = ktest_util::mount(img.clone(), minor)?;
     kassert!(m.fs.read_only());
     kassert!(!m.fs.errored()); // a forced mount, not a runtime write failure
-    kassert_eq!(m.root.create(b"refused", 0o644).err(), Some(VfsError::RoFs));
+    kassert_eq!(m.root.create(b"refused", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
     kassert_eq!(m.fs.sync(), Ok(()));
     kassert_eq!(m.cache.writes.load(Ordering::Acquire), 0);
     kassert_eq!(m.dev_bytes(), img);
@@ -12159,7 +12175,7 @@ crate::ktest!(
         ] {
             let m = mount(img, minor)?;
             kassert!(!m.fs.read_only());
-            let f = m.root.create(b"mount-check", 0o644).map_err(|_| "create")?;
+            let f = m.root.create(b"mount-check", NewInode::root(0o644)).map_err(|_| "create")?;
             kassert_eq!(f.write_at(0, b"persist"), Ok(7));
             m.fs.sync().map_err(|_| "sync")?;
             let again = mount(image(&m)?, minor)?;
@@ -12186,8 +12202,8 @@ fn mount_check_files(extents: bool) -> Result<(Vec<u8>, usize, usize), &'static 
     use self::ktest_util::*;
     let img = if extents { crate::vfs::build_minimal_ext4_image_blocks(256) } else { build_1k_blockmap_image(128) };
     let m = mount(img, 404)?;
-    let a = m.root.create(b"a", 0o644).map_err(|_| "create a")?;
-    let b = m.root.create(b"b", 0o644).map_err(|_| "create b")?;
+    let a = m.root.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
+    let b = m.root.create(b"b", NewInode::root(0o644)).map_err(|_| "create b")?;
     a.write_at(0, b"a").map_err(|_| "write a")?;
     b.write_at(0, b"b").map_err(|_| "write b")?;
     m.fs.sync().map_err(|_| "sync files")?;
@@ -12250,7 +12266,7 @@ crate::ktest!(
         kassert_eq!(mount_check_report(&img).map_err(|_| "check leak")?.leaked_blocks, 1);
         let m = ktest_util::mount(img, 409)?;
         kassert!(!m.fs.read_only());
-        kassert!(m.root.create(b"allowed", 0o644).is_ok());
+        kassert!(m.root.create(b"allowed", NewInode::root(0o644)).is_ok());
         Ok(())
     }
 );
@@ -12277,7 +12293,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_vfs::ext4::{AllocationError, AllocationInconsistency};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 412)?;
-        let f = m.root.create(b"victim", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"victim", NewInode::root(0o644)).map_err(|_| "create")?;
         f.write_at(0, b"allocated data").map_err(|_| "write")?;
         m.fs.sync().map_err(|_| "sync setup")?;
         let ino = f.ino() as u32;
@@ -12364,7 +12380,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         for img in [crate::vfs::build_minimal_ext4_image_blocks(256), build_1k_blockmap_image(256)] {
             let m = mount(img, 417)?;
-            let f = m.root.create(b"file", 0o644).map_err(|_| "create")?;
+            let f = m.root.create(b"file", NewInode::root(0o644)).map_err(|_| "create")?;
             f.write_at(0, &vec![42; 20 * 1024]).map_err(|_| "write")?;
             m.fs.sync().map_err(|_| "sync")?;
             remount_ro_checked(&m)?;
@@ -12373,19 +12389,19 @@ crate::ktest!(
             drop(f);
             m.root.unlink(b"file").map_err(|_| "unlink")?;
             remount_ro_checked(&m)?;
-            m.root.mkdir(b"dir", 0o755).map_err(|_| "mkdir")?;
+            m.root.mkdir(b"dir", NewInode::root(0o755)).map_err(|_| "mkdir")?;
             remount_ro_checked(&m)?;
             m.root.rmdir(b"dir").map_err(|_| "rmdir")?;
             remount_ro_checked(&m)?;
             for (name, target) in [(&b"short"[..], &b"target"[..]), (&b"long"[..], &vec![b'x'; 100][..])] {
-                let sym = m.root.symlink(name, target).map_err(|_| "symlink")?;
+                let sym = m.root.symlink(name, target, NewInode::root(0o777)).map_err(|_| "symlink")?;
                 kassert_eq!(sym.readlink().map_err(|_| "readlink")?, target);
                 remount_ro_checked(&m)?;
                 m.root.unlink(name).map_err(|_| "unlink symlink")?;
                 remount_ro_checked(&m)?;
             }
-            m.root.create(b"a", 0o644).map_err(|_| "create a")?;
-            m.root.create(b"b", 0o644).map_err(|_| "create b")?;
+            m.root.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
+            m.root.create(b"b", NewInode::root(0o644)).map_err(|_| "create b")?;
             m.root.rename(b"a", &m.root, b"c", RenameFlags::default()).map_err(|_| "rename")?;
             remount_ro_checked(&m)?;
             m.root.rename(b"b", &m.root, b"c", RenameFlags(RenameFlags::EXCHANGE)).map_err(|_| "exchange")?;
@@ -12393,12 +12409,12 @@ crate::ktest!(
             m.root.rename(b"b", &m.root, b"c", RenameFlags::default()).map_err(|_| "rename over existing")?;
             remount_ro_checked(&m)?;
             for (name, kind) in [(b"regular".as_slice(), InodeType::File), (b"fifo", InodeType::Fifo)] {
-                m.root.mknod(name, kind, 0o600, DevId::makedev(1, 3)).map_err(|_| "mknod")?;
+                m.root.mknod(name, kind, NewInode::root(0o600), DevId::makedev(1, 3)).map_err(|_| "mknod")?;
                 remount_ro_checked(&m)?;
                 m.root.unlink(name).map_err(|_| "unlink node")?;
                 remount_ro_checked(&m)?;
             }
-            let held = m.root.create(b"held", 0o644).map_err(|_| "create held")?;
+            let held = m.root.create(b"held", NewInode::root(0o644)).map_err(|_| "create held")?;
             held.write_at(0, b"still readable").map_err(|_| "write held")?;
             m.fs.sync().map_err(|_| "sync held")?;
             let open = lumen_vfs::OpenGuard::try_new(Arc::clone(&held)).map_err(|_| "open")?;
@@ -12421,7 +12437,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_vfs::ext4::AllocationReport;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 419)?;
-        let sym = m.root.symlink(b"sym", b"target").map_err(|_| "symlink")?;
+        let sym = m.root.symlink(b"sym", b"target", NewInode::root(0o777)).map_err(|_| "symlink")?;
         let off = inode_offset(&m.fs, sym.ino() as u32)? as usize;
         let mut img = image(&m)?;
         // No data block: i_blocks accounts for the external xattr alone.
@@ -12454,8 +12470,8 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_vfs::ext4::AllocationReport;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 421)?;
-        let a = m.root.create(b"a", 0o644).map_err(|_| "create a")?;
-        let b = m.root.create(b"b", 0o644).map_err(|_| "create b")?;
+        let a = m.root.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
+        let b = m.root.create(b"b", NewInode::root(0o644)).map_err(|_| "create b")?;
         let a_off = inode_offset(&m.fs, a.ino() as u32)? as usize;
         let b_off = inode_offset(&m.fs, b.ino() as u32)? as usize;
         let mut img = image(&m)?;
@@ -12503,7 +12519,10 @@ crate::ktest!(
 
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 478)?;
         let free_i = free_inodes(&m.fs);
-        let sock = m.root.mknod(b"sock", InodeType::Socket, 0o755, DevId::default()).map_err(|_| "mknod sock")?;
+        let sock = m
+            .root
+            .mknod(b"sock", InodeType::Socket, NewInode::root(0o755), DevId::default())
+            .map_err(|_| "mknod sock")?;
         let st = sock.stat().map_err(|_| "stat sock")?;
         kassert_eq!(st.inode_type, InodeType::Socket);
         kassert_eq!(st.mode, 0o755);
@@ -12512,7 +12531,10 @@ crate::ktest!(
         kassert_eq!(st.nlink, 1);
 
         // Duplicate name fails with EEXIST.
-        kassert_eq!(m.root.mknod(b"sock", InodeType::Socket, 0o755, DevId::default()).err(), Some(VfsError::Exist));
+        kassert_eq!(
+            m.root.mknod(b"sock", InodeType::Socket, NewInode::root(0o755), DevId::default()).err(),
+            Some(VfsError::Exist)
+        );
 
         // Inspect on-disk inode: S_IFSOCK mode, no EXTENTS flag, 0 blocks, and all 60 i_block bytes zeroed.
         let off = inode_offset(&m.fs, sock.ino() as u32)? as usize;
@@ -12548,7 +12570,7 @@ crate::ktest!(
         const MAX_EVICT: usize = 2;
         const PREFIX: usize = MAX_EVICT + 1;
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 222)?;
-        let f = m.root.create(b"mapped-prefix", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"mapped-prefix", NewInode::root(0o644)).map_err(|_| "create")?;
         let data = pattern((PREFIX + MAX_EVICT) * PAGE_SIZE, 9);
         f.write_at(0, &data).map_err(|_| "write")?;
         let f4 = m.fs.lookup_live_by_lock_id(f.lock_id()).ok_or("live")?;
@@ -12577,7 +12599,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
 
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 223)?;
-        let f = m.root.create(b"gate-reclaim", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"gate-reclaim", NewInode::root(0o644)).map_err(|_| "create")?;
         let p0 = pattern(PAGE_SIZE, 11);
         let p1 = pattern(PAGE_SIZE, 22);
         // Write page 0 and flush it to disk so it is cached & clean; then dirty page 1.
@@ -12612,7 +12634,7 @@ crate::ktest!(
         use core::sync::atomic::AtomicBool;
 
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 225)?;
-        let f = m.root.create(b"gate-write", 0o644).map_err(|_| "create")?;
+        let f = m.root.create(b"gate-write", NewInode::root(0o644)).map_err(|_| "create")?;
         let payload = b"after-gate-reopen";
 
         let (closer, release) = crate::vfs::snap_gate::close_until_flag(m.fs.gate(), "write-closer")?;
@@ -12668,7 +12690,7 @@ crate::ktest!(
             .map_err(|_| "mount_with_snap")?;
         let root = fs.root_inode();
 
-        let a = root.create(b"first", 0o644).map_err(|_| "create first")?;
+        let a = root.create(b"first", NewInode::root(0o644)).map_err(|_| "create first")?;
         let a_ino = a.ino();
         let a_gen = fs.lookup_live_by_lock_id(a.lock_id()).ok_or("live a")?.generation;
         kassert!(a_gen != 0);
@@ -12678,7 +12700,7 @@ crate::ktest!(
         root.unlink(b"first").map_err(|_| "unlink first")?;
         drop(a);
 
-        let b = root.create(b"second", 0o644).map_err(|_| "create second")?;
+        let b = root.create(b"second", NewInode::root(0o644)).map_err(|_| "create second")?;
         let b_ino = b.ino();
         let b_gen = fs.lookup_live_by_lock_id(b.lock_id()).ok_or("live b")?.generation;
         kassert_eq!(b_ino, a_ino);
@@ -12705,17 +12727,18 @@ crate::ktest!(
         // - `reuse_old`: unlinked and its disk_ino reused by `reuse_new` (same Regular type,
         //   different i_generation) after snapshot; `reuse_new` must become stale.
         // - `unlinked_after`: kept open and unlinked after snapshot (detached), must stay valid.
-        let stay = s.root.create(b"stay", 0o644).map_err(|_| "create stay")?;
+        let stay = s.root.create(b"stay", NewInode::root(0o644)).map_err(|_| "create stay")?;
         stay.write_at(0, b"before-stay").map_err(|_| "write stay")?;
         stay.set_owner(Some(1000), Some(1000)).map_err(|_| "chown stay pre")?;
         let pre_mtime = Timespec { sec: 1_700_000_123, nsec: 0 };
         stay.set_times(SetTime::Set(pre_mtime), SetTime::Set(pre_mtime)).map_err(|_| "utimes stay pre")?;
 
-        let reuse_old = s.root.create(b"reuse_old", 0o644).map_err(|_| "create reuse_old")?;
+        let reuse_old = s.root.create(b"reuse_old", NewInode::root(0o644)).map_err(|_| "create reuse_old")?;
         reuse_old.write_at(0, b"before-reuse").map_err(|_| "write reuse_old")?;
         let reuse_ino = reuse_old.ino();
         let reuse_old_gen = s.fs.lookup_live_by_lock_id(reuse_old.lock_id()).ok_or("live reuse_old")?.generation;
-        let unlinked_after = s.root.create(b"unlinked_after", 0o644).map_err(|_| "create unlinked_after")?;
+        let unlinked_after =
+            s.root.create(b"unlinked_after", NewInode::root(0o644)).map_err(|_| "create unlinked_after")?;
         unlinked_after.write_at(0, b"detached-bytes").map_err(|_| "write detached")?;
         s.fs.sync().map_err(|_| "sync pre-snap")?;
         s.snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
@@ -12729,12 +12752,12 @@ crate::ktest!(
         stay.set_times(SetTime::Set(post_mtime), SetTime::Set(post_mtime)).map_err(|_| "utimes stay post")?;
 
         // 2. Create `freed` (will be unallocated after undo).
-        let freed = s.root.create(b"freed", 0o644).map_err(|_| "create freed")?;
+        let freed = s.root.create(b"freed", NewInode::root(0o644)).map_err(|_| "create freed")?;
         freed.write_at(0, b"ephemeral").map_err(|_| "write freed")?;
 
         // 3. Create `after_dir`, mount a child tmpfs onto it in `ns`, and clone `ns` into `ns2`
         //    so both registered namespaces hold the stale mount (item 8).
-        let after_dir = s.root.mkdir(b"after_dir", 0o755).map_err(|_| "mkdir after_dir")?;
+        let after_dir = s.root.mkdir(b"after_dir", NewInode::root(0o755)).map_err(|_| "mkdir after_dir")?;
         let lookup = crate::vfs::lookup();
         let after_dir_path =
             resolve_path(&lookup, &ns_root, &ns_root, b"after_dir", ResolveFlags::default()).map_err(|_| "resolve")?;
@@ -12749,7 +12772,7 @@ crate::ktest!(
         //    with the exact same FileType::Regular and disk_ino, keeping `reuse_new` open across undo.
         s.root.unlink(b"reuse_old").map_err(|_| "unlink reuse_old")?;
         drop(reuse_old);
-        let reuse_new = s.root.create(b"reuse_new", 0o644).map_err(|_| "create reuse_new")?;
+        let reuse_new = s.root.create(b"reuse_new", NewInode::root(0o644)).map_err(|_| "create reuse_new")?;
         reuse_new.write_at(0, b"after-reuse").map_err(|_| "write reuse_new")?;
         let reuse_new_gen = s.fs.lookup_live_by_lock_id(reuse_new.lock_id()).ok_or("live reuse_new")?.generation;
         kassert_eq!(reuse_new.ino(), reuse_ino);
@@ -12819,7 +12842,7 @@ crate::ktest!(
         kassert_eq!(compute_cwd_path(&lookup, &ns_root, &after_dir_path), Err(VfsError::NoEnt));
 
         // (f) Volume stays writable after undo.
-        let post = s.root.create(b"post_undo", 0o644).map_err(|_| "create post_undo")?;
+        let post = s.root.create(b"post_undo", NewInode::root(0o644)).map_err(|_| "create post_undo")?;
         post.write_at(0, b"ok").map_err(|_| "write post_undo")?;
         s.fs.sync().map_err(|_| "sync post_undo")?;
 
@@ -12842,7 +12865,7 @@ crate::ktest!(
         let s = snap_ext4(0x72, 64, 64, 228, true)?;
 
         // Pre-snapshot file `a` (2 pages: page 0 starts with "BEFORE", page 1 filled with 'P').
-        let a = s.root.create(b"a", 0o644).map_err(|_| "create a")?;
+        let a = s.root.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
         let mut a_data = alloc::vec![b'A'; 2 * PAGE_SIZE];
         a_data[..6].copy_from_slice(b"BEFORE");
         a_data[PAGE_SIZE..].fill(b'P');
@@ -12852,7 +12875,7 @@ crate::ktest!(
 
         // Post-snapshot: modify `a` in place and create new file `b`.
         a.write_at(0, b"AFTER!").map_err(|_| "modify a")?;
-        let b = s.root.create(b"b", 0o644).map_err(|_| "create b")?;
+        let b = s.root.create(b"b", NewInode::root(0o644)).map_err(|_| "create b")?;
         b.write_at(0, &alloc::vec![b'B'; PAGE_SIZE]).map_err(|_| "write b")?;
 
         let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
@@ -12939,7 +12962,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
 
         let s = snap_ext4(0x73, 12, 4, 229, true)?;
-        let pre = s.root.create(b"pre", 0o644).map_err(|_| "create pre")?;
+        let pre = s.root.create(b"pre", NewInode::root(0o644)).map_err(|_| "create pre")?;
         pre.write_at(0, b"kept").map_err(|_| "write pre")?;
         let fixtures = prepare_store_full_fixtures(&s.fs, 12)?;
         s.snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
@@ -12961,7 +12984,7 @@ crate::ktest!(
         let n = pre.read_at(0, &mut buf).map_err(|_| "read pre")?;
         kassert_eq!(&buf[..n], b"kept");
 
-        let post = s.root.create(b"after-reset", 0o644).map_err(|_| "create after reset")?;
+        let post = s.root.create(b"after-reset", NewInode::root(0o644)).map_err(|_| "create after reset")?;
         post.write_at(0, b"writable").map_err(|_| "write after reset")?;
         s.fs.sync().map_err(|_| "sync after reset")?;
         Ok(())
@@ -12994,13 +13017,13 @@ crate::ktest!(
             true,
         )?;
 
-        let a = root.create(b"a", 0o644).map_err(|_| "create a")?;
+        let a = root.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
         a.write_at(0, b"v1").map_err(|_| "write v1")?;
         fs.sync().map_err(|_| "sync pre")?;
         snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
 
         a.write_at(0, b"v2").map_err(|_| "write v2")?;
-        let b = root.create(b"b", 0o644).map_err(|_| "create b")?;
+        let b = root.create(b"b", NewInode::root(0o644)).map_err(|_| "create b")?;
         b.write_at(0, b"new").map_err(|_| "write b")?;
 
         // Map `a` into a user AddressSpace and fault a page so step 2 also
@@ -13087,7 +13110,7 @@ crate::ktest!(
         let mut hit_err = false;
         for i in 0..32u32 {
             let name = alloc::format!("f{i}");
-            match s.root.create(name.as_bytes(), 0o644) {
+            match s.root.create(name.as_bytes(), NewInode::root(0o644)) {
                 Ok(_) => {}
                 Err(_) => {
                     hit_err = true;
@@ -13101,7 +13124,7 @@ crate::ktest!(
         kassert!(s.fs.errored());
         kassert_eq!(s.fs.trip_cause(), Some(TripCause::StoreFull));
         kassert!(s.fs.read_only());
-        kassert_eq!(s.root.create(b"after-full", 0o644).err(), Some(VfsError::RoFs));
+        kassert_eq!(s.root.create(b"after-full", NewInode::root(0o644)).err(), Some(VfsError::RoFs));
         // Base stayed frozen throughout: zero writes reached base after snapshot 1.
         kassert!(s.base.write_log().is_empty());
         Ok(())
@@ -13143,18 +13166,18 @@ crate::ktest!(
         crate::vfs::namespace::register(&ns);
         let ns_root = ns.root().map_err(|_| "ns root")?;
 
-        let stay = root.create(b"stay", 0o644).map_err(|_| "create stay")?;
+        let stay = root.create(b"stay", NewInode::root(0o644)).map_err(|_| "create stay")?;
         stay.write_at(0, b"before-no-alloc").map_err(|_| "write stay")?;
-        let reuse_old = root.create(b"reuse_old", 0o644).map_err(|_| "create reuse_old")?;
+        let reuse_old = root.create(b"reuse_old", NewInode::root(0o644)).map_err(|_| "create reuse_old")?;
         reuse_old.write_at(0, b"orig").map_err(|_| "write reuse_old")?;
         let reuse_ino = reuse_old.ino();
         fs.sync().map_err(|_| "sync pre")?;
         snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
 
         stay.write_at(0, b"mutated").map_err(|_| "mutate stay")?;
-        let freed = root.create(b"freed", 0o644).map_err(|_| "create freed")?;
+        let freed = root.create(b"freed", NewInode::root(0o644)).map_err(|_| "create freed")?;
         freed.write_at(0, b"temp").map_err(|_| "write freed")?;
-        let mp = root.mkdir(b"mp", 0o755).map_err(|_| "mkdir mp")?;
+        let mp = root.mkdir(b"mp", NewInode::root(0o755)).map_err(|_| "mkdir mp")?;
         let lookup = crate::vfs::lookup();
         let mp_path = resolve_path(&lookup, &ns_root, &ns_root, b"mp", ResolveFlags::default()).map_err(|_| "res")?;
         let child_tmpfs = crate::vfs::tmpfs::Tmpfs::new(DevId::makedev(0, 65521), 64 * 4096);
@@ -13167,7 +13190,8 @@ crate::ktest!(
         {
             let mounted_mp =
                 resolve_path(&lookup, &ns_root, &ns_root, b"mp", ResolveFlags::default()).map_err(|_| "res mounted")?;
-            let child_file = mounted_mp.inode().create(b"cached", 0o644).map_err(|_| "create tmpfs file")?;
+            let child_file =
+                mounted_mp.inode().create(b"cached", NewInode::root(0o644)).map_err(|_| "create tmpfs file")?;
             drop(child_file);
             let _cached = resolve_path(&lookup, &ns_root, &ns_root, b"mp/cached", ResolveFlags::default())
                 .map_err(|_| "res tmpfs file")?;
@@ -13175,7 +13199,7 @@ crate::ktest!(
 
         root.unlink(b"reuse_old").map_err(|_| "unlink reuse_old")?;
         drop(reuse_old);
-        let reuse_new = root.create(b"reuse_new", 0o644).map_err(|_| "create reuse_new")?;
+        let reuse_new = root.create(b"reuse_new", NewInode::root(0o644)).map_err(|_| "create reuse_new")?;
         kassert_eq!(reuse_new.ino(), reuse_ino);
 
         let report = {
@@ -13236,13 +13260,13 @@ crate::ktest!(
         // `stay` sits in inode-table block 0 (ino <= 16); create filler files until
         // `reuse_old` lands in inode-table block 1 (ino >= 17) so step 7 revalidates
         // root + `stay` first and hits our injected read error on `reuse_new`.
-        let stay = root.create(b"stay", 0o644).map_err(|_| "create stay")?;
+        let stay = root.create(b"stay", NewInode::root(0o644)).map_err(|_| "create stay")?;
         stay.write_at(0, b"before-stay").map_err(|_| "write stay")?;
         let mut fillers = Vec::new();
         let mut reuse_old = None;
         for i in 0..24u32 {
             let name = alloc::format!("fill_{i}");
-            let f = root.create(name.as_bytes(), 0o644).map_err(|_| "create filler")?;
+            let f = root.create(name.as_bytes(), NewInode::root(0o644)).map_err(|_| "create filler")?;
             if f.ino() >= 17 {
                 f.write_at(0, b"before-reuse").map_err(|_| "write reuse_old")?;
                 reuse_old = Some((name, f));
@@ -13262,7 +13286,7 @@ crate::ktest!(
         stay.write_at(0, b"after-stay").map_err(|_| "mutate stay")?;
         root.unlink(reuse_name.as_bytes()).map_err(|_| "unlink reuse_old")?;
         drop(reuse_old);
-        let reuse_new = root.create(b"reuse_new", 0o644).map_err(|_| "create reuse_new")?;
+        let reuse_new = root.create(b"reuse_new", NewInode::root(0o644)).map_err(|_| "create reuse_new")?;
         reuse_new.write_at(0, b"after-reuse").map_err(|_| "write reuse_new")?;
         kassert_eq!(reuse_new.ino() as u32, reuse_ino);
 
@@ -13320,7 +13344,7 @@ crate::ktest!(
         let ns = crate::vfs::namespace::MntNamespace::new(s.fs.clone(), 0).map_err(|_| "ns")?;
         let ns_root = ns.root().map_err(|_| "ns root")?;
 
-        let orig = s.root.create(b"orig", 0o644).map_err(|_| "create orig")?;
+        let orig = s.root.create(b"orig", NewInode::root(0o644)).map_err(|_| "create orig")?;
         orig.write_at(0, b"original-bytes").map_err(|_| "write orig")?;
         let orig_ino = orig.ino();
         let orig_gen = s.fs.lookup_live_by_lock_id(orig.lock_id()).ok_or("orig live")?.generation;
@@ -13332,7 +13356,7 @@ crate::ktest!(
         s.root.unlink(b"orig").map_err(|_| "unlink orig")?;
         drop(orig);
         let reused_id = {
-            let reused = s.root.create(b"reused", 0o644).map_err(|_| "create reused")?;
+            let reused = s.root.create(b"reused", NewInode::root(0o644)).map_err(|_| "create reused")?;
             reused.write_at(0, b"reused-bytes").map_err(|_| "write reused")?;
             kassert_eq!(reused.ino(), orig_ino);
             // Populate dcache/icache so `reused` stays alive into `snapshot_live()` and drops to
@@ -13359,7 +13383,7 @@ crate::ktest!(
         // cannot resurrect the stale object on subsequent lookup.
         drop(fresh);
         s.root.unlink(b"orig").map_err(|_| "unlink orig 2")?;
-        let reused2 = s.root.create(b"reused2", 0o644).map_err(|_| "create reused2")?;
+        let reused2 = s.root.create(b"reused2", NewInode::root(0o644)).map_err(|_| "create reused2")?;
         reused2.write_at(0, b"reused2-bytes").map_err(|_| "write reused2")?;
         kassert_eq!(reused2.ino(), orig_ino);
         let reused2_id = reused2.lock_id();
@@ -13457,7 +13481,7 @@ crate::ktest!(
         )?;
         let sim = sim_ref.lock().take().ok_or("missing PinSimCache")?;
 
-        let f = root.create(b"pinned", 0o644).map_err(|_| "create")?;
+        let f = root.create(b"pinned", NewInode::root(0o644)).map_err(|_| "create")?;
         f.write_at(0, b"v1").map_err(|_| "write v1")?;
         fs.sync().map_err(|_| "sync")?;
         snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
@@ -13500,7 +13524,7 @@ crate::ktest!(
         // First undo runs `remount_fresh` / `reload_in_place`.
         s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest).map_err(|_| "undo 1")?;
 
-        let f = s.root.create(b"f", 0o644).map_err(|_| "create f")?;
+        let f = s.root.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
         f.write_at(0, b"f-bytes").map_err(|_| "write f")?;
         let f_ino = f.ino();
         let f_gen = s.fs.lookup_live_by_lock_id(f.lock_id()).ok_or("live f")?.generation;
@@ -13514,7 +13538,7 @@ crate::ktest!(
         // Unlink F, drop it, create G on the same inode number, hold G across undo.
         s.root.unlink(b"f").map_err(|_| "unlink f")?;
         drop(f);
-        let g = s.root.create(b"g", 0o644).map_err(|_| "create g")?;
+        let g = s.root.create(b"g", NewInode::root(0o644)).map_err(|_| "create g")?;
         g.write_at(0, b"g-bytes").map_err(|_| "write g")?;
         kassert_eq!(g.ino(), f_ino);
         let g_gen = s.fs.lookup_live_by_lock_id(g.lock_id()).ok_or("live g")?.generation;
@@ -13625,7 +13649,7 @@ crate::ktest!(
         )?;
         kassert!(!fs.read_only());
 
-        let f = root.create(b"j", 0o644).map_err(|_| "create j")?;
+        let f = root.create(b"j", NewInode::root(0o644)).map_err(|_| "create j")?;
         f.write_at(0, b"before-j").map_err(|_| "write before-j")?;
         fs.sync().map_err(|_| "sync pre")?;
         snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
@@ -13698,8 +13722,8 @@ crate::ktest!(
             s.snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
 
             // Files created after the snapshot will be retired stale by `live_undo`.
-            let flock_inode = s.root.create(b"lock-flock", 0o644).map_err(|_| "create flock file")?;
-            let posix_inode = s.root.create(b"lock-posix", 0o644).map_err(|_| "create posix file")?;
+            let flock_inode = s.root.create(b"lock-flock", NewInode::root(0o644)).map_err(|_| "create flock file")?;
+            let posix_inode = s.root.create(b"lock-posix", NewInode::root(0o644)).map_err(|_| "create posix file")?;
 
             let rw = OpenFlags::from_bits(OpenFlags::O_RDWR);
             let f_a = KernelFile::new_unchecked_flags(Arc::clone(&flock_inode), Arc::from(&b"/lock-flock"[..]), rw)
@@ -13801,7 +13825,7 @@ crate::ktest!(
         s.snap.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
 
         // Create a 2-page file after the snapshot so `live_undo` retires it stale.
-        let f = s.root.create(b"stale-fork", 0o644).map_err(|_| "create stale-fork")?;
+        let f = s.root.create(b"stale-fork", NewInode::root(0o644)).map_err(|_| "create stale-fork")?;
         let mut data = alloc::vec![b'A'; 2 * PAGE_SIZE];
         data[PAGE_SIZE..].fill(b'B');
         f.write_at(0, &data).map_err(|_| "write stale-fork")?;
@@ -13903,7 +13927,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         for point in [UndoAuditPoint::Precheck, UndoAuditPoint::Commit] {
             let s = audit_undo_fixture(240)?;
-            let file = s.root.create(b"kept", 0o644).map_err(|_| "create")?;
+            let file = s.root.create(b"kept", NewInode::root(0o644)).map_err(|_| "create")?;
             file.write_at(0, b"before").map_err(|_| "before")?;
             s.fs.sync().map_err(|_| "sync before")?;
             s.snap.take_snapshot("audit-race", 0).map_err(|_| "snapshot")?;
@@ -13970,5 +13994,98 @@ crate::ktest!(
             kassert_eq!(reopened.status().open_layer_blocks, 0);
         }
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn created_inodes_carry_their_final_owner_on_ext4_and_tmpfs() {
+        use super::{KernelVfsTables, cred, tmpfs::Tmpfs};
+        use crate::{kassert, kassert_eq, linux::process};
+        use lumen_cred::Creds;
+        use lumen_vfs::{OpenFlags, VfsCacheOps, ops};
+
+        process::in_test_process(|_| {
+            let ext = ktest_util::mount(super::build_minimal_ext4_image_blocks(256), 667)?;
+            let tmp = Tmpfs::new(DevId::makedev(0, 668), 64 * 4096);
+            let tables = KernelVfsTables::new(cred::permission, cred::new_inode);
+            tables.mount_root(tmp.clone()).map_err(|_| "mount tmpfs")?;
+            let parent_owner = NewInode { uid: 0, gid: 65578, mode: 0o2777 };
+            ext.root.mkdir(b"parent", parent_owner).map_err(|_| "ext4 parent")?;
+            tmp.root_inode().mkdir(b"parent", parent_owner).map_err(|_| "tmpfs parent")?;
+            let p = process::current_process();
+            p.update_creds(|_| Ok((Creds::sandbox(70000, 70000, 0).unwrap(), ()))).map_err(|_| "credentials")?;
+            // One literal oracle for live metadata and a rebuilt inode (VFS cache dropped).
+            let expected = [
+                (b"file".as_slice(), InodeType::File, 0o755),
+                (b"dir", InodeType::Dir, 0o2755),
+                (b"fifo", InodeType::Fifo, 0o755),
+                (b"socket", InodeType::Socket, 0o755),
+                (b"link", InodeType::Symlink, 0o777),
+                (b"slow-link", InodeType::Symlink, 0o777),
+                (b"masked-file", InodeType::File, 0o765),
+                (b"masked-node", InodeType::Fifo, 0o765),
+                (b"masked-dir", InodeType::Dir, 0o2765),
+                (b"mode-ignored", InodeType::Symlink, 0o777),
+            ];
+            *ext.cache.first_writes.lock() = Some(alloc::collections::BTreeMap::new());
+            for (env, on_ext4) in [(&ext.tables, true), (&tables, false)] {
+                let file = ops::open_inode(env, None, b"/parent/file", OpenFlags(OpenFlags::O_CREAT), 0o2755, 0)
+                    .map_err(|_| "create file")?
+                    .0;
+                let dir = ops::mkdir_at(env, None, b"/parent/dir", 0o2755, 0).map_err(|_| "create dir")?;
+                let fifo = ops::mknod_at(env, None, b"/parent/fifo", InodeType::Fifo, 0o2755, 0, DevId::default())
+                    .map_err(|_| "create fifo")?;
+                let socket =
+                    ops::mknod_at(env, None, b"/parent/socket", InodeType::Socket, 0o2755, 0, DevId::default())
+                        .map_err(|_| "create socket")?;
+                let link = ops::symlink_at(env, b"file", None, b"/parent/link").map_err(|_| "create link")?;
+                let slow =
+                    ops::symlink_at(env, &[b'x'; 80], None, b"/parent/slow-link").map_err(|_| "create slow link")?;
+                let masked_file =
+                    ops::open_inode(env, None, b"/parent/masked-file", OpenFlags(OpenFlags::O_CREAT), 0o2775, 0o010)
+                        .map_err(|_| "create masked file")?
+                        .0;
+                let masked_node =
+                    ops::mknod_at(env, None, b"/parent/masked-node", InodeType::Fifo, 0o2775, 0o010, DevId::default())
+                        .map_err(|_| "create masked node")?;
+                let masked_dir =
+                    ops::mkdir_at(env, None, b"/parent/masked-dir", 0o2775, 0o010).map_err(|_| "create masked dir")?;
+                let parent = env.root_inode().map_err(|_| "root")?.lookup(b"parent").map_err(|_| "parent")?;
+                let ignored = parent
+                    .symlink(b"mode-ignored", b"file", NewInode { uid: 70000, gid: 65578, mode: 0o600 })
+                    .map_err(|_| "direct symlink")?;
+                for (inode, &(_, kind, mode)) in
+                    [file, dir, fifo, socket, link, slow, masked_file, masked_node, masked_dir, ignored]
+                        .into_iter()
+                        .zip(&expected)
+                {
+                    let got = inode.stat().map_err(|_| "created stat")?;
+                    kassert_eq!(got.inode_type, kind);
+                    kassert_eq!((got.uid, got.gid, got.mode & 0o7777), (70000, 65578, mode));
+                    if on_ext4 {
+                        // FaultCache captures the actual create method's first
+                        // inode write, before any subsequent write can fix it up.
+                        let offset = ktest_util::inode_offset(&ext.fs, inode.ino() as u32)?;
+                        let writes = ext.cache.first_writes.lock();
+                        let bytes = writes.as_ref().and_then(|w| w.get(&offset)).ok_or("missing first write")?;
+                        let word = |at| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                        kassert!(bytes.len() >= 128);
+                        let uid = u32::from(word(2)) | (u32::from(word(120)) << 16);
+                        let gid = u32::from(word(24)) | (u32::from(word(122)) << 16);
+                        kassert_eq!((uid, gid, word(0) & 0o7777), (70000, 65578, mode));
+                    }
+                }
+            }
+            // Drop the VFS cache: ext4's weak inode table must reload the stored
+            // identity on lookup, without a metadata fixup.
+            drop(ext.tables);
+            let dir = ext.root.lookup(b"parent").map_err(|_| "fresh parent")?;
+            for (name, kind, mode) in expected {
+                let got = dir.lookup(name).map_err(|_| "fresh lookup")?.stat().map_err(|_| "fresh stat")?;
+                kassert_eq!(got.inode_type, kind);
+                kassert_eq!((got.uid, got.gid, got.mode & 0o7777), (70000, 65578, mode));
+            }
+            Ok(())
+        })?
     }
 );

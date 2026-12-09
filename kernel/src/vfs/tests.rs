@@ -163,7 +163,7 @@ crate::ktest!(
         // Stale unlinked inode with open_count == 0 returns NoEnt (not freed disk reuse).
         let dead_dir = mkdir_at(&tables, None, b"/dead_dir", 0o755, 0).map_err(|_| "mkdir dead_dir")?;
         unlink_at(&tables, None, b"/dead_dir", true).map_err(|_| "rmdir dead_dir")?;
-        kassert!(matches!(dead_dir.create(b"child", 0o644), Err(VfsError::NoEnt)));
+        kassert!(matches!(dead_dir.create(b"child", lumen_vfs::NewInode::root(0o644)), Err(VfsError::NoEnt)));
         kassert!(matches!(dead_dir.lookup(b"child"), Err(VfsError::NoEnt)));
         let mut dead_entries = Vec::new();
         kassert!(matches!(dead_dir.readdir(0, &mut dead_entries, 16), Err(VfsError::NoEnt)));
@@ -449,7 +449,8 @@ crate::ktest!(
     fn tmpfs_truncate_returns_quota() {
         use crate::{kassert, kassert_eq};
         let tfs = tmpfs::Tmpfs::new(DevId::makedev(0, 121), page_cache::PAGE_SIZE + tmpfs::KTEST_METADATA_ROOM);
-        let f = tfs.root_inode().create(b"q.bin", 0o644).map_err(|_| "tmpfs create q.bin")?;
+        let f =
+            tfs.root_inode().create(b"q.bin", lumen_vfs::NewInode::root(0o644)).map_err(|_| "tmpfs create q.bin")?;
         let page = vec![0x5Au8; page_cache::PAGE_SIZE];
         kassert_eq!(f.write_at(0, &page).map_err(|_| "write page 0")?, page.len());
         kassert!(matches!(f.write_at(page.len() as u64, &page), Err(VfsError::NoSpc)));
@@ -634,7 +635,7 @@ crate::ktest!(
         let result = (|| -> Result<(), &'static str> {
             let mut files = Vec::new();
             for (seed, m) in (7..).zip(&vols) {
-                let f = m.root.create(b"f", 0o644).map_err(|_| "create")?;
+                let f = m.root.create(b"f", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
                 let data = ext4::ktest_util::pattern(4 * page_cache::PAGE_SIZE, seed);
                 kassert_eq!(f.write_at(0, &data).map_err(|_| "write")?, data.len());
                 kassert!(snapshot_cached_inodes().iter().all(|i| i.lock_id() != f.lock_id()));
@@ -668,9 +669,10 @@ crate::ktest!(
         // Exercise the directory-plus-two-files metadata bound before filling
         // the data quota. #600/#601 made a directory plus three files exceed
         // KTEST_METADATA_ROOM; that fixture would lose its only data page.
-        let d = root.mkdir(b"gone_dir", 0o755).map_err(|_| "mkdir gone_dir")?;
-        let _empty = root.create(b"empty.bin", 0o644).map_err(|_| "tmpfs create empty.bin")?;
-        let f = root.create(b"short.bin", 0o644).map_err(|_| "tmpfs create short.bin")?;
+        let d = root.mkdir(b"gone_dir", lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir gone_dir")?;
+        let _empty =
+            root.create(b"empty.bin", lumen_vfs::NewInode::root(0o644)).map_err(|_| "tmpfs create empty.bin")?;
+        let f = root.create(b"short.bin", lumen_vfs::NewInode::root(0o644)).map_err(|_| "tmpfs create short.bin")?;
         let two_pages = vec![0xA5u8; 2 * page_cache::PAGE_SIZE];
         kassert_eq!(f.write_at(0, &two_pages).map_err(|_| "short write")?, page_cache::PAGE_SIZE);
         kassert_eq!(f.stat().map_err(|_| "stat short")?.size, page_cache::PAGE_SIZE as u64);
@@ -686,9 +688,9 @@ crate::ktest!(
         // 2. tmpfs rmdir (open_count == 0) blocks subsequent create/mkdir/symlink with NoEnt.
         kassert_eq!(d.open_count(), 0);
         root.rmdir(b"gone_dir").map_err(|_| "rmdir gone_dir")?;
-        kassert!(matches!(d.create(b"f", 0o644), Err(VfsError::NoEnt)));
-        kassert!(matches!(d.mkdir(b"sub", 0o755), Err(VfsError::NoEnt)));
-        kassert!(matches!(d.symlink(b"sym", b"/x"), Err(VfsError::NoEnt)));
+        kassert!(matches!(d.create(b"f", lumen_vfs::NewInode::root(0o644)), Err(VfsError::NoEnt)));
+        kassert!(matches!(d.mkdir(b"sub", lumen_vfs::NewInode::root(0o755)), Err(VfsError::NoEnt)));
+        kassert!(matches!(d.symlink(b"sym", b"/x", lumen_vfs::NewInode::root(0o777)), Err(VfsError::NoEnt)));
         kassert!(matches!(d.lookup(b"f"), Err(VfsError::NoEnt)));
 
         // 3. AddressSpace::format_maps coalesced .bss + brk emits [heap] at brk_init.
@@ -3158,14 +3160,14 @@ crate::ktest!(
         const PER_THREAD: usize = 256;
 
         let tfs = tmpfs::Tmpfs::new(DevId::makedev(0, 123), 64 * page_cache::PAGE_SIZE);
-        let t = tfs.root_inode().create(b"a", 0o644).map_err(|_| "tmpfs create")?;
+        let t = tfs.root_inode().create(b"a", lumen_vfs::NewInode::root(0o644)).map_err(|_| "tmpfs create")?;
         kassert_eq!(t.write_at(0, b"xyz"), Ok(3));
         kassert_eq!(t.append(b"12"), Ok((3, 2)));
         kassert_eq!(t.append(b""), Ok((5, 0)));
         kassert_eq!(read_all_inode(&t).map_err(|_| "read tmpfs")?, b"xyz12");
 
         let m = mount(build_minimal_ext4_image_blocks(256), 141)?;
-        let e = m.fs.root_inode().create(b"ap", 0o644).map_err(|_| "ext4 create")?;
+        let e = m.fs.root_inode().create(b"ap", lumen_vfs::NewInode::root(0o644)).map_err(|_| "ext4 create")?;
         kassert_eq!(e.write_at(0, b"abc"), Ok(3));
         kassert_eq!(e.append(b"de"), Ok((3, 2)));
         kassert_eq!(e.append(b""), Ok((5, 0)));
@@ -3173,7 +3175,8 @@ crate::ktest!(
         drop(e);
         drop(m);
 
-        let shared = tfs.root_inode().create(b"shared", 0o644).map_err(|_| "tmpfs create shared")?;
+        let shared =
+            tfs.root_inode().create(b"shared", lumen_vfs::NewInode::root(0o644)).map_err(|_| "tmpfs create shared")?;
         let cpus: Vec<usize> =
             (0..crate::arch::MAX_CPUS).filter(|&c| crate::smp::online_lapic_id(c).is_some()).collect();
         let refused = core::sync::atomic::AtomicU32::new(0);

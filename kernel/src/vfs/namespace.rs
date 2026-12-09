@@ -300,11 +300,11 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let fs = super::tmpfs::Tmpfs::new(DevId::makedev(0, 65500), 64 * 4096);
         let inode = fs.root_inode();
-        let jail = inode.mkdir(b"jail", 0o755).map_err(|_| "jail")?;
-        let data = inode.mkdir(b"data", 0o755).map_err(|_| "data")?;
-        data.create(b"marker", 0o600).map_err(|_| "marker")?;
-        jail.mkdir(b"data", 0o755).map_err(|_| "bind target")?;
-        jail.symlink(b"absolute", b"/data/marker").map_err(|_| "symlink")?;
+        let jail = inode.mkdir(b"jail", lumen_vfs::NewInode::root(0o755)).map_err(|_| "jail")?;
+        let data = inode.mkdir(b"data", lumen_vfs::NewInode::root(0o755)).map_err(|_| "data")?;
+        data.create(b"marker", lumen_vfs::NewInode::root(0o600)).map_err(|_| "marker")?;
+        jail.mkdir(b"data", lumen_vfs::NewInode::root(0o755)).map_err(|_| "bind target")?;
+        jail.symlink(b"absolute", b"/data/marker", lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink")?;
         let namespace = MntNamespace::new(fs, 0).map_err(|_| "namespace")?;
         let root = namespace.root().map_err(|_| "root")?;
         let lookup = crate::vfs::lookup();
@@ -328,7 +328,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_vfs::{OpenGuard, mount::MountPolicy};
         let fs = super::tmpfs::Tmpfs::new(DevId::makedev(0, 65501), 64 * 4096);
-        fs.root_inode().create(b"file", 0o600).map_err(|_| "file")?;
+        fs.root_inode().create(b"file", lumen_vfs::NewInode::root(0o600)).map_err(|_| "file")?;
         let namespace = MntNamespace::new(fs, 0).map_err(|_| "namespace")?;
         let root = namespace.root().map_err(|_| "root")?;
         let lookup = crate::vfs::lookup();
@@ -356,8 +356,12 @@ crate::ktest!(
         let name = b"/tmp/ns-boot-teardown";
         let point = mkdir_at(tables, None, name, 0o755, 0).map_err(|_| "mountpoint")?;
         let fs = super::tmpfs::Tmpfs::new(DevId::makedev(0, 65502), 64 * 4096);
-        fs.root_inode().create(b"file", 0o600).map_err(|_| "file")?.write_at(0, b"kept").map_err(|_| "write")?;
-        let sub = fs.root_inode().mkdir(b"sub", 0o755).map_err(|_| "submountpoint")?;
+        fs.root_inode()
+            .create(b"file", lumen_vfs::NewInode::root(0o600))
+            .map_err(|_| "file")?
+            .write_at(0, b"kept")
+            .map_err(|_| "write")?;
+        let sub = fs.root_inode().mkdir(b"sub", lumen_vfs::NewInode::root(0o755)).map_err(|_| "submountpoint")?;
         tables.mount(point.clone(), "/tmp/ns-boot-teardown", fs).map_err(|_| "mount")?;
         let opened = crate::linux::process::open_kernel_file(b"/tmp/ns-boot-teardown/file", OpenFlags::O_RDONLY, 0)
             .map_err(|_| "open")?;
@@ -436,7 +440,7 @@ crate::ktest!(
             let fs = super::tmpfs::Tmpfs::new(dev, 64 * 4096);
             let namespace = MntNamespace::new(fs, 0).map_err(|_| "namespace")?;
             let root = namespace.root().map_err(|_| "root")?;
-            let inode = root.inode().create(b"cached", 0o600).map_err(|_| "create")?;
+            let inode = root.inode().create(b"cached", lumen_vfs::NewInode::root(0o600)).map_err(|_| "create")?;
             let lookup = crate::vfs::lookup();
             let path = resolve_path(&lookup, &root, &root, b"cached", ResolveFlags::default()).map_err(|_| "lookup")?;
             let held = lumen_vfs::OpenGuard::try_from_path(&path).map_err(|_| "open")?;
@@ -490,7 +494,7 @@ crate::ktest!(
         });
         let namespace = MntNamespace::new(fs.clone(), 0).map_err(|_| "namespace")?;
         let root = namespace.root().map_err(|_| "root")?;
-        let child = root.inode().mkdir(b"bind", 0o755).map_err(|_| "mkdir")?;
+        let child = root.inode().mkdir(b"bind", lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir")?;
         let target = root.mount().filesystem_path(child).map_err(|_| "target")?;
         let bound = namespace.bind(&root, &target, false, &super::lookup()).map_err(|_| "bind")?;
         register(&namespace);
@@ -518,7 +522,7 @@ crate::ktest!(
                 Err(VfsError::Inval)
             );
             let tmp = resolve_path(&super::lookup(), &root, &root, b"/tmp", Default::default()).map_err(|_| "tmp")?;
-            tmp.inode().mkdir(b"s2-policy", 0o755).map_err(|_| "mkdir")?;
+            tmp.inode().mkdir(b"s2-policy", lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir")?;
             let target = resolve_path(&super::lookup(), &root, &root, b"/tmp/s2-policy", Default::default())
                 .map_err(|_| "target")?;
             let first = ns.bind(&root, &target, false, &super::lookup()).map_err(|_| "bind")?;

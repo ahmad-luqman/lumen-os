@@ -741,7 +741,7 @@ mod tests {
             let fs = crate::vfs::tmpfs::Tmpfs::new(lumen_vfs::DevId::makedev(0, 391), 64 * 1024);
             let before = fs.statfs().map_err(|_| "statfs")?;
             let root = fs.root_inode();
-            let file = root.create(b"statfs", 0o600).map_err(|_| "create")?;
+            let file = root.create(b"statfs", lumen_vfs::NewInode::root(0o600)).map_err(|_| "create")?;
             file.write_at(0, &[0; 4096]).map_err(|_| "write")?;
             let written = fs.statfs().map_err(|_| "statfs after write")?;
             kassert_eq!(written.blocks, before.blocks);
@@ -762,7 +762,7 @@ mod tests {
                 let before = words::<14>()?[7];
                 let fs = crate::vfs::tmpfs::Tmpfs::new(lumen_vfs::DevId::makedev(0, 392), 64 * 1024);
                 let root = fs.root_inode();
-                let file = root.create(b"cached", 0o600).map_err(|_| "create cache file")?;
+                let file = root.create(b"cached", lumen_vfs::NewInode::root(0o600)).map_err(|_| "create cache file")?;
                 for index in 0..3 {
                     kassert_eq!(file.write_at(index * 4096, &[0x5a; 4096]).map_err(|_| "populate cache")?, 4096);
                 }

@@ -798,7 +798,7 @@ crate::ktest!(
         process::in_test_process(|_| {
             let base = process::KTEST_USER_VA;
             let vol = TmpfsVolume::new(701, 2 << 20);
-            let inode = vol.root.create(b"pieces", 0o600).map_err(|_| "source")?;
+            let inode = vol.root.create(b"pieces", lumen_vfs::NewInode::root(0o600)).map_err(|_| "source")?;
             let data: alloc::vec::Vec<u8> = (0..(1 << 20) + 4096).map(|i| (i % 251) as u8).collect();
             kassert_eq!(inode.write_at(0, &data), Ok(data.len()));
             let src = ktest_install(&inode, b"/pieces", OpenFlags::O_RDONLY)?;
@@ -973,7 +973,7 @@ crate::ktest!(
             let base = process::KTEST_USER_VA;
             copy_to_user(base, b"W").map_err(|_| "byte")?;
             let vol = TmpfsVolume::new(702, 1 << 20);
-            let inode = vol.root.create(b"sink", 0o600).map_err(|_| "sink")?;
+            let inode = vol.root.create(b"sink", lumen_vfs::NewInode::root(0o600)).map_err(|_| "sink")?;
             let fd = ktest_install(&inode, b"/sink", OpenFlags::O_RDWR)?;
             for to_file in [false, true] {
                 let (ar, aw, a) = ktest_sized_pipe(4096)?;
@@ -1020,7 +1020,7 @@ crate::ktest!(
         process::in_test_process(|_| {
             let base = process::KTEST_USER_VA;
             let vol = TmpfsVolume::new(704, 1 << 20);
-            let inode = vol.root.create(b"position", 0o600).map_err(|_| "source")?;
+            let inode = vol.root.create(b"position", lumen_vfs::NewInode::root(0o600)).map_err(|_| "source")?;
             let data: alloc::vec::Vec<u8> = (0..4 * PAGE_SIZE).map(|i| (i % 251) as u8).collect();
             kassert_eq!(inode.write_at(0, &data), Ok(data.len()));
             let src = ktest_install(&inode, b"/position", OpenFlags::O_RDONLY)?;
@@ -1182,7 +1182,7 @@ crate::ktest!(
         }
         process::in_test_process(|_| {
             let vol = TmpfsVolume::new(705, 1 << 20);
-            let inode = vol.root.create(b"poll-sink", 0o600).map_err(|_| "sink")?;
+            let inode = vol.root.create(b"poll-sink", lumen_vfs::NewInode::root(0o600)).map_err(|_| "sink")?;
             let file = ktest_install(&inode, b"/poll-sink", OpenFlags::O_RDWR)?;
             for to_file in [false, true] {
                 let (ar, aw, a) = ktest_sized_pipe(4096)?;
@@ -1375,7 +1375,7 @@ crate::ktest!(
         process::in_test_process(|_| {
             let base = process::KTEST_USER_VA;
             let vol = TmpfsVolume::new(706, 1 << 20);
-            let inode = vol.root.create(b"final-piece", 0o600).map_err(|_| "source")?;
+            let inode = vol.root.create(b"final-piece", lumen_vfs::NewInode::root(0o600)).map_err(|_| "source")?;
             let data: alloc::vec::Vec<u8> = (0..131072).map(|i| (i % 251) as u8).collect();
             kassert_eq!(inode.write_at(0, &data), Ok(data.len()));
             let src = ktest_install(&inode, b"/final-piece", OpenFlags::O_RDONLY)?;

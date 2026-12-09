@@ -626,7 +626,7 @@ crate::ktest!(
             kassert_eq!((st.inode_type, st.mode, st.rdev), (InodeType::Dir, 0o755, DevId::makedev(0, 0)));
             kassert!(entries.iter().any(|e| e.name == name && e.ino == node.ino() && e.inode_type == InodeType::Dir));
             kassert_eq!(node.lookup(b"missing").err(), Some(VfsError::NoEnt));
-            kassert_eq!(node.create(b"file", 0o600).err(), Some(VfsError::RoFs));
+            kassert_eq!(node.create(b"file", lumen_vfs::NewInode::root(0o600)).err(), Some(VfsError::RoFs));
             kassert_eq!(node.set_mode(0o777), Err(VfsError::RoFs));
             kassert_eq!(node.read_at(0, &mut [0]), Err(VfsError::IsDir));
             kassert_eq!(node.write_at(0, &[0]), Err(VfsError::IsDir));

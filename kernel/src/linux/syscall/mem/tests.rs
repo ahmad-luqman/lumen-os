@@ -639,7 +639,7 @@ fn load_and_list<T>(
     then: impl FnOnce(&Arc<crate::mm::user_vm::AddressSpace>) -> T,
 ) -> Result<(String, u64, T), &'static str> {
     let tmp = crate::vfs::resolve_path_from_root("/tmp").map_err(|_| "/tmp")?;
-    let exe = tmp.create(name.as_bytes(), 0o755).map_err(|_| "create")?;
+    let exe = tmp.create(name.as_bytes(), lumen_vfs::NewInode::root(0o755)).map_err(|_| "create")?;
     let written = exe.write_at(0, image);
     let loaded = crate::linux::exec::Exec::from_path(&format!("/tmp/{name}"))
         .map_err(|_| "Exec::from_path")

@@ -291,7 +291,10 @@ crate::ktest!(
         let assert_device_tripped = |fs: &Ext4FileSystem| -> Result<(), &'static str> {
             kassert!(fs.read_only());
             kassert_eq!(fs.trip_cause(), Some(TripCause::Device));
-            kassert_eq!(fs.root_inode().create(b"after-trip", 0o644).err(), Some(VfsError::RoFs));
+            kassert_eq!(
+                fs.root_inode().create(b"after-trip", lumen_vfs::NewInode::root(0o644)).err(),
+                Some(VfsError::RoFs)
+            );
             Ok(())
         };
 
@@ -309,7 +312,7 @@ crate::ktest!(
         {
             let s = snap_ext4(231, 64, 64, 231, false)?;
             take_snapshot_on(&s.fs, &s.snap, "s1").map_err(|_| "s1")?;
-            let f = s.root.create(b"cfile", 0o644).map_err(|_| "create")?;
+            let f = s.root.create(b"cfile", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
             f.write_at(0, b"commit-io").map_err(|_| "write")?;
             s.fs.sync().map_err(|_| "sync 2")?;
             s.store.inject_write_error(BlockError::Io);
@@ -335,7 +338,7 @@ crate::ktest!(
         {
             let s = snap_ext4(233, 64, 64, 233, false)?;
             take_snapshot_on(&s.fs, &s.snap, "s1").map_err(|_| "s1")?;
-            let f = s.root.create(b"mfile", 0o644).map_err(|_| "create")?;
+            let f = s.root.create(b"mfile", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
             f.write_at(0, b"mark-clean-io").map_err(|_| "write")?;
             s.fs.sync().map_err(|_| "sync 4")?;
             s.store.inject_write_error(BlockError::Io);
@@ -386,7 +389,8 @@ crate::ktest!(
             kassert_eq!(s.fs.trip_cause(), None);
             kassert!(!s.fs.read_only());
             kassert!(!s.fs.errored());
-            let after = s.root.create(b"after-reset", 0o644).map_err(|_| "create after reset")?;
+            let after =
+                s.root.create(b"after-reset", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create after reset")?;
             kassert_eq!(after.write_at(0, b"ok"), Ok(2));
             s.fs.sync().map_err(|_| "sync after reset")?;
         }
@@ -425,12 +429,12 @@ crate::ktest!(
             false,
         )?;
 
-        let keep = root.create(b"keep", 0o644).map_err(|_| "create keep")?;
+        let keep = root.create(b"keep", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create keep")?;
         keep.write_at(0, b"before-step5").map_err(|_| "write keep")?;
         take_snapshot_on(&fs, &snap, "s1").map_err(|_| "snap 1")?;
 
         keep.write_at(0, b"after-s1").map_err(|_| "mutate keep 1")?;
-        let post = root.create(b"post", 0o644).map_err(|_| "create post")?;
+        let post = root.create(b"post", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create post")?;
         post.write_at(0, b"post-bytes").map_err(|_| "write post")?;
         take_snapshot_on(&fs, &snap, "s2").map_err(|_| "snap 2")?;
 

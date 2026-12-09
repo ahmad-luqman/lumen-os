@@ -794,6 +794,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   updated on `execve`, #381; the node
   kinds, inode numbers, liveness predicates, fds and numeric names
   `lumen_vfs::procfs`'s).
+  #667: `vfs/cred.rs::{new_inode, owner}` computes identities before creation;
+  ext4 `new_inode` and tmpfs `new_child` store final uid/gid/mode on their
+  first write/construction, including `new_memfd`.
+  `created_inodes_carry_their_final_owner_on_ext4_and_tmpfs` checks 32-bit
+  owners, SGID/umask ordering, real ext4 creates' first writes and fresh lookups.
   `linux/` (M6–M10; ARCHITECTURE section 8): `linux/mod.rs` the
   `linux-raw-sys` re-exports (incl. `net` declared in `kernel/Cargo.toml`, #471),
   `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (36 new M9
@@ -1557,8 +1562,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `vfs/page_cache.rs`, leaf-selective `invalidate_file_cache_mappings` in
   `mm/user_vm.rs`, and `prepare_stale_detach`/`detach_stale_mounts_with` in
   `vfs/namespace.rs`).
-- `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9): the
-  M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
+- `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9):
+  the M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
   `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
   bind/recursive-bind, namespace copy, remount, detach and pivot topology
   (#658: `VfsError::Stale`/`ESTALE`, `VfsInode::is_stale`, zero-alloc
@@ -1668,6 +1673,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   failing part-way, #321); `InodeType::Anon` (#471, zero mode and dirent-type
   bits) and `SetTime::resolve` (#302) in `types` (host-tested; `tests/ext4plus_htree_hash.rs`: the vendored
   ext4plus's htree hash against e2fsprogs', #313).
+  #667: `fs::NewInode` carries final uid/gid/mode into create/mkdir/mknod/symlink.
+  The required `VfsCacheOps::new_inode` hook computes identity before
+  `ops::create_owned` applies the umask and calls the filesystem once.
+  `create_passes_the_final_owner_and_never_fixes_it_up` records hook inputs,
+  creation arguments and metadata setter calls; `creation_hook_failure_leaves_no_entry`
+  proves hook failures never call the filesystem or create an entry.
 - `crates/lumen-futex`: futex wait queues as logic (M8, #338; ARCHITECTURE
   section 8): `FutexTable<K, W>` (an opaque key, FIFO per key: `enqueue`,
   `wake` with a bitset and Linux's count rule, `requeue`, `requeue_into`
@@ -1882,9 +1893,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   groups and rlimits; `futex.rs` gates robust-list reads. `exec.rs`,
   `syscall/task.rs` and `mm/user_vm.rs` apply exec credentials and auxv IDs,
   noexec mapping restrictions and shared-write set-ID removal.
-  `vfs/cred.rs` supplies the required paired VFS permission/init_owner hooks; host `lumen-vfs`'s resolve,
+  `vfs/cred.rs` supplies the required paired VFS permission/new_inode hooks; host `lumen-vfs`'s resolve,
   ops and mount modules handle directory search, namespace mutations, mount
-  flags, create_owned rollback and MountPolicy's writer bound. Metadata/access calls check
+  flags, pre-create ownership and MountPolicy's writer bound. Metadata/access calls check
   DAC and ownership; tmpfs/ext4 strip set-ID bits before data changes.
   `vfs/procfs.rs` exposes IDs, capability sets and nsfs identities with
   ptrace checks; `devpts.rs` assigns slave ownership. Networking call sites

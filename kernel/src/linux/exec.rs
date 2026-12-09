@@ -452,13 +452,14 @@ impl ExecFixture {
     pub fn symlink(path: &'static str, target: &[u8]) -> Result<Self, &'static str> {
         let (parent, name) = path.rsplit_once('/').ok_or("fixture path")?;
         let dir = vfs::resolve_path_from_root(parent).map_err(|_| "fixture parent")?;
-        let inode = dir.symlink(name.as_bytes(), target).map_err(|_| "symlink fixture")?;
+        let inode =
+            dir.symlink(name.as_bytes(), target, lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink fixture")?;
         Ok(Self { inode, path })
     }
     pub fn new(path: &'static str, bytes: &[u8]) -> Result<Self, &'static str> {
         let (parent, name) = path.rsplit_once('/').ok_or("fixture path")?;
         let dir = vfs::resolve_path_from_root(parent).map_err(|_| "fixture parent")?;
-        let inode = dir.create(name.as_bytes(), 0o755).map_err(|_| "create fixture")?;
+        let inode = dir.create(name.as_bytes(), lumen_vfs::NewInode::root(0o755)).map_err(|_| "create fixture")?;
         let fixture = Self { inode, path };
         fixture.inode.write_at(0, bytes).map_err(|_| "write fixture")?;
         Ok(fixture)
@@ -584,8 +585,9 @@ crate::ktest!(
         // removed before checking anything or counting frames (tmpfs pages
         // hold frames).
         let tmp = vfs::resolve_path_from_root("/tmp").map_err(|_| "no /tmp")?;
-        let main_file = tmp.create(MAIN.as_bytes(), 0o755).map_err(|_| "create main")?;
-        let interp_file = tmp.create(INTERP.as_bytes(), 0o755).map_err(|_| "create interpreter")?;
+        let main_file = tmp.create(MAIN.as_bytes(), lumen_vfs::NewInode::root(0o755)).map_err(|_| "create main")?;
+        let interp_file =
+            tmp.create(INTERP.as_bytes(), lumen_vfs::NewInode::root(0o755)).map_err(|_| "create interpreter")?;
         let written = (main_file.write_at(0, &main_img), interp_file.write_at(0, &interp_img));
         let exec = Exec::from_path("/tmp/lumen-ktest-main");
         let mode = interp_file.set_mode(0o644);
@@ -820,7 +822,7 @@ crate::ktest!(
 
         use lumen_elf::loader::{ET_EXEC, PF_R, PF_X, PT_LOAD};
         let tmp = vfs::resolve_path_from_root("/tmp").map_err(|_| "tmp")?;
-        let file = tmp.create(b"lumen-ktest-big", 0o755).map_err(|_| "create")?;
+        let file = tmp.create(b"lumen-ktest-big", lumen_vfs::NewInode::root(0o755)).map_err(|_| "create")?;
         let mut image = crate::user::build_elf_with_phdrs(
             ET_EXEC,
             0x401000,
@@ -849,7 +851,7 @@ crate::ktest!(
         use lumen_elf::loader::{ET_EXEC, PF_R, PF_X, PT_LOAD};
         use lumen_vm::{PAGE_SIZE, USER_STACK_TOP};
         let tmp = vfs::resolve_path_from_root("/tmp").map_err(|_| "tmp")?;
-        let file = tmp.create(b"streaming-exec", 0o755).map_err(|_| "create")?;
+        let file = tmp.create(b"streaming-exec", lumen_vfs::NewInode::root(0o755)).map_err(|_| "create")?;
         const OFFSET: u64 = 20 << 20;
         let header = crate::user::build_elf_with_phdrs(
             ET_EXEC,
@@ -1041,7 +1043,7 @@ crate::ktest!(
         // the image load finishes (nested Lock-1 reads pass without deadlock).
         let m = crate::vfs::ext4::ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(256), 488)?;
         let elf_bytes = crate::mm::user_vm::build_relro_test_elf();
-        let prog = m.root.create(b"prog", 0o755).map_err(|_| "create prog")?;
+        let prog = m.root.create(b"prog", lumen_vfs::NewInode::root(0o755)).map_err(|_| "create prog")?;
         prog.write_at(0, &elf_bytes).map_err(|_| "write prog")?;
         m.fs.sync().map_err(|_| "sync prog")?;
 
@@ -1104,7 +1106,7 @@ crate::ktest!(
         let gate = m.fs.gate();
 
         let write_file = |name: &[u8], bytes: &[u8]| -> Result<Arc<dyn lumen_vfs::VfsInode>, &'static str> {
-            let inode = m.root.create(name, 0o755).map_err(|_| "create ext4 file")?;
+            let inode = m.root.create(name, lumen_vfs::NewInode::root(0o755)).map_err(|_| "create ext4 file")?;
             inode.write_at(0, bytes).map_err(|_| "write ext4 file")?;
             Ok(inode)
         };

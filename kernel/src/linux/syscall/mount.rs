@@ -389,8 +389,8 @@ crate::ktest!(
             let kind = ktest_user_path(1, b"tmpfs")?;
             kassert_eq!(sys_mount(reg(0), new, kind, 0, reg(0)), 0);
             let root = path(new, true, true).map_err(|_| "new root")?;
-            root.inode().mkdir(b"old", 0o755).map_err(|_| "old dir")?;
-            root.inode().create(b"marker", 0o644).map_err(|_| "marker")?;
+            root.inode().mkdir(b"old", lumen_vfs::NewInode::root(0o755)).map_err(|_| "old dir")?;
+            root.inode().create(b"marker", lumen_vfs::NewInode::root(0o644)).map_err(|_| "marker")?;
             let old = ktest_user_path(2, b"/tmp/s2-pivot/old")?;
             kassert_eq!(sys_pivot_root(new, old), 0);
             kassert_eq!(process::current_fs_paths(), (root.clone(), root.clone()));
@@ -731,7 +731,7 @@ crate::ktest!(
             let kind = ktest_user_path(1, b"tmpfs")?;
             kassert_eq!(sys_mount(reg(0), new, kind, 0, reg(0)), 0);
             let root = path(new, true, true).map_err(|_| "new root")?;
-            root.inode().create(b"marker", 0o644).map_err(|_| "marker")?;
+            root.inode().create(b"marker", lumen_vfs::NewInode::root(0o644)).map_err(|_| "marker")?;
             kassert_eq!(super::dir::sys_chdir(new), 0);
             let dot = ktest_user_path(2, b".")?;
             kassert_eq!(sys_pivot_root(dot, dot), 0);

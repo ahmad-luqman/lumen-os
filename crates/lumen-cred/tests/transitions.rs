@@ -425,6 +425,9 @@ fn init_owner_strips_unauthorized_sgid() {
     let user = user();
     let parent = File { uid: 0, gid: 42, mode: 0o2777, directory: true };
     assert_eq!(user.init_owner(Some(parent), 0o2755, false), Owner { uid: 1000, gid: 42, mode: 0o755 });
+    // vfs_prepare_mode strips SGID while group execute is still present,
+    // then create_owned applies the umask (the VFS tests exercise that ordering).
+    assert_eq!(user.init_owner(Some(parent), 0o2775, false), Owner { uid: 1000, gid: 42, mode: 0o775 });
     assert_eq!(user.init_owner(Some(parent), 0o2644, false), Owner { uid: 1000, gid: 42, mode: 0o2644 });
     assert_eq!(user.init_owner(Some(parent), 0o755, true), Owner { uid: 1000, gid: 42, mode: 0o2755 });
     assert_eq!(Creds::root().init_owner(Some(parent), 0o2755, false), Owner { uid: 0, gid: 42, mode: 0o2755 });
