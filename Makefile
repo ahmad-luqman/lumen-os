@@ -232,10 +232,15 @@ $(error set either ROOTFS or GUI, not both)
 endif
 RUN_ISO := $(if $(DESKTOP),$(BUILD)/lumen-desktop.iso,$(BUILD)/lumen.iso)
 RUN_ROOTFS := $(if $(GUI),$(BUILD)/alpine-gui.ext4,$(if $(ROOTFS),$(BUILD)/alpine-rootfs.ext4))
+RUN_ROOTFS_ARG := $(if $(GUI),$(BUILD)/run/alpine-gui.ext4,$(RUN_ROOTFS))
 RUN_SNAPSTORE := $(if $(SNAP),$(BUILD)/lumen-snapstore.img)
 
-run: $(RUN_ISO) $(RUN_ROOTFS) $(RUN_SNAPSTORE) ## Boot in QEMU with a window; serial on this terminal (HEADLESS=1: no window; SOUND=1: virtio-sound on the host's audio; DESKTOP=1: start the desktop; ROOTFS=1: attach build/alpine-rootfs.ext4 via virtio-blk; GUI=1: attach build/alpine-gui.ext4 via virtio-blk; SNAP=1: attach build/lumen-snapstore.img as the snapshot store; any value counts, 0 too)
-	$(HARNESS) run --iso $< $(if $(HEADLESS),--headless) $(if $(SOUND),--sound) $(if $(RUN_ROOTFS),--rootfs $(RUN_ROOTFS)) $(if $(SNAP),--snapstore $(RUN_SNAPSTORE))
+run: $(RUN_ISO) $(RUN_ROOTFS) $(RUN_SNAPSTORE) ## Boot in QEMU with a window; serial on this terminal (HEADLESS=1: no window; SOUND=1: virtio-sound on the host's audio; DESKTOP=1: start the desktop; ROOTFS=1: attach build/alpine-rootfs.ext4 via virtio-blk; GUI=1: boot a copy of build/alpine-gui.ext4 via virtio-blk; SNAP=1: attach build/lumen-snapstore.img as the snapshot store; any value counts, 0 too)
+ifdef GUI
+	@mkdir -p $(BUILD)/run
+	cp $(BUILD)/alpine-gui.ext4 $(BUILD)/run/alpine-gui.ext4
+endif
+	$(HARNESS) run --iso $< $(if $(HEADLESS),--headless) $(if $(SOUND),--sound) $(if $(RUN_ROOTFS_ARG),--rootfs $(RUN_ROOTFS_ARG)) $(if $(SNAP),--snapstore $(RUN_SNAPSTORE))
 
 debug: $(BUILD)/lumen.iso ## Boot paused with a gdb stub on :1234, then attach gdb (stops at kmain)
 	$(HARNESS) debug --iso $< --kernel $(BUILD)/lumen-kernel
@@ -432,7 +437,6 @@ $(BUILD)/deps/alpine-gui/.lock: tools/alpine-gui.lock tools/fetch-alpine-package
 
 deps-gui: ## Download the Alpine GUI image's pinned packages (tools/alpine-gui.lock, sha256-checked)
 	tools/fetch-alpine-packages.sh tools/alpine-gui.lock $(BUILD)/deps/alpine-gui
-	@mkdir -p $(BUILD)/deps/alpine-gui
 	@cmp -s tools/alpine-gui.lock $(BUILD)/deps/alpine-gui/.lock || cp tools/alpine-gui.lock $(BUILD)/deps/alpine-gui/.lock
 
 $(BUILD)/alpine-gui.ext4: tools/mkrootfs-gui.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-gui/.lock $(BUILD)/deps/alpine-minirootfs/.version $(BUILD)/gui/wl_probe

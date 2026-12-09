@@ -5,8 +5,9 @@
 #
 # The minirootfs (build/deps/alpine-minirootfs/, `make deps`) plus the packages
 # in tools/alpine-gui.lock (build/deps/alpine-gui/, `make deps-gui`: filtered
-# weston-simple-shm and its library closure), plus build/gui/wl_probe staged
-# at /usr/local/bin/wl_probe.
+# weston-simple-shm and the libraries tools/alpine-gui.txt names by hand for it,
+# checked against its transitive DT_NEEDED closure at build time and in
+# test_rootfs_gui), plus build/gui/wl_probe staged at /usr/local/bin/wl_probe.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -35,20 +36,15 @@ trap 'chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"' EXIT
 
 stage_alpine
 
-if [[ -f "$WL_PROBE" ]]; then
-    install -d -m 0755 "$STAGE/usr/local/bin"
-    cp "$WL_PROBE" "$STAGE/usr/local/bin/wl_probe"
-    chmod 0755 "$STAGE/usr/local/bin/wl_probe"
-    if [[ -n "${LUMEN_PYTHON:-}" ]]; then
-        PYTHONPATH="$ROOT/tools/harness" "$LUMEN_PYTHON" -m lumen_harness.rootfs \
-            "$STAGE/usr/local/bin/wl_probe" --rootfs-dir "$STAGE" --no-interp
-    else
-        PYTHONPATH="$ROOT/tools/harness" uv run --frozen --project "$ROOT" \
-            python -m lumen_harness.rootfs "$STAGE/usr/local/bin/wl_probe" --rootfs-dir "$STAGE" --no-interp
-    fi
-else
-    echo "mkrootfs-gui: warning: $WL_PROBE not found; building the image without /usr/local/bin/wl_probe" >&2
+if [[ ! -f "$WL_PROBE" ]]; then
+    echo "mkrootfs-gui: $WL_PROBE not found; build it with \`make rootfs-gui\`" >&2
+    exit 1
 fi
+install -d -m 0755 "$STAGE/usr/local/bin"
+cp "$WL_PROBE" "$STAGE/usr/local/bin/wl_probe"
+chmod 0755 "$STAGE/usr/local/bin/wl_probe"
+lumen_harness_py "$STAGE/usr/local/bin/wl_probe" --rootfs-dir "$STAGE" --no-interp
+lumen_harness_py "$STAGE/usr/bin/weston-simple-shm" --rootfs-dir "$STAGE" --transitive
 
 read_image_size
 

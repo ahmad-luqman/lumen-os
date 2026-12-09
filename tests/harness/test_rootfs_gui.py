@@ -1,9 +1,9 @@
 """Self-tests for the M12 GUI image (#695): per-package file filters in
 tools/alpine-lock.py, tools/alpine-gui.{txt,lock}, tools/mkrootfs-gui.sh,
 fetch/mirror apk-dir mapping, harness helpers, transitive DT_NEEDED checks,
-and deterministic image builds.
+wl_probe case-table parity, and deterministic image builds.
 
-Everything runs on fixtures with no network except the `@needs_image` tests at
+Everything runs with no network on fixtures, except the built-image tests at
 the end, which check `build/alpine-gui.ext4` (skipped locally when not built,
 failed in CI, which builds it).
 """
@@ -14,9 +14,9 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
-from collections import deque
 from pathlib import Path
 
 import lumen_harness
@@ -38,6 +38,63 @@ GUI_LOCK = REPO_ROOT / "tools" / "alpine-gui.lock"
 GUI_WANTED = REPO_ROOT / "tools" / "alpine-gui.txt"
 GUI_IMAGE = BUILD_DIR / "alpine-gui.ext4"
 GUI_UUID = "4c756d65-6e2d-3132-8000-000000000001"
+WL_PROBE_SRC = REPO_ROOT / "tools" / "linux-m12" / "wl_probe.c"
+ARCH_DOC = REPO_ROOT / "docs" / "ARCHITECTURE.md"
+
+
+def _alpine_lock(*args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "tools/alpine-lock.py"), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _minimal_static_elf64() -> bytes:
+    """Minimal valid 64-byte x86-64 static ELF64 header accepted by llvm-readobj."""
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    return struct.pack("<16sHHIQQQIHHHHHH", e_ident, 2, 62, 1, 0, 0, 0, 0, 64, 56, 0, 64, 0, 0)
+
+
+def _minimal_interp_elf64(interp: bytes = b"/lib/ld-musl-x86_64.so.1") -> bytes:
+    """Minimal valid x86-64 ELF64 with one PT_INTERP program header."""
+    raw_interp = interp + b"\x00"
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    ehdr = struct.pack("<16sHHIQQQIHHHHHH", e_ident, 2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+    phdr = struct.pack("<IIQQQQQQ", 3, 4, 120, 120, 120, len(raw_interp), len(raw_interp), 1)
+    return ehdr + phdr + raw_interp
+
+
+def _fixture_lib_apk() -> bytes:
+    return _apk(
+        [
+            ("usr", "d", None, 0o755),
+            ("usr/lib", "d", None, 0o755),
+            ("usr/lib/libwayland-client.so.0.23.1", "f", _minimal_static_elf64(), 0o755),
+            ("usr/lib/libwayland-client.so.0", "l", "libwayland-client.so.0.23.1", 0o777),
+        ]
+    )
+
+
+def _fixture_weston_apk(
+    *,
+    shm_bytes: bytes | None = None,
+    bin_mode: int = 0o755,
+    scripts: dict[str, bytes] | None = None,
+) -> bytes:
+    return _apk(
+        [
+            ("usr", "d", None, 0o755),
+            ("usr/bin", "d", None, bin_mode),
+            ("usr/bin/weston-simple-shm", "f", shm_bytes or _minimal_interp_elf64(), 0o755),
+            ("usr/bin/weston-flower", "f", b"\x7fELFflower", 0o755),
+            ("usr/share", "d", None, 0o755),
+            ("usr/share/weston", "d", None, 0o755),
+            ("usr/share/weston/icon.png", "f", b"PNG", 0o644),
+        ],
+        scripts=scripts,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -78,14 +135,14 @@ def test_parse_wanted_accepts_filtered_packages():
         ("weston-clients:usr/bin/*\n", "globs are not allowed"),
         ("weston-clients:usr/bin/weston-?\n", "globs are not allowed"),
         ("weston-clients:usr/bin/[ab]\n", "globs are not allowed"),
-        ("weston-clients:/usr/bin/weston-simple-shm\n", "unsafe path"),
+        ("weston-clients:/usr/bin/weston-simple-shm\n", "alpine-gui.txt:1: unsafe path"),
         ("weston-clients:usr/bin/\n", "canonical relative path"),
         ("weston-clients:usr//bin/a\n", "canonical relative path"),
         ("weston-clients:usr/./bin/a\n", "canonical relative path"),
-        ("weston-clients:../etc/passwd\n", "unsafe path"),
+        ("weston-clients:../etc/passwd\n", "alpine-gui.txt:1: unsafe path"),
         ("weston-clients:usr/bin/a usr/bin/b\n", "whitespace in path filter"),
         ("weston-clients:usr/bin/a,usr/bin/a\n", "duplicate path"),
-        ("weston-clients:.PKGINFO\n", "control file"),
+        ("weston-clients:.PKGINFO\n", "alpine-gui.txt:1: control file"),
         ("bad pkg:usr/bin/a\n", "not a package name"),
         ("weston-clients\nweston-clients:usr/bin/a\n", "weston-clients listed twice"),
         ("weston-clients:usr/bin/a\nweston-clients:usr/bin/b\n", "weston-clients listed twice"),
@@ -159,6 +216,7 @@ D:mesa-dri
         ("paths=/usr/bin/a", "unsafe path"),
         ("paths=../a", "unsafe path"),
         ("paths=usr/bin/a,usr/bin/a", "duplicate path"),
+        ("paths=usr/bin/z,usr/bin/a", "not sorted"),
         ("paths=usr/bin/a extra", "want `name version repo sha256`"),
     ],
 )
@@ -169,22 +227,28 @@ def test_parse_lock_refuses_bad_paths_field(tail, why):
         al.parse_lock(text)
 
 
+def test_locks_ca_certificates_ignores_filtered_package():
+    sha = "a" * 64
+    whole = al.parse_lock(f"# minirootfs 3.21.10\nca-certificates 20241121-r1 main {sha}\n")
+    filtered = al.parse_lock(
+        f"# minirootfs 3.21.10\nca-certificates 20241121-r1 main {sha} paths=etc/ca.conf\n"
+    )
+    assert al.locks_ca_certificates(whole) is True
+    assert al.locks_ca_certificates(filtered) is False
+
+
 def test_gui_lock_and_wanted_are_well_formed():
     wanted = al.parse_wanted(GUI_WANTED.read_text(), "alpine-gui.txt")
-    assert "wayland-libs-client" in wanted
-    assert "libffi" in wanted
-    assert "weston-clients:usr/bin/weston-simple-shm" in wanted
-
     text = GUI_LOCK.read_text()
     lock = al.parse_lock(text)
     names = [p.name for p in lock.packages]
     assert names == sorted(names)
     assert len(names) == len(set(names))
-    assert {"libffi", "wayland-libs-client", "weston-clients"} <= set(names)
     by_name = {p.name: p for p in lock.packages}
-    assert by_name["weston-clients"].paths == ("usr/bin/weston-simple-shm",)
-    assert by_name["libffi"].paths == ()
-    assert by_name["wayland-libs-client"].paths == ()
+    for spec in wanted:
+        name, paths = al.split_wanted(spec, "alpine-gui.txt")
+        assert name in by_name, f"{name} in alpine-gui.txt is missing from alpine-gui.lock"
+        assert by_name[name].paths == tuple(sorted(paths))
     assert "# filtered packages contribute only their listed paths\n" in text
     assert "# name version repo sha256 [paths=a,b]\n" in text
     assert al.format_lock(lock) == text
@@ -204,13 +268,11 @@ def test_resolver_does_not_follow_filtered_package_deps_or_install_if():
     index = """\
 P:libffi
 V:3.8.2-r0
+p:so:libffi.so.8=8
 
 P:wayland-libs-client
 V:1.23.1-r0
 D:so:libffi.so.8
-
-P:libffi-provider
-V:1.0-r0
 
 P:weston-clients
 V:14.0.0-r1
@@ -227,8 +289,6 @@ P:weston-extra
 V:14.0.0-r1
 i:weston-clients
 """
-    # Give libffi its so: provide.
-    index = index.replace("P:libffi\nV:3.8.2-r0\n", "P:libffi\nV:3.8.2-r0\np:so:libffi.so.8=8\n")
     installed = "P:musl\nV:1.2.5-r12\n"
     res = al.resolve(
         ["wayland-libs-client", "weston-clients:usr/bin/weston-simple-shm"],
@@ -250,7 +310,15 @@ def test_resolver_refuses_filtered_package_needed_whole():
     with pytest.raises(al.LockError, match="app needs weston-clients whole"):
         al.resolve(["app", "weston-clients:usr/bin/weston-simple-shm"], direct, installed)
 
-    # 2. Dependency through a `so:` / `cmd:` provide of the filtered package.
+    # 1b. Versioned direct dependency on a filtered package refuses as needed-whole
+    # (before candidate() would fail on the unsatisfiable version constraint).
+    direct_versioned = al.parse_index(
+        "P:app\nV:1-r0\nD:weston-clients>=99\n\nP:weston-clients\nV:14-r0\n", "main"
+    )
+    with pytest.raises(al.LockError, match="app needs weston-clients whole"):
+        al.resolve(["app", "weston-clients:usr/bin/weston-simple-shm"], direct_versioned, installed)
+
+    # 2. Dependency through a `so:` provide of the filtered package.
     via_provide = al.parse_index(
         "P:app\nV:1-r0\nD:so:libfoo.so.1\n\nP:weston-clients\nV:14-r0\np:so:libfoo.so.1=1\n",
         "main",
@@ -267,6 +335,12 @@ def test_resolver_refuses_filtered_package_needed_whole():
     with pytest.raises(al.LockError, match="filters musl, which is already in the minirootfs"):
         al.resolve(["musl:lib/ld-musl-x86_64.so.1"], direct, installed)
 
+    # 5. Direct resolve() call with duplicate wanted name (whole + filtered).
+    with pytest.raises(al.LockError, match="weston-clients listed twice"):
+        al.resolve(
+            ["weston-clients", "weston-clients:usr/bin/weston-simple-shm"], direct, installed
+        )
+
 
 # --- Per-package file filter: extraction & staging ----------------------------
 
@@ -277,25 +351,8 @@ def test_stage_extracts_only_listed_paths_from_filtered_package(tmp_path):
     shutil.copytree(mini, dest, symlinks=True)
     apks.mkdir()
 
-    lib_apk = _apk(
-        [
-            ("usr", "d", None, 0o755),
-            ("usr/lib", "d", None, 0o755),
-            ("usr/lib/libwayland-client.so.0.23.1", "f", b"\x7fELFway", 0o755),
-            ("usr/lib/libwayland-client.so.0", "l", "libwayland-client.so.0.23.1", 0o777),
-        ]
-    )
-    weston_apk = _apk(
-        [
-            ("usr", "d", None, 0o755),
-            ("usr/bin", "d", None, 0o755),
-            ("usr/bin/weston-simple-shm", "f", b"\x7fELFshm", 0o755),
-            ("usr/bin/weston-flower", "f", b"\x7fELFflower", 0o755),
-            ("usr/share", "d", None, 0o755),
-            ("usr/share/weston", "d", None, 0o755),
-            ("usr/share/weston/icon.png", "f", b"PNG", 0o644),
-        ]
-    )
+    lib_apk = _fixture_lib_apk()
+    weston_apk = _fixture_weston_apk(shm_bytes=b"\x7fELFshm", bin_mode=0o750)
     (apks / "wayland-libs-client-1.23.1-r0.apk").write_bytes(lib_apk)
     (apks / "weston-clients-14.0.0-r1.apk").write_bytes(weston_apk)
 
@@ -309,6 +366,8 @@ def test_stage_extracts_only_listed_paths_from_filtered_package(tmp_path):
 
     assert (dest / "usr/bin/weston-simple-shm").read_bytes() == b"\x7fELFshm"
     assert (dest / "usr/bin/weston-simple-shm").stat().st_mode & 0o777 == 0o755
+    # Ancestor directory modes from a filtered package are preserved.
+    assert (dest / "usr/bin").stat().st_mode & 0o777 == 0o750
     assert (dest / "usr/lib/libwayland-client.so.0").is_symlink()
     assert not (dest / "usr/bin/weston-flower").exists()
     assert not (dest / "usr/share/weston").exists()
@@ -324,28 +383,33 @@ def test_stage_refuses_missing_or_directory_filtered_path(tmp_path):
             ("usr", "d", None, 0o755),
             ("usr/bin", "d", None, 0o755),
             ("usr/bin/weston-simple-shm", "f", b"\x7fELFshm", 0o755),
+            ("usr/bin/weston-sym", "l", "weston-simple-shm", 0o777),
+            ("usr/bin/weston-hard", "h", "usr/bin/weston-simple-shm", 0o755),
         ]
     )
     sha = hashlib.sha256(weston_apk).hexdigest()
     (apks / "weston-clients-14.0.0-r1.apk").write_bytes(weston_apk)
 
-    dest1 = tmp_path / "stage1"
-    shutil.copytree(mini, dest1, symlinks=True)
-    missing_lock = al.parse_lock(
-        f"# minirootfs 3.21.10\nweston-clients 14.0.0-r1 community {sha} paths=usr/bin/missing\n"
-    )
-    with pytest.raises(
-        al.LockError, match="filtered path\\(s\\) not found in .apk: usr/bin/missing"
-    ):
-        al.stage(missing_lock, apks, mini, dest1)
-
-    dest2 = tmp_path / "stage2"
-    shutil.copytree(mini, dest2, symlinks=True)
-    dir_lock = al.parse_lock(
-        f"# minirootfs 3.21.10\nweston-clients 14.0.0-r1 community {sha} paths=usr/bin\n"
-    )
-    with pytest.raises(al.LockError, match="usr/bin: filtered path is a directory"):
-        al.stage(dir_lock, apks, mini, dest2)
+    cases = [
+        ("usr/bin/missing", "filtered path(s) not found in .apk: usr/bin/missing"),
+        ("usr/bin", "filtered path 'usr/bin' is a directory, list its files"),
+        (
+            "usr/bin/weston-sym",
+            "filtered path 'usr/bin/weston-sym' is a symlink, list its target instead",
+        ),
+        (
+            "usr/bin/weston-hard",
+            "filtered path 'usr/bin/weston-hard' is a hardlink, list its target instead",
+        ),
+    ]
+    for idx, (listed, why) in enumerate(cases):
+        dest = tmp_path / f"stage{idx}"
+        shutil.copytree(mini, dest, symlinks=True)
+        lock = al.parse_lock(
+            f"# minirootfs 3.21.10\nweston-clients 14.0.0-r1 community {sha} paths={listed}\n"
+        )
+        with pytest.raises(al.LockError, match=re.escape(why)):
+            al.stage(lock, apks, mini, dest)
 
 
 def test_stage_skips_install_scripts_of_filtered_package(tmp_path):
@@ -368,17 +432,36 @@ def test_stage_skips_install_scripts_of_filtered_package(tmp_path):
     sha = hashlib.sha256(scripted_weston).hexdigest()
     (apks / "weston-clients-14.0.0-r1.apk").write_bytes(scripted_weston)
 
-    # Filtered: scripts are skipped cleanly.
+    # Filtered: scripts are skipped cleanly and reported in Staged.skipped / CLI output.
     dest_filtered = tmp_path / "stage-filtered"
     shutil.copytree(mini, dest_filtered, symlinks=True)
-    filtered_lock = al.parse_lock(
+    filtered_lock_text = (
         f"# minirootfs 3.21.10\n"
         f"weston-clients 14.0.0-r1 community {sha} paths=usr/bin/weston-simple-shm\n"
     )
-    staged = al.stage(filtered_lock, apks, mini, dest_filtered)
+    staged = al.stage(al.parse_lock(filtered_lock_text), apks, mini, dest_filtered)
     assert staged.handled == ()
+    assert staged.skipped == (("weston-clients", ".post-install"), ("weston-clients", ".trigger"))
     assert (dest_filtered / "usr/bin/weston-simple-shm").read_bytes() == b"\x7fELFshm"
     assert not (dest_filtered / "usr/bin/weston-other").exists()
+
+    dest_cli = tmp_path / "stage-cli"
+    shutil.copytree(mini, dest_cli, symlinks=True)
+    lock_path = tmp_path / "filtered.lock"
+    lock_path.write_text(filtered_lock_text)
+    cli = _alpine_lock(
+        "stage",
+        "--lock",
+        str(lock_path),
+        "--apk-dir",
+        str(apks),
+        "--minirootfs",
+        str(mini),
+        str(dest_cli),
+    )
+    assert cli.returncode == 0, cli.stderr
+    assert "install script skipped (filtered): weston-clients .post-install" in cli.stdout
+    assert "install script skipped (filtered): weston-clients .trigger" in cli.stdout
 
     # Unfiltered: the exact same .apk is refused for its unhandled script.
     dest_whole = tmp_path / "stage-whole"
@@ -394,6 +477,8 @@ def test_cmd_lock_checks_filtered_paths_and_writes_lock(tmp_path):
             ("usr", "d", None, 0o755),
             ("usr/bin", "d", None, 0o755),
             ("usr/bin/weston-simple-shm", "f", b"\x7fELFshm", 0o755),
+            ("usr/bin/weston-sym", "l", "weston-simple-shm", 0o777),
+            ("usr/bin/weston-hard", "h", "usr/bin/weston-simple-shm", 0o755),
         ]
     )
     lib = _apk(
@@ -414,12 +499,7 @@ def test_cmd_lock_checks_filtered_paths_and_writes_lock(tmp_path):
     args[args.index(str(old_lock))] = str(lock_file)
     args[args.index(str(tmp_path / "packages.txt"))] = str(pkg_file)
 
-    ok = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "tools/alpine-lock.py"), *args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    ok = _alpine_lock(*args)
     assert ok.returncode == 0, ok.stderr
     text = lock_file.read_text()
     assert "# filtered packages contribute only their listed paths\n" in text
@@ -431,31 +511,28 @@ def test_cmd_lock_checks_filtered_paths_and_writes_lock(tmp_path):
     assert al.format_lock(al.parse_lock(text)) == text
 
     # `files` subcommand still prints 3 columns for fetch/mirror scripts.
-    files_proc = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "tools/alpine-lock.py"),
-            "files",
-            "--lock",
-            str(lock_file),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    files_proc = _alpine_lock("files", "--lock", str(lock_file), check=True)
     lines = [line.split() for line in files_proc.stdout.splitlines()]
     assert len(lines) == 2 and all(len(cols) == 3 for cols in lines)
 
-    # Missing filtered path fails at lock time too.
-    pkg_file.write_text("libfoo\nweston-clients:usr/bin/does-not-exist\n")
-    bad = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "tools/alpine-lock.py"), *args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bad.returncode == 1
-    assert "filtered path 'usr/bin/does-not-exist' not found" in bad.stderr
+    # Missing, directory, symlink and hardlink filtered paths fail at lock time too.
+    bad_cases = [
+        ("usr/bin/does-not-exist", "filtered path(s) not found in .apk: usr/bin/does-not-exist"),
+        ("usr/bin", "filtered path 'usr/bin' is a directory, list its files"),
+        (
+            "usr/bin/weston-sym",
+            "filtered path 'usr/bin/weston-sym' is a symlink, list its target instead",
+        ),
+        (
+            "usr/bin/weston-hard",
+            "filtered path 'usr/bin/weston-hard' is a hardlink, list its target instead",
+        ),
+    ]
+    for listed, why in bad_cases:
+        pkg_file.write_text(f"libfoo\nweston-clients:{listed}\n")
+        bad = _alpine_lock(*args)
+        assert bad.returncode == 1
+        assert why in bad.stderr
     assert repo_dir.is_dir()
 
 
@@ -466,22 +543,15 @@ def test_gui_stage_missing_package_names_deps_gui(tmp_path):
     (mini / ".version").write_text(lock.minirootfs)
     lock_path = tmp_path / "alpine-gui.lock"
     lock_path.write_text(GUI_LOCK.read_text())
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "tools/alpine-lock.py"),
-            "stage",
-            "--lock",
-            str(lock_path),
-            "--apk-dir",
-            str(tmp_path),
-            "--minirootfs",
-            str(mini),
-            str(tmp_path / "stage"),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = _alpine_lock(
+        "stage",
+        "--lock",
+        str(lock_path),
+        "--apk-dir",
+        str(tmp_path),
+        "--minirootfs",
+        str(mini),
+        str(tmp_path / "stage"),
     )
     assert proc.returncode == 1 and "make deps-gui" in proc.stderr
 
@@ -489,70 +559,22 @@ def test_gui_stage_missing_package_names_deps_gui(tmp_path):
 # --- Transitive DT_NEEDED check over a staged image ---------------------------
 
 
-def check_transitive_dt_needed(
-    root: Path, *, read_elf=rootfs.read_dynamic_elf
-) -> dict[str, set[str]]:
-    """Verify every ELF in `root` resolves its `PT_INTERP` and full transitive
-    `DT_NEEDED` closure strictly inside `root` via `rootfs.resolve_soname`."""
-    elfs: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        with open(path, "rb") as f:
-            if f.read(4) == b"\x7fELF":
-                elfs.append(path)
-    if not elfs:
-        raise ValueError(f"no ELF files found in {root}")
-
-    cache: dict[Path, tuple[str | None, tuple[str, ...]]] = {}
-
-    def inspect(elf: Path) -> tuple[str | None, tuple[str, ...]]:
-        if elf not in cache:
-            cache[elf] = read_elf(elf)
-        return cache[elf]
-
-    closures: dict[str, set[str]] = {}
-    for elf in elfs:
-        interp, needed = inspect(elf)
-        if interp is not None and rootfs._resolve_in_rootfs(root, interp) is None:
-            raise ValueError(f"{elf.relative_to(root)}: unresolved PT_INTERP {interp!r}")
-        visited: set[Path] = {elf}
-        queue: deque[tuple[Path, str]] = deque((elf, lib) for lib in needed)
-        resolved_names: set[str] = set()
-        while queue:
-            owner, soname = queue.popleft()
-            target = rootfs.resolve_soname(root, soname)
-            if target is None:
-                raise ValueError(
-                    f"{elf.relative_to(root)}: unresolved transitive DT_NEEDED "
-                    f"{soname!r} (needed by {owner.relative_to(root)})"
-                )
-            resolved_names.add(soname)
-            if target not in visited:
-                visited.add(target)
-                _, sub_needed = inspect(target)
-                for sub in sub_needed:
-                    queue.append((target, sub))
-        closures[elf.relative_to(root).as_posix()] = resolved_names
-    return closures
-
-
-def test_transitive_dt_needed_check_catches_dropped_library(tmp_path):
+def test_transitive_dt_needed_check_catches_dropped_library(tmp_path, capsys):
     root = tmp_path / "stage"
     (root / "lib").mkdir(parents=True)
     (root / "usr/bin").mkdir(parents=True)
     (root / "usr/lib").mkdir(parents=True)
 
     ld = root / "lib/ld-musl-x86_64.so.1"
-    ld.write_bytes(b"\x7fELFld")
+    ld.write_bytes(_minimal_static_elf64())
     (root / "lib/libc.musl-x86_64.so.1").symlink_to("ld-musl-x86_64.so.1")
     app = root / "usr/bin/weston-simple-shm"
-    app.write_bytes(b"\x7fELFapp")
+    app.write_bytes(_minimal_interp_elf64())
     libwl = root / "usr/lib/libwayland-client.so.0.23.1"
-    libwl.write_bytes(b"\x7fELFwl")
+    libwl.write_bytes(_minimal_static_elf64())
     (root / "usr/lib/libwayland-client.so.0").symlink_to("libwayland-client.so.0.23.1")
     libffi = root / "usr/lib/libffi.so.8.1.4"
-    libffi.write_bytes(b"\x7fELFffi")
+    libffi.write_bytes(_minimal_static_elf64())
     (root / "usr/lib/libffi.so.8").symlink_to("libffi.so.8.1.4")
 
     table = {
@@ -565,23 +587,70 @@ def test_transitive_dt_needed_check_catches_dropped_library(tmp_path):
         libffi: (None, ("libc.musl-x86_64.so.1",)),
     }
 
-    closures = check_transitive_dt_needed(root, read_elf=table.__getitem__)
+    closures = rootfs.check_transitive_dt_needed(root, read_elf=table.__getitem__)
     assert closures["usr/bin/weston-simple-shm"] == {
         "libwayland-client.so.0",
         "libffi.so.8",
         "libc.musl-x86_64.so.1",
     }
 
+    # Explicit target list checks just that binary and its transitive closure.
+    single = rootfs.check_transitive_dt_needed(root, elfs=[app], read_elf=table.__getitem__)
+    assert list(single) == ["usr/bin/weston-simple-shm"]
+    assert single["usr/bin/weston-simple-shm"] == closures["usr/bin/weston-simple-shm"]
+
+    # CLI `--transitive` works on a real minimal ELF64 with PT_INTERP.
+    assert rootfs.main([str(app), "--rootfs-dir", str(root), "--transitive"]) == 0
+    assert "weston-simple-shm ok (transitive needed=[])" in capsys.readouterr().out
+
     # Dropping a transitive library (libffi) must fail loudly.
     (root / "usr/lib/libffi.so.8").unlink()
     with pytest.raises(ValueError, match="unresolved transitive DT_NEEDED 'libffi.so.8'"):
-        check_transitive_dt_needed(root, read_elf=table.__getitem__)
+        rootfs.check_transitive_dt_needed(root, read_elf=table.__getitem__)
 
-    # Restore libffi, break PT_INTERP -> fails loudly.
+    # Restore libffi, break PT_INTERP -> fails loudly (function and CLI).
     (root / "usr/lib/libffi.so.8").symlink_to("libffi.so.8.1.4")
     ld.unlink()
     with pytest.raises(ValueError, match="unresolved PT_INTERP"):
-        check_transitive_dt_needed(root, read_elf=table.__getitem__)
+        rootfs.check_transitive_dt_needed(root, read_elf=table.__getitem__)
+    assert rootfs.main([str(app), "--rootfs-dir", str(root), "--transitive"]) == 1
+    assert "unresolved PT_INTERP" in capsys.readouterr().err
+
+
+# --- wl_probe case table parity with ARCHITECTURE.md --------------------------
+
+
+def test_wl_probe_bad_cases_match_architecture_table():
+    """wl_probe.c's BAD_CASES table equals ARCHITECTURE.md's non-W4 rows."""
+    src = WL_PROBE_SRC.read_text()
+    block = re.search(
+        r"static\s+const\s+struct\s+bad_case\s+BAD_CASES\[\]\s*=\s*\{(.*?)\};",
+        src,
+        re.DOTALL,
+    )
+    assert block is not None, "BAD_CASES[] table not found in wl_probe.c"
+    probe_cases = re.findall(r'\{\s*"([^"]+)"\s*,', block[1])
+    assert probe_cases and len(probe_cases) == len(set(probe_cases))
+
+    arch = ARCH_DOC.read_text()
+    section = re.search(
+        r"#### The GUI image and the probe \(I\).*?"
+        r"[ \t]*\| Case \| What it sends \| Expected line \|\n"
+        r"[ \t]*\|---\|---\|---\|\n"
+        r"((?:[ \t]*\|[^\n]*\n)+)",
+        arch,
+        re.DOTALL,
+    )
+    assert section is not None, "probe case table not found in ARCHITECTURE.md"
+    arch_cases: list[str] = []
+    for line in section[1].splitlines():
+        m = re.match(r"\s*\|\s*`([^`]+)`([^|]*)\|", line)
+        assert m is not None, line
+        if "(W4)" in m[2]:
+            continue
+        arch_cases.append(m[1])
+
+    assert probe_cases == arch_cases
 
 
 # --- Fetch/mirror mapping, harness helpers & Makefile -------------------------
@@ -702,9 +771,14 @@ def test_make_gui_targets_and_run_gui_switch():
     assert (
         "tools/fetch-alpine-packages.sh tools/alpine-gui.lock build/deps/alpine-gui" in dry.stdout
     )
-    assert "tools/linux-m12/wl_probe.c -o build/gui/wl_probe" in dry.stdout
+    probe_lines = [line for line in dry.stdout.splitlines() if "wl_probe.c" in line]
+    assert len(probe_lines) == 1
+    assert "-Werror" in probe_lines[0]
+    assert "-static" in probe_lines[0]
+    assert "tools/linux-m12/wl_probe.c -o build/gui/wl_probe" in probe_lines[0]
     assert "tools/mkrootfs-gui.sh build/alpine-gui.ext4" in dry.stdout
 
+    # `make run GUI=1` boots a copy so the guest never mutates the master image.
     run_gui = subprocess.run(
         ["make", "-n", "-C", str(REPO_ROOT), "run", "GUI=1"],
         capture_output=True,
@@ -712,7 +786,9 @@ def test_make_gui_targets_and_run_gui_switch():
         check=False,
     )
     assert run_gui.returncode == 0, run_gui.stderr
-    assert "--rootfs build/alpine-gui.ext4" in run_gui.stdout
+    assert "cp build/alpine-gui.ext4 build/run/alpine-gui.ext4" in run_gui.stdout
+    assert "--rootfs build/run/alpine-gui.ext4" in run_gui.stdout
+    assert "--rootfs build/alpine-gui.ext4" not in run_gui.stdout
 
     both = subprocess.run(
         ["make", "-n", "-C", str(REPO_ROOT), "run", "GUI=1", "ROOTFS=1"],
@@ -727,9 +803,15 @@ def test_make_gui_targets_and_run_gui_switch():
 # --- Determinism test 1: tools/mkrootfs-gui.sh on fixtures --------------------
 
 
-def _mkrootfs_gui_tree(tmp_path: Path) -> Path:
-    """A stub repository for mkrootfs-gui.sh with a whole library package and a
-    filtered binary package carrying extra files and an unhandled install script."""
+def _mkrootfs_gui_tree(
+    tmp_path: Path,
+    *,
+    probe_bytes: bytes | None = None,
+    shm_bytes: bytes | None = None,
+) -> Path:
+    """A stub repository for mkrootfs-gui.sh with a whole library package, a
+    filtered binary package carrying extra files and an unhandled install
+    script, and a static ELF stub at build/gui/wl_probe."""
     repo = tmp_path / "repo"
     (repo / "tools").mkdir(parents=True)
     for name in (
@@ -740,27 +822,14 @@ def _mkrootfs_gui_tree(tmp_path: Path) -> Path:
         "ext4-signed-hash.sh",
     ):
         shutil.copy2(REPO_ROOT / "tools" / name, repo / "tools" / name)
+    (repo / "tools" / "harness").symlink_to(REPO_ROOT / "tools" / "harness")
     _stub_minirootfs(repo / "build/deps/alpine-minirootfs")
 
     apks = repo / "build/deps/alpine-gui"
     apks.mkdir(parents=True)
-    lib_apk = _apk(
-        [
-            ("usr", "d", None, 0o755),
-            ("usr/lib", "d", None, 0o755),
-            ("usr/lib/libwayland-client.so.0.23.1", "f", b"\x7fELFway", 0o755),
-            ("usr/lib/libwayland-client.so.0", "l", "libwayland-client.so.0.23.1", 0o777),
-        ]
-    )
-    weston_apk = _apk(
-        [
-            ("usr", "d", None, 0o755),
-            ("usr/bin", "d", None, 0o755),
-            ("usr/bin/weston-simple-shm", "f", b"\x7fELFshm", 0o755),
-            ("usr/bin/weston-flower", "f", b"\x7fELFflower", 0o755),
-            ("usr/share", "d", None, 0o755),
-            ("usr/share/weston/extra", "f", b"drop me", 0o644),
-        ],
+    lib_apk = _fixture_lib_apk()
+    weston_apk = _fixture_weston_apk(
+        shm_bytes=shm_bytes,
         scripts={".post-install": b"#!/bin/sh\necho skipped\n"},
     )
     (apks / "wayland-libs-client-1.23.1-r0.apk").write_bytes(lib_apk)
@@ -773,14 +842,24 @@ def _mkrootfs_gui_tree(tmp_path: Path) -> Path:
         "paths=usr/bin/weston-simple-shm\n"
     )
     (repo / "tools/alpine-gui.lock").write_text(lock_text)
+
+    if probe_bytes is None:
+        probe_bytes = _minimal_static_elf64()
+    if probe_bytes:
+        probe = repo / "build/gui/wl_probe"
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        probe.write_bytes(probe_bytes)
+        probe.chmod(0o755)
     return repo
 
 
 def test_mkrootfs_gui_builds_the_same_image_twice_from_fixtures(tmp_path):
     """mkrootfs-gui.sh end to end on fixtures: two builds (plus a third under
     umask 077) give identical bytes, e2fsck -fn passes, only the filtered path
-    is extracted, scripts of the filtered package are skipped, the label and
-    FIXED_UUID match, and every inode has 0:0 ownership and fixed epoch times."""
+    is extracted, scripts of the filtered package are skipped and logged,
+    /usr/local/bin/wl_probe is staged with mode 0755 and owner 0:0, the label
+    and FIXED_UUID match, and every allocated inode has 0:0 ownership and fixed
+    epoch times."""
     e2fsck, debugfs = _e2fsprogs()
     repo = _mkrootfs_gui_tree(tmp_path)
     first, second, masked = (
@@ -791,7 +870,11 @@ def test_mkrootfs_gui_builds_the_same_image_twice_from_fixtures(tmp_path):
     for out, mask in ((first, -1), (second, -1), (masked, 0o077)):
         proc = _mkrootfs_dev(repo, out, tmp_path, umask=mask, script="mkrootfs-gui.sh")
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert "install script" not in proc.stdout
+        assert (
+            "mkrootfs-gui: install script skipped (filtered): weston-clients .post-install"
+            in proc.stdout
+        )
+        assert "install script not run, reproduced" not in proc.stdout
         assert re.search(r"mkrootfs-gui: content \d+ MiB in \d+ inodes; image 6\d MiB", proc.stdout)
 
     assert first.read_bytes() == second.read_bytes()
@@ -803,6 +886,11 @@ def test_mkrootfs_gui_builds_the_same_image_twice_from_fixtures(tmp_path):
     assert "weston-flower" not in usr_bin
     assert "libwayland-client.so.0" in rootfs.debugfs_names(first, "/usr/lib", tool=debugfs)
     assert "share" not in rootfs.debugfs_names(first, "/usr", tool=debugfs)
+
+    probe_stat = rootfs.debugfs(first, "stat /usr/local/bin/wl_probe", tool=debugfs)
+    assert "Type: regular" in probe_stat
+    assert "Mode:  0755" in probe_stat
+    assert re.search(r"User:\s+0\s+Group:\s+0\b", probe_stat)
 
     stats = rootfs.debugfs(first, "stats", tool=debugfs)
     assert re.search(r"^Filesystem volume name:\s+lumen-gui$", stats, re.MULTILINE)
@@ -823,17 +911,44 @@ def test_mkrootfs_gui_builds_the_same_image_twice_from_fixtures(tmp_path):
         check=True,
         env={**os.environ, "LC_ALL": "C"},
     ).stdout
+    allocated = 0
     for block in out.split("debugfs: stat")[1:]:
         if re.search(r"^Links: 0\b", block, re.MULTILINE):
             continue
+        allocated += 1
         assert re.search(r"^User:\s+0\s+Group:\s+0\b", block, re.MULTILINE), block
         times = re.findall(r"^\s*(c|a|m|cr)time: (0x[0-9a-f]+)", block, re.MULTILINE)
         assert {t for _, t in times} == {"0x6553f100"}, block
+    # `used` counts the reserved inodes 1-10 too; only the root among them is stat'ed.
+    assert allocated == used - 9
 
     assert not [p for p in tmp_path.iterdir() if p.name.startswith("lumen-rootfs-gui")]
 
+    # Missing build/gui/wl_probe is an error, not a warning.
+    (repo / "build/gui/wl_probe").unlink()
+    missing_probe = _mkrootfs_dev(
+        repo, tmp_path / "no-probe.ext4", tmp_path, script="mkrootfs-gui.sh"
+    )
+    assert missing_probe.returncode != 0
+    assert "wl_probe not found" in missing_probe.stderr
 
-# --- Determinism test 2 & ELF closure on the built image (@needs_image) -------
+    # A dynamic wl_probe (carrying PT_INTERP) fails mkrootfs-gui.sh's --no-interp check.
+    (repo / "build/gui/wl_probe").write_bytes(_minimal_interp_elf64())
+    (repo / "build/gui/wl_probe").chmod(0o755)
+    dyn_probe = _mkrootfs_dev(repo, tmp_path / "dyn-probe.ext4", tmp_path, script="mkrootfs-gui.sh")
+    assert dyn_probe.returncode != 0
+    assert "expected no PT_INTERP" in dyn_probe.stderr
+
+    # Broken PT_INTERP on weston-simple-shm fails mkrootfs-gui.sh's build-time --transitive check.
+    bad_repo = _mkrootfs_gui_tree(
+        tmp_path / "bad-shm", shm_bytes=_minimal_interp_elf64(b"/lib/missing-ld.so")
+    )
+    bad_shm = _mkrootfs_dev(bad_repo, tmp_path / "bad-shm.ext4", tmp_path, script="mkrootfs-gui.sh")
+    assert bad_shm.returncode != 0
+    assert "unresolved PT_INTERP" in bad_shm.stderr
+
+
+# --- Determinism test 2 & ELF closure on the built image ----------------------
 
 
 @pytest.fixture
@@ -868,17 +983,22 @@ def gui_root(tmp_path_factory):
     return root
 
 
-@needs_image
 def test_gui_image_passes_e2fsck_and_resolves_all_elfs(gui_root):
     """The built GUI image passes e2fsck -fn, carries weston-simple-shm and
-    static wl_probe (and not weston-clients' unfiltered binaries), and every ELF
-    in the image resolves its transitive DT_NEEDED closure inside the image."""
-    e2fsck, _ = _e2fsprogs()
+    static wl_probe (mode 0755, owner 0:0, and not weston-clients' unfiltered
+    binaries), and every ELF in the image resolves its transitive DT_NEEDED
+    closure inside the image."""
+    e2fsck, debugfs = _e2fsprogs()
     rootfs.e2fsck_check(GUI_IMAGE, e2fsck=e2fsck)
 
     assert (gui_root / "usr/bin/weston-simple-shm").is_file()
     assert (gui_root / "usr/local/bin/wl_probe").is_file()
     assert not (gui_root / "usr/bin/weston-flower").exists()
+
+    probe_stat = rootfs.debugfs(GUI_IMAGE, "stat /usr/local/bin/wl_probe", tool=debugfs)
+    assert "Type: regular" in probe_stat
+    assert "Mode:  0755" in probe_stat
+    assert re.search(r"User:\s+0\s+Group:\s+0\b", probe_stat)
 
     # wl_probe is static (no PT_INTERP, no DT_NEEDED).
     probe_interp, probe_needed = rootfs.validate_dynamic_elf(
@@ -887,7 +1007,7 @@ def test_gui_image_passes_e2fsck_and_resolves_all_elfs(gui_root):
     assert probe_interp is None and probe_needed == ()
 
     # Every ELF in the image resolves its full transitive DT_NEEDED closure.
-    closures = check_transitive_dt_needed(gui_root)
+    closures = rootfs.check_transitive_dt_needed(gui_root)
     shm_deps = closures["usr/bin/weston-simple-shm"]
     assert "libwayland-client.so.0" in shm_deps
     assert any(lib.startswith("libffi.so.") for lib in shm_deps)

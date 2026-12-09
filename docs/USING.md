@@ -441,7 +441,9 @@ TCP/UDP, DHCP) is used by the test scenarios, so `net` and `curl` have no
 network to reach under `make run`.
 
 **The GUI image** (M12, #695) adds `weston-simple-shm` (filtered from
-`weston-clients`) and the static `wl_probe` client:
+`weston-clients`) and the static `wl_probe` client. The Wayland server
+(`wayland start`) arrives with #696; until then the image only mounts (once
+#696 lands, launch `linux /usr/bin/weston-simple-shm` from a PTY window):
 
 ```bash
 make deps-gui rootfs-gui

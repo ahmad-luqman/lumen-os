@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # e2fsprogs for test_rootfs/test_rootfs_dev/test_netfix/make rootfs-dev;
+      # e2fsprogs for test_rootfs/test_rootfs_dev/test_rootfs_gui/test_netfix/make rootfs-dev/rootfs-gui;
       # qemu-system-x86 (no KVM) for test_qemu's slirp check and -machine none probe.
       - name: Install e2fsprogs and QEMU (no KVM)
         run: |
@@ -260,13 +260,14 @@ jobs:
             build/deps/libc-test
           key: ${{ steps.libc-test-cache.outputs.cache-primary-key }}
 
-      # The Alpine developer image's packages (#344) for M8/M9's gates, in the
-      # same restore, fetch, save steps as above, keyed on tools/alpine-packages.lock
-      # (the fetch keeps exactly the lock's files; an older lock's entry restores
-      # what the two share); the image itself is rebuilt from them every run
-      # (about 5 s), not cached. A cold cache fetches from dl-cdn, and the durable
-      # mirror serves any file dl-cdn doesn't give (a dropped build, or dl-cdn
-      # down; tools/fetch-alpine-packages.sh), each try capped at 300 s.
+      # The Alpine developer and GUI images' packages (#344, #695) for M8/M9/M12's
+      # gates, in the same restore, fetch, save steps as above, keyed on both
+      # tools/alpine-packages.lock and tools/alpine-gui.lock (the fetch keeps
+      # exactly each lock's files; an older lock's entry restores what the two
+      # share); the images themselves are rebuilt from them every run, not cached.
+      # A cold cache fetches from dl-cdn, and the durable mirror serves any file
+      # dl-cdn doesn't give (a dropped build, or dl-cdn down;
+      # tools/fetch-alpine-packages.sh), each try capped at 300 s.
       - name: Restore the Alpine image packages
         id: apk-cache
         uses: actions/cache/restore@v6

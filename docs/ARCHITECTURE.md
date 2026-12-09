@@ -17806,8 +17806,12 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
     - `wl_probe paint`: one 64x48 XRGB8888 toplevel titled `wl_probe`, in
       four solid quadrants (`#ff0000`, `#00ff00`, `#0000ff`, `#ffffff`). It
       waits for its first frame callback, then prints `ready wl_probe`,
-      then waits until its socket closes or it gets `SIGHUP` (closing its
-      PTY window).
+      then waits until its socket closes, its toplevel gets `close`, or it
+      gets `SIGHUP` (closing its PTY window), each exiting 0. A protocol or
+      read error exits 1. On `SIGUSR1` it repaints the top-left quadrant
+      (32x24) in `#ffff00`, damages only that rectangle with
+      `damage_buffer`, commits with a frame callback, and prints
+      `wl_probe: damaged` once the callback is done (#700).
     - `wl_probe frames N`: commits N frames, each one after the previous
       frame's callback, then prints `frames N` and exits 0.
     - `wl_probe bad <case>`: sends one bad request (table below), then
@@ -18424,9 +18428,9 @@ never a time bound. Features go in `tests/features/wayland.toml`.
   The test needs no golden image: simple-shm animates by the clock, so its
   pixels differ on every run.
 - **W2:** `scenario:test_wayland::test_probe_pixels_and_protocol_errors`.
-  - `wl_probe paint` gives exact pixels at the four quadrants' centres. A
-    second commit damaging one quadrant changes only that quadrant's
-    pixels.
+  - `wl_probe paint` gives exact pixels at the four quadrants' centres.
+    After `kill -USR1` and `wl_probe: damaged`, only the top-left
+    quadrant's pixels have changed.
   - `linux /usr/local/bin/wl_probe frames 3` prints `frames 3` and exits
     0.
   - Each `wl_probe bad <case>` prints its table line, and the

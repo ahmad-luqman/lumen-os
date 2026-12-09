@@ -14,6 +14,7 @@ make deps            # pinned Limine + OVMF + Alpine busybox + Alpine minirootfs
 make build           # the apps (build/apps/<name>.wasm, test apps build/apps/tests/), Linux binaries, then both kernels
 make rootfs          # deterministic Alpine minirootfs ext4 image (build/alpine-rootfs.ext4) + M7/M8 Linux binaries
 make deps-dev        # pinned Alpine developer packages (tools/alpine-packages.lock, sha256-checked)
+make deps-gui        # pinned Alpine GUI packages (tools/alpine-gui.lock, sha256-checked)
 make deps-agent      # pinned official Anthropic SDK into build/deps/agent (sha256-checked)
 make rootfs-agent    # deterministic runtime + agent image (build/alpine-agent.ext4)
 make rootfs-dev      # deterministic Alpine M8/M9 developer image (build/alpine-dev.ext4: gcc, g++, make, git, sqlite3, vim, curl, python3, ruby)
@@ -25,7 +26,7 @@ make gvisor-mm-tests # cross-build the pinned 17-binary mm/signal gVisor subset
 make rootfs-gvisor   # deterministic Alpine gVisor test image (build/alpine-gvisor.ext4: minirootfs + 34 static binaries)
 make rootfs-gvisor-mm # deterministic Alpine mm/signal gVisor image (build/alpine-gvisor-mm.ext4)
 make app NAME=foo    # a new app: apps/foo copied from apps/template (tools/new-app.sh); `make build` bundles it
-make run             # QEMU with a window, serial on your terminal (Ctrl-A x quits; HEADLESS=1; SOUND=1 for beep/play; DESKTOP=1 starts the desktop; ROOTFS=1 attaches build/alpine-rootfs.ext4 via virtio-blk; SNAP=1 attaches build/lumen-snapstore.img)
+make run             # QEMU with a window, serial on your terminal (Ctrl-A x quits; HEADLESS=1; SOUND=1 for beep/play; DESKTOP=1 starts the desktop; ROOTFS=1 attaches build/alpine-rootfs.ext4 via virtio-blk; GUI=1 boots a copy of build/alpine-gui.ext4 via virtio-blk, not with ROOTFS=1; SNAP=1 attaches build/lumen-snapstore.img)
 make debug           # QEMU paused + gdb attached, stopped at kmain
 make test            # everything CI runs: host tests, flag audit, QEMU scenarios
 make test-host       # cargo test + harness self-tests (fast, no QEMU)

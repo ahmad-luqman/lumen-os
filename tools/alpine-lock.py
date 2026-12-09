@@ -27,7 +27,8 @@ and `tools/mkrootfs-gui.sh`, with any selected lock: `stage` checks every locked
 `.apk`'s sha256, then extracts each one's data segment only (never its install
 scripts; a package carrying any is refused unless `HANDLED_SCRIPTS` says how
 the image reproduces them, or the package is filtered to listed `paths=...`,
-in which case only those paths are extracted and its install scripts are
+in which case only those listed regular files are extracted (symlinks,
+hardlinks and directories are refused) and its install scripts are
 skipped) into a staged root; `size` works out the image's
 size and inode count from the staged content, the same on every host. `files`
 is `tools/fetch-alpine-packages.sh`'s: the lock, parsed and checked here, as
@@ -247,7 +248,10 @@ def _parse_filter_paths(raw: str, where: str) -> tuple[str, ...]:
             raise LockError(f"{where}: globs are not allowed in path filter: {p!r}")
         if any(ch.isspace() for ch in p):
             raise LockError(f"{where}: whitespace in path filter: {p!r}")
-        parts = _safe_parts(p)
+        try:
+            parts = _safe_parts(p)
+        except LockError as exc:
+            raise LockError(f"{where}: {exc}") from None
         if "/".join(parts) != p:
             raise LockError(f"{where}: path must be a canonical relative path: {p!r}")
         if p in seen:
@@ -323,12 +327,12 @@ def resolve(
     so is an installed package too old or too new for an atom naming it.
 
     A filtered entry (`pkg:path,path`) locks `pkg` without following its
-    dependencies and does not satisfy other packages' dependencies or
-    `install_if` rules; another package needing a filtered package whole is an
-    error."""
+    dependencies, does not satisfy other packages' dependencies or
+    `install_if` rules, and is left out of the `D:` conflict check in both
+    directions (file clashes are still caught at extraction); another package
+    needing a filtered package whole is an error."""
     chosen: dict[str, Package] = {}
     filtered: dict[str, tuple[str, ...]] = {}
-    filtered_pkgs: dict[str, Package] = {}
 
     def met(dep: Dep) -> bool:
         return any(p.satisfies(dep) for p in (*installed.values(), *chosen.values()))
@@ -395,6 +399,7 @@ def resolve(
                 )
             choose(pkg)
 
+    # Also guards direct callers of resolve() that bypass parse_wanted().
     seen_wanted: set[str] = set()
     for spec in wanted:
         name, paths = split_wanted(spec, packages_file)
@@ -411,7 +416,6 @@ def resolve(
                 hint = f" ({', '.join(providers)} provide it: name one)" if providers else ""
                 raise LockError(f"{packages_file} names {name}, which the index lacks{hint}")
             filtered[name] = tuple(sorted(paths))
-            filtered_pkgs[name] = available[name]
             continue
         if name in installed:
             continue
@@ -423,7 +427,8 @@ def resolve(
     drain()
 
     while True:
-        for name, p in sorted(filtered_pkgs.items()):
+        for name in sorted(filtered):
+            p = available[name]
             if p.install_if and all(holds(d) for d in p.install_if):
                 raise LockError(
                     f"{name} joined by install_if whole, but {packages_file} filters it"
@@ -434,7 +439,6 @@ def resolve(
             if p.install_if
             and name not in chosen
             and name not in installed
-            and name not in filtered
             and all(holds(d) for d in p.install_if)
         ]
         if not joining:
@@ -454,6 +458,8 @@ def resolve(
                     f"name the packages to use in {packages_file}"
                 )
 
+    # Filtered packages are left out of the conflict check (in both directions);
+    # file clashes are still caught at extraction.
     everything = (*installed.values(), *chosen.values())
     for pkg in everything:
         for dep in pkg.deps:
@@ -463,7 +469,12 @@ def resolve(
                     raise LockError(f"{pkg.name} conflicts with {dep.name} ({', '.join(clash)})")
 
     return Resolution(
-        tuple(sorted((*chosen.values(), *filtered_pkgs.values()), key=lambda p: p.name)),
+        tuple(
+            sorted(
+                (*chosen.values(), *(available[name] for name in filtered)),
+                key=lambda p: p.name,
+            )
+        ),
         filtered,
     )
 
@@ -528,6 +539,8 @@ def parse_lock(text: str) -> Lock:
                     f"lock:{n}: want `name version repo sha256` (optional `paths=a,b`), got {line!r}"
                 )
             paths = _parse_filter_paths(words[4][len("paths=") :], f"lock:{n}")
+            if list(paths) != sorted(paths):
+                raise LockError(f"lock:{n}: filtered paths are not sorted: {words[4]}")
         if not _NAME.fullmatch(name) or not _VERSION.fullmatch(version):
             raise LockError(f"lock:{n}: bad name or version {name!r} {version!r}")
         if repo not in DEFAULT_REPOS:
@@ -738,12 +751,40 @@ def _extracted_file(dest: Path, parts: list[str]) -> Path | None:
     return None if here.is_symlink() or not here.is_file() else here
 
 
+def _check_filter_members(tar_bytes: bytes, paths: Collection[str], where: str) -> None:
+    """Verify every filtered path exists in `tar_bytes` and is a regular file.
+
+    Shared by `cmd_lock` and `extract_data` so lock time and stage time apply
+    the exact same checks and wording (missing paths, directories, symlinks,
+    hardlinks, and special files). Every archive member is also checked with
+    `_safe_parts`."""
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tar:
+        members = {"/".join(_safe_parts(m.name)): m for m in tar}
+    missing = [p for p in sorted(paths) if p not in members]
+    if missing:
+        raise LockError(f"{where}: filtered path(s) not found in .apk: {', '.join(missing)}")
+    for wanted_path in sorted(paths):
+        m = members[wanted_path]
+        if m.isdir():
+            raise LockError(
+                f"{where}: filtered path {wanted_path!r} is a directory, list its files"
+            )
+        if m.issym() or m.islnk():
+            kind = "symlink" if m.issym() else "hardlink"
+            raise LockError(
+                f"{where}: filtered path {wanted_path!r} is a {kind}, list its target instead"
+            )
+        if not m.isreg():
+            raise LockError(f"{where}: filtered path {wanted_path!r} is not a regular file")
+
+
 def extract_data(
     apk: ApkParts,
     dest: Path,
     replaceable: frozenset[str] = frozenset(),
     pending_modes: Mapping[Path, int] | None = None,
     only_paths: Collection[str] | None = None,
+    where: str = ".apk",
 ) -> Extracted:
     """Extract an `.apk`'s data segment into `dest`. Stricter than apk,
     which overwrites any file no package owns: a path already in `dest` (the
@@ -758,18 +799,19 @@ def extract_data(
     error; one the minirootfs made takes the package's mode, as apk sets it
     (the minirootfs' own modes went through the umask of
     tools/fetch-deps.sh's extraction). When `only_paths` is given, only those
-    exact non-directory paths (and their ancestor directories) are extracted, and
-    any listed path missing from the archive is an error. Owners and times are
-    left to mkrootfs-dev.sh."""
+    exact regular files (and their ancestor directories) are extracted, and
+    any listed path that is missing, a directory, a symlink, a hardlink, or a
+    non-regular file is an error. Owners and times are left to
+    mkrootfs-dev.sh."""
     pending = pending_modes or {}
     wanted: frozenset[str] | None = frozenset(only_paths) if only_paths is not None else None
     ancestors: set[str] = set()
     if wanted is not None:
+        _check_filter_members(apk.data, wanted, where)
         for rel in wanted:
             segs = rel.split("/")
             for i in range(1, len(segs)):
                 ancestors.add("/".join(segs[:i]))
-    found: set[str] = set()
     written = []
     replaced = set()
     dir_modes: dict[Path, int] = {}
@@ -779,14 +821,10 @@ def extract_data(
             rel = "/".join(parts)
             if wanted is not None:
                 if m.isdir():
-                    if rel in wanted:
-                        raise LockError(f"{rel}: filtered path is a directory, list its files")
                     if rel not in ancestors:
                         continue
-                else:
-                    if rel not in wanted:
-                        continue
-                    found.add(rel)
+                elif rel not in wanted:
+                    continue
             parent = _real_parent(dest, parts)
             path = parent / parts[-1]
             if m.isdir():
@@ -821,8 +859,6 @@ def extract_data(
             else:
                 raise LockError(f"{rel}: a device node or FIFO, which the image doesn't take")
             written.append(rel)
-    if wanted is not None and (missing := wanted - found):
-        raise LockError(f"filtered path(s) not found in .apk: {', '.join(sorted(missing))}")
     return Extracted(tuple(written), frozenset(replaced), dir_modes)
 
 
@@ -974,11 +1010,13 @@ def check_ca_hooks(dest: Path, *, required: bool) -> None:
 @dataclass(frozen=True)
 class Staged:
     """What `stage` did beyond extracting: the install scripts it let pass
-    (`HANDLED_SCRIPTS`' entries, with how each is reproduced) and the
-    busybox applet links packages' files replaced."""
+    (`HANDLED_SCRIPTS`' entries, with how each is reproduced), the busybox
+    applet links packages' files replaced, and any install scripts skipped
+    because their package is filtered."""
 
     handled: tuple[tuple[str, str, str], ...]
     replaced: tuple[str, ...]
+    skipped: tuple[tuple[str, str], ...] = ()
 
 
 def stage(
@@ -1008,8 +1046,11 @@ def stage(
             )
         apks.append((pkg, split_apk(data)))
     handled = []
+    skipped = []
     for pkg, apk in apks:
         if pkg.paths:
+            for script, _ in apk.scripts:
+                skipped.append((pkg.name, script))
             continue
         for script, sha in apk.scripts:
             how = HANDLED_SCRIPTS.get((pkg.name, script, sha))
@@ -1027,7 +1068,14 @@ def stage(
     replaced: set[str] = set()
     dir_modes: dict[Path, int] = {}
     for pkg, apk in apks:
-        out = extract_data(apk, dest, links - replaced, dir_modes, only_paths=pkg.paths or None)
+        out = extract_data(
+            apk,
+            dest,
+            links - replaced,
+            dir_modes,
+            only_paths=pkg.paths or None,
+            where=pkg.filename,
+        )
         replaced |= out.replaced
         dir_modes |= out.dir_modes
     apply_dir_modes(dir_modes)
@@ -1038,7 +1086,7 @@ def stage(
                 "doesn't reproduce"
             )
     check_ca_hooks(dest, required=locks_ca_certificates(lock))
-    return Staged(tuple(handled), tuple(sorted(replaced)))
+    return Staged(tuple(handled), tuple(sorted(replaced)), tuple(skipped))
 
 
 # --- Fresh-install CA store ---------------------------------------------------------
@@ -1268,17 +1316,7 @@ def cmd_lock(a: argparse.Namespace) -> int:
         if not parts.has_datahash:
             raise LockError(f"{pkg.filename}: its .PKGINFO gives no datahash for the data segment")
         if pkg.name in resolution.paths:
-            with tarfile.open(fileobj=io.BytesIO(parts.data), mode="r:gz") as tar:
-                members = {"/".join(_safe_parts(m.name)): m.isdir() for m in tar}
-            for wanted_path in resolution.paths[pkg.name]:
-                if wanted_path not in members:
-                    raise LockError(
-                        f"{pkg.filename}: filtered path {wanted_path!r} not found in .apk"
-                    )
-                if members[wanted_path]:
-                    raise LockError(
-                        f"{pkg.filename}: filtered path {wanted_path!r} is a directory, list its files"
-                    )
+            _check_filter_members(parts.data, resolution.paths[pkg.name], pkg.filename)
         if downloaded:
             tmp = path.with_suffix(".apk.part")
             tmp.write_bytes(data)
@@ -1317,6 +1355,8 @@ def cmd_stage(a: argparse.Namespace) -> int:
     )
     for name, script, how in staged.handled:
         print(f"install script not run, reproduced: {name} {script}: {how}")
+    for name, script in staged.skipped:
+        print(f"install script skipped (filtered): {name} {script}")
     if staged.replaced:
         print(f"busybox applet links replaced: {' '.join(staged.replaced)}")
     return 0

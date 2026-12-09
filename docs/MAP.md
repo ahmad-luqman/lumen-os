@@ -2680,9 +2680,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `tools/ext4-image.sh`, `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`,
   `tools/mkrootfs-gui.sh`, `tools/mkrootfs-gvisor.sh`, `tools/linux-m7/`,
   `tools/linux-m8/`, `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the
-  shared deterministic
-  ext4 image builder (`--check` for matched e2fsprogs discovery, bottom-up
-  fixed-epoch mtimes, #248 `mke2fs` flags with optional `-N` inode count,
+  shared deterministic ext4 image builder (`--check` for matched e2fsprogs
+  discovery, bottom-up fixed-epoch mtimes, #248 `mke2fs` flags with optional
+  `-N` inode count,
   `tools/ext4-signed-hash.sh` #308 signed directory hashes, `debugfs` inode
   uid/gid/ctime/atime normalization, `e2fsck -fn` with the #308 hint, and
   atomic rename) called by `tools/mkrootfs.sh` (`build/alpine-rootfs.ext4`),
@@ -2709,13 +2709,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   #695) builds `build/alpine-gui.ext4` (`lumen-gui`, `FIXED_UUID`
   `4c756d65-6e2d-3132-8000-000000000001`) from the minirootfs,
   `tools/alpine-gui.{txt,lock}` (using `tools/alpine-lock.py`'s per-package file
-  filter: `pkg:path,path` wanted syntax, 5th `paths=` lock field, third lock
-  header line, listed-paths-only extraction, skipped install scripts, and
-  needed-whole refusal) and `/usr/local/bin/wl_probe`; `lumen_harness` adds
+  filter: `pkg:path,path` wanted syntax, 5th `paths=` lock field and third lock
+  header line, listed regular-file-only extraction refusing symlinks/hardlinks
+  and directories, skipped install scripts logged per script, and needed-whole
+  refusal) and `/usr/local/bin/wl_probe`, checking `wl_probe` is static and
+  `weston-simple-shm`'s transitive `DT_NEEDED` closure at build time via
+  `lumen_harness.rootfs.check_transitive_dt_needed`; `lumen_harness` adds
   `require_gui_rootfs()` and `rootfs.copy_gui_rootfs()`;
   `tests/harness/test_rootfs_gui.py` covers the file filter, transitive
-  `DT_NEEDED` resolution over the staged image, plumbing, and both fixture and
-  built-image determinism tests;
+  `DT_NEEDED` resolution, plumbing, `wl_probe` case table parity, and both
+  fixture and built-image determinism tests;
   `lumen_harness.rootfs.resolve_soname` confines library lookup to the guest;
   `tools/linux-m7/` `#![no_std]` dynamic musl test binaries (`m7_test`, its modes
   for #255's exit scenarios, and `libm7.so`;
@@ -2803,11 +2806,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the stale cwd/dirfd. `test_sandbox.py` drives the credential, escape, net,
   and mem probes, and `test_fs.py` drives `m11_undo`.
 - `tools/linux-m12/wl_probe.c` (#695): static musl C Wayland wire-protocol
-  probe built with `zig cc` (`build/gui/wl_probe`, outside `build/linux` so the other images don't pick it up) and staged at
-  `/usr/local/bin/wl_probe` in `build/alpine-gui.ext4`. Speaks the Wayland core
-  and xdg-shell wire protocols directly (no libwayland) over
-  `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, with `paint` (64x48 XRGB8888 four-quadrant
-  toplevel), `frames N`, and `bad <case>` (all 19 wave-1/W2 protocol-error and
+  probe built with `zig cc` (`build/gui/wl_probe`, outside `build/linux` so the
+  other images don't pick it up) and staged at `/usr/local/bin/wl_probe` in
+  `build/alpine-gui.ext4`. Speaks the Wayland core and xdg-shell wire protocols
+  directly (no libwayland) over `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, with
+  `paint` (64x48 XRGB8888 four-quadrant toplevel plus `SIGUSR1` top-left
+  quadrant damage commit), `frames N` (waits for frame callback and
+  `wl_buffer.release`), and `bad <case>` (all 19 wave-1/W2 protocol-error and
   remap cases).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2

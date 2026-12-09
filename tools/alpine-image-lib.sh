@@ -18,6 +18,16 @@ lumen_py() {
     fi
 }
 
+lumen_harness_py() {
+    if [[ -n "${LUMEN_PYTHON:-}" ]]; then
+        PYTHONPATH="$ROOT/tools/harness${PYTHONPATH:+:$PYTHONPATH}" \
+            "$LUMEN_PYTHON" -m lumen_harness.rootfs "$@"
+    else
+        PYTHONPATH="$ROOT/tools/harness${PYTHONPATH:+:$PYTHONPATH}" \
+            uv run --frozen --project "$ROOT" python -m lumen_harness.rootfs "$@"
+    fi
+}
+
 stage_alpine() {
     COPYFILE_DISABLE=1 cp -a "$MINIROOTFS/." "$STAGE/"
     rm -f "$STAGE/.version"
