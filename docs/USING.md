@@ -458,6 +458,15 @@ wayland status
 wayland stop
 ```
 
+Wayland logs also distinguish accept failures (`WARN wayland: accept: errno N`),
+refused credentials or thread creation (`refusing client pid P: <why>`), and
+socket failures (`disconnected: errno N`, with `hangup` reserved for closed peers).
+An encoder invariant failure is `ERROR wayland: client pid P: encoder bug: …`
+with disconnect reason `encoder bug`; a failed error event is a rate-limited
+`WARN wayland: client pid P: error event: …`. A framing failure with no protocol
+event can report the bare reason `protocol error`. Refusal, backlog, accept and
+error-event warnings each have their own one-second rate limit.
+
 `wayland start` needs the desktop (run `desktop` first if it was not started
 at boot). It listens on `/tmp/wayland-0`; Linux processes and PTY terminals
 receive `XDG_RUNTIME_DIR=/tmp` and `WAYLAND_DISPLAY=wayland-0`. `status`

@@ -311,12 +311,16 @@ impl InFlightFile {
     }
 
     /// Own a fresh kernel file as a queueable right charged to uid zero.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "kernel-created rights, also used by W3 keymaps"))]
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "kernel-created rights, ktests only until W3's keymaps (#697)")
+    )]
     pub fn from_kernel(file: KernelFile) -> Self {
         Self(ManuallyDrop::new(Arc::new(file)), Some(super::unix_gc::user_counter(0)))
     }
 
     /// Duplicate a counted reference, including the unix collector's barrier.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "ktests only until W3 keymaps (#697)"))]
     pub fn kernel_clone(&self) -> Result<Self, u32> {
         super::unix_gc::peek_clone(core::slice::from_ref(self))?.pop().ok_or(errno::ENOMEM)
     }
@@ -399,7 +403,7 @@ impl<'a> SendIo<'a> {
             named: false,
             rights: Vec::new(),
             creds: None,
-            flags: 0,
+            flags: crate::linux::net::MSG_NOSIGNAL,
             nonblock,
         }
     }

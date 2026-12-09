@@ -157,13 +157,21 @@ crate::ktest!(
                 clients[i].map().map_err(|_| "map within cap")?;
             }
         }
-        kassert!(matches!(clients[0].map(),Err(Fault::Protocol(e)) if e.code==2));
-        kassert!(matches!(clients[2].map(),Err(Fault::Protocol(e)) if e.code==2));
-        kassert!(matches!(clients[5].map(),Err(Fault::Protocol(e)) if e.code==2));
+        kassert!(
+            matches!(clients[0].map(),Err(Fault::Protocol(e)) if e.code==2 && e.message=="too many Wayland windows")
+        );
+        kassert!(
+            matches!(clients[2].map(),Err(Fault::Protocol(e)) if e.code==2 && e.message=="too many Wayland windows")
+        );
+        kassert!(
+            matches!(clients[5].map(),Err(Fault::Protocol(e)) if e.code==2 && e.message=="too many Wayland windows")
+        );
         kassert_eq!(hub.clients.lock().iter().map(|s| s.counters.windows.load(Ordering::Acquire)).sum::<usize>(), 16);
         // Free another uid's four: uid 1 still cannot exceed eight.
         clients[4].client.states.clear();
-        kassert!(matches!(clients[2].map(),Err(Fault::Protocol(e)) if e.code==2));
+        kassert!(
+            matches!(clients[2].map(),Err(Fault::Protocol(e)) if e.code==2 && e.message=="too many Wayland windows")
+        );
         clients[5].map().map_err(|_| "freed global slot")?;
         clients[5].client.opens = 1024;
         kassert!(matches!(clients[5].map(),Err(Fault::Protocol(e)) if e.code==2 && e.message=="too many window opens"));
@@ -373,6 +381,20 @@ crate::ktest!(
             hub.clients.lock().last_mut().ok_or("slot")?.thread = Some(thread);
             peers.push(peer);
         }
+        hub.skip_client_shutdown.store(true, Ordering::Release);
+        let deadline = crate::time::now_ns() + 5_000_000_000;
+        loop {
+            if hub
+                .clients
+                .lock()
+                .iter()
+                .all(|s| s.wait.as_ref().is_some_and(|w| w.has_blocked_waiter(s.thread.as_ref().unwrap().thread())))
+            {
+                break;
+            }
+            kassert!(crate::time::now_ns() < deadline);
+            crate::sched::yield_now();
+        }
         super::super::stop_running(super::super::Running { hub: hub.clone(), listener, accept: None });
         for pid in 30001..30004 {
             kassert_eq!(crate::desktop::logged(&format!("client pid {pid} disconnected: stopped"))?, 1);
@@ -395,7 +417,7 @@ crate::ktest!(
             State::Buffer(b) => b.clone(),
             _ => return Err("buffer"),
         };
-        let mut attached = Attached { id: 9, buffer, x: 0, y: 0 };
+        let attached = Attached { id: 9, buffer };
         // Hand-worked source coordinates at the four corners after nearest-pixel scaling.
         let expected = [
             [1, 3, 9, 11],
@@ -416,6 +438,7 @@ crate::ktest!(
                 transform::check_transform(transform as i32).map_err(|_| "transform")?,
                 &[Rect::new(0, 0, 2, 2)],
                 &mut target,
+                &core::sync::atomic::AtomicBool::new(false),
             )
             .map_err(|_| "copy")?;
             kassert_eq!(
@@ -432,14 +455,13 @@ crate::ktest!(
             t::WlOutputTransform::Normal,
             &[Rect::new(0, 0, 1, 1)],
             &mut target,
+            &core::sync::atomic::AtomicBool::new(false),
         )
         .map_err(|_| "geometry")?;
         kassert_eq!(
             [target.pixel(0, 0), target.pixel(1, 0), target.pixel(0, 1), target.pixel(1, 1)],
             [Some(6), Some(99), Some(99), Some(99)]
         );
-        attached.x = i32::MIN;
-        attached.y = i32::MAX;
         copy_pixels(
             &attached,
             Rect::new(0, 0, 2, 2),
@@ -447,6 +469,7 @@ crate::ktest!(
             t::WlOutputTransform::Value270,
             &[Rect::new(0, 0, 2, 2)],
             &mut target,
+            &core::sync::atomic::AtomicBool::new(false),
         )
         .map_err(|_| "clipped offsets")?;
         kassert_eq!(target.pixel(1, 1), Some(0));
@@ -466,10 +489,676 @@ crate::ktest!(
         }
         kassert!(region.rectangles().len() <= 32);
         let raw = format!("hello\n\u{202e}{}", "é".repeat(300));
-        let shown = format!("{}", LogText(&raw));
+        let shown = format!("{}", EscapedField(&raw));
         kassert!(!shown.contains('\n') && !shown.contains('\u{202e}'));
         kassert!(shown.contains("\\u{a}") && shown.contains("\\u{202e}"));
         kassert!(shown.len() < 280);
+        Ok(())
+    }
+);
+
+impl Rig {
+    fn request(&mut self, id: u32, opcode: u16, words: &[u32]) -> crate::ktest::TestResult {
+        self.send(id, opcode, words).map_err(|_| "request failed")
+    }
+    fn text(&mut self, id: u32, opcode: u16, text: &str) -> Result<()> {
+        self.raw(id, opcode, wire_string(text), vec![])
+    }
+    fn bare_top(&mut self) -> Result<(u32, u32, u32)> {
+        let sid = self.id();
+        self.send(3, 0, &[sid])?;
+        let xdg = self.id();
+        self.send(5, 2, &[xdg, sid])?;
+        let top = self.id();
+        self.send(xdg, 1, &[top])?;
+        Ok((sid, xdg, top))
+    }
+    fn pixel(&mut self, sid: u32, x: i32, y: i32) -> Option<u32> {
+        let State::Surface(s) = self.client.states.get_mut(&sid)? else { return None };
+        s.mapped.as_mut()?.handle.surface_mut().pixel(x, y)
+    }
+    fn error_event(&mut self, fault: Fault) -> core::result::Result<(u32, u32, String), &'static str> {
+        self.clear();
+        self.client.finish(fault);
+        let mut bytes = [0u8; 4096];
+        let got = self
+            .peer
+            .recv(&mut RecvIo { iov: UserIovec::from_kernel_output(&mut bytes), flags: 0, nonblock: true })
+            .map_err(|_| "error recv")?;
+        if got.bytes < 24 {
+            return Err("missing error event");
+        }
+        kassert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 1);
+        kassert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()) & 0xffff, 0);
+        let object = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let code = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let n = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let text = core::str::from_utf8(&bytes[20..20 + n - 1]).map_err(|_| "utf8")?.to_string();
+        Ok((object, code, text))
+    }
+}
+fn wire_string(text: &str) -> Vec<u8> {
+    let mut out = ((text.len() + 1) as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    out
+}
+
+crate::ktest!(
+    fn wayland_initial_configure_and_size_hints() {
+        for version in [1, 5] {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            r.client.delete(5).map_err(|_| "destroy binding")?;
+            r.client.bind(5, &t::XDG_WM_BASE, version, State::Other).map_err(|_| "bind version")?;
+            let (sid, xdg, top) = r.bare_top().map_err(|_| "top")?;
+            r.request(sid, 1, &[0, 8, 0])?;
+            r.clear();
+            r.request(sid, 6, &[])?;
+            let expected = if version == 5 { vec![(top, 3), (top, 0), (xdg, 0)] } else { vec![(top, 0), (xdg, 0)] };
+            kassert_eq!(r.events(), expected);
+            r.clear();
+            for (op, words) in [(7, vec![8, 8]), (8, vec![4, 4]), (1, vec![0])] {
+                r.request(top, op, &words)?;
+            }
+            kassert!(r.events().is_empty());
+            for op in [9, 10, 12] {
+                r.request(top, op, &[])?;
+            }
+            r.request(top, 11, &[0])?;
+            kassert_eq!(r.events().len(), 8);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_released_pixels_offsets_and_surface_damage() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let (sid, xdg, _) = r.surface().map_err(|_| "surface")?;
+        let (_, buffer, inode) = r.buffer(4, 4).map_err(|_| "buffer")?;
+        inode.write_at(0, &(1..=16u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>()).map_err(|_| "write")?;
+        r.request(sid, 1, &[buffer, 8, 0])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.pixel(sid, 0, 0), Some(1));
+        kassert_eq!(r.pixel(sid, 3, 3), Some(16));
+        r.clear();
+        inode.write_at(0, &[99u32.to_le_bytes(); 16].concat()).map_err(|_| "rewrite")?;
+        r.request(sid, 2, &[0, 0, 4, 4])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.pixel(sid, 0, 0), Some(1));
+        kassert!(!r.events().contains(&(buffer, 0)));
+        // A geometry-only resize keeps the copied pixels, never reads the released pool.
+        r.request(xdg, 3, &[0, 0, 2, 2])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.pixel(sid, 0, 0), Some(1));
+        r.request(xdg, 3, &[0, 0, 4, 4])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.pixel(sid, 3, 3), Some(0));
+        // New attach + surface damage is translated by window geometry; offset is ignored.
+        r.request(xdg, 3, &[1, 1, 2, 2])?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        inode.write_at(0, &[42u32.to_le_bytes(); 16].concat()).map_err(|_| "rewrite")?;
+        r.request(sid, 1, &[buffer, 8, 0])?;
+        r.request(sid, 2, &[1, 1, 1, 1])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.pixel(sid, 0, 0), Some(42));
+        kassert_eq!(r.pixel(sid, 1, 1), Some(99));
+        inode.write_at(0, &[77u32.to_le_bytes(); 16].concat()).map_err(|_| "rewrite")?;
+        r.request(sid, 1, &[buffer, 8, 0])?;
+        r.request(sid, 9, &[2, 2, 1, 1])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.pixel(sid, 1, 1), Some(77));
+        kassert_eq!(r.pixel(sid, 0, 0), Some(42));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_ack_retirement_and_unmap_epoch() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let (sid, xdg, top) = r.surface().map_err(|_| "surface")?;
+        for _ in 0..3 {
+            r.request(top, 9, &[])?;
+        }
+        let first = r.client.configures.front().unwrap().0;
+        let last = r.client.configures.back().unwrap().0;
+        r.request(xdg, 4, &[last])?;
+        kassert!(r.client.configures.is_empty());
+        kassert!(matches!(r.send(xdg,4,&[first]),Err(Fault::Protocol(e)) if e.code == 4));
+        r.request(top, 9, &[])?;
+        let serial = r.client.configures.back().unwrap().0;
+        let (_, other, _) = r.surface().map_err(|_| "other surface")?;
+        kassert!(matches!(r.send(other,4,&[serial]),Err(Fault::Protocol(e)) if e.code == 4));
+        r.request(sid, 1, &[0, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        r.request(xdg, 4, &[serial])?;
+        let State::Surface(s) = &r.client.states[&sid] else {
+            return Err("surface");
+        };
+        kassert!(!s.acked);
+        let (_, buffer, _) = r.buffer(4, 4).map_err(|_| "buffer")?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        kassert!(matches!(r.send(sid,6,&[]),Err(Fault::Protocol(e)) if e.code == 3));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_resize_keeps_accounting() {
+        let hub = Hub::new(Desktop::without_screen());
+        let mut r = Rig::new(hub.clone(), 1)?;
+        let (sid, _, _) = r.map().map_err(|_| "map")?;
+        for size in [8, 2] {
+            let (_, buffer, _) = r.buffer(size, size).map_err(|_| "buffer")?;
+            r.request(sid, 1, &[buffer, 0, 0])?;
+            r.request(sid, 6, &[])?;
+            kassert_eq!(r.client.counters.memory.load(Ordering::Acquire), size as usize * size as usize * 8);
+            kassert_eq!(r.client.counters.windows.load(Ordering::Acquire), 1);
+        }
+        let other = Rig::new(hub.clone(), 1)?;
+        other.client.counters.memory.store(32 * 1024 * 1024 - 32, Ordering::Release);
+        let (_, buffer, _) = r.buffer(8, 8).map_err(|_| "buffer")?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        kassert!(
+            matches!(r.send(sid,6,&[]),Err(Fault::Protocol(e)) if e.code == 2 && e.message == "Wayland surface memory limit")
+        );
+        kassert_eq!(r.client.counters.memory.load(Ordering::Acquire), 32);
+        let State::Surface(s) = r.client.states.get_mut(&sid).unwrap() else {
+            return Err("surface");
+        };
+        kassert_eq!(s.mapped.as_mut().unwrap().handle.surface_mut().width(), 2);
+        r.client.states.remove(&sid);
+        kassert_eq!(r.client.counters.memory.load(Ordering::Acquire), 0);
+        kassert_eq!(r.client.counters.windows.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_overlapping_damage_reads_once_and_stop_interrupts_batch() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let (sid, _, _) = r.surface().map_err(|_| "surface")?;
+        let (_, buffer, _) = r.buffer(8, 8).map_err(|_| "buffer")?;
+        r.request(sid, 8, &[2])?;
+        for transform in 0..8 {
+            r.request(sid, 7, &[transform])?;
+            r.request(sid, 1, &[buffer, 0, 0])?;
+            r.request(sid, 6, &[])?;
+            for _ in 0..32 {
+                r.request(sid, 2, &[0, 0, 4, 4])?;
+            }
+            r.request(sid, 1, &[buffer, 0, 0])?;
+            COPY_READS.store(0, Ordering::Relaxed);
+            r.request(sid, 6, &[])?;
+            kassert_eq!(COPY_READS.load(Ordering::Relaxed), 4);
+        }
+        let mut batch = Vec::new();
+        for id in [r.id(), r.id()] {
+            batch.extend_from_slice(&1u32.to_le_bytes());
+            batch.extend_from_slice(&((12u32 << 16) | 1).to_le_bytes());
+            batch.extend_from_slice(&id.to_le_bytes());
+        }
+        r.client.stop_after_dispatch = true;
+        let before = r.client.decoder.objects().len();
+        kassert!(matches!(r.client.receive(&batch, vec![]), Err(Fault::Closed("stopped"))));
+        // Only the first registry was dispatched; stop leaves the buffered second one untouched.
+        kassert_eq!(r.client.decoder.objects().len(), before + 1);
+        r.client.hub.stop.store(false, Ordering::Release);
+        r.client.stop_after_dispatch = false;
+        r.client.receive(&[], vec![]).map_err(|_| "remaining request")?;
+
+        // Check the row cancellation independently of receive cancellation.
+        r.client.hub.stop.store(true, Ordering::Release);
+        let State::Buffer(b) = &r.client.states[&buffer] else {
+            return Err("buffer");
+        };
+        let a = Attached { id: buffer, buffer: b.clone() };
+        let mut target = lumen_gfx::Surface::with_stride(4, 4, 4).ok_or("target")?;
+        kassert!(matches!(
+            copy_pixels(
+                &a,
+                Rect::new(0, 0, 4, 4),
+                2,
+                t::WlOutputTransform::Normal,
+                &[Rect::new(0, 0, 4, 4)],
+                &mut target,
+                &r.client.hub.stop
+            ),
+            Err(Fault::Closed("stopped"))
+        ));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_error_events_survive_long_names_and_dead_buffers() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let mut bind = 99u32.to_le_bytes().to_vec();
+        bind.extend(wire_string(&"x".repeat(4060)));
+        bind.extend(1u32.to_le_bytes());
+        bind.extend(r.id().to_le_bytes());
+        let fault = r.raw(2, 0, bind, vec![]).unwrap_err();
+        let (object, code, text) = r.error_event(fault)?;
+        kassert_eq!((object, code), (2, 0));
+        kassert_eq!(text.len(), 127);
+        kassert!(text.starts_with("invalid global "));
+        for reuse in [false, true] {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            let (sid, _, _) = r.surface().map_err(|_| "surface")?;
+            let (_, buffer, inode) = r.buffer(4, 4).map_err(|_| "buffer")?;
+            r.request(sid, 1, &[buffer, 0, 0])?;
+            r.request(buffer, 0, &[])?;
+            if reuse {
+                r.request(3, 1, &[buffer])?;
+            }
+            inode.truncate(0).map_err(|_| "truncate")?;
+            let fault = r.send(sid, 6, &[]).unwrap_err();
+            kassert_eq!(r.error_event(fault)?, (sid, 2, String::from("error accessing SHM buffer")));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_title_focus_and_per_client_window_cap() {
+        let desktop = Desktop::without_screen();
+        desktop.resume_for_test();
+        let mut r = Rig::new(Hub::new(desktop), 1)?;
+        let (sid, top, _) = r.map().map_err(|_| "map")?;
+        r.client.service().map_err(|_| "focus event")?;
+        let raw = format!("a\n\u{202e}{}", "é".repeat(300));
+        r.text(top, 2, &raw).map_err(|_| "title")?;
+        r.text(top, 3, &raw).map_err(|_| "app id")?;
+        let title = r.window(sid).title();
+        r.text(top, 2, &raw).map_err(|_| "same title")?;
+        kassert!(Arc::ptr_eq(&title, &r.window(sid).title()));
+        kassert!(
+            title.len() <= 256 && title.contains('\u{fffd}') && !title.chars().any(lumen_wayland::is_unsafe_text_char)
+        );
+        let State::Surface(s) = &r.client.states[&sid] else {
+            return Err("surface");
+        };
+        let (_, node) = r.window(sid).published_node(s.node.get()).ok_or("node")?;
+        kassert_eq!(node.name(), &*title);
+        let (second, _, _) = r.map().map_err(|_| "second")?;
+        r.client.service().map_err(|_| "focus event")?;
+        for (id, want) in [(sid, true), (second, false)] {
+            let State::Surface(s) = &r.client.states[&id] else {
+                return Err("surface");
+            };
+            kassert_eq!(s.focused, want);
+        }
+        for _ in 0..2 {
+            r.map().map_err(|_| "four maps")?;
+        }
+        kassert!(matches!(r.map(),Err(Fault::Protocol(e)) if e.code == 2 && e.message == "too many Wayland windows"));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_protocol_errors_table() {
+        // Each row independently removes one validation or changes its exact diagnostic.
+        for case in 0..14 {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            let sid = r.id();
+            r.request(3, 0, &[sid])?;
+            let xdg = r.id();
+            let top = r.id();
+            // Reserve and free these ids before rows that allocate buffers first:
+            // the wire map correctly rejects gaps above its high-water mark.
+            r.request(3, 1, &[xdg])?;
+            r.request(3, 1, &[top])?;
+            r.request(xdg, 0, &[])?;
+            r.request(top, 0, &[])?;
+            let (result, iface, object, code, message) = match case {
+                0 => {
+                    let (_, b, _) = r.buffer(4, 4).map_err(|_| "buffer")?;
+                    r.request(sid, 1, &[b, 0, 0])?;
+                    (r.send(5, 2, &[xdg, sid]), "xdg_wm_base", 5, 4, String::from("surface already has a buffer"))
+                }
+                1 => {
+                    r.request(5, 2, &[xdg, sid])?;
+                    let other = r.id();
+                    (r.send(5, 2, &[other, sid]), "xdg_wm_base", 5, 0, String::from("surface already has a role"))
+                }
+                2 | 3 => {
+                    r.request(5, 2, &[xdg, sid])?;
+                    (
+                        r.send(xdg, 3, &[0, 0, if case == 2 { 0 } else { u32::MAX }, 1]),
+                        "xdg_surface",
+                        xdg,
+                        5,
+                        String::from("invalid window geometry size"),
+                    )
+                }
+                4 => {
+                    r.request(5, 2, &[xdg, sid])?;
+                    r.request(xdg, 1, &[top])?;
+                    (r.send(xdg, 0, &[]), "xdg_surface", xdg, 6, String::from("role object must be destroyed first"))
+                }
+                5 => {
+                    r.request(5, 2, &[xdg, sid])?;
+                    (
+                        r.send(sid, 0, &[]),
+                        "wl_surface",
+                        sid,
+                        4,
+                        String::from("surface destroyed before its role object"),
+                    )
+                }
+                6..=9 => {
+                    let (name, interface, version, message) = match case {
+                        6 => (99, "wl_shm", 1, "invalid global wl_shm (99)"),
+                        7 => (1, "wl_shm", 1, "invalid interface for global 1: have wl_shm, wanted wl_compositor"),
+                        8 => (
+                            1,
+                            "wl_compositor",
+                            0,
+                            "invalid version for global wl_compositor (1): 0 is not a valid version",
+                        ),
+                        _ => (1, "wl_compositor", 5, "invalid version for global wl_compositor (1): have 5, wanted 4"),
+                    };
+                    let mut body = (name as u32).to_le_bytes().to_vec();
+                    body.extend(wire_string(interface));
+                    body.extend((version as u32).to_le_bytes());
+                    body.extend(r.id().to_le_bytes());
+                    (r.raw(2, 0, body, vec![]), "wl_registry", 2, 0, String::from(message))
+                }
+                10 | 11 => {
+                    r.request(5, 2, &[xdg, sid])?;
+                    if case == 11 {
+                        let (_, b, _) = r.buffer(4, 4).map_err(|_| "buffer")?;
+                        r.request(sid, 1, &[b, 0, 0])?;
+                    }
+                    (r.send(sid, 6, &[]), "xdg_surface", xdg, 1, String::from("xdg_surface must have a role"))
+                }
+                13 => {
+                    r.request(5, 2, &[xdg, sid])?;
+                    r.request(xdg, 1, &[top])?;
+                    r.request(sid, 6, &[])?;
+                    let serial = r.client.configures.back().unwrap().0;
+                    r.request(xdg, 4, &[serial])?;
+                    let (_, b, _) = r.buffer(4, 4).map_err(|_| "buffer")?;
+                    r.request(xdg, 3, &[8, 8, 1, 1])?;
+                    r.request(sid, 1, &[b, 0, 0])?;
+                    (r.send(sid, 6, &[]), "wl_display", 1, 2, String::from("window geometry clips to empty"))
+                }
+                _ => {
+                    r.request(sid, 0, &[])?;
+                    (r.send(sid, 6, &[]), "wl_display", 1, 0, format!("invalid object {sid}"))
+                }
+            };
+            let fault = result.unwrap_err();
+            let e = match &fault {
+                Fault::Protocol(e) => e.clone(),
+                Fault::Wire(e) => e.protocol_error().ok_or("wire diagnostic")?,
+                _ => return Err("wrong fault"),
+            };
+            kassert_eq!((e.interface, e.object_id, e.code, e.message), (iface, object, code, message.clone()));
+            kassert_eq!(r.error_event(fault)?, (object, code, message));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_pool_acceptance_and_descriptor_batch_limit() {
+        use lumen_vfs::OpenFlags;
+        for (flags, size, code, message) in [
+            (OpenFlags::O_RDWR, 0, 1, "invalid size (0)"),
+            (OpenFlags::O_RDWR, u32::MAX, 1, "invalid size (-1)"),
+            (OpenFlags::O_RDWR, 65, 2, "invalid fd"),
+            (0, 64, 2, "invalid fd"),
+            (OpenFlags::O_RDWR | OpenFlags::O_PATH, 64, 2, "invalid fd"),
+        ] {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            let inode = crate::vfs::tmpfs::new_memfd(b"fd-test", crate::vfs::tmpfs::MemfdSealing::AllowSealing)
+                .map_err(|_| "memfd")?;
+            inode.truncate(64).map_err(|_| "truncate")?;
+            let file = crate::linux::process::KernelFile::new_unchecked_flags(
+                inode,
+                Arc::from(&b"memfd:fd-test"[..]),
+                OpenFlags::from_bits(flags),
+            )
+            .map_err(|_| "file")?;
+            let id = r.id();
+            let fault = r
+                .raw(
+                    4,
+                    0,
+                    [id, size].into_iter().flat_map(u32::to_le_bytes).collect(),
+                    vec![InFlightFile::from_kernel(file)],
+                )
+                .unwrap_err();
+            kassert_eq!(r.error_event(fault)?, (4, code, String::from(message)));
+        }
+        let ext = crate::vfs::ext4::ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(64), 703)?;
+        let inode = ext.root.create(b"pool", lumen_vfs::NewInode::root(0o600)).map_err(|_| "ext4 file")?;
+        inode.truncate(64).map_err(|_| "ext4 size")?;
+        let file = crate::linux::process::KernelFile::new_unchecked_flags(
+            inode,
+            Arc::from(&b"/pool"[..]),
+            OpenFlags::from_bits(OpenFlags::O_RDWR),
+        )
+        .map_err(|_| "ext4 open")?;
+        let mut ext_r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let id = ext_r.id();
+        let fault = ext_r
+            .raw(4, 0, [id, 64].into_iter().flat_map(u32::to_le_bytes).collect(), vec![InFlightFile::from_kernel(file)])
+            .unwrap_err();
+        kassert_eq!(ext_r.error_event(fault)?, (4, 2, String::from("invalid fd")));
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let inode = crate::vfs::tmpfs::new_memfd(b"rights-test", crate::vfs::tmpfs::MemfdSealing::AllowSealing)
+            .map_err(|_| "memfd")?;
+        let file = crate::linux::process::KernelFile::new_memfd(inode).map_err(|_| "file")?;
+        let right = InFlightFile::from_kernel(file);
+        let mut rights = Vec::new();
+        for _ in 0..29 {
+            rights.push(right.kernel_clone().map_err(|_| "clone")?);
+        }
+        let fault = r.client.receive(&[], rights).unwrap_err();
+        kassert!(matches!(fault, Fault::Wire(WireError::TooManyDescriptors)));
+        kassert_eq!(r.client.finish(fault), String::from("too many descriptors"));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_unmapped_callbacks_and_role_lifetimes() {
+        let desktop = Desktop::without_screen();
+        let mut r = Rig::new(Hub::new(desktop.clone()), 1)?;
+        let sid = r.id();
+        r.request(3, 0, &[sid])?;
+        let (_, buffer, _) = r.buffer(4, 4).map_err(|_| "buffer")?;
+        let cb = r.id();
+        r.request(sid, 3, &[cb])?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.clear();
+        r.request(sid, 6, &[])?;
+        kassert!(r.events().contains(&(buffer, 0)) && r.events().contains(&(cb, 0)));
+        let (sid, xdg, top) = r.surface().map_err(|_| "surface")?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        let cb = r.id();
+        r.request(sid, 3, &[cb])?;
+        r.request(sid, 6, &[])?;
+        r.request(sid, 1, &[0, 0, 0])?;
+        r.clear();
+        r.request(sid, 6, &[])?;
+        kassert!(r.client.decoder.objects().get(cb).is_some());
+        kassert!(r.events().is_empty());
+        r.request(sid, 6, &[])?;
+        let serial = r.client.configures.back().unwrap().0;
+        r.request(xdg, 4, &[serial])?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        desktop.present_for_test();
+        r.client.service().map_err(|_| "service")?;
+        kassert!(r.events().contains(&(cb, 0)));
+        r.request(top, 0, &[])?;
+        let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+        kassert!(!s.configured && !s.acked && s.current.is_none());
+        let top = r.id();
+        r.request(xdg, 1, &[top])?;
+        r.clear();
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.events(), vec![(top, 3), (top, 0), (xdg, 0)]);
+        // Popups are dismissed once, then ignored; their buffer and callback still complete.
+        let popsid = r.id();
+        r.request(3, 0, &[popsid])?;
+        let popxdg = r.id();
+        r.request(5, 2, &[popxdg, popsid])?;
+        let pos = r.id();
+        r.request(5, 1, &[pos])?;
+        let pop = r.id();
+        r.clear();
+        r.request(popxdg, 2, &[pop, 0, pos])?;
+        kassert_eq!(r.events(), vec![(pop, 0), (popxdg, 0), (pop, 1)]);
+        r.clear();
+        r.request(pop, 2, &[pos, 123])?;
+        kassert!(r.events().is_empty());
+        let cb = r.id();
+        r.request(popsid, 3, &[cb])?;
+        r.request(popsid, 1, &[buffer, 0, 0])?;
+        r.request(popsid, 6, &[])?;
+        kassert!(r.events().contains(&(buffer, 0)) && r.events().contains(&(cb, 0)));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_accept_refuses_fifth_same_uid() {
+        use lumen_sockabi::{SockAddr, UnixName};
+        let mut hub = Hub::new(Desktop::without_screen());
+        Arc::get_mut(&mut hub).ok_or("unique hub")?.accept_uid = Some(4567);
+        super::super::REFUSAL_WARNING.store(u64::MAX, Ordering::Release);
+        let listener = crate::net::unix::create_socket(SockKind::Stream, 0).map_err(|_| "listener")?;
+        let addr = SockAddr::Unix(UnixName::abstract_name(b"wayland-accept-test").map_err(|_| "address")?);
+        listener.bind(&addr).map_err(|_| "bind")?;
+        listener.listen(8).map_err(|_| "listen")?;
+        let h = hub.clone();
+        let l = listener.clone();
+        let accept =
+            crate::sched::spawn("accept-test", move || super::super::accept_loop(h, l)).map_err(|_| "spawn")?;
+        let mut clients = Vec::new();
+        for _ in 0..5 {
+            let client = crate::net::unix::create_socket(SockKind::Stream, 0).map_err(|_| "client")?;
+            client.connect(&addr, true).map_err(|_| "connect")?;
+            clients.push(client);
+        }
+        let deadline = crate::time::now_ns() + 5_000_000_000;
+        let mut byte = [0];
+        loop {
+            match clients[4].recv(&mut RecvIo {
+                iov: UserIovec::from_kernel_output(&mut byte),
+                flags: 0,
+                nonblock: true,
+            }) {
+                Ok(done) => {
+                    kassert_eq!(done.bytes, 0);
+                    break;
+                }
+                Err(errno::EAGAIN) => {
+                    kassert!(crate::time::now_ns() < deadline);
+                    crate::sched::yield_now();
+                }
+                _ => return Err("refused peer"),
+            }
+        }
+        kassert_eq!(hub.clients.lock().len(), 4);
+        kassert!(hub.clients.lock().iter().all(|s| s.uid == 4567));
+        kassert!(crate::desktop::logged("refusing client pid 0: four clients for this uid")? > 0);
+        super::super::stop_running(super::super::Running { hub, listener, accept: Some(accept) });
+        for client in clients {
+            super::super::close(&*client);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_reading_client_registry_batch() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        for _ in 0..340 {
+            let id = r.id();
+            r.request(1, 1, &[id])?;
+        }
+        let mut batch = Vec::new();
+        for _ in 0..340 {
+            let id = r.id();
+            batch.extend(1u32.to_le_bytes());
+            batch.extend(((12u32 << 16) | 1).to_le_bytes());
+            batch.extend(id.to_le_bytes());
+        }
+        kassert_eq!(batch.len(), 4080);
+        r.client.receive(&batch, vec![]).map_err(|_| "registry batch")?;
+        r.client.flush().map_err(|_| "flush batch")?;
+        let mut bytes = [0; 4096];
+        let mut received = 0;
+        loop {
+            match r.peer.recv(&mut RecvIo { iov: UserIovec::from_kernel_output(&mut bytes), flags: 0, nonblock: true })
+            {
+                Ok(done) => {
+                    kassert!(done.bytes > 0);
+                    received += done.bytes;
+                }
+                Err(errno::EAGAIN) => break,
+                _ => return Err("registry read"),
+            }
+        }
+        kassert_eq!(received, 680 * 128);
+        let cb = r.id();
+        r.request(1, 0, &[cb])?;
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_output_versions_formats_and_surface_callback_destroy() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        for version in [1, 2, 4] {
+            let id = r.id();
+            let mut body = 4u32.to_le_bytes().to_vec();
+            body.extend(wire_string("wl_output"));
+            body.extend((version as u32).to_le_bytes());
+            body.extend(id.to_le_bytes());
+            r.clear();
+            r.raw(2, 0, body, vec![]).map_err(|_| "output bind")?;
+            let mut expected = vec![(id, 0), (id, 1)];
+            if version >= 2 {
+                expected.push((id, 3));
+            }
+            if version >= 4 {
+                expected.extend([(id, 4), (id, 5)]);
+            }
+            if version >= 2 {
+                expected.push((id, 2));
+            }
+            kassert_eq!(r.events(), expected);
+        }
+        let id = r.id();
+        let mut body = 2u32.to_le_bytes().to_vec();
+        body.extend(wire_string("wl_shm"));
+        body.extend(1u32.to_le_bytes());
+        body.extend(id.to_le_bytes());
+        r.clear();
+        r.raw(2, 0, body, vec![]).map_err(|_| "shm bind")?;
+        kassert_eq!(r.events(), vec![(id, 0), (id, 0)]);
+        let bytes = r.client.encoder.batch().0;
+        kassert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0);
+        kassert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 1);
+        let sid = r.id();
+        r.request(3, 0, &[sid])?;
+        let cb = r.id();
+        r.request(sid, 3, &[cb])?;
+        r.clear();
+        r.request(sid, 0, &[])?;
+        kassert!(r.client.decoder.objects().get(cb).is_none());
+        kassert_eq!(r.events(), vec![(1, 1), (1, 1)]);
         Ok(())
     }
 );

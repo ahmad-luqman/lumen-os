@@ -97,3 +97,24 @@ tests = ["ktest:lumen_kernel::desktop::desktop_wait_set_focus_checks_keys_at_ins
 name = "An attached buffer retains its descriptor after destroy without releasing a reused protocol id (#696)"
 milestone = "M12"
 tests = ["ktest:lumen_kernel::wayland::client::tests::wayland_destroyed_buffer_id_can_be_reused_before_commit"]
+
+[[feature]]
+name = "PR 703 review regressions: protocol lifetimes, copy ownership, bounded work, exact errors, accept and wait wakes"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::wayland::client::tests::wayland_initial_configure_and_size_hints",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_released_pixels_offsets_and_surface_damage",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_ack_retirement_and_unmap_epoch",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_resize_keeps_accounting",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_overlapping_damage_reads_once_and_stop_interrupts_batch",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_error_events_survive_long_names_and_dead_buffers",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_title_focus_and_per_client_window_cap",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_protocol_errors_table",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_pool_acceptance_and_descriptor_batch_limit",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_unmapped_callbacks_and_role_lifetimes",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_accept_refuses_fifth_same_uid",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_reading_client_registry_batch",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_output_versions_formats_and_surface_callback_destroy",
+    "ktest:lumen_kernel::desktop::desktop_wait_set_focus_theme_and_idle",
+    "harness:test_klog::test_wayland_log_patterns_match_kernel_strings[*]",
+]

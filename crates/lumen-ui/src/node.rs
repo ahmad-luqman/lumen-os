@@ -581,7 +581,7 @@ impl AutomationNode {
         AutomationNode::new(id, Role::Terminal, name, Some(Value::Text(String::from(text))), state, bounds, Vec::new())
     }
 
-    /// A Wayland surface's progress and focus, with no input actions in W2.
+    /// A Wayland surface's progress and focus, with only `focus` in W2; `type`/`key` arrive in W3.
     pub fn surface(id: NodeId, name: &str, text: &str, bounds: Rect, focused: bool) -> AutomationNode {
         let state = StateFlags::NONE.with_if(StateFlags::FOCUSED, focused);
         AutomationNode::new(id, Role::Surface, name, Some(Value::Text(String::from(text))), state, bounds, Vec::new())
@@ -700,6 +700,7 @@ mod tests {
         ];
         assert_eq!(table.map(|row| row.0), Role::ALL);
         assert_eq!(Role::Table.name(), "table");
+        assert_eq!(Role::Surface.name(), "surface");
         for (role, value, actions, flags) in table {
             assert_eq!(role.value_kind(), value, "{role:?}");
             assert_eq!(role.actions(), actions, "{role:?}");

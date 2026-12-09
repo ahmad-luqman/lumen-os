@@ -263,7 +263,9 @@ pub struct Window {
     /// Its root in the automation tree (role `window`: the compositor's).
     root: lumen_ui::NodeId,
     inner: SpinLock<WindowInner>,
+    /// Shared wake target for owners multiplexing windows and sockets.
     wait_set: Option<Arc<WaitSignal>>,
+    /// Retained until a live pass presents this window.
     wants_present: AtomicBool,
     /// What its owner has to read (see [`pending::Pending`]).
     pending: pending::Pending,
@@ -372,8 +374,11 @@ impl Window {
 
 /// What a window's lock guards.
 struct WindowInner {
+    /// Shared with the WM title; replaced together under COMPOSITOR.
     title: Arc<str>,
+    /// Latest completed owner commit (wrapping).
     sequence: u64,
+    /// Latest sequence published after presentation.
     presented: u64,
     /// The surface the compositor reads.
     committed: Surface,
@@ -837,6 +842,8 @@ impl Desktop {
 
     /// A 1280x800 desktop with no compositor and no screen, started:
     /// windows open and close, nothing is drawn.
+    /// Starts shown, so test presents exercise the same mark collection as a live screen.
+    /// The WM remains paused until a test explicitly resumes it.
     pub fn without_screen() -> Desktop {
         let mut state = State::new(1280, 800);
         state.started = true;
@@ -937,6 +944,7 @@ impl Desktop {
         // theme's colour now. A switch before the lock is fixed by the
         // first `Theme` the owner gets, whatever it says.
         committed.fill(theme().client);
+        let title: Arc<str> = Arc::from(title);
         let owner = crate::sched::running_here().map_or(ThreadName::new("boot"), |(_, name)| name);
         let mut after = After::default();
         let win = {
@@ -952,9 +960,9 @@ impl Desktop {
             // Placed by how many windows (not panels) are open.
             let n = s.ordinary_windows().count() as i32;
             let (id, out) = match at {
-                Place::Panel => s.wm.open_panel(title, height),
-                Place::At(x, y) => s.wm.open(title, width, height, x, y, focus),
-                Place::Auto => s.wm.open(title, width, height, 96 + 32 * (n % 8), 80 + 32 * (n % 8), focus),
+                Place::Panel => s.wm.open_panel(title.clone(), height),
+                Place::At(x, y) => s.wm.open(title.clone(), width, height, x, y, focus),
+                Place::Auto => s.wm.open(title.clone(), width, height, 96 + 32 * (n % 8), 80 + 32 * (n % 8), focus),
             };
             // The theme and its count, read together under the live
             // desktop's lock (every switch holds it); a test desktop's isn't
@@ -967,7 +975,7 @@ impl Desktop {
                 wait_set,
                 wants_present: AtomicBool::new(false),
                 inner: SpinLock::new(WindowInner {
-                    title: Arc::from(title),
+                    title,
                     sequence: 0,
                     presented: 0,
                     committed,
@@ -1053,7 +1061,7 @@ pub struct Waker(Weak<Window>);
 
 impl Waker {
     /// End the owner's wait (or the next one, if it isn't waiting): it has
-    /// something to look at. Takes only the window's wait queue's lock:
+    /// something to look at. Takes only the window's and shared WaitSet's leaf wait-queue locks:
     /// call it holding no desktop lock.
     pub fn wake(&self) {
         if let Some(w) = self.0.upgrade() {
@@ -1178,6 +1186,15 @@ impl WindowHandle {
     /// damages the old and new frames, and drops the old surfaces outside the
     /// locks. The caller redraws and commits the new client surface.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), OpenError> {
+        self.resize_with_pixels(width, height, false)
+    }
+
+    /// Resize a Wayland window without a new attach, retaining copied pixels and black expansion.
+    pub fn resize_preserving(&mut self, width: u32, height: u32) -> Result<(), OpenError> {
+        self.resize_with_pixels(width, height, true)
+    }
+
+    fn resize_with_pixels(&mut self, width: u32, height: u32, preserve: bool) -> Result<(), OpenError> {
         if width == self.surface.width() && height == self.surface.height() {
             return Ok(());
         }
@@ -1189,7 +1206,13 @@ impl WindowHandle {
         if width == 0 || height == 0 || width > sw || height > sh {
             return Err(OpenError::TooBig);
         }
-        let new_surface = Surface::with_stride(width, height, width as usize).ok_or(OpenError::OutOfMemory)?;
+        let mut new_surface = Surface::with_stride(width, height, width as usize).ok_or(OpenError::OutOfMemory)?;
+        if preserve {
+            let count = width.min(self.surface.width()) as usize;
+            for y in 0..height.min(self.surface.height()) {
+                new_surface.row_mut(y)[..count].copy_from_slice(&self.surface.row(y)[..count]);
+            }
+        }
         let mut new_committed = Surface::with_stride(width, height, width as usize).ok_or(OpenError::OutOfMemory)?;
         new_committed.fill(self.theme.client);
         let mut after = After::default();
@@ -1220,6 +1243,8 @@ impl WindowHandle {
     /// rectangle halfway through its copy; the damage, queued after the
     /// last rows, makes the next pass draw it whole. Never waits for a
     /// present.
+    /// Returns this commit's wrapping present sequence for request_present/presented.
+    /// Returns 0 if the desktop state is gone.
     pub fn commit(&mut self, rects: &[Rect]) -> u64 {
         let bounds = self.surface.bounds();
         if let Some(s) = self.home.lock().as_mut() {
@@ -1538,6 +1563,7 @@ struct Compositor {
     /// Pointer frames and key events read but not acted on yet.
     pointer_queue: VecDeque<Read<PointerEvent>>,
     key_queue: VecDeque<Read<KeyEvent>>,
+    /// Preallocated marks collected under COMPOSITOR, published after present.
     presents: Vec<(Arc<Window>, u64)>,
     /// The cut's generation acted on, and whether it is shown then.
     generation: u64,
@@ -1715,6 +1741,7 @@ impl Compositor {
         if self.screen.as_ref().is_some_and(ScreenCanvas::is_live) {
             publish_presents(&mut self.presents);
         } else {
+            // Nothing was presented: keep the marks for the next pass.
             for (w, _) in self.presents.drain(..) {
                 w.wants_present.store(true, Ordering::Release);
             }
@@ -4090,14 +4117,18 @@ crate::ktest!(
 );
 
 /// Shared notification state; a poll callback takes only its leaf wait queue.
-struct WaitSignal {
+pub(crate) struct WaitSignal {
     fired: AtomicBool,
     queue: WaitQueue,
     interest: core::sync::atomic::AtomicU16,
 }
 
 impl WaitSignal {
-    fn fire(&self) {
+    #[cfg(feature = "ktest")]
+    pub(crate) fn has_blocked_waiter(&self, thread: &crate::sched::Thread) -> bool {
+        self.queue.has_blocked_waiter(thread)
+    }
+    pub(crate) fn fire(&self) {
         self.fired.store(true, Ordering::SeqCst);
         self.queue.wake_all();
     }
@@ -4116,11 +4147,14 @@ impl lumen_vfs::PollWaker for WaitSignal {
 /// window's `poked` flag, and only the covered owners count as idle while asleep.
 pub struct WaitSet {
     signal: Arc<WaitSignal>,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl WaitSet {
+    /// Create a set owned and waited by one thread.
     pub fn new() -> Self {
         Self {
+            _not_sync: PhantomData,
             signal: Arc::new(WaitSignal {
                 fired: AtomicBool::new(false),
                 queue: WaitQueue::new(),
@@ -4129,11 +4163,17 @@ impl WaitSet {
         }
     }
 
+    pub(crate) fn waker(&self) -> Arc<WaitSignal> {
+        self.signal.clone()
+    }
+
     #[cfg(feature = "ktest")]
     pub fn fire(&self) {
         self.signal.fire();
     }
 
+    /// Wait from the sole owner thread, passing every window opened into this set.
+    /// Drain their events before waiting; never pass windows belonging to another set.
     pub fn wait(&self, socket: &dyn lumen_vfs::Pollable, output: bool, windows: &[&WindowHandle], stop: &AtomicBool) {
         self.wait_with(socket, output, windows, stop, || {});
     }
@@ -4157,9 +4197,11 @@ impl WaitSet {
         let mut poked = false;
         for h in windows {
             poked |= h.win.poked.swap(false, Ordering::AcqRel);
-            h.win.idle.store(true, Ordering::Release);
         }
         if ready.bits() & interest.bits() == 0 && !poked {
+            for h in windows {
+                h.win.idle.store(true, Ordering::Release);
+            }
             self.signal.queue.wait_until(|| {
                 self.signal.fired.swap(false, Ordering::SeqCst)
                     || stop.load(Ordering::Acquire)
@@ -4175,7 +4217,7 @@ impl WaitSet {
 
 impl Desktop {
     /// Open into a client's shared wait set with an explicit focus policy.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "unconditional open for kernel owners and tests"))]
+    #[cfg(feature = "ktest")]
     pub fn open_window_in(
         &self,
         set: &WaitSet,
@@ -4210,6 +4252,7 @@ impl Desktop {
         )
     }
 
+    /// Dimensions available to owners, or None while the desktop is absent.
     pub fn screen_size(&self) -> Option<(u32, u32)> {
         self.home.lock().as_ref().filter(|s| s.started).map(|s| (s.width, s.height))
     }
@@ -4219,10 +4262,14 @@ impl Desktop {
         self.home.lock().as_ref().map_or(0, |s| s.stats.key_generation)
     }
 
+    /// Focus, raise and restore a window by id; false for a missing window or panel.
+    /// Owners must pass their own window id.
     pub fn focus(&self, window: u32) -> bool {
         self.change_window(window, |wm, id| wm.focus(id))
     }
 
+    /// Minimize a window by id; false for a missing window, panel or already minimized window.
+    /// Owners must pass their own window id.
     pub fn minimize(&self, window: u32) -> bool {
         self.change_window(window, |wm, id| wm.minimize(id))
     }
@@ -4245,6 +4292,7 @@ impl Desktop {
         changed
     }
 
+    /// Set an owner's window title (a missing id is ignored). Callers must pass their own id.
     /// Swap both title references in one desktop hold; dispose old titles outside it.
     pub fn set_title(&self, window: u32, title: &str) {
         let title: Arc<str> = Arc::from(title);
@@ -4264,6 +4312,17 @@ impl Desktop {
         self.home.wake();
     }
 
+    /// Resume the isolated test WM, delivering the same focus changes as the compositor.
+    #[cfg(feature = "ktest")]
+    pub fn resume_for_test(&self) {
+        let mut after = After::default();
+        if let Some(s) = self.home.lock().as_mut() {
+            let out = s.wm.resume(Buttons::NONE);
+            s.apply(out, &mut after);
+        }
+        after.finish();
+    }
+
     /// Publish the same marked sequences as a presenting compositor pass.
     #[cfg(feature = "ktest")]
     pub fn present_for_test(&self) {
@@ -4278,6 +4337,7 @@ impl Desktop {
 impl WindowHandle {
     /// Arrange a wake after a pass presents at least this handle's latest commit.
     pub fn request_present(&self) {
+        // Order the mark against collect_presents' swap under COMPOSITOR.
         {
             let _g = self.home.lock();
             self.win.wants_present.store(true, Ordering::Release);
@@ -4285,22 +4345,24 @@ impl WindowHandle {
         self.home.wake();
     }
 
+    /// Latest commit sequence published by a presenting compositor pass.
     pub fn presented(&self) -> u64 {
         self.win.inner.lock().presented
     }
 }
 
 fn collect_presents(s: &State, out: &mut Vec<(Arc<Window>, u64)>) {
-    // `out` has MAX_WINDOWS slots before COMPOSITOR is taken.
+    // Callers reserve MAX_WINDOWS slots before taking COMPOSITOR, so this never
+    // allocates under it (panels count toward MAX_WINDOWS).
     if !s.shown {
         return;
     }
     for w in s.wm.windows().iter().filter(|w| !w.is_minimized()) {
-        if let Some(win) = s.window(w.id()) {
+        if let Some(win) = s.window(w.id())
+            && win.wants_present.swap(false, Ordering::AcqRel)
+        {
             let sequence = win.inner.lock().sequence;
-            if win.wants_present.swap(false, Ordering::AcqRel) {
-                out.push((win.clone(), sequence));
-            }
+            out.push((win.clone(), sequence));
         }
     }
 }
@@ -4403,5 +4465,67 @@ crate::ktest!(
         kassert_eq!(d.home.lock().as_ref().ok_or("state")?.wm.focused().map(WindowId::get), Some(focused.id()));
         drop((original, behind, focused, kept));
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn desktop_wait_set_focus_theme_and_idle() {
+        use crate::kassert;
+        then_light(|| {
+            let d = Desktop::without_screen();
+            d.resume_for_test();
+            let set = WaitSet::new();
+            let signal = set.waker();
+            let mut a = d.open_window_in(&set, "wait-a", 8, 8, Focus::Take).map_err(|_| "a")?;
+            let mut b = d.open_window_in(&set, "wait-b", 8, 8, Focus::Keep).map_err(|_| "b")?;
+            let bid = b.id();
+            let (socket, peer) =
+                crate::net::unix::create_socketpair(crate::net::sock::SockKind::Stream, 0).map_err(|_| "pair")?;
+            let phase = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+            let phase_thread = phase.clone();
+            let waiter = crate::sched::spawn("wait-set-events", move || {
+                while a.next_event().is_some() {}
+                while b.next_event().is_some() {}
+                set.signal.fired.store(false, Ordering::SeqCst);
+                let stop = AtomicBool::new(false);
+                for round in 0..2 {
+                    loop {
+                        set.wait(&*socket, false, &[&a, &b], &stop);
+                        let mut saw = false;
+                        while let Some(event) = a.next_event() {
+                            saw |= if round == 0 {
+                                matches!(event, WindowEvent::FocusLost)
+                            } else {
+                                matches!(event, WindowEvent::Theme(_))
+                            };
+                        }
+                        while b.next_event().is_some() {}
+                        if saw {
+                            break;
+                        }
+                    }
+                    phase_thread.store(round + 1, Ordering::Release);
+                }
+                socket.release();
+            })
+            .map_err(|_| "spawn")?;
+            for round in 0..2 {
+                let deadline = crate::time::now_ns() + 5_000_000_000;
+                while phase.load(Ordering::Acquire) != round || !signal.has_blocked_waiter(waiter.thread()) {
+                    kassert!(crate::time::now_ns() < deadline);
+                    crate::sched::yield_now();
+                }
+                kassert!(d.home.lock().as_ref().is_some_and(|s| windows_quiet(s) == (true, true)));
+                if round == 0 {
+                    kassert!(d.focus(bid));
+                } else {
+                    kassert!(switch_theme(&d.home, ThemeId::Dark));
+                }
+            }
+            waiter.join();
+            peer.release();
+            kassert!(phase.load(Ordering::Acquire) == 2);
+            Ok(())
+        })
     }
 );

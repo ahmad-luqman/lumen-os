@@ -351,3 +351,89 @@ def test_snap_log_patterns_match_kernel_strings(pattern, source, snippets, examp
     found = re.fullmatch(pattern, example)
     assert found and found.groupdict() == groups, (pattern, example)
     assert not re.fullmatch(pattern, example + " extra")
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "snippet", "example", "groups"),
+    [
+        (
+            "WAYLAND_LISTENING_INFO",
+            "mod",
+            '"listening on {PATH}"',
+            "INFO  wayland: listening on /tmp/wayland-0",
+            {},
+        ),
+        (
+            "WAYLAND_CONNECTED_INFO",
+            "client",
+            '"client pid {pid} ({comm}) connected"',
+            "INFO  wayland: client pid 42 (probe) connected",
+            {"pid": "42", "comm": "probe"},
+        ),
+        (
+            "WAYLAND_WINDOW_INFO",
+            "client",
+            '"client pid {}: window {} opened ({})"',
+            "INFO  wayland: client pid 42: window 7 opened (test)",
+            {"pid": "42", "window": "7", "title": "test"},
+        ),
+        (
+            "WAYLAND_DISCONNECTED_INFO",
+            "client",
+            '"client pid {pid} disconnected: {}"',
+            "INFO  wayland: client pid 42 disconnected: stopped",
+            {"pid": "42", "reason": "stopped"},
+        ),
+        (
+            "WAYLAND_BOUND_DEBUG",
+            "client",
+            '"client pid {} bound {} v{version}"',
+            "DEBUG wayland: client pid 42 bound wl_shm v1",
+            {"pid": "42", "interface": "wl_shm", "version": "1"},
+        ),
+        (
+            "WAYLAND_REFUSED_WARN",
+            "mod",
+            '"refusing client pid {}: {why}"',
+            "WARN  wayland: refusing client pid 42: four clients for this uid",
+            {"pid": "42", "reason": "four clients for this uid"},
+        ),
+        (
+            "WAYLAND_BACKLOG_WARN",
+            "client",
+            '"client pid {} is not reading: dropped"',
+            "WARN  wayland: client pid 42 is not reading: dropped",
+            {"pid": "42"},
+        ),
+        ("WAYLAND_STOPPED_INFO", "mod", '"stopped"', "INFO  wayland: stopped", {}),
+        (
+            "WAYLAND_ACCEPT_WARN",
+            "mod",
+            '"accept: errno {e}"',
+            "WARN  wayland: accept: errno 12",
+            {"errno": "12"},
+        ),
+        (
+            "WAYLAND_ENCODER_ERROR",
+            "client",
+            '"client pid {}: encoder bug: {e:?}"',
+            "ERROR wayland: client pid 42: encoder bug: Truncated",
+            {"pid": "42", "error": "Truncated"},
+        ),
+        (
+            "WAYLAND_ERROR_EVENT_WARN",
+            "client",
+            '"client pid {}: error event: {other:?}"',
+            "WARN  wayland: client pid 42: error event: Truncated",
+            {"pid": "42", "error": "Truncated"},
+        ),
+    ],
+)
+def test_wayland_log_patterns_match_kernel_strings(name, source, snippet, example, groups):
+    from lumen_harness import klog
+
+    assert snippet in (ROOT / f"kernel/src/wayland/{source}.rs").read_text()
+    pattern = getattr(klog, name)
+    found = re.fullmatch(pattern, example)
+    assert found and found.groupdict() == groups
+    assert not re.fullmatch(pattern, example + "\nforged")

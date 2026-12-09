@@ -21,13 +21,6 @@ pub(super) const TRACE_USAGE: &str =
     "usage: trace [n | runq [park <n> | spin <n> | spin stop] | xray <cpu> [since] | linux <on [pid] | off>]";
 
 pub static COMMANDS: Table<Run> = Table(&[
-    Command {
-        name: "wayland",
-        args: &[&["start", "stop", "status"]],
-        usage: "start|stop|status",
-        about: "the in-kernel Wayland server",
-        run: crate::wayland::command,
-    },
     Command { name: "help", args: &[], usage: "", about: "this list", run: help },
     Command { name: "echo", args: &[], usage: "<text>", about: "print text", run: echo },
     Command {
@@ -171,6 +164,13 @@ pub static COMMANDS: Table<Run> = Table(&[
         usage: "[status|check|spin|counter|tick|hold <window>|release <window>]",
         about: "start or resume the desktop (status: one record; counter: the toolkit's demo; check, spin, tick, hold, release: for the tests)",
         run: crate::desktop::command,
+    },
+    Command {
+        name: "wayland",
+        args: &[&["start", "stop", "status"]],
+        usage: "start|stop|status",
+        about: "the in-kernel Wayland server",
+        run: crate::wayland::command,
     },
     Command {
         name: "theme",

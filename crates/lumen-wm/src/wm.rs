@@ -428,10 +428,11 @@ impl Wm {
     /// Opens a window with a `client_w` by `client_h` client area, its
     /// frame's corner at (`x`, `y`) (moved as [`Wm::move_to`] would to keep
     /// its title bar reachable). `Take` raises and focuses; `Keep` inserts
-    /// just behind the focused window and leaves focus unchanged.
+    /// just behind the focused window and leaves focus unchanged. Without focus,
+    /// Keep inserts at the front slot, below panels, still unfocused.
     pub fn open(
         &mut self,
-        title: &str,
+        title: impl Into<Arc<str>>,
         client_w: u32,
         client_h: u32,
         x: i32,
@@ -449,7 +450,7 @@ impl Wm {
         } else {
             self.front_slot()
         };
-        self.windows.insert(at, Window { id, title: Arc::from(title), frame, minimized: false, panel: false });
+        self.windows.insert(at, Window { id, title: title.into(), frame, minimized: false, panel: false });
         let mut out = Outcome::default();
         out.damage.add(frame);
         if focus == Focus::Take {
@@ -481,11 +482,11 @@ impl Wm {
     /// is clamped again so its title bar stays above them (their damage is
     /// in the outcome), as later opens and moves are. Nothing is told (the
     /// focus doesn't move).
-    pub fn open_panel(&mut self, title: &str, rows: u32) -> (WindowId, Outcome) {
+    pub fn open_panel(&mut self, title: impl Into<Arc<str>>, rows: u32) -> (WindowId, Outcome) {
         let id = self.take_id();
         let rows = rows.min(self.height);
         let frame = Rect::new(0, (self.height - rows) as i32, self.width, rows);
-        self.windows.push(Window { id, title: Arc::from(title), frame, minimized: false, panel: true });
+        self.windows.push(Window { id, title: title.into(), frame, minimized: false, panel: true });
         let mut out = Outcome::default();
         out.damage.add(frame);
         let placed: Vec<(WindowId, Rect)> = self.windows.iter().map(|w| (w.id, w.frame)).collect();

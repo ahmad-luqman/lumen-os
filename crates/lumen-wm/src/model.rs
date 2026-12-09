@@ -1307,7 +1307,11 @@ fn opening_with_keep_preserves_focus_and_stacks_behind_it() {
     assert_eq!(wm.window(behind).unwrap().title(), "changed");
     assert!(covers(&out, frame(&wm, behind)));
     let mut empty = Wm::new(W, H, M);
-    let (_, out) = empty.open("quiet", 4, 4, 0, 0, crate::Focus::Keep);
+    let (quiet, out) = empty.open("quiet", 4, 4, 0, 0, crate::Focus::Keep);
     assert_eq!(empty.focused(), None);
     assert!(out.deliveries.is_empty());
+    let (panel, _) = empty.open_panel("panel", 2);
+    let (front, _) = empty.open("front", 4, 4, 0, 0, crate::Focus::Keep);
+    assert_eq!(empty.focused(), None);
+    assert_eq!(empty.windows().iter().map(|w| w.id()).collect::<Vec<_>>(), [quiet, front, panel]);
 }

@@ -737,7 +737,7 @@ pub fn stack_layout(args: &[&[u8]]) -> c_int {
     let env = [c"E0=alpha".as_ptr() as u64, c"E1=beta".as_ptr() as u64, c"E2=gamma".as_ptr() as u64, 0];
     let empty_env = [0u64];
     common::run_checks(&[
-        ("shell-load-layout", &|| verify_stack_layout(args, SELF.to_bytes(), 3).map(|_| ())),
+        ("shell-load-layout", &|| verify_stack_layout(args, SELF.to_bytes(), 5).map(|_| ())),
         ("execve-argv-envp-layout", &|| {
             exec_layout_child(c"title-write", &[c"arg-two", c"longer-arg-three"], Some(&env))
         }),

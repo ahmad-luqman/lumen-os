@@ -213,7 +213,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   pointer drawn on the screen only, both input rings through `lumen_wm::Wm`, the cut), windows
   (`open_window`, `open_window_at`, `WindowHandle`: an owner's surface and a committed one, `commit`,
   `resize` (#652: allocates fresh surfaces outside locks and swaps atomically with `Wm::resize`),
-  #696: commit/present sequences with marks captured at the compositor cut,
+  #696: commit/present sequences with marks swapped in the pass snapshot under `COMPOSITOR`,
   `WaitSet` (socket readiness, window notifications and present wakes),
   `Desktop::open_window_in`/`open_window_in_since` (key generation checked at
   insertion), explicit `Focus::{Take, Keep}`, atomic `Arc<str>` title swaps,

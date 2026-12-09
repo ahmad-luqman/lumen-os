@@ -3,6 +3,11 @@
 import re
 
 from lumen_harness import gui, require_gui_rootfs
+from lumen_harness.klog import (
+    WAYLAND_DISCONNECTED_INFO,
+    WAYLAND_LISTENING_INFO,
+    WAYLAND_STOPPED_INFO,
+)
 from lumen_harness.qemu import Devices
 from lumen_harness.rootfs import copy_gui_rootfs
 from lumen_harness.shell import PROMPT, run
@@ -19,7 +24,7 @@ def start(boot, tmp_path):
     m.expect(PROMPT, 120)
     gui.start_desktop(m)
     run(m, "wayland start")
-    assert "INFO  wayland: listening on /tmp/wayland-0" in m.output
+    assert re.search(WAYLAND_LISTENING_INFO, m.output, re.MULTILINE)
     return m
 
 
@@ -65,6 +70,13 @@ def test_weston_simple_shm_renders(boot, tmp_path):
         lambda rows: any(progress(r)[1:3] == (250, 250) for r in rows),
         60,
     )
+    x, y, w, h = gui.bounds(rows[0])
+
+    def crop():
+        with Image.open(m.screendump("simple-shm-changing.png")) as image:
+            return image.convert("RGB").crop((x, y, x + w, y + h)).tobytes()
+
+    first_pixels = crop()
     first = progress(rows[0])
     rows = gui.wait_for(
         m,
@@ -73,6 +85,7 @@ def test_weston_simple_shm_renders(boot, tmp_path):
         lambda rows: any(progress(r)[3] > first[3] and progress(r)[4] >= 2 for r in rows),
         60,
     )
+    gui.wait_for(m, "client-area pixels change", crop, lambda pixels: pixels != first_pixels, 60)
     row = rows[0]
     root = next(r for r in gui.ui_tree(m) if r["role"] == "window" and r["window"] == row["window"])
     assert root["name"] == "simple-shm", root
@@ -110,6 +123,7 @@ BAD = {
 
 def test_probe_pixels_and_protocol_errors(boot, tmp_path):
     m = start(boot, tmp_path)
+    assert "wayland: already running" in run(m, "wayland start", allow=r".*already running.*")
     wid = terminal(m, f"{PROBE} paint")
     gui.wait_for(
         m,
@@ -119,6 +133,8 @@ def test_probe_pixels_and_protocol_errors(boot, tmp_path):
         60,
     )
     row = gui.wait_for(m, "paint surface", lambda: surfaces(m), bool, 60)[0]
+    reply = gui.invoke(m, row["id"], "focus", animating=True)
+    assert reply.row is not None and "focused" in reply.row["state"], reply
     pid, w, h, _, _ = progress(row)
     assert (w, h) == (64, 48)
     x, y, _, _ = gui.bounds(row)
@@ -140,7 +156,11 @@ def test_probe_pixels_and_protocol_errors(boot, tmp_path):
     )
     assert pixels("damage.png") == [(255, 255, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255)]
     run(m, "wayland stop", 60)
-    assert f"client pid {pid} disconnected: stopped" in m.output
+    assert any(
+        match["pid"] == str(pid) and match["reason"] == "stopped"
+        for match in re.finditer(WAYLAND_DISCONNECTED_INFO, m.output, re.MULTILINE)
+    )
+    assert re.search(WAYLAND_STOPPED_INFO, m.output, re.MULTILINE)
     wait_gone(m)
     run(m, "wayland start")
     out = run(m, f"linux {PROBE} frames 3", 60)
@@ -154,10 +174,11 @@ def test_probe_pixels_and_protocol_errors(boot, tmp_path):
         assert match, (case, out)
         wait_gone(m)
         log = m.output[before:]
+        reasons = [m["reason"] for m in re.finditer(WAYLAND_DISCONNECTED_INFO, log, re.MULTILINE)]
         if case == "huge":
-            assert "disconnected: oversized message" in log
+            assert "oversized message" in reasons
         elif case != "remap":
             iface, code, message = match[0].removeprefix("error ").split(" ", 2)
-            assert f"disconnected: protocol error on {iface}: {code} {message}" in log
+            assert f"protocol error on {iface}: {code} {message}" in reasons
     run(m, "wayland stop")
     assert run(m, "echo wayland-alive") == "wayland-alive\n"

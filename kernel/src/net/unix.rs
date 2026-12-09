@@ -215,7 +215,7 @@ fn partial(bytes: usize, error: u32) -> Result<usize, u32> {
 }
 
 fn epipe(bytes: usize, flags: u32) -> Result<usize, u32> {
-    if bytes == 0 && flags & MSG_NOSIGNAL == 0 {
+    if bytes == 0 && flags & MSG_NOSIGNAL == 0 && crate::linux::process::try_current_thread().is_some() {
         deliver_sigpipe();
     }
     partial(bytes, errno::EPIPE)
@@ -6780,6 +6780,11 @@ crate::ktest!(
                             })
                             .map_err(|_| "reply")?;
                         kassert_eq!(&bytes[..got.bytes], b"done");
+                        server.release();
+                        let mut send = SendIo::kernel(b"closed", true);
+                        kassert_eq!(send.flags, MSG_NOSIGNAL);
+                        send.flags = 0;
+                        kassert_eq!(client.send(&mut send), Err(errno::EPIPE));
                         Ok(())
                     })();
                     let _ = server.shutdown(ShutdownHow::Both);

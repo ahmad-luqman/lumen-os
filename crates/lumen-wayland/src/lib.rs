@@ -72,17 +72,17 @@ pub fn sanitize_text(bytes: &[u8]) -> Result<alloc::string::String, InvalidText>
     let text = core::str::from_utf8(bytes).map_err(|_| InvalidText)?;
     let mut result = alloc::string::String::with_capacity(MAX_TEXT);
     for c in text.chars() {
-        let c = if c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        {
-            '\u{fffd}'
-        } else {
-            c
-        };
+        let c = if is_unsafe_text_char(c) { '\u{fffd}' } else { c };
         if result.len() + c.len_utf8() > MAX_TEXT {
             break;
         }
         result.push(c);
     }
     Ok(result)
+}
+
+/// Characters unsafe in a single displayed title, app id or log field.
+pub fn is_unsafe_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }

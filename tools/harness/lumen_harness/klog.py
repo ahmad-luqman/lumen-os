@@ -399,3 +399,9 @@ WAYLAND_BOUND_DEBUG = (
 WAYLAND_REFUSED_WARN = r"WARN  wayland: refusing client pid (?P<pid>\d+): (?P<reason>[^\n]*)$"
 WAYLAND_BACKLOG_WARN = r"WARN  wayland: client pid (?P<pid>\d+) is not reading: dropped$"
 WAYLAND_STOPPED_INFO = r"INFO  wayland: stopped$"
+
+WAYLAND_ACCEPT_WARN = r"WARN  wayland: accept: errno (?P<errno>\d+)$"
+WAYLAND_ENCODER_ERROR = r"ERROR wayland: client pid (?P<pid>\d+): encoder bug: (?P<error>[^\n]*)$"
+WAYLAND_ERROR_EVENT_WARN = (
+    r"WARN  wayland: client pid (?P<pid>\d+): error event: (?P<error>[^\n]*)$"
+)

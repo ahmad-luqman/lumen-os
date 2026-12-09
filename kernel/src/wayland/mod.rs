@@ -10,9 +10,10 @@ use crate::{
     sync::SleepMutex,
 };
 use alloc::{format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use lumen_sockabi::{OptVal, SockAddr, SockOpt, UnixName};
 
+const USAGE: &str = "usage: wayland start|stop|status";
 const PATH: &str = "/tmp/wayland-0";
 enum Server {
     Stopped,
@@ -20,8 +21,14 @@ enum Server {
     Stopping,
 }
 static SERVER: SleepMutex<Server> = SleepMutex::new(Server::Stopped);
-static CHANGING: AtomicBool = AtomicBool::new(false);
-static LAST_WARNING: AtomicU64 = AtomicU64::new(u64::MAX);
+const STARTING: u8 = 1;
+const STOPPING: u8 = 2;
+static CHANGING: AtomicU8 = AtomicU8::new(0);
+static REFUSAL_WARNING: AtomicU64 = AtomicU64::new(u64::MAX);
+
+static BACKLOG_WARNING: AtomicU64 = AtomicU64::new(u64::MAX);
+static ACCEPT_WARNING: AtomicU64 = AtomicU64::new(u64::MAX);
+static ERROR_WARNING: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[derive(Default)]
 struct Counters {
@@ -37,12 +44,17 @@ struct Slot {
     socket: Arc<dyn SockOps>,
     counters: Arc<Counters>,
     thread: Option<JoinHandle>,
+    wait: Option<Arc<crate::desktop::WaitSignal>>,
 }
 struct Hub {
     /// Leaf: no socket/file operations, thread joins or descriptor drops under it.
     clients: SleepMutex<Vec<Slot>>,
     stop: AtomicBool,
     desktop: Desktop,
+    #[cfg(feature = "ktest")]
+    skip_client_shutdown: AtomicBool,
+    #[cfg(feature = "ktest")]
+    accept_uid: Option<u32>,
 }
 struct Running {
     hub: Arc<Hub>,
@@ -52,7 +64,15 @@ struct Running {
 
 impl Hub {
     fn new(desktop: Desktop) -> Arc<Self> {
-        Arc::new(Self { clients: SleepMutex::new(Vec::with_capacity(8)), stop: AtomicBool::new(false), desktop })
+        Arc::new(Self {
+            clients: SleepMutex::new(Vec::with_capacity(8)),
+            stop: AtomicBool::new(false),
+            desktop,
+            #[cfg(feature = "ktest")]
+            skip_client_shutdown: AtomicBool::new(false),
+            #[cfg(feature = "ktest")]
+            accept_uid: None,
+        })
     }
 
     fn reap(&self) {
@@ -96,22 +116,28 @@ impl Hub {
             drop(slots);
             return Err(why);
         }
-        slots.push(Slot { pid, uid, socket, counters, thread: None });
+        slots.push(Slot { pid, uid, socket, counters, thread: None, wait: None });
         Ok(())
     }
 
-    /// Reserve both surfaces before allocating or resizing a desktop window.
+    /// Reserve both surfaces, plus a window slot when old is None.
+    /// Callers must refund reservations when allocation or resize fails.
     fn charge(&self, uid: u32, counters: &Counters, old: Option<usize>, bytes: usize) -> Result<(), &'static str> {
         let slots = self.clients.lock();
-        let total_w: usize = slots.iter().map(|s| s.counters.windows.load(Ordering::Acquire)).sum();
-        let uid_w: usize =
-            slots.iter().filter(|s| s.uid == uid).map(|s| s.counters.windows.load(Ordering::Acquire)).sum();
+        let (mut total_w, mut uid_w, mut total, mut user) = (0, 0, 0, 0);
+        for slot in slots.iter() {
+            let windows = slot.counters.windows.load(Ordering::Acquire);
+            let bytes = slot.counters.memory.load(Ordering::Acquire);
+            total_w += windows;
+            total += bytes;
+            if slot.uid == uid {
+                uid_w += windows;
+                user += bytes;
+            }
+        }
         if old.is_none() && (counters.windows.load(Ordering::Acquire) >= 4 || uid_w >= 8 || total_w >= 16) {
             return Err("too many Wayland windows");
         }
-        let total: usize = slots.iter().map(|s| s.counters.memory.load(Ordering::Acquire)).sum();
-        let user: usize =
-            slots.iter().filter(|s| s.uid == uid).map(|s| s.counters.memory.load(Ordering::Acquire)).sum();
         let previous = old.unwrap_or(0);
         if total.saturating_sub(previous).saturating_add(bytes) > 64 * 1024 * 1024
             || user.saturating_sub(previous).saturating_add(bytes) > 32 * 1024 * 1024
@@ -130,11 +156,11 @@ impl Hub {
     }
 }
 
-fn warn_once(message: impl core::fmt::Display) {
+fn warn_once(limiter: &AtomicU64, message: impl core::fmt::Display) {
     let now = crate::time::now_ns();
-    let before = LAST_WARNING.load(Ordering::Acquire);
+    let before = limiter.load(Ordering::Acquire);
     if (before == u64::MAX || now.saturating_sub(before) >= 1_000_000_000)
-        && LAST_WARNING.compare_exchange(before, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        && limiter.compare_exchange(before, now, Ordering::AcqRel, Ordering::Acquire).is_ok()
     {
         log::warn!(target: "wayland", "{message}");
     }
@@ -147,19 +173,29 @@ fn close(socket: &dyn SockOps) {
 
 fn accept_loop(hub: Arc<Hub>, listener: Arc<dyn SockOps>) {
     while !hub.stop.load(Ordering::Acquire) {
-        let Ok((socket, _)) = listener.accept(false) else { break };
+        let (socket, _) = match listener.accept(false) {
+            Ok(accepted) => accepted,
+            Err(e) if hub.stop.load(Ordering::Acquire) || e == crate::linux::errno::EINVAL => break,
+            Err(e) => {
+                warn_once(&ACCEPT_WARNING, format_args!("accept: errno {e}"));
+                continue;
+            }
+        };
         if hub.stop.load(Ordering::Acquire) {
             close(&*socket);
             break;
         }
         hub.reap();
         let Ok(OptVal::Ucred(cred)) = socket.get_opt(SockOpt::PeerCred) else {
+            warn_once(&REFUSAL_WARNING, format_args!("refusing client pid 0: SO_PEERCRED failed"));
             close(&*socket);
             continue;
         };
+        #[cfg(feature = "ktest")]
+        let cred = lumen_sockabi::Ucred { uid: hub.accept_uid.unwrap_or(cred.uid), ..cred };
         let counters = Arc::new(Counters::default());
         if let Err(why) = hub.reserve(cred.pid, cred.uid, socket.clone(), counters.clone()) {
-            warn_once(format_args!("refusing client pid {}: {why}", cred.pid));
+            warn_once(&REFUSAL_WARNING, format_args!("refusing client pid {}: {why}", cred.pid));
             close(&*socket);
             continue;
         }
@@ -176,7 +212,8 @@ fn accept_loop(hub: Arc<Hub>, listener: Arc<dyn SockOps>) {
                     slot.thread = Some(thread);
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                warn_once(&REFUSAL_WARNING, format_args!("refusing client pid {}: spawn: {e}", cred.pid));
                 let removed = {
                     let mut slots = hub.clients.lock();
                     slots.iter().position(|s| Arc::ptr_eq(&s.counters, &counters)).map(|i| slots.swap_remove(i))
@@ -205,11 +242,12 @@ fn start() -> Result<(), String> {
         close(&*listener);
         return Err(format!("bind: errno {e}"));
     }
-    let setup = (|| {
-        crate::vfs::resolve_path_from_root(PATH).and_then(|i| i.set_mode(0o666)).map_err(|e| e.to_errno())?;
-        listener.listen(8)
-    })();
-    if let Err(e) = setup {
+    if let Err(e) = crate::vfs::resolve_path_from_root(PATH).and_then(|i| i.set_mode(0o666)) {
+        close(&*listener);
+        unlink();
+        return Err(format!("chmod: errno {}", e.to_errno()));
+    }
+    if let Err(e) = listener.listen(8) {
         close(&*listener);
         unlink();
         return Err(format!("listen: errno {e}"));
@@ -242,10 +280,17 @@ fn stop_running(mut running: Running) {
     if let Some(t) = running.accept.take() {
         t.join();
     }
-    let mut sockets = Vec::with_capacity(8);
-    sockets.extend(running.hub.clients.lock().iter().map(|s| s.socket.clone()));
-    for s in &sockets {
-        let _ = s.shutdown(ShutdownHow::Both);
+    let mut clients = Vec::with_capacity(8);
+    clients.extend(running.hub.clients.lock().iter().map(|s| (s.socket.clone(), s.wait.clone())));
+    for (socket, wait) in &clients {
+        if let Some(wait) = wait {
+            wait.fire();
+        }
+        #[cfg(feature = "ktest")]
+        if running.hub.skip_client_shutdown.load(Ordering::Acquire) {
+            continue;
+        }
+        let _ = socket.shutdown(ShutdownHow::Both);
     }
     let mut threads = Vec::with_capacity(8);
     threads.extend(running.hub.clients.lock().iter_mut().filter_map(|s| s.thread.take()));
@@ -259,7 +304,7 @@ fn stop_running(mut running: Running) {
 
 pub fn command(ctx: &mut crate::shell::Ctx<'_>, args: &[String]) {
     if args.len() != 1 {
-        return ctx.fail("usage: wayland start|stop|status");
+        return ctx.fail(USAGE);
     }
     if args[0] == "status" {
         let (hub, stopping) = match &*SERVER.lock() {
@@ -291,10 +336,11 @@ pub fn command(ctx: &mut crate::shell::Ctx<'_>, args: &[String]) {
         return;
     }
     if !matches!(args[0].as_str(), "start" | "stop") {
-        return ctx.fail("usage: wayland start|stop|status");
+        return ctx.fail(USAGE);
     }
-    if CHANGING.swap(true, Ordering::AcqRel) {
-        return ctx.fail("wayland: stopping");
+    let change = if args[0] == "stop" { STOPPING } else { STARTING };
+    if let Err(active) = CHANGING.compare_exchange(0, change, Ordering::AcqRel, Ordering::Acquire) {
+        return ctx.fail(if active == STOPPING { "wayland: stopping" } else { "wayland: starting" });
     }
     if args[0] == "start" {
         if let Err(e) = start() {
@@ -304,10 +350,7 @@ pub fn command(ctx: &mut crate::shell::Ctx<'_>, args: &[String]) {
         let running = {
             let mut server = SERVER.lock();
             match core::mem::replace(&mut *server, Server::Stopping) {
-                Server::Running(r) => {
-                    r.hub.stop.store(true, Ordering::Release);
-                    Some(r)
-                }
+                Server::Running(r) => Some(r),
                 _ => None,
             }
         };
@@ -321,5 +364,5 @@ pub fn command(ctx: &mut crate::shell::Ctx<'_>, args: &[String]) {
             let _ = writeln!(ctx.out, "wayland: stopped");
         }
     }
-    CHANGING.store(false, Ordering::Release);
+    CHANGING.store(0, Ordering::Release);
 }
