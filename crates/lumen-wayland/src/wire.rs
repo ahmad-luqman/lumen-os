@@ -1,6 +1,6 @@
 use crate::{
-    MAX_FDS, MAX_MESSAGE, MAX_OUTGOING, MAX_RECEIVE_FDS, MapError, Object, ObjectMap, WireError,
-    protocol::{ArgType, Direction},
+    EncodeError, MAX_FDS, MAX_MESSAGE, MAX_OUTGOING, MAX_RECEIVE_FDS, MapError, Object, ObjectMap, WireError,
+    protocol::{ArgType, Direction, MessageSpec},
     sanitize_text,
 };
 use alloc::{collections::VecDeque, vec::Vec};
@@ -17,6 +17,8 @@ pub enum Argument<F = u32> {
     NewId(u32),
     Array(Vec<u8>),
     Fd(F),
+    /// Placeholder left by Message::take_fd; cannot be encoded.
+    TakenFd,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,12 +26,78 @@ pub struct Message<F = u32> {
     pub object: Object,
     pub opcode: u16,
     pub args: Vec<Argument<F>>,
+    pub spec: &'static MessageSpec,
+}
+
+impl<F> Message<F> {
+    fn invalid(&self) -> WireError {
+        WireError::arguments(self.object, self.spec)
+    }
+    pub fn uint(&self, i: usize) -> Result<u32, WireError> {
+        match self.args.get(i) {
+            Some(Argument::Uint(n)) => Ok(*n),
+            _ => Err(self.invalid()),
+        }
+    }
+    pub fn int(&self, i: usize) -> Result<i32, WireError> {
+        match self.args.get(i) {
+            Some(Argument::Int(n)) => Ok(*n),
+            _ => Err(self.invalid()),
+        }
+    }
+    pub fn fixed(&self, i: usize) -> Result<i32, WireError> {
+        match self.args.get(i) {
+            Some(Argument::Fixed(n)) => Ok(*n),
+            _ => Err(self.invalid()),
+        }
+    }
+    pub fn object(&self, i: usize) -> Result<Option<u32>, WireError> {
+        match self.args.get(i) {
+            Some(Argument::Object(n)) => Ok(if *n == 0 { None } else { Some(*n) }),
+            _ => Err(self.invalid()),
+        }
+    }
+    pub fn new_id(&self, i: usize) -> Result<u32, WireError> {
+        match self.args.get(i) {
+            Some(Argument::NewId(n)) => Ok(*n),
+            _ => Err(self.invalid()),
+        }
+    }
+    pub fn string(&self, i: usize) -> Result<Option<&[u8]>, WireError> {
+        match self.args.get(i) {
+            Some(Argument::String(s)) => Ok(s.as_deref()),
+            _ => Err(self.invalid()),
+        }
+    }
+    pub fn array(&self, i: usize) -> Result<&[u8], WireError> {
+        match self.args.get(i) {
+            Some(Argument::Array(a)) => Ok(a),
+            _ => Err(self.invalid()),
+        }
+    }
+    /// Move out a descriptor without shifting subsequent argument indices.
+    pub fn take_fd(&mut self, i: usize) -> Result<F, WireError> {
+        if !matches!(self.args.get(i), Some(Argument::Fd(_))) {
+            return Err(self.invalid());
+        }
+        match core::mem::replace(&mut self.args[i], Argument::TakenFd) {
+            Argument::Fd(fd) => Ok(fd),
+            _ => unreachable!("variant checked above"),
+        }
+    }
 }
 
 /// One bounded partial frame and a FIFO of owned descriptor tokens. next takes
 /// *fresh* bytes through a cursor, advances it, and drains a single receive's
 /// descriptor queue. Remaining cursor bytes must be passed again (with an empty
 /// receive queue). Dispatch/bind the returned message before calling next again.
+/// Ok(None) means the input cursor is used up. Titles and app IDs are already
+/// sanitised. Dispatch each message before decoding the next: it may create an
+/// object needed by that next message. Destructors do not change the map: the
+/// caller destroys objects and queues delete_id with Encoder::delete_id.
+/// On error, fd drops run Drop inside next (including the caller's queue): hold
+/// no lock while calling it. The caller enforces the client-wide 64-fd budget,
+/// including pools/buffers/attaches; this decoder counts only its own queue.
 /// A complete frame lacking an fd is an error, not a request to wait for an fd.
 /// After any error this decoder is terminal and releases queued descriptors.
 #[derive(Debug)]
@@ -102,6 +170,7 @@ impl<F> Decoder<F> {
         let header = word(&self.bytes[4..8]);
         let size = (header >> 16) as usize;
         let opcode = header as u16;
+        // Lumen departs (ARCHITECTURE §11 W1): oversized frames close instead of stalling.
         if size > MAX_MESSAGE {
             return Err(WireError::OversizedMessage);
         }
@@ -113,11 +182,13 @@ impl<F> Decoder<F> {
         let object = self.objects.get(id).ok_or(WireError::InvalidObject(id))?;
         let spec = object.message(self.direction, opcode)?;
         let invalid = || WireError::arguments(object, spec);
+        // Lumen departs (ARCHITECTURE §11 W1): reject sizes not divisible by four.
         if size < 8 || !size.is_multiple_of(4) {
             return Err(invalid());
         }
         let mut input = &self.bytes[8..size];
         let mut args = Vec::with_capacity(spec.args.len());
+        let text_arg = object.interface.name == "xdg_toplevel" && matches!(spec.name, "set_title" | "set_app_id");
         for arg in spec.args {
             let value = match arg.kind {
                 ArgType::Fd => Argument::Fd(self.fds.pop_front().ok_or_else(invalid)?),
@@ -141,10 +212,9 @@ impl<F> Decoder<F> {
                             return Err(invalid());
                         }
                         // libwayland exposes C strings: bytes after an embedded NUL are ignored.
-                        let text = &data[..data.iter().position(|b| *b == 0).ok_or_else(invalid)?];
-                        let text = if object.interface.name == "xdg_toplevel"
-                            && matches!(spec.name, "set_title" | "set_app_id")
-                        {
+                        let text = &data[..data.iter().position(|b| *b == 0).unwrap_or(len - 1)];
+                        // Lumen departs (ARCHITECTURE §11 W1): only titles/app IDs use text rules.
+                        let text = if text_arg {
                             sanitize_text(text).map_err(|_| invalid())?.into_bytes()
                         } else {
                             text.to_vec()
@@ -154,22 +224,15 @@ impl<F> Decoder<F> {
                 }
                 ArgType::Object => {
                     let id = take_word(&mut input).ok_or_else(invalid)?;
-                    if id == 0 {
-                        if !arg.nullable {
-                            return Err(invalid());
-                        }
-                    } else {
-                        let target = self.objects.get(id).ok_or_else(invalid)?;
-                        if arg.interface.is_some_and(|name| name != target.interface.name) {
-                            return Err(invalid());
-                        }
+                    if !self.objects.check_object_arg(id, arg) {
+                        return Err(invalid());
                     }
                     Argument::Object(id)
                 }
                 ArgType::NewId => {
                     let id = take_word(&mut input).ok_or_else(invalid)?;
-                    self.objects.reserve(id, self.direction).map_err(|error| match error {
-                        MapError::NoMemory => WireError::NoMemory,
+                    self.objects.reserve(id, self.direction, arg.interface).map_err(|error| match error {
+                        MapError::NoMemory => error.into(),
                         _ => invalid(),
                     })?;
                     Argument::NewId(id)
@@ -180,7 +243,7 @@ impl<F> Decoder<F> {
         // As libwayland does, consume the whole advertised frame, including any
         // trailing words. Strings/arrays need not have zero-filled padding.
         self.bytes.clear();
-        Ok(Some(Message { object, opcode, args }))
+        Ok(Some(Message { object, opcode, args, spec }))
     }
 
     fn fill(&mut self, input: &mut &[u8], target: usize) {
@@ -215,12 +278,16 @@ fn take_word(bytes: &mut &[u8]) -> Option<u32> {
 
 /// A bounded, transactional event queue. An unsuccessful encode leaves queued
 /// bytes/fds unchanged and drops the supplied arguments. Events pass the version
-/// gate before any bytes are queued. Use bytes()/fds() for a nonblocking send,
+/// gate before any bytes are queued. Use batch() for a nonblocking send,
 /// then consume_sent only for the bytes and rights actually accepted by it.
 #[derive(Debug)]
 pub struct Encoder<F = u32> {
     bytes: Vec<u8>,
-    fds: VecDeque<F>,
+    head: usize,
+    fds: Vec<F>,
+    // Packed frame end (upper bits) and unsent fd count (low seven bits).
+    // There are at most MAX_OUTGOING / 8 frames; each entry costs four bytes.
+    frames: VecDeque<u32>,
 }
 impl<F> Default for Encoder<F> {
     fn default() -> Self {
@@ -229,14 +296,40 @@ impl<F> Default for Encoder<F> {
 }
 impl<F> Encoder<F> {
     pub fn new() -> Self {
-        Self { bytes: Vec::with_capacity(MAX_OUTGOING), fds: VecDeque::with_capacity(MAX_FDS) }
+        Self {
+            bytes: Vec::with_capacity(MAX_OUTGOING),
+            head: 0,
+            fds: Vec::with_capacity(MAX_FDS),
+            frames: VecDeque::with_capacity(MAX_OUTGOING / 8),
+        }
     }
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+    /// Longest prefix ending at a frame boundary with at most 28 unsent fds.
+    /// A partially sent first frame contributes its remaining bytes and rights.
+    pub fn batch(&self) -> (&[u8], &[F]) {
+        // Lumen departs (ARCHITECTURE §11 W1): queue 64 fds but send frame-aligned
+        // batches of at most 28, instead of libwayland's flush while marshalling.
+        if self.fds.len() <= MAX_RECEIVE_FDS {
+            return (&self.bytes[self.head..], &self.fds);
+        }
+        let mut end = self.head;
+        let mut count = 0;
+        for frame in &self.frames {
+            let next = count + (frame & 127) as usize;
+            if next > MAX_RECEIVE_FDS {
+                break;
+            }
+            end = (frame >> 7) as usize;
+            count = next;
+        }
+        (&self.bytes[self.head..end], &self.fds[..count])
     }
-    /// Only the first MAX_RECEIVE_FDS may be attached to a single send.
-    pub fn fds(&self) -> &VecDeque<F> {
-        &self.fds
+    /// Queue wl_display.delete_id and free a live or retired client ID atomically.
+    /// Failure leaves both the map and queue unchanged. Server IDs use destroy.
+    pub fn delete_id(&mut self, objects: &mut ObjectMap, id: u32) -> Result<(), EncodeError> {
+        objects.deletable(id).map_err(WireError::from)?;
+        self.event(objects, 1, 1, alloc::vec![Argument::Uint(id)])?;
+        objects.release(id);
+        Ok(())
     }
     pub fn event(
         &mut self,
@@ -244,17 +337,19 @@ impl<F> Encoder<F> {
         id: u32,
         opcode: u16,
         args: Vec<Argument<F>>,
-    ) -> Result<(), WireError> {
+    ) -> Result<(), EncodeError> {
         self.encode(objects, Direction::Event, id, opcode, args)
     }
-    /// Host clients can encode requests with the same framing and type checks.
+    /// Host-client request framing and argument validation. New IDs must already
+    /// be live in the sender's map; this does not reserve them in a receiver map.
+    /// Text is encoded raw; the request decoder sanitises titles and app IDs.
     pub fn request(
         &mut self,
         objects: &ObjectMap,
         id: u32,
         opcode: u16,
         args: Vec<Argument<F>>,
-    ) -> Result<(), WireError> {
+    ) -> Result<(), EncodeError> {
         self.encode(objects, Direction::Request, id, opcode, args)
     }
     fn encode(
@@ -264,10 +359,10 @@ impl<F> Encoder<F> {
         id: u32,
         opcode: u16,
         args: Vec<Argument<F>>,
-    ) -> Result<(), WireError> {
+    ) -> Result<(), EncodeError> {
         let object = objects.get(id).ok_or(WireError::InvalidObject(id))?;
         let spec = object.message(direction, opcode)?;
-        let invalid = || WireError::arguments(object, spec);
+        let invalid = || EncodeError::Bug(WireError::arguments(object, spec));
         if args.len() != spec.args.len() {
             return Err(invalid());
         }
@@ -279,20 +374,16 @@ impl<F> Encoder<F> {
                 | (Argument::Uint(_), ArgType::Uint)
                 | (Argument::Fixed(_), ArgType::Fixed) => 4,
                 (Argument::Object(id), ArgType::Object) => {
-                    if *id == 0 {
-                        if !ty.nullable {
-                            return Err(invalid());
-                        }
-                    } else {
-                        let target = objects.get(*id).ok_or_else(invalid)?;
-                        if ty.interface.is_some_and(|name| name != target.interface.name) {
-                            return Err(invalid());
-                        }
+                    if !objects.check_object_arg(*id, ty) {
+                        return Err(invalid());
                     }
                     4
                 }
                 (Argument::NewId(id), ArgType::NewId) => {
-                    if *id == 0 {
+                    if *id == 0
+                        || !objects.check_object_arg(*id, ty)
+                        || (direction == Direction::Event && *id < crate::object::SERVER_ID_START)
+                    {
                         return Err(invalid());
                     }
                     4
@@ -302,22 +393,25 @@ impl<F> Encoder<F> {
                     if text.contains(&0) {
                         return Err(invalid());
                     }
-                    padded_length(text.len(), 1)?
+                    padded_length(text.len(), 1)
                 }
-                (Argument::Array(data), ArgType::Array) => padded_length(data.len(), 0)?,
+                (Argument::Array(data), ArgType::Array) => padded_length(data.len(), 0),
                 (Argument::Fd(_), ArgType::Fd) => {
                     fd_count += 1;
                     0
                 }
                 _ => return Err(invalid()),
             };
-            size = size.checked_add(len).ok_or(WireError::OversizedMessage)?;
+            size += len;
             if size > MAX_MESSAGE {
-                return Err(WireError::OversizedMessage);
+                return Err(WireError::OversizedMessage.into());
             }
         }
-        if size > MAX_OUTGOING - self.bytes.len() || fd_count > MAX_FDS - self.fds.len() {
-            return Err(WireError::Backlog);
+        if size > MAX_OUTGOING - (self.bytes.len() - self.head) || fd_count > MAX_FDS - self.fds.len() {
+            return Err(EncodeError::Backlog);
+        }
+        if self.bytes.len() + size > MAX_OUTGOING {
+            self.compact();
         }
         self.put(id);
         self.put(((size as u32) << 16) | u32::from(opcode));
@@ -337,9 +431,11 @@ impl<F> Encoder<F> {
                     self.bytes.extend_from_slice(&data);
                     self.pad(data.len());
                 }
-                Argument::Fd(fd) => self.fds.push_back(fd),
+                Argument::Fd(fd) => self.fds.push(fd),
+                Argument::TakenFd => unreachable!("validated before encoding"),
             }
         }
+        self.frames.push_back(((self.bytes.len() as u32) << 7) | fd_count as u32);
         Ok(())
     }
     fn put(&mut self, value: u32) {
@@ -348,26 +444,57 @@ impl<F> Encoder<F> {
     fn pad(&mut self, length: usize) {
         // A prior partial send can leave an unaligned queue head. Padding is
         // relative to this argument, never to the current queue length.
-        for _ in 0..((4 - length % 4) % 4) {
-            self.bytes.push(0);
-        }
+        self.bytes.resize(self.bytes.len() + (4 - length % 4) % 4, 0);
     }
-    /// Invalid acknowledgements leave both queues unchanged. Partial byte sends
-    /// can deliver all attached fds: do not attach those fds again on retry.
+    fn compact(&mut self) {
+        self.bytes.copy_within(self.head.., 0);
+        self.bytes.truncate(self.bytes.len() - self.head);
+        for frame in &mut self.frames {
+            *frame -= (self.head as u32) << 7;
+        }
+        self.head = 0;
+    }
+    /// Invalid acknowledgements leave all queues unchanged. A partial send may
+    /// transfer every fd attached from batch(), even those for later frames;
+    /// never attach those again. Completed frames must have all their fds sent.
     pub fn consume_sent(&mut self, bytes: usize, fds: usize) -> bool {
-        if bytes > self.bytes.len() || fds > self.fds.len() || fds > MAX_RECEIVE_FDS || (bytes == 0 && fds != 0) {
+        let (batch_bytes, batch_fds) = self.batch();
+        if bytes > batch_bytes.len() || fds > batch_fds.len() || (bytes == 0 && fds != 0) {
             return false;
         }
-        self.bytes.drain(..bytes);
+        let end = self.head + bytes;
+        let needed: usize = self
+            .frames
+            .iter()
+            .take_while(|frame| (**frame >> 7) as usize <= end)
+            .map(|frame| (frame & 127) as usize)
+            .sum();
+        if fds < needed {
+            return false;
+        }
+        let mut remaining = fds;
+        for frame in &mut self.frames {
+            if remaining == 0 {
+                break;
+            }
+            let sent = remaining.min((*frame & 127) as usize);
+            *frame -= sent as u32;
+            remaining -= sent;
+        }
         self.fds.drain(..fds);
+        self.head = end;
+        while self.frames.front().is_some_and(|frame| (frame >> 7) as usize <= end) {
+            self.frames.pop_front();
+        }
+        if self.head > self.bytes.len() / 2 {
+            self.compact();
+        }
         true
     }
 }
 
-fn padded_length(len: usize, terminator: usize) -> Result<usize, WireError> {
-    // Includes the four-byte length word; cap before allocation or integer casts.
-    if len > MAX_MESSAGE {
-        return Err(WireError::OversizedMessage);
-    }
-    Ok(4 + ((len + terminator + 3) & !3))
+fn padded_length(len: usize, terminator: usize) -> usize {
+    // Vec lengths are at most isize::MAX; these additions cannot overflow usize.
+    // Includes the length word. The caller bounds the frame before writing it.
+    4 + ((len + terminator + 3) & !3)
 }

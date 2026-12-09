@@ -20,17 +20,10 @@ pub enum WireError {
         request: &'static str,
     },
     NoMemory,
-    Shm {
-        pool_id: u32,
-        error: crate::shm::LayoutError,
-    },
-    Surface {
-        surface_id: u32,
-        error: crate::transform::TransformError,
-    },
+    /// A caller's object-map operation failed without message context.
+    Map(crate::MapError),
     OversizedMessage,
     TooManyDescriptors,
-    Backlog,
     /// EOF in a partial frame, or with unconsumed descriptors.
     Truncated,
 }
@@ -49,12 +42,19 @@ impl WireError {
         Self::InvalidArguments { object, request: spec.name }
     }
 
-    /// None means close without an error event. A Version from an attempted
-    /// outgoing event is a server programming error; do not post it to a client.
+    pub fn close_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::OversizedMessage => Some("oversized message"),
+            Self::TooManyDescriptors => Some("too many descriptors"),
+            Self::Truncated => Some("truncated message or unconsumed descriptors"),
+            Self::Map(_) => Some("invalid object-map operation"),
+            _ => None,
+        }
+    }
+
+    /// None means close without an error event; close_reason gives the log reason.
     pub fn protocol_error(&self) -> Option<ProtocolError> {
         let (code, message) = match self {
-            Self::Shm { pool_id, error } => return Some(error.protocol_error(*pool_id)),
-            Self::Surface { surface_id, error } => return Some(error.protocol_error(*surface_id)),
             Self::InvalidObject(id) => (0, format!("invalid object {id}")),
             Self::InvalidMethod { object, opcode } => {
                 (1, format!("invalid method {opcode}, object {}#{}", object.interface.name, object.id))
@@ -70,8 +70,37 @@ impl WireError {
                 (1, format!("invalid arguments for {}#{}.{request}", object.interface.name, object.id))
             }
             Self::NoMemory => (2, String::from("no memory")),
-            Self::OversizedMessage | Self::TooManyDescriptors | Self::Backlog | Self::Truncated => return None,
+            Self::OversizedMessage | Self::TooManyDescriptors | Self::Map(_) | Self::Truncated => return None,
         };
         Some(ProtocolError { interface: "wl_display", object_id: 1, code, message })
+    }
+}
+
+/// Encoding failures are local: log a Bug and close the client, never post it
+/// as a protocol error. Backlog means the client is not reading fast enough.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    Backlog,
+    Bug(WireError),
+}
+impl EncodeError {
+    pub fn close_reason(&self) -> &'static str {
+        match self {
+            Self::Backlog => "not reading",
+            Self::Bug(_) => "encoder bug",
+        }
+    }
+}
+impl From<WireError> for EncodeError {
+    fn from(error: WireError) -> Self {
+        Self::Bug(error)
+    }
+}
+impl From<crate::MapError> for WireError {
+    fn from(error: crate::MapError) -> Self {
+        match error {
+            crate::MapError::NoMemory => Self::NoMemory,
+            _ => Self::Map(error),
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! Surface-clipped damage with bounded storage and conservative overflow merging.
 use alloc::vec::Vec;
+/// Rectangles retained before collapse, matching ARCHITECTURE §11 W1 and desktop damage.
 pub const MAX_RECTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

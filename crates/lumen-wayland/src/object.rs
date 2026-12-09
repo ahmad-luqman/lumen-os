@@ -2,11 +2,12 @@
 
 use crate::{
     MAX_OBJECTS, WireError,
-    protocol::{Direction, Interface, MessageSpec},
+    protocol::{ArgSpec, Direction, Interface, MessageSpec},
     tables,
 };
 use alloc::vec::Vec;
 
+/// First server-created object ID, from the Wayland wire ID partition.
 pub const SERVER_ID_START: u32 = 0xff00_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,9 @@ impl Object {
         if spec.since > self.version {
             return Err(WireError::Version { object: self, opcode, since: spec.since });
         }
+        if direction == Direction::Event && spec.deprecated_since.is_some_and(|v| self.version >= v) {
+            return Err(WireError::InvalidMethod { object: self, opcode });
+        }
         Ok(spec)
     }
 }
@@ -40,7 +44,7 @@ pub enum MapError {
 
 #[derive(Clone, Copy, Debug)]
 enum State {
-    Reserved,
+    Reserved(Option<&'static str>),
     Live(Object),
     Retired,
 }
@@ -50,8 +54,11 @@ struct Slot {
     state: State,
 }
 
-/// Includes ID 1 (wl_display v1). Reserved and retired IDs occupy slots until
-/// bound or acknowledged, so delaying delete_id cannot grow memory indefinitely.
+/// Bytes preallocated for the bounded slot table, independent of its occupancy.
+pub const SLOT_TABLE_BYTES: usize = MAX_OBJECTS * core::mem::size_of::<Slot>();
+
+/// Includes ID 1 (wl_display v1). Unbound reserved slots are held until disconnect;
+/// retired client IDs occupy slots until Encoder::delete_id queues their release.
 /// Any free client ID up to high_water + 1 is accepted, including the client's
 /// usual LIFO reuse. The server does not dictate which free ID a client chooses.
 #[derive(Debug)]
@@ -72,9 +79,11 @@ impl ObjectMap {
         slots.push(Slot { id: 1, state: State::Live(Object { id: 1, interface: &tables::WL_DISPLAY, version: 1 }) });
         Self { slots, client_high: 1, server_high: SERVER_ID_START - 1 }
     }
+    /// Counts display, live, reserved and retired slots.
     pub fn len(&self) -> usize {
         self.slots.len()
     }
+    /// Always false: the display slot cannot be destroyed.
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -82,10 +91,20 @@ impl ObjectMap {
         self.client_high
     }
     pub fn get(&self, id: u32) -> Option<Object> {
-        self.slots.iter().find_map(|slot| match slot.state {
-            State::Live(object) if slot.id == id => Some(object),
+        let index = self.index(id).ok()?;
+        match self.slots[index].state {
+            State::Live(object) => Some(object),
             _ => None,
-        })
+        }
+    }
+    fn index(&self, id: u32) -> Result<usize, usize> {
+        self.slots.binary_search_by_key(&id, |slot| slot.id)
+    }
+    pub(crate) fn check_object_arg(&self, id: u32, arg: &ArgSpec) -> bool {
+        if id == 0 {
+            return arg.nullable;
+        }
+        self.get(id).is_some_and(|object| arg.interface.is_none_or(|name| name == object.interface.name))
     }
     pub fn check_new_id(&self, id: u32, direction: Direction) -> Result<(), MapError> {
         let high = match direction {
@@ -93,7 +112,7 @@ impl ObjectMap {
             Direction::Event if id >= SERVER_ID_START => self.server_high,
             _ => return Err(MapError::InvalidId),
         };
-        if id > high.saturating_add(1) || self.slots.iter().any(|slot| slot.id == id) {
+        if id > high.saturating_add(1) || self.index(id).is_ok() {
             return Err(MapError::InvalidId);
         }
         if self.slots.len() == MAX_OBJECTS {
@@ -101,9 +120,15 @@ impl ObjectMap {
         }
         Ok(())
     }
-    pub(crate) fn reserve(&mut self, id: u32, direction: Direction) -> Result<(), MapError> {
+    pub(crate) fn reserve(
+        &mut self,
+        id: u32,
+        direction: Direction,
+        interface: Option<&'static str>,
+    ) -> Result<(), MapError> {
         self.check_new_id(id, direction)?;
-        self.slots.push(Slot { id, state: State::Reserved });
+        let index = self.index(id).unwrap_err();
+        self.slots.insert(index, Slot { id, state: State::Reserved(interface) });
         if id < SERVER_ID_START {
             self.client_high = self.client_high.max(id);
         } else {
@@ -117,20 +142,35 @@ impl ObjectMap {
         if version == 0 || version > interface.version {
             return Err(MapError::InvalidVersion);
         }
-        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == id) {
-            if !matches!(slot.state, State::Reserved) {
-                return Err(MapError::InvalidId);
+        let index = match self.index(id) {
+            Ok(index) => {
+                match self.slots[index].state {
+                    State::Reserved(expected) if expected.is_none_or(|name| name == interface.name) => {}
+                    _ => return Err(MapError::InvalidId),
+                }
+                index
             }
-            slot.state = State::Live(Object { id, interface, version });
-            return Ok(());
-        }
-        let direction = if id < SERVER_ID_START { Direction::Request } else { Direction::Event };
-        self.reserve(id, direction)?;
-        // reserve just appended this slot.
-        if let Some(slot) = self.slots.last_mut() {
-            slot.state = State::Live(Object { id, interface, version });
-        }
+            Err(index) => {
+                let direction = if id < SERVER_ID_START { Direction::Request } else { Direction::Event };
+                self.reserve(id, direction, Some(interface.name))?;
+                index
+            }
+        };
+        self.slots[index].state = State::Live(Object { id, interface, version });
         Ok(())
+    }
+    /// Allocate and bind the lowest free server ID, or advance its high-water mark.
+    pub fn new_server_id(&mut self, interface: &'static Interface, version: u32) -> Result<u32, MapError> {
+        let mut id = SERVER_ID_START;
+        let start = self.slots.partition_point(|slot| slot.id < SERVER_ID_START);
+        for slot in &self.slots[start..] {
+            if slot.id != id {
+                break;
+            }
+            id = id.checked_add(1).ok_or(MapError::NoMemory)?;
+        }
+        self.insert(id, interface, version)?;
+        Ok(id)
     }
     /// Child versions inherit the binding, capped by the child's own interface.
     /// Dynamic registry binds must instead use insert with the requested version.
@@ -138,27 +178,34 @@ impl ObjectMap {
         let parent = self.get(parent).ok_or(MapError::InvalidId)?;
         self.insert(id, interface, parent.version.min(interface.version))
     }
-    /// Retire after a destructor or callback done; this does not yet permit reuse.
+    /// Retire a client object pending delete_id, or free a server ID immediately.
+    /// Encoder::delete_id can also retire a live client object atomically.
     pub fn destroy(&mut self, id: u32) -> Result<(), MapError> {
         if id == 1 {
             return Err(MapError::InvalidId);
         }
-        let slot = self.slots.iter_mut().find(|s| s.id == id).ok_or(MapError::InvalidId)?;
-        if !matches!(slot.state, State::Live(_)) {
+        let index = self.index(id).map_err(|_| MapError::InvalidId)?;
+        if !matches!(self.slots[index].state, State::Live(_)) {
             return Err(MapError::InvalidId);
         }
-        slot.state = State::Retired;
+        if id >= SERVER_ID_START {
+            self.slots.remove(index);
+        } else {
+            self.slots[index].state = State::Retired;
+        }
         Ok(())
     }
-    /// Call only after delete_id has been sent for this client ID. Server-created
-    /// IDs have no delete_id event; release their retired slot at destruction.
-    pub fn delete_id_sent(&mut self, id: u32) -> Result<(), MapError> {
-        let index = self
-            .slots
-            .iter()
-            .position(|s| s.id == id && matches!(s.state, State::Retired))
-            .ok_or(MapError::InvalidId)?;
-        self.slots.swap_remove(index);
+    pub(crate) fn deletable(&self, id: u32) -> Result<(), MapError> {
+        let index = self.index(id).map_err(|_| MapError::InvalidId)?;
+        if !(2..SERVER_ID_START).contains(&id) || matches!(self.slots[index].state, State::Reserved(_)) {
+            return Err(MapError::InvalidId);
+        }
         Ok(())
+    }
+    pub(crate) fn release(&mut self, id: u32) {
+        // The encoder validated this slot before queuing delete_id.
+        if let Ok(index) = self.index(id) {
+            self.slots.remove(index);
+        }
     }
 }

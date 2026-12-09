@@ -18,6 +18,7 @@ pub struct ArgSpec {
     pub kind: ArgType,
     pub nullable: bool,
     pub interface: Option<&'static str>,
+    /// Qualified as interface.enum, including references within this interface.
     pub enumeration: Option<&'static str>,
 }
 
@@ -27,6 +28,8 @@ pub struct MessageSpec {
     /// libwayland signature: optional since prefix, then nullable flags and types.
     pub signature: &'static str,
     pub since: u32,
+    /// Events are forbidden at or above this version.
+    pub deprecated_since: Option<u32>,
     pub destructor: bool,
     pub args: &'static [ArgSpec],
 }
@@ -35,6 +38,7 @@ pub struct MessageSpec {
 pub struct EnumEntry {
     pub name: &'static str,
     pub value: u32,
+    /// Defaults to the containing enum's since version.
     pub since: u32,
 }
 #[derive(Debug, PartialEq, Eq)]

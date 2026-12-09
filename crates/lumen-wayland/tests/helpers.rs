@@ -1,5 +1,5 @@
 use lumen_wayland::{
-    InvalidText, Serial, WireError,
+    InvalidText, Serial,
     damage::{MAX_RECTS, Rect, Region},
     sanitize_text,
     shm::{BufferLayout, LayoutError},
@@ -38,11 +38,12 @@ fn shm_layout_checks_every_boundary_and_libwayland_error_text() {
             Err(LayoutError::Stride { width, height, stride })
         );
     }
+    assert_eq!(BufferLayout::new(4, 0, 1, 1, 4, 2), Err(LayoutError::Format(2)));
     // Both bad: format wins, as in wayland-shm.c.
     let error = BufferLayout::new(0, -1, -1, -1, -1, 0x34325258).unwrap_err().protocol_error(7);
     assert_eq!((error.interface, error.object_id, error.code), ("wl_shm_pool", 7, 0));
     assert_eq!(error.message, "invalid format 0x34325258");
-    assert_eq!(WireError::Shm { pool_id: 7, error: LayoutError::Format(0x34325258) }.protocol_error(), Some(error));
+    assert_eq!(LayoutError::Format(0x34325258).protocol_error(7), error);
     let error = BufferLayout::new(100, 0, 3, 1, 11, 0).unwrap_err().protocol_error(7);
     assert_eq!(error.code, 1);
     assert_eq!(error.message, "invalid width, height or stride (3x1, 11)");
@@ -79,10 +80,16 @@ fn all_eight_inverse_transforms_match_hand_worked_rectangles() {
         Rect::new(2, 3, 2, 2),
     ];
     for t in 0..8 {
-        assert_eq!(to_surface(Rect::new(2, 1, 3, 2), t, 1, (12, 8)), Ok(expected[t as usize]));
-        assert_eq!(to_surface(Rect::new(2, 1, 3, 2), t, 2, (12, 8)), Ok(scaled[t as usize]));
+        assert_eq!(
+            to_surface(Rect::new(2, 1, 3, 2), check_transform(t).unwrap(), 1, (12, 8)),
+            Ok(expected[t as usize])
+        );
+        assert_eq!(to_surface(Rect::new(2, 1, 3, 2), check_transform(t).unwrap(), 2, (12, 8)), Ok(scaled[t as usize]));
         let size = if t % 2 == 0 { (6, 4) } else { (4, 6) };
-        assert_eq!(to_surface(Rect::new(-2, -3, 100, 100), t, 2, (12, 8)), Ok(Rect::new(0, 0, size.0, size.1)));
+        assert_eq!(
+            to_surface(Rect::new(-2, -3, 100, 100), check_transform(t).unwrap(), 2, (12, 8)),
+            Ok(Rect::new(0, 0, size.0, size.1))
+        );
     }
 }
 
@@ -96,7 +103,6 @@ fn transform_validation_and_extremes_never_overflow() {
     }
     for transform in [i32::MIN, -1, 8, i32::MAX] {
         assert_eq!(check_transform(transform), Err(TransformError::Transform(transform)));
-        assert!(to_surface(Rect::default(), transform, 1, (2, 2)).is_err());
     }
     for transform in 0..8 {
         check_transform(transform).unwrap();
@@ -108,19 +114,23 @@ fn transform_validation_and_extremes_never_overflow() {
     assert_eq!(check_size(0, (1, 1)), Err(TransformError::Scale(0)));
     for t in 0..8 {
         assert_eq!(
-            to_surface(Rect::new(0, 0, i32::MAX, i32::MAX), t, i32::MAX, (i32::MAX, i32::MAX)),
+            to_surface(
+                Rect::new(0, 0, i32::MAX, i32::MAX),
+                check_transform(t).unwrap(),
+                i32::MAX,
+                (i32::MAX, i32::MAX)
+            ),
             Ok(Rect::new(0, 0, 1, 1))
         );
-        assert_eq!(to_surface(Rect::new(i32::MAX, i32::MIN, i32::MAX, i32::MAX), t, 1, (12, 8)), Ok(Rect::default()));
+        assert_eq!(
+            to_surface(Rect::new(i32::MAX, i32::MIN, i32::MAX, i32::MAX), check_transform(t).unwrap(), 1, (12, 8)),
+            Ok(Rect::default())
+        );
     }
     let scale = check_scale(0).unwrap_err().protocol_error(9);
     assert_eq!((scale.interface, scale.object_id, scale.code), ("wl_surface", 9, 0));
     assert_eq!(scale.message, "buffer scale must be at least one ('0' specified)");
     let transform = check_transform(-1).unwrap_err().protocol_error(9);
-    assert_eq!(
-        WireError::Surface { surface_id: 9, error: TransformError::Transform(-1) }.protocol_error(),
-        Some(transform.clone())
-    );
     assert_eq!(transform.code, 1);
     assert_eq!(transform.message, "buffer transform must be a valid transform ('-1' specified)");
     assert_eq!(check_size(2, (3, 2)).unwrap_err().protocol_error(9).code, 2);
@@ -133,6 +143,8 @@ fn damage_clips_and_collapses_without_losing_coverage() {
         region.add(Rect::new(i * 2, i * 3, 1, 1));
     }
     assert_eq!(region.rectangles().len(), MAX_RECTS);
+    region.add(Rect::new(10, 10, 1, 1));
+    assert_eq!(region.rectangles(), &[Rect::new(0, 0, 63, 94)]);
     region.add(Rect::new(100, 100, 50, 50));
     assert_eq!(region.rectangles(), &[Rect::new(0, 0, 128, 128)]);
     region.add(Rect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX));
@@ -153,8 +165,11 @@ fn damage_clips_and_collapses_without_losing_coverage() {
 #[test]
 fn serial_wrap_and_utf8_sanitizing_boundaries() {
     let mut serial = Serial::new(u32::MAX - 1);
+    assert_eq!(serial.last(), u32::MAX - 1);
     assert_eq!(serial.next_serial(), u32::MAX);
+    assert_eq!(serial.last(), u32::MAX);
     assert_eq!(serial.next_serial(), 0);
+    assert_eq!(serial.last(), 0);
     assert_eq!(serial.next_serial(), 1);
     assert_eq!(Serial::default().next_serial(), 1);
     assert_eq!(sanitize_text(b"hi\n\t\0\x7f").unwrap(), "hi\u{fffd}\u{fffd}\u{fffd}\u{fffd}");
@@ -169,4 +184,20 @@ fn serial_wrap_and_utf8_sanitizing_boundaries() {
     assert_eq!(sanitize_text(&invalid), Err(InvalidText));
     assert_eq!(sanitize_text(&[0xc0, 0x80]), Err(InvalidText));
     assert_eq!(sanitize_text(b"").unwrap(), "");
+}
+
+#[test]
+fn text_replaces_bidi_and_zero_width_characters_only_in_named_ranges() {
+    // Kills omission of any A11 range and over-broad replacement of neighbours.
+    for (first, last) in [(0x200b, 0x200f), (0x202a, 0x202e), (0x2066, 0x2069)] {
+        for value in first..=last {
+            let c = char::from_u32(value).unwrap();
+            assert_eq!(sanitize_text(format!("a{c}b").as_bytes()).unwrap(), "a\u{fffd}b");
+        }
+        for value in [first - 1, last + 1] {
+            let c = char::from_u32(value).unwrap().to_string();
+            assert_eq!(sanitize_text(c.as_bytes()).unwrap(), c);
+        }
+    }
+    assert_eq!(sanitize_text("evil\u{202e}gpj.exe\u{200b}".as_bytes()).unwrap(), "evil\u{fffd}gpj.exe\u{fffd}");
 }

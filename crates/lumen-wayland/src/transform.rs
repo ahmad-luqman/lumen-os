@@ -1,5 +1,9 @@
 //! Inverse wl_output transforms from buffer damage into surface coordinates.
-use crate::{ProtocolError, damage::Rect, tables::WlSurfaceError};
+use crate::{
+    ProtocolError,
+    damage::Rect,
+    tables::{WlOutputTransform, WlSurfaceError},
+};
 use alloc::format;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,6 +13,7 @@ pub enum TransformError {
     Size { scale: i32, size: (i32, i32) },
 }
 impl TransformError {
+    /// Scale/transform texts match weston 14; invalid_size is Lumen's own text.
     pub fn protocol_error(self, surface_id: u32) -> ProtocolError {
         let (code, message) = match self {
             Self::Scale(scale) => (
@@ -30,8 +35,8 @@ impl TransformError {
 pub fn check_scale(scale: i32) -> Result<(), TransformError> {
     if scale > 0 { Ok(()) } else { Err(TransformError::Scale(scale)) }
 }
-pub fn check_transform(transform: i32) -> Result<(), TransformError> {
-    if (0..=7).contains(&transform) { Ok(()) } else { Err(TransformError::Transform(transform)) }
+pub fn check_transform(transform: i32) -> Result<WlOutputTransform, TransformError> {
+    WlOutputTransform::from_u32(transform as u32).ok_or(TransformError::Transform(transform))
 }
 pub fn check_size(scale: i32, size: (i32, i32)) -> Result<(), TransformError> {
     check_scale(scale)?;
@@ -45,8 +50,12 @@ pub fn check_size(scale: i32, size: (i32, i32)) -> Result<(), TransformError> {
 /// Clip to the buffer, apply the inverse transform (as wl_surface.attach
 /// specifies), divide by scale and round outwards so no damaged pixel is lost.
 /// Rotation swaps the surface dimensions; invalid commit sizes return an error.
-pub fn to_surface(rect: Rect, transform: i32, scale: i32, buffer_size: (i32, i32)) -> Result<Rect, TransformError> {
-    check_transform(transform)?;
+pub fn to_surface(
+    rect: Rect,
+    transform: WlOutputTransform,
+    scale: i32,
+    buffer_size: (i32, i32),
+) -> Result<Rect, TransformError> {
     check_size(scale, buffer_size)?;
     let r = rect.clip(buffer_size);
     if r.is_empty() {
@@ -55,15 +64,14 @@ pub fn to_surface(rect: Rect, transform: i32, scale: i32, buffer_size: (i32, i32
     let (w, h) = buffer_size;
     let (x2, y2) = (r.x + r.width, r.y + r.height);
     let r = match transform {
-        0 => r,
-        1 => Rect::new(h - y2, r.x, r.height, r.width),
-        2 => Rect::new(w - x2, h - y2, r.width, r.height),
-        3 => Rect::new(r.y, w - x2, r.height, r.width),
-        4 => Rect::new(w - x2, r.y, r.width, r.height),
-        5 => Rect::new(r.y, r.x, r.height, r.width),
-        6 => Rect::new(r.x, h - y2, r.width, r.height),
-        7 => Rect::new(h - y2, w - x2, r.height, r.width),
-        _ => return Err(TransformError::Transform(transform)),
+        WlOutputTransform::Normal => r,
+        WlOutputTransform::Value90 => Rect::new(h - y2, r.x, r.height, r.width),
+        WlOutputTransform::Value180 => Rect::new(w - x2, h - y2, r.width, r.height),
+        WlOutputTransform::Value270 => Rect::new(r.y, w - x2, r.height, r.width),
+        WlOutputTransform::Flipped => Rect::new(w - x2, r.y, r.width, r.height),
+        WlOutputTransform::Flipped90 => Rect::new(r.y, r.x, r.height, r.width),
+        WlOutputTransform::Flipped180 => Rect::new(r.x, h - y2, r.width, r.height),
+        WlOutputTransform::Flipped270 => Rect::new(h - y2, w - x2, r.height, r.width),
     };
     let x = r.x / scale;
     let y = r.y / scale;

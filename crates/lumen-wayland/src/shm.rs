@@ -48,6 +48,7 @@ impl BufferLayout {
         if offset < 0 || width <= 0 || height <= 0 || stride <= 0 {
             return Err(error);
         }
+        // Lumen departs (ARCHITECTURE §11 W1): stride must cover width * 4 bytes.
         if width.checked_mul(4).is_none_or(|minimum| stride < minimum) {
             return Err(error);
         }
@@ -84,7 +85,7 @@ impl BufferLayout {
     pub fn end(self) -> u64 {
         self.end
     }
-    /// Offset of a valid pixel row; None cannot be used for an out-of-pool copy.
+    /// Offset of a valid pixel row; None when row >= height.
     pub fn row_offset(self, row: u32) -> Option<u64> {
         if row >= self.height {
             return None;

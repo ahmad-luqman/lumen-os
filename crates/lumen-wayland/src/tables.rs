@@ -2,7 +2,6 @@
 // Sources: libwayland 1.23.1 and wayland-protocols 1.38 (protocols/).
 use crate::protocol::{ArgSpec, ArgType, EnumEntry, EnumSpec, Interface, MessageSpec};
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlDisplayError {
@@ -12,29 +11,38 @@ pub enum WlDisplayError {
     Implementation = 3,
 }
 
-#[rustfmt::skip]
+impl WlDisplayError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::InvalidObject),
+            1 => Some(Self::InvalidMethod),
+            2 => Some(Self::NoMemory),
+            3 => Some(Self::Implementation),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_DISPLAY_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "sync", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "sync", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "callback", kind: ArgType::NewId, nullable: false, interface: Some("wl_callback"), enumeration: None },
     ] },
-    MessageSpec { name: "get_registry", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_registry", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "registry", kind: ArgType::NewId, nullable: false, interface: Some("wl_registry"), enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DISPLAY_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "error", signature: "ous", since: 1, destructor: false, args: &[
+    MessageSpec { name: "error", signature: "ous", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "object_id", kind: ArgType::Object, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "code", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "message", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "delete_id", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "delete_id", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DISPLAY_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_display.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "invalid_object", value: 0, since: 1 },
@@ -44,15 +52,13 @@ pub static WL_DISPLAY_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DISPLAY: Interface = Interface {
     name: "wl_display", version: 1,
     requests: WL_DISPLAY_REQUESTS, events: WL_DISPLAY_EVENTS, enums: WL_DISPLAY_ENUMS,
 };
 
-#[rustfmt::skip]
 pub static WL_REGISTRY_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "bind", signature: "usun", since: 1, destructor: false, args: &[
+    MessageSpec { name: "bind", signature: "usun", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "name", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "interface", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "version", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
@@ -60,76 +66,64 @@ pub static WL_REGISTRY_REQUESTS: &[MessageSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_REGISTRY_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "global", signature: "usu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "global", signature: "usu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "name", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "interface", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "version", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "global_remove", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "global_remove", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "name", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_REGISTRY_ENUMS: &[EnumSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_REGISTRY: Interface = Interface {
     name: "wl_registry", version: 1,
     requests: WL_REGISTRY_REQUESTS, events: WL_REGISTRY_EVENTS, enums: WL_REGISTRY_ENUMS,
 };
 
-#[rustfmt::skip]
 pub static WL_CALLBACK_REQUESTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_CALLBACK_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "done", signature: "u", since: 1, destructor: true, args: &[
+    MessageSpec { name: "done", signature: "u", since: 1, deprecated_since: None, destructor: true, args: &[
         ArgSpec { name: "callback_data", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_CALLBACK_ENUMS: &[EnumSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_CALLBACK: Interface = Interface {
     name: "wl_callback", version: 1,
     requests: WL_CALLBACK_REQUESTS, events: WL_CALLBACK_EVENTS, enums: WL_CALLBACK_ENUMS,
 };
 
-#[rustfmt::skip]
 pub static WL_COMPOSITOR_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "create_surface", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "create_surface", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_surface"), enumeration: None },
     ] },
-    MessageSpec { name: "create_region", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "create_region", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_region"), enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_COMPOSITOR_EVENTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_COMPOSITOR_ENUMS: &[EnumSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_COMPOSITOR: Interface = Interface {
     name: "wl_compositor", version: 6,
     requests: WL_COMPOSITOR_REQUESTS, events: WL_COMPOSITOR_EVENTS, enums: WL_COMPOSITOR_ENUMS,
 };
 
-#[rustfmt::skip]
 pub static WL_SHM_POOL_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "create_buffer", signature: "niiiiu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "create_buffer", signature: "niiiiu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_buffer"), enumeration: None },
         ArgSpec { name: "offset", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
@@ -137,28 +131,24 @@ pub static WL_SHM_POOL_REQUESTS: &[MessageSpec] = &[
         ArgSpec { name: "stride", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "format", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_shm.format") },
     ] },
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "resize", signature: "i", since: 1, destructor: false, args: &[
+    MessageSpec { name: "resize", signature: "i", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "size", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHM_POOL_EVENTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_SHM_POOL_ENUMS: &[EnumSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_SHM_POOL: Interface = Interface {
     name: "wl_shm_pool", version: 2,
     requests: WL_SHM_POOL_REQUESTS, events: WL_SHM_POOL_EVENTS, enums: WL_SHM_POOL_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlShmError {
@@ -167,7 +157,17 @@ pub enum WlShmError {
     InvalidFd = 2,
 }
 
-#[rustfmt::skip]
+impl WlShmError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::InvalidFormat),
+            1 => Some(Self::InvalidStride),
+            2 => Some(Self::InvalidFd),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlShmFormat {
@@ -296,25 +296,153 @@ pub enum WlShmFormat {
     P030 = 0x30333050,
 }
 
-#[rustfmt::skip]
+impl WlShmFormat {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Argb8888),
+            1 => Some(Self::Xrgb8888),
+            0x20203843 => Some(Self::C8),
+            0x38424752 => Some(Self::Rgb332),
+            0x38524742 => Some(Self::Bgr233),
+            0x32315258 => Some(Self::Xrgb4444),
+            0x32314258 => Some(Self::Xbgr4444),
+            0x32315852 => Some(Self::Rgbx4444),
+            0x32315842 => Some(Self::Bgrx4444),
+            0x32315241 => Some(Self::Argb4444),
+            0x32314241 => Some(Self::Abgr4444),
+            0x32314152 => Some(Self::Rgba4444),
+            0x32314142 => Some(Self::Bgra4444),
+            0x35315258 => Some(Self::Xrgb1555),
+            0x35314258 => Some(Self::Xbgr1555),
+            0x35315852 => Some(Self::Rgbx5551),
+            0x35315842 => Some(Self::Bgrx5551),
+            0x35315241 => Some(Self::Argb1555),
+            0x35314241 => Some(Self::Abgr1555),
+            0x35314152 => Some(Self::Rgba5551),
+            0x35314142 => Some(Self::Bgra5551),
+            0x36314752 => Some(Self::Rgb565),
+            0x36314742 => Some(Self::Bgr565),
+            0x34324752 => Some(Self::Rgb888),
+            0x34324742 => Some(Self::Bgr888),
+            0x34324258 => Some(Self::Xbgr8888),
+            0x34325852 => Some(Self::Rgbx8888),
+            0x34325842 => Some(Self::Bgrx8888),
+            0x34324241 => Some(Self::Abgr8888),
+            0x34324152 => Some(Self::Rgba8888),
+            0x34324142 => Some(Self::Bgra8888),
+            0x30335258 => Some(Self::Xrgb2101010),
+            0x30334258 => Some(Self::Xbgr2101010),
+            0x30335852 => Some(Self::Rgbx1010102),
+            0x30335842 => Some(Self::Bgrx1010102),
+            0x30335241 => Some(Self::Argb2101010),
+            0x30334241 => Some(Self::Abgr2101010),
+            0x30334152 => Some(Self::Rgba1010102),
+            0x30334142 => Some(Self::Bgra1010102),
+            0x56595559 => Some(Self::Yuyv),
+            0x55595659 => Some(Self::Yvyu),
+            0x59565955 => Some(Self::Uyvy),
+            0x59555956 => Some(Self::Vyuy),
+            0x56555941 => Some(Self::Ayuv),
+            0x3231564e => Some(Self::Nv12),
+            0x3132564e => Some(Self::Nv21),
+            0x3631564e => Some(Self::Nv16),
+            0x3136564e => Some(Self::Nv61),
+            0x39565559 => Some(Self::Yuv410),
+            0x39555659 => Some(Self::Yvu410),
+            0x31315559 => Some(Self::Yuv411),
+            0x31315659 => Some(Self::Yvu411),
+            0x32315559 => Some(Self::Yuv420),
+            0x32315659 => Some(Self::Yvu420),
+            0x36315559 => Some(Self::Yuv422),
+            0x36315659 => Some(Self::Yvu422),
+            0x34325559 => Some(Self::Yuv444),
+            0x34325659 => Some(Self::Yvu444),
+            0x20203852 => Some(Self::R8),
+            0x20363152 => Some(Self::R16),
+            0x38384752 => Some(Self::Rg88),
+            0x38385247 => Some(Self::Gr88),
+            0x32334752 => Some(Self::Rg1616),
+            0x32335247 => Some(Self::Gr1616),
+            0x48345258 => Some(Self::Xrgb16161616f),
+            0x48344258 => Some(Self::Xbgr16161616f),
+            0x48345241 => Some(Self::Argb16161616f),
+            0x48344241 => Some(Self::Abgr16161616f),
+            0x56555958 => Some(Self::Xyuv8888),
+            0x34325556 => Some(Self::Vuy888),
+            0x30335556 => Some(Self::Vuy101010),
+            0x30313259 => Some(Self::Y210),
+            0x32313259 => Some(Self::Y212),
+            0x36313259 => Some(Self::Y216),
+            0x30313459 => Some(Self::Y410),
+            0x32313459 => Some(Self::Y412),
+            0x36313459 => Some(Self::Y416),
+            0x30335658 => Some(Self::Xvyu2101010),
+            0x36335658 => Some(Self::Xvyu1216161616),
+            0x38345658 => Some(Self::Xvyu16161616),
+            0x304c3059 => Some(Self::Y0l0),
+            0x304c3058 => Some(Self::X0l0),
+            0x324c3059 => Some(Self::Y0l2),
+            0x324c3058 => Some(Self::X0l2),
+            0x38305559 => Some(Self::Yuv4208bit),
+            0x30315559 => Some(Self::Yuv42010bit),
+            0x38415258 => Some(Self::Xrgb8888A8),
+            0x38414258 => Some(Self::Xbgr8888A8),
+            0x38415852 => Some(Self::Rgbx8888A8),
+            0x38415842 => Some(Self::Bgrx8888A8),
+            0x38413852 => Some(Self::Rgb888A8),
+            0x38413842 => Some(Self::Bgr888A8),
+            0x38413552 => Some(Self::Rgb565A8),
+            0x38413542 => Some(Self::Bgr565A8),
+            0x3432564e => Some(Self::Nv24),
+            0x3234564e => Some(Self::Nv42),
+            0x30313250 => Some(Self::P210),
+            0x30313050 => Some(Self::P010),
+            0x32313050 => Some(Self::P012),
+            0x36313050 => Some(Self::P016),
+            0x30314241 => Some(Self::Axbxgxrx106106106106),
+            0x3531564e => Some(Self::Nv15),
+            0x30313451 => Some(Self::Q410),
+            0x31303451 => Some(Self::Q401),
+            0x38345258 => Some(Self::Xrgb16161616),
+            0x38344258 => Some(Self::Xbgr16161616),
+            0x38345241 => Some(Self::Argb16161616),
+            0x38344241 => Some(Self::Abgr16161616),
+            0x20203143 => Some(Self::C1),
+            0x20203243 => Some(Self::C2),
+            0x20203443 => Some(Self::C4),
+            0x20203144 => Some(Self::D1),
+            0x20203244 => Some(Self::D2),
+            0x20203444 => Some(Self::D4),
+            0x20203844 => Some(Self::D8),
+            0x20203152 => Some(Self::R1),
+            0x20203252 => Some(Self::R2),
+            0x20203452 => Some(Self::R4),
+            0x20303152 => Some(Self::R10),
+            0x20323152 => Some(Self::R12),
+            0x59555641 => Some(Self::Avuy8888),
+            0x59555658 => Some(Self::Xvuy8888),
+            0x30333050 => Some(Self::P030),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_SHM_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "create_pool", signature: "nhi", since: 1, destructor: false, args: &[
+    MessageSpec { name: "create_pool", signature: "nhi", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_shm_pool"), enumeration: None },
         ArgSpec { name: "fd", kind: ArgType::Fd, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "size", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "release", signature: "2", since: 2, destructor: true, args: &[
+    MessageSpec { name: "release", signature: "2", since: 2, deprecated_since: None, destructor: true, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHM_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "format", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "format", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "format", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_shm.format") },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHM_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_shm.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "invalid_format", value: 0, since: 1 },
@@ -448,35 +576,29 @@ pub static WL_SHM_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHM: Interface = Interface {
     name: "wl_shm", version: 2,
     requests: WL_SHM_REQUESTS, events: WL_SHM_EVENTS, enums: WL_SHM_ENUMS,
 };
 
-#[rustfmt::skip]
 pub static WL_BUFFER_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_BUFFER_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "release", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "release", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_BUFFER_ENUMS: &[EnumSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_BUFFER: Interface = Interface {
     name: "wl_buffer", version: 1,
     requests: WL_BUFFER_REQUESTS, events: WL_BUFFER_EVENTS, enums: WL_BUFFER_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlDataOfferError {
@@ -486,40 +608,49 @@ pub enum WlDataOfferError {
     InvalidOffer = 3,
 }
 
-#[rustfmt::skip]
+impl WlDataOfferError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::InvalidFinish),
+            1 => Some(Self::InvalidActionMask),
+            2 => Some(Self::InvalidAction),
+            3 => Some(Self::InvalidOffer),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_DATA_OFFER_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "accept", signature: "u?s", since: 1, destructor: false, args: &[
+    MessageSpec { name: "accept", signature: "u?s", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "mime_type", kind: ArgType::String, nullable: true, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "receive", signature: "sh", since: 1, destructor: false, args: &[
+    MessageSpec { name: "receive", signature: "sh", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "mime_type", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "fd", kind: ArgType::Fd, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "finish", signature: "3", since: 3, destructor: false, args: &[
+    MessageSpec { name: "finish", signature: "3", since: 3, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "set_actions", signature: "3uu", since: 3, destructor: false, args: &[
+    MessageSpec { name: "set_actions", signature: "3uu", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "dnd_actions", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_data_device_manager.dnd_action") },
         ArgSpec { name: "preferred_action", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_data_device_manager.dnd_action") },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_OFFER_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "offer", signature: "s", since: 1, destructor: false, args: &[
+    MessageSpec { name: "offer", signature: "s", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "mime_type", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "source_actions", signature: "3u", since: 3, destructor: false, args: &[
+    MessageSpec { name: "source_actions", signature: "3u", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "source_actions", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_data_device_manager.dnd_action") },
     ] },
-    MessageSpec { name: "action", signature: "3u", since: 3, destructor: false, args: &[
+    MessageSpec { name: "action", signature: "3u", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "dnd_action", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_data_device_manager.dnd_action") },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_OFFER_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_data_offer.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "invalid_finish", value: 0, since: 1 },
@@ -529,13 +660,11 @@ pub static WL_DATA_OFFER_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_OFFER: Interface = Interface {
     name: "wl_data_offer", version: 3,
     requests: WL_DATA_OFFER_REQUESTS, events: WL_DATA_OFFER_EVENTS, enums: WL_DATA_OFFER_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlDataSourceError {
@@ -543,39 +672,46 @@ pub enum WlDataSourceError {
     InvalidSource = 1,
 }
 
-#[rustfmt::skip]
+impl WlDataSourceError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::InvalidActionMask),
+            1 => Some(Self::InvalidSource),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_DATA_SOURCE_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "offer", signature: "s", since: 1, destructor: false, args: &[
+    MessageSpec { name: "offer", signature: "s", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "mime_type", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "set_actions", signature: "3u", since: 3, destructor: false, args: &[
+    MessageSpec { name: "set_actions", signature: "3u", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "dnd_actions", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_data_device_manager.dnd_action") },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_SOURCE_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "target", signature: "?s", since: 1, destructor: false, args: &[
+    MessageSpec { name: "target", signature: "?s", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "mime_type", kind: ArgType::String, nullable: true, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "send", signature: "sh", since: 1, destructor: false, args: &[
+    MessageSpec { name: "send", signature: "sh", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "mime_type", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "fd", kind: ArgType::Fd, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "cancelled", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "cancelled", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "dnd_drop_performed", signature: "3", since: 3, destructor: false, args: &[
+    MessageSpec { name: "dnd_drop_performed", signature: "3", since: 3, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "dnd_finished", signature: "3", since: 3, destructor: false, args: &[
+    MessageSpec { name: "dnd_finished", signature: "3", since: 3, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "action", signature: "3u", since: 3, destructor: false, args: &[
+    MessageSpec { name: "action", signature: "3u", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "dnd_action", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_data_device_manager.dnd_action") },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_SOURCE_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_data_source.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "invalid_action_mask", value: 0, since: 1 },
@@ -583,13 +719,11 @@ pub static WL_DATA_SOURCE_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_SOURCE: Interface = Interface {
     name: "wl_data_source", version: 3,
     requests: WL_DATA_SOURCE_REQUESTS, events: WL_DATA_SOURCE_EVENTS, enums: WL_DATA_SOURCE_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlDataDeviceError {
@@ -597,49 +731,56 @@ pub enum WlDataDeviceError {
     UsedSource = 1,
 }
 
-#[rustfmt::skip]
+impl WlDataDeviceError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Role),
+            1 => Some(Self::UsedSource),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_DATA_DEVICE_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "start_drag", signature: "?oo?ou", since: 1, destructor: false, args: &[
+    MessageSpec { name: "start_drag", signature: "?oo?ou", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "source", kind: ArgType::Object, nullable: true, interface: Some("wl_data_source"), enumeration: None },
         ArgSpec { name: "origin", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
         ArgSpec { name: "icon", kind: ArgType::Object, nullable: true, interface: Some("wl_surface"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_selection", signature: "?ou", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_selection", signature: "?ou", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "source", kind: ArgType::Object, nullable: true, interface: Some("wl_data_source"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "release", signature: "2", since: 2, destructor: true, args: &[
+    MessageSpec { name: "release", signature: "2", since: 2, deprecated_since: None, destructor: true, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_DEVICE_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "data_offer", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "data_offer", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_data_offer"), enumeration: None },
     ] },
-    MessageSpec { name: "enter", signature: "uoff?o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "enter", signature: "uoff?o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
         ArgSpec { name: "x", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "id", kind: ArgType::Object, nullable: true, interface: Some("wl_data_offer"), enumeration: None },
     ] },
-    MessageSpec { name: "leave", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "leave", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "motion", signature: "uff", since: 1, destructor: false, args: &[
+    MessageSpec { name: "motion", signature: "uff", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "x", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "drop", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "drop", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "selection", signature: "?o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "selection", signature: "?o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::Object, nullable: true, interface: Some("wl_data_offer"), enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_DEVICE_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_data_device.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "role", value: 0, since: 1 },
@@ -647,13 +788,11 @@ pub static WL_DATA_DEVICE_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_DEVICE: Interface = Interface {
     name: "wl_data_device", version: 3,
     requests: WL_DATA_DEVICE_REQUESTS, events: WL_DATA_DEVICE_EVENTS, enums: WL_DATA_DEVICE_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlDataDeviceManagerDndAction {
@@ -663,22 +802,19 @@ pub enum WlDataDeviceManagerDndAction {
     Ask = 4,
 }
 
-#[rustfmt::skip]
 pub static WL_DATA_DEVICE_MANAGER_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "create_data_source", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "create_data_source", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_data_source"), enumeration: None },
     ] },
-    MessageSpec { name: "get_data_device", signature: "no", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_data_device", signature: "no", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_data_device"), enumeration: None },
         ArgSpec { name: "seat", kind: ArgType::Object, nullable: false, interface: Some("wl_seat"), enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_DEVICE_MANAGER_EVENTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_DEVICE_MANAGER_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_data_device_manager.dnd_action", since: 3, bitfield: true, entries: &[
         EnumEntry { name: "none", value: 0, since: 3 },
@@ -688,45 +824,47 @@ pub static WL_DATA_DEVICE_MANAGER_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_DATA_DEVICE_MANAGER: Interface = Interface {
     name: "wl_data_device_manager", version: 3,
     requests: WL_DATA_DEVICE_MANAGER_REQUESTS, events: WL_DATA_DEVICE_MANAGER_EVENTS, enums: WL_DATA_DEVICE_MANAGER_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlShellError {
     Role = 0,
 }
 
-#[rustfmt::skip]
+impl WlShellError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Role),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_SHELL_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "get_shell_surface", signature: "no", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_shell_surface", signature: "no", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_shell_surface"), enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHELL_EVENTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_SHELL_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_shell.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "role", value: 0, since: 1 },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHELL: Interface = Interface {
     name: "wl_shell", version: 1,
     requests: WL_SHELL_REQUESTS, events: WL_SHELL_EVENTS, enums: WL_SHELL_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlShellSurfaceResize {
@@ -741,14 +879,12 @@ pub enum WlShellSurfaceResize {
     BottomRight = 10,
 }
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlShellSurfaceTransient {
     Inactive = 0x1,
 }
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlShellSurfaceFullscreenMethod {
@@ -758,34 +894,45 @@ pub enum WlShellSurfaceFullscreenMethod {
     Fill = 3,
 }
 
-#[rustfmt::skip]
+impl WlShellSurfaceFullscreenMethod {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Default),
+            1 => Some(Self::Scale),
+            2 => Some(Self::Driver),
+            3 => Some(Self::Fill),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_SHELL_SURFACE_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "pong", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "pong", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "move", signature: "ou", since: 1, destructor: false, args: &[
+    MessageSpec { name: "move", signature: "ou", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "seat", kind: ArgType::Object, nullable: false, interface: Some("wl_seat"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "resize", signature: "ouu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "resize", signature: "ouu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "seat", kind: ArgType::Object, nullable: false, interface: Some("wl_seat"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "edges", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_shell_surface.resize") },
     ] },
-    MessageSpec { name: "set_toplevel", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_toplevel", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "set_transient", signature: "oiiu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_transient", signature: "oiiu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "parent", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "flags", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_shell_surface.transient") },
     ] },
-    MessageSpec { name: "set_fullscreen", signature: "uu?o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_fullscreen", signature: "uu?o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "method", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_shell_surface.fullscreen_method") },
         ArgSpec { name: "framerate", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "output", kind: ArgType::Object, nullable: true, interface: Some("wl_output"), enumeration: None },
     ] },
-    MessageSpec { name: "set_popup", signature: "ouoiiu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_popup", signature: "ouoiiu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "seat", kind: ArgType::Object, nullable: false, interface: Some("wl_seat"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "parent", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
@@ -793,32 +940,30 @@ pub static WL_SHELL_SURFACE_REQUESTS: &[MessageSpec] = &[
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "flags", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_shell_surface.transient") },
     ] },
-    MessageSpec { name: "set_maximized", signature: "?o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_maximized", signature: "?o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "output", kind: ArgType::Object, nullable: true, interface: Some("wl_output"), enumeration: None },
     ] },
-    MessageSpec { name: "set_title", signature: "s", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_title", signature: "s", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "title", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_class", signature: "s", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_class", signature: "s", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "class_", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHELL_SURFACE_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "ping", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "ping", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "configure", signature: "uii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "configure", signature: "uii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "edges", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_shell_surface.resize") },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "popup_done", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "popup_done", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHELL_SURFACE_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_shell_surface.resize", since: 1, bitfield: true, entries: &[
         EnumEntry { name: "none", value: 0, since: 1 },
@@ -842,13 +987,11 @@ pub static WL_SHELL_SURFACE_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SHELL_SURFACE: Interface = Interface {
     name: "wl_shell_surface", version: 1,
     requests: WL_SHELL_SURFACE_REQUESTS, events: WL_SHELL_SURFACE_EVENTS, enums: WL_SHELL_SURFACE_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlSurfaceError {
@@ -859,67 +1002,77 @@ pub enum WlSurfaceError {
     DefunctRoleObject = 4,
 }
 
-#[rustfmt::skip]
+impl WlSurfaceError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::InvalidScale),
+            1 => Some(Self::InvalidTransform),
+            2 => Some(Self::InvalidSize),
+            3 => Some(Self::InvalidOffset),
+            4 => Some(Self::DefunctRoleObject),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_SURFACE_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "attach", signature: "?oii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "attach", signature: "?oii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "buffer", kind: ArgType::Object, nullable: true, interface: Some("wl_buffer"), enumeration: None },
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "damage", signature: "iiii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "damage", signature: "iiii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "frame", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "frame", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "callback", kind: ArgType::NewId, nullable: false, interface: Some("wl_callback"), enumeration: None },
     ] },
-    MessageSpec { name: "set_opaque_region", signature: "?o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_opaque_region", signature: "?o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "region", kind: ArgType::Object, nullable: true, interface: Some("wl_region"), enumeration: None },
     ] },
-    MessageSpec { name: "set_input_region", signature: "?o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_input_region", signature: "?o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "region", kind: ArgType::Object, nullable: true, interface: Some("wl_region"), enumeration: None },
     ] },
-    MessageSpec { name: "commit", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "commit", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "set_buffer_transform", signature: "2i", since: 2, destructor: false, args: &[
+    MessageSpec { name: "set_buffer_transform", signature: "2i", since: 2, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "transform", kind: ArgType::Int, nullable: false, interface: None, enumeration: Some("wl_output.transform") },
     ] },
-    MessageSpec { name: "set_buffer_scale", signature: "3i", since: 3, destructor: false, args: &[
+    MessageSpec { name: "set_buffer_scale", signature: "3i", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "scale", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "damage_buffer", signature: "4iiii", since: 4, destructor: false, args: &[
+    MessageSpec { name: "damage_buffer", signature: "4iiii", since: 4, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "offset", signature: "5ii", since: 5, destructor: false, args: &[
+    MessageSpec { name: "offset", signature: "5ii", since: 5, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SURFACE_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "enter", signature: "o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "enter", signature: "o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "output", kind: ArgType::Object, nullable: false, interface: Some("wl_output"), enumeration: None },
     ] },
-    MessageSpec { name: "leave", signature: "o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "leave", signature: "o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "output", kind: ArgType::Object, nullable: false, interface: Some("wl_output"), enumeration: None },
     ] },
-    MessageSpec { name: "preferred_buffer_scale", signature: "6i", since: 6, destructor: false, args: &[
+    MessageSpec { name: "preferred_buffer_scale", signature: "6i", since: 6, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "factor", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "preferred_buffer_transform", signature: "6u", since: 6, destructor: false, args: &[
+    MessageSpec { name: "preferred_buffer_transform", signature: "6u", since: 6, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "transform", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_output.transform") },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SURFACE_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_surface.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "invalid_scale", value: 0, since: 1 },
@@ -930,13 +1083,11 @@ pub static WL_SURFACE_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SURFACE: Interface = Interface {
     name: "wl_surface", version: 6,
     requests: WL_SURFACE_REQUESTS, events: WL_SURFACE_EVENTS, enums: WL_SURFACE_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlSeatCapability {
@@ -945,39 +1096,44 @@ pub enum WlSeatCapability {
     Touch = 4,
 }
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlSeatError {
     MissingCapability = 0,
 }
 
-#[rustfmt::skip]
+impl WlSeatError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::MissingCapability),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_SEAT_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "get_pointer", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_pointer", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_pointer"), enumeration: None },
     ] },
-    MessageSpec { name: "get_keyboard", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_keyboard", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_keyboard"), enumeration: None },
     ] },
-    MessageSpec { name: "get_touch", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_touch", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_touch"), enumeration: None },
     ] },
-    MessageSpec { name: "release", signature: "5", since: 5, destructor: true, args: &[
+    MessageSpec { name: "release", signature: "5", since: 5, deprecated_since: None, destructor: true, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SEAT_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "capabilities", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "capabilities", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "capabilities", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_seat.capability") },
     ] },
-    MessageSpec { name: "name", signature: "2s", since: 2, destructor: false, args: &[
+    MessageSpec { name: "name", signature: "2s", since: 2, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "name", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SEAT_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_seat.capability", since: 1, bitfield: true, entries: &[
         EnumEntry { name: "pointer", value: 1, since: 1 },
@@ -989,20 +1145,26 @@ pub static WL_SEAT_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SEAT: Interface = Interface {
     name: "wl_seat", version: 9,
     requests: WL_SEAT_REQUESTS, events: WL_SEAT_EVENTS, enums: WL_SEAT_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlPointerError {
     Role = 0,
 }
 
-#[rustfmt::skip]
+impl WlPointerError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Role),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlPointerButtonState {
@@ -1010,7 +1172,16 @@ pub enum WlPointerButtonState {
     Pressed = 1,
 }
 
-#[rustfmt::skip]
+impl WlPointerButtonState {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Released),
+            1 => Some(Self::Pressed),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlPointerAxis {
@@ -1018,7 +1189,16 @@ pub enum WlPointerAxis {
     HorizontalScroll = 1,
 }
 
-#[rustfmt::skip]
+impl WlPointerAxis {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::VerticalScroll),
+            1 => Some(Self::HorizontalScroll),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlPointerAxisSource {
@@ -1028,7 +1208,18 @@ pub enum WlPointerAxisSource {
     WheelTilt = 3,
 }
 
-#[rustfmt::skip]
+impl WlPointerAxisSource {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Wheel),
+            1 => Some(Self::Finger),
+            2 => Some(Self::Continuous),
+            3 => Some(Self::WheelTilt),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlPointerAxisRelativeDirection {
@@ -1036,70 +1227,77 @@ pub enum WlPointerAxisRelativeDirection {
     Inverted = 1,
 }
 
-#[rustfmt::skip]
+impl WlPointerAxisRelativeDirection {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Identical),
+            1 => Some(Self::Inverted),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_POINTER_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "set_cursor", signature: "u?oii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_cursor", signature: "u?oii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: true, interface: Some("wl_surface"), enumeration: None },
         ArgSpec { name: "hotspot_x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "hotspot_y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "release", signature: "3", since: 3, destructor: true, args: &[
+    MessageSpec { name: "release", signature: "3", since: 3, deprecated_since: None, destructor: true, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_POINTER_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "enter", signature: "uoff", since: 1, destructor: false, args: &[
+    MessageSpec { name: "enter", signature: "uoff", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
         ArgSpec { name: "surface_x", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface_y", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "leave", signature: "uo", since: 1, destructor: false, args: &[
+    MessageSpec { name: "leave", signature: "uo", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
     ] },
-    MessageSpec { name: "motion", signature: "uff", since: 1, destructor: false, args: &[
+    MessageSpec { name: "motion", signature: "uff", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface_x", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface_y", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "button", signature: "uuuu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "button", signature: "uuuu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "button", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "state", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_pointer.button_state") },
     ] },
-    MessageSpec { name: "axis", signature: "uuf", since: 1, destructor: false, args: &[
+    MessageSpec { name: "axis", signature: "uuf", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "axis", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_pointer.axis") },
         ArgSpec { name: "value", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "frame", signature: "5", since: 5, destructor: false, args: &[
+    MessageSpec { name: "frame", signature: "5", since: 5, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "axis_source", signature: "5u", since: 5, destructor: false, args: &[
+    MessageSpec { name: "axis_source", signature: "5u", since: 5, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "axis_source", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_pointer.axis_source") },
     ] },
-    MessageSpec { name: "axis_stop", signature: "5uu", since: 5, destructor: false, args: &[
+    MessageSpec { name: "axis_stop", signature: "5uu", since: 5, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "axis", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_pointer.axis") },
     ] },
-    MessageSpec { name: "axis_discrete", signature: "5ui", since: 5, destructor: false, args: &[
+    MessageSpec { name: "axis_discrete", signature: "5ui", since: 5, deprecated_since: Some(8), destructor: false, args: &[
         ArgSpec { name: "axis", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_pointer.axis") },
         ArgSpec { name: "discrete", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "axis_value120", signature: "8ui", since: 8, destructor: false, args: &[
+    MessageSpec { name: "axis_value120", signature: "8ui", since: 8, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "axis", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_pointer.axis") },
         ArgSpec { name: "value120", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "axis_relative_direction", signature: "9uu", since: 9, destructor: false, args: &[
+    MessageSpec { name: "axis_relative_direction", signature: "9uu", since: 9, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "axis", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_pointer.axis") },
         ArgSpec { name: "direction", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_pointer.axis_relative_direction") },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_POINTER_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_pointer.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "role", value: 0, since: 1 },
@@ -1124,13 +1322,11 @@ pub static WL_POINTER_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_POINTER: Interface = Interface {
     name: "wl_pointer", version: 9,
     requests: WL_POINTER_REQUESTS, events: WL_POINTER_EVENTS, enums: WL_POINTER_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlKeyboardKeymapFormat {
@@ -1138,7 +1334,16 @@ pub enum WlKeyboardKeymapFormat {
     XkbV1 = 1,
 }
 
-#[rustfmt::skip]
+impl WlKeyboardKeymapFormat {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::NoKeymap),
+            1 => Some(Self::XkbV1),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlKeyboardKeyState {
@@ -1146,48 +1351,55 @@ pub enum WlKeyboardKeyState {
     Pressed = 1,
 }
 
-#[rustfmt::skip]
+impl WlKeyboardKeyState {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Released),
+            1 => Some(Self::Pressed),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_KEYBOARD_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "release", signature: "3", since: 3, destructor: true, args: &[
+    MessageSpec { name: "release", signature: "3", since: 3, deprecated_since: None, destructor: true, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_KEYBOARD_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "keymap", signature: "uhu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "keymap", signature: "uhu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "format", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_keyboard.keymap_format") },
         ArgSpec { name: "fd", kind: ArgType::Fd, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "size", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "enter", signature: "uoa", since: 1, destructor: false, args: &[
+    MessageSpec { name: "enter", signature: "uoa", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
         ArgSpec { name: "keys", kind: ArgType::Array, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "leave", signature: "uo", since: 1, destructor: false, args: &[
+    MessageSpec { name: "leave", signature: "uo", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
     ] },
-    MessageSpec { name: "key", signature: "uuuu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "key", signature: "uuuu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "key", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "state", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_keyboard.key_state") },
     ] },
-    MessageSpec { name: "modifiers", signature: "uuuuu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "modifiers", signature: "uuuuu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "mods_depressed", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "mods_latched", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "mods_locked", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "group", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "repeat_info", signature: "4ii", since: 4, destructor: false, args: &[
+    MessageSpec { name: "repeat_info", signature: "4ii", since: 4, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "rate", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "delay", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_KEYBOARD_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_keyboard.keymap_format", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "no_keymap", value: 0, since: 1 },
@@ -1199,21 +1411,18 @@ pub static WL_KEYBOARD_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_KEYBOARD: Interface = Interface {
     name: "wl_keyboard", version: 9,
     requests: WL_KEYBOARD_REQUESTS, events: WL_KEYBOARD_EVENTS, enums: WL_KEYBOARD_ENUMS,
 };
 
-#[rustfmt::skip]
 pub static WL_TOUCH_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "release", signature: "3", since: 3, destructor: true, args: &[
+    MessageSpec { name: "release", signature: "3", since: 3, deprecated_since: None, destructor: true, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_TOUCH_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "down", signature: "uuoiff", since: 1, destructor: false, args: &[
+    MessageSpec { name: "down", signature: "uuoiff", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
@@ -1221,43 +1430,40 @@ pub static WL_TOUCH_EVENTS: &[MessageSpec] = &[
         ArgSpec { name: "x", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "up", signature: "uui", since: 1, destructor: false, args: &[
+    MessageSpec { name: "up", signature: "uui", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "id", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "motion", signature: "uiff", since: 1, destructor: false, args: &[
+    MessageSpec { name: "motion", signature: "uiff", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "time", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "id", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "x", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "frame", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "frame", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "cancel", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "cancel", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "shape", signature: "6iff", since: 6, destructor: false, args: &[
+    MessageSpec { name: "shape", signature: "6iff", since: 6, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "major", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "minor", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "orientation", signature: "6if", since: 6, destructor: false, args: &[
+    MessageSpec { name: "orientation", signature: "6if", since: 6, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "orientation", kind: ArgType::Fixed, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_TOUCH_ENUMS: &[EnumSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_TOUCH: Interface = Interface {
     name: "wl_touch", version: 9,
     requests: WL_TOUCH_REQUESTS, events: WL_TOUCH_EVENTS, enums: WL_TOUCH_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlOutputSubpixel {
@@ -1269,7 +1475,20 @@ pub enum WlOutputSubpixel {
     VerticalBgr = 5,
 }
 
-#[rustfmt::skip]
+impl WlOutputSubpixel {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::None),
+            2 => Some(Self::HorizontalRgb),
+            3 => Some(Self::HorizontalBgr),
+            4 => Some(Self::VerticalRgb),
+            5 => Some(Self::VerticalBgr),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlOutputTransform {
@@ -1283,7 +1502,22 @@ pub enum WlOutputTransform {
     Flipped270 = 7,
 }
 
-#[rustfmt::skip]
+impl WlOutputTransform {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Value90),
+            2 => Some(Self::Value180),
+            3 => Some(Self::Value270),
+            4 => Some(Self::Flipped),
+            5 => Some(Self::Flipped90),
+            6 => Some(Self::Flipped180),
+            7 => Some(Self::Flipped270),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlOutputMode {
@@ -1291,15 +1525,13 @@ pub enum WlOutputMode {
     Preferred = 0x2,
 }
 
-#[rustfmt::skip]
 pub static WL_OUTPUT_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "release", signature: "3", since: 3, destructor: true, args: &[
+    MessageSpec { name: "release", signature: "3", since: 3, deprecated_since: None, destructor: true, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_OUTPUT_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "geometry", signature: "iiiiissi", since: 1, destructor: false, args: &[
+    MessageSpec { name: "geometry", signature: "iiiiissi", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "physical_width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
@@ -1309,26 +1541,25 @@ pub static WL_OUTPUT_EVENTS: &[MessageSpec] = &[
         ArgSpec { name: "model", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "transform", kind: ArgType::Int, nullable: false, interface: None, enumeration: Some("wl_output.transform") },
     ] },
-    MessageSpec { name: "mode", signature: "uiii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "mode", signature: "uiii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "flags", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("wl_output.mode") },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "refresh", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "done", signature: "2", since: 2, destructor: false, args: &[
+    MessageSpec { name: "done", signature: "2", since: 2, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "scale", signature: "2i", since: 2, destructor: false, args: &[
+    MessageSpec { name: "scale", signature: "2i", since: 2, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "factor", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "name", signature: "4s", since: 4, destructor: false, args: &[
+    MessageSpec { name: "name", signature: "4s", since: 4, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "name", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "description", signature: "4s", since: 4, destructor: false, args: &[
+    MessageSpec { name: "description", signature: "4s", since: 4, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "description", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_OUTPUT_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_output.subpixel", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "unknown", value: 0, since: 1 },
@@ -1354,23 +1585,21 @@ pub static WL_OUTPUT_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_OUTPUT: Interface = Interface {
     name: "wl_output", version: 4,
     requests: WL_OUTPUT_REQUESTS, events: WL_OUTPUT_EVENTS, enums: WL_OUTPUT_ENUMS,
 };
 
-#[rustfmt::skip]
 pub static WL_REGION_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "add", signature: "iiii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "add", signature: "iiii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "subtract", signature: "iiii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "subtract", signature: "iiii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
@@ -1378,21 +1607,17 @@ pub static WL_REGION_REQUESTS: &[MessageSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_REGION_EVENTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_REGION_ENUMS: &[EnumSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_REGION: Interface = Interface {
     name: "wl_region", version: 1,
     requests: WL_REGION_REQUESTS, events: WL_REGION_EVENTS, enums: WL_REGION_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlSubcompositorError {
@@ -1400,22 +1625,29 @@ pub enum WlSubcompositorError {
     BadParent = 1,
 }
 
-#[rustfmt::skip]
+impl WlSubcompositorError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::BadSurface),
+            1 => Some(Self::BadParent),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_SUBCOMPOSITOR_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "get_subsurface", signature: "noo", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_subsurface", signature: "noo", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("wl_subsurface"), enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
         ArgSpec { name: "parent", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SUBCOMPOSITOR_EVENTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_SUBCOMPOSITOR_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_subcompositor.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "bad_surface", value: 0, since: 1 },
@@ -1423,57 +1655,59 @@ pub static WL_SUBCOMPOSITOR_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SUBCOMPOSITOR: Interface = Interface {
     name: "wl_subcompositor", version: 1,
     requests: WL_SUBCOMPOSITOR_REQUESTS, events: WL_SUBCOMPOSITOR_EVENTS, enums: WL_SUBCOMPOSITOR_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum WlSubsurfaceError {
     BadSurface = 0,
 }
 
-#[rustfmt::skip]
+impl WlSubsurfaceError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::BadSurface),
+            _ => None,
+        }
+    }
+}
+
 pub static WL_SUBSURFACE_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "set_position", signature: "ii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_position", signature: "ii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "place_above", signature: "o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "place_above", signature: "o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "sibling", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
     ] },
-    MessageSpec { name: "place_below", signature: "o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "place_below", signature: "o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "sibling", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
     ] },
-    MessageSpec { name: "set_sync", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_sync", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "set_desync", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_desync", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SUBSURFACE_EVENTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static WL_SUBSURFACE_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "wl_subsurface.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "bad_surface", value: 0, since: 1 },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static WL_SUBSURFACE: Interface = Interface {
     name: "wl_subsurface", version: 1,
     requests: WL_SUBSURFACE_REQUESTS, events: WL_SUBSURFACE_EVENTS, enums: WL_SUBSURFACE_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgWmBaseError {
@@ -1486,30 +1720,42 @@ pub enum XdgWmBaseError {
     Unresponsive = 6,
 }
 
-#[rustfmt::skip]
+impl XdgWmBaseError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Role),
+            1 => Some(Self::DefunctSurfaces),
+            2 => Some(Self::NotTheTopmostPopup),
+            3 => Some(Self::InvalidPopupParent),
+            4 => Some(Self::InvalidSurfaceState),
+            5 => Some(Self::InvalidPositioner),
+            6 => Some(Self::Unresponsive),
+            _ => None,
+        }
+    }
+}
+
 pub static XDG_WM_BASE_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "create_positioner", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "create_positioner", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("xdg_positioner"), enumeration: None },
     ] },
-    MessageSpec { name: "get_xdg_surface", signature: "no", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_xdg_surface", signature: "no", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("xdg_surface"), enumeration: None },
         ArgSpec { name: "surface", kind: ArgType::Object, nullable: false, interface: Some("wl_surface"), enumeration: None },
     ] },
-    MessageSpec { name: "pong", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "pong", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_WM_BASE_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "ping", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "ping", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_WM_BASE_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "xdg_wm_base.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "role", value: 0, since: 1 },
@@ -1522,20 +1768,26 @@ pub static XDG_WM_BASE_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_WM_BASE: Interface = Interface {
     name: "xdg_wm_base", version: 6,
     requests: XDG_WM_BASE_REQUESTS, events: XDG_WM_BASE_EVENTS, enums: XDG_WM_BASE_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgPositionerError {
     InvalidInput = 0,
 }
 
-#[rustfmt::skip]
+impl XdgPositionerError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::InvalidInput),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgPositionerAnchor {
@@ -1550,7 +1802,23 @@ pub enum XdgPositionerAnchor {
     BottomRight = 8,
 }
 
-#[rustfmt::skip]
+impl XdgPositionerAnchor {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Top),
+            2 => Some(Self::Bottom),
+            3 => Some(Self::Left),
+            4 => Some(Self::Right),
+            5 => Some(Self::TopLeft),
+            6 => Some(Self::BottomLeft),
+            7 => Some(Self::TopRight),
+            8 => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgPositionerGravity {
@@ -1565,7 +1833,23 @@ pub enum XdgPositionerGravity {
     BottomRight = 8,
 }
 
-#[rustfmt::skip]
+impl XdgPositionerGravity {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Top),
+            2 => Some(Self::Bottom),
+            3 => Some(Self::Left),
+            4 => Some(Self::Right),
+            5 => Some(Self::TopLeft),
+            6 => Some(Self::BottomLeft),
+            7 => Some(Self::TopRight),
+            8 => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgPositionerConstraintAdjustment {
@@ -1578,49 +1862,46 @@ pub enum XdgPositionerConstraintAdjustment {
     ResizeY = 32,
 }
 
-#[rustfmt::skip]
 pub static XDG_POSITIONER_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "set_size", signature: "ii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_size", signature: "ii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_anchor_rect", signature: "iiii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_anchor_rect", signature: "iiii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_anchor", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_anchor", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "anchor", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("xdg_positioner.anchor") },
     ] },
-    MessageSpec { name: "set_gravity", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_gravity", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "gravity", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("xdg_positioner.gravity") },
     ] },
-    MessageSpec { name: "set_constraint_adjustment", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_constraint_adjustment", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "constraint_adjustment", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("xdg_positioner.constraint_adjustment") },
     ] },
-    MessageSpec { name: "set_offset", signature: "ii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_offset", signature: "ii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_reactive", signature: "3", since: 3, destructor: false, args: &[
+    MessageSpec { name: "set_reactive", signature: "3", since: 3, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "set_parent_size", signature: "3ii", since: 3, destructor: false, args: &[
+    MessageSpec { name: "set_parent_size", signature: "3ii", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "parent_width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "parent_height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_parent_configure", signature: "3u", since: 3, destructor: false, args: &[
+    MessageSpec { name: "set_parent_configure", signature: "3u", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_POSITIONER_EVENTS: &[MessageSpec] = &[
 ];
 
-#[rustfmt::skip]
 pub static XDG_POSITIONER_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "xdg_positioner.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "invalid_input", value: 0, since: 1 },
@@ -1658,13 +1939,11 @@ pub static XDG_POSITIONER_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_POSITIONER: Interface = Interface {
     name: "xdg_positioner", version: 6,
     requests: XDG_POSITIONER_REQUESTS, events: XDG_POSITIONER_EVENTS, enums: XDG_POSITIONER_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgSurfaceError {
@@ -1676,37 +1955,48 @@ pub enum XdgSurfaceError {
     DefunctRoleObject = 6,
 }
 
-#[rustfmt::skip]
+impl XdgSurfaceError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::NotConstructed),
+            2 => Some(Self::AlreadyConstructed),
+            3 => Some(Self::UnconfiguredBuffer),
+            4 => Some(Self::InvalidSerial),
+            5 => Some(Self::InvalidSize),
+            6 => Some(Self::DefunctRoleObject),
+            _ => None,
+        }
+    }
+}
+
 pub static XDG_SURFACE_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "get_toplevel", signature: "n", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_toplevel", signature: "n", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("xdg_toplevel"), enumeration: None },
     ] },
-    MessageSpec { name: "get_popup", signature: "n?oo", since: 1, destructor: false, args: &[
+    MessageSpec { name: "get_popup", signature: "n?oo", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("xdg_popup"), enumeration: None },
         ArgSpec { name: "parent", kind: ArgType::Object, nullable: true, interface: Some("xdg_surface"), enumeration: None },
         ArgSpec { name: "positioner", kind: ArgType::Object, nullable: false, interface: Some("xdg_positioner"), enumeration: None },
     ] },
-    MessageSpec { name: "set_window_geometry", signature: "iiii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_window_geometry", signature: "iiii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "ack_configure", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "ack_configure", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_SURFACE_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "configure", signature: "u", since: 1, destructor: false, args: &[
+    MessageSpec { name: "configure", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_SURFACE_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "xdg_surface.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "not_constructed", value: 1, since: 1 },
@@ -1718,13 +2008,11 @@ pub static XDG_SURFACE_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_SURFACE: Interface = Interface {
     name: "xdg_surface", version: 6,
     requests: XDG_SURFACE_REQUESTS, events: XDG_SURFACE_EVENTS, enums: XDG_SURFACE_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgToplevelError {
@@ -1733,7 +2021,17 @@ pub enum XdgToplevelError {
     InvalidSize = 2,
 }
 
-#[rustfmt::skip]
+impl XdgToplevelError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::InvalidResizeEdge),
+            1 => Some(Self::InvalidParent),
+            2 => Some(Self::InvalidSize),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgToplevelResizeEdge {
@@ -1748,7 +2046,23 @@ pub enum XdgToplevelResizeEdge {
     BottomRight = 10,
 }
 
-#[rustfmt::skip]
+impl XdgToplevelResizeEdge {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Top),
+            2 => Some(Self::Bottom),
+            4 => Some(Self::Left),
+            5 => Some(Self::TopLeft),
+            6 => Some(Self::BottomLeft),
+            8 => Some(Self::Right),
+            9 => Some(Self::TopRight),
+            10 => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgToplevelState {
@@ -1763,7 +2077,23 @@ pub enum XdgToplevelState {
     Suspended = 9,
 }
 
-#[rustfmt::skip]
+impl XdgToplevelState {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Maximized),
+            2 => Some(Self::Fullscreen),
+            3 => Some(Self::Resizing),
+            4 => Some(Self::Activated),
+            5 => Some(Self::TiledLeft),
+            6 => Some(Self::TiledRight),
+            7 => Some(Self::TiledTop),
+            8 => Some(Self::TiledBottom),
+            9 => Some(Self::Suspended),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgToplevelWmCapabilities {
@@ -1773,74 +2103,83 @@ pub enum XdgToplevelWmCapabilities {
     Minimize = 4,
 }
 
-#[rustfmt::skip]
+impl XdgToplevelWmCapabilities {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::WindowMenu),
+            2 => Some(Self::Maximize),
+            3 => Some(Self::Fullscreen),
+            4 => Some(Self::Minimize),
+            _ => None,
+        }
+    }
+}
+
 pub static XDG_TOPLEVEL_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "set_parent", signature: "?o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_parent", signature: "?o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "parent", kind: ArgType::Object, nullable: true, interface: Some("xdg_toplevel"), enumeration: None },
     ] },
-    MessageSpec { name: "set_title", signature: "s", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_title", signature: "s", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "title", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_app_id", signature: "s", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_app_id", signature: "s", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "app_id", kind: ArgType::String, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "show_window_menu", signature: "ouii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "show_window_menu", signature: "ouii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "seat", kind: ArgType::Object, nullable: false, interface: Some("wl_seat"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "move", signature: "ou", since: 1, destructor: false, args: &[
+    MessageSpec { name: "move", signature: "ou", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "seat", kind: ArgType::Object, nullable: false, interface: Some("wl_seat"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "resize", signature: "ouu", since: 1, destructor: false, args: &[
+    MessageSpec { name: "resize", signature: "ouu", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "seat", kind: ArgType::Object, nullable: false, interface: Some("wl_seat"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "edges", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("xdg_toplevel.resize_edge") },
     ] },
-    MessageSpec { name: "set_max_size", signature: "ii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_max_size", signature: "ii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_min_size", signature: "ii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_min_size", signature: "ii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "set_maximized", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_maximized", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "unset_maximized", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "unset_maximized", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "set_fullscreen", signature: "?o", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_fullscreen", signature: "?o", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "output", kind: ArgType::Object, nullable: true, interface: Some("wl_output"), enumeration: None },
     ] },
-    MessageSpec { name: "unset_fullscreen", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "unset_fullscreen", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "set_minimized", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "set_minimized", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_TOPLEVEL_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "configure", signature: "iia", since: 1, destructor: false, args: &[
+    MessageSpec { name: "configure", signature: "iia", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "states", kind: ArgType::Array, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "close", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "close", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "configure_bounds", signature: "4ii", since: 4, destructor: false, args: &[
+    MessageSpec { name: "configure_bounds", signature: "4ii", since: 4, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "wm_capabilities", signature: "5a", since: 5, destructor: false, args: &[
+    MessageSpec { name: "wm_capabilities", signature: "5a", since: 5, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "capabilities", kind: ArgType::Array, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_TOPLEVEL_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "xdg_toplevel.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "invalid_resize_edge", value: 0, since: 1 },
@@ -1877,62 +2216,64 @@ pub static XDG_TOPLEVEL_ENUMS: &[EnumSpec] = &[
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_TOPLEVEL: Interface = Interface {
     name: "xdg_toplevel", version: 6,
     requests: XDG_TOPLEVEL_REQUESTS, events: XDG_TOPLEVEL_EVENTS, enums: XDG_TOPLEVEL_ENUMS,
 };
 
-#[rustfmt::skip]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgPopupError {
     InvalidGrab = 0,
 }
 
-#[rustfmt::skip]
+impl XdgPopupError {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::InvalidGrab),
+            _ => None,
+        }
+    }
+}
+
 pub static XDG_POPUP_REQUESTS: &[MessageSpec] = &[
-    MessageSpec { name: "destroy", signature: "", since: 1, destructor: true, args: &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
     ] },
-    MessageSpec { name: "grab", signature: "ou", since: 1, destructor: false, args: &[
+    MessageSpec { name: "grab", signature: "ou", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "seat", kind: ArgType::Object, nullable: false, interface: Some("wl_seat"), enumeration: None },
         ArgSpec { name: "serial", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "reposition", signature: "3ou", since: 3, destructor: false, args: &[
+    MessageSpec { name: "reposition", signature: "3ou", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "positioner", kind: ArgType::Object, nullable: false, interface: Some("xdg_positioner"), enumeration: None },
         ArgSpec { name: "token", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_POPUP_EVENTS: &[MessageSpec] = &[
-    MessageSpec { name: "configure", signature: "iiii", since: 1, destructor: false, args: &[
+    MessageSpec { name: "configure", signature: "iiii", since: 1, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "x", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "y", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "width", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
         ArgSpec { name: "height", kind: ArgType::Int, nullable: false, interface: None, enumeration: None },
     ] },
-    MessageSpec { name: "popup_done", signature: "", since: 1, destructor: false, args: &[
+    MessageSpec { name: "popup_done", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
     ] },
-    MessageSpec { name: "repositioned", signature: "3u", since: 3, destructor: false, args: &[
+    MessageSpec { name: "repositioned", signature: "3u", since: 3, deprecated_since: None, destructor: false, args: &[
         ArgSpec { name: "token", kind: ArgType::Uint, nullable: false, interface: None, enumeration: None },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_POPUP_ENUMS: &[EnumSpec] = &[
     EnumSpec { name: "xdg_popup.error", since: 1, bitfield: false, entries: &[
         EnumEntry { name: "invalid_grab", value: 0, since: 1 },
     ] },
 ];
 
-#[rustfmt::skip]
 pub static XDG_POPUP: Interface = Interface {
     name: "xdg_popup", version: 6,
     requests: XDG_POPUP_REQUESTS, events: XDG_POPUP_EVENTS, enums: XDG_POPUP_ENUMS,
 };
 
-#[rustfmt::skip]
 pub static INTERFACES: &[&Interface] = &[
     &WL_DISPLAY,
     &WL_REGISTRY,

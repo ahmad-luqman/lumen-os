@@ -1,6 +1,6 @@
 use lumen_wayland::{
-    Argument as A, Decoder, Encoder, MAX_FDS, MAX_MESSAGE, MAX_OBJECTS, MAX_OUTGOING, MAX_RECEIVE_FDS, MapError,
-    ObjectMap, WireError,
+    Argument as A, Decoder, EncodeError, Encoder, MAX_FDS, MAX_MESSAGE, MAX_OBJECTS, MAX_OUTGOING, MAX_RECEIVE_FDS,
+    MapError, ObjectMap, WireError,
     object::SERVER_ID_START,
     protocol::{self, ArgType, Direction, MessageSpec},
     tables::*,
@@ -38,10 +38,7 @@ fn sample_args(map: &mut ObjectMap, spec: &MessageSpec, direction: Direction, nu
             ArgType::String => A::String(Some(b"abcde".to_vec())),
             ArgType::Array => A::Array(vec![0, 1, 255, 3, 0]),
             ArgType::Fd => A::Fd(123),
-            ArgType::NewId => A::NewId(match direction {
-                Direction::Request => map.high_water() + 1,
-                Direction::Event => SERVER_ID_START,
-            }),
+            ArgType::NewId => A::NewId(0),
             ArgType::Object if null && arg.nullable => A::Object(0),
             ArgType::Object => {
                 let id = map.high_water() + 1;
@@ -55,9 +52,10 @@ fn sample_args(map: &mut ObjectMap, spec: &MessageSpec, direction: Direction, nu
         Direction::Request => map.high_water() + 1,
         Direction::Event => SERVER_ID_START,
     };
-    for arg in &mut args {
+    for (arg, ty) in args.iter_mut().zip(spec.args) {
         if let A::NewId(id) = arg {
             *id = next_id;
+            map.insert(*id, ty.interface.and_then(protocol::interface).unwrap_or(&WL_SURFACE), 1).unwrap();
             next_id += 1;
         }
     }
@@ -72,25 +70,40 @@ fn every_argument_type_round_trips_every_message() {
             for (opcode, spec) in interface.messages(direction).iter().enumerate() {
                 for null in [false, true] {
                     let mut decoder = Decoder::with_direction(direction);
-                    decoder.objects_mut().insert(2, interface, interface.version).unwrap();
-                    let args = sample_args(decoder.objects_mut(), spec, direction, null);
+                    decoder
+                        .objects_mut()
+                        .insert(2, interface, spec.deprecated_since.map_or(interface.version, |v| v - 1))
+                        .unwrap();
+                    let mut sender = ObjectMap::new();
+                    sender.insert(2, interface, spec.deprecated_since.map_or(interface.version, |v| v - 1)).unwrap();
+                    let args = sample_args(&mut sender, spec, direction, null);
+                    for (arg, ty) in args.iter().zip(spec.args) {
+                        if let A::Object(id) = arg
+                            && *id != 0
+                        {
+                            decoder
+                                .objects_mut()
+                                .insert(*id, ty.interface.and_then(protocol::interface).unwrap_or(&WL_DISPLAY), 1)
+                                .unwrap();
+                        }
+                    }
                     for arg in spec.args {
                         seen[arg.kind as usize] = true;
                     }
                     let mut encoder = Encoder::new();
                     match direction {
-                        Direction::Request => encoder.request(decoder.objects(), 2, opcode as u16, args.clone()),
-                        Direction::Event => encoder.event(decoder.objects(), 2, opcode as u16, args.clone()),
+                        Direction::Request => encoder.request(&sender, 2, opcode as u16, args.clone()),
+                        Direction::Event => encoder.event(&sender, 2, opcode as u16, args.clone()),
                     }
                     .unwrap();
-                    assert_eq!(&encoder.bytes()[..4], &2u32.to_le_bytes());
-                    assert_eq!(u16::from_le_bytes(encoder.bytes()[4..6].try_into().unwrap()), opcode as u16);
+                    assert_eq!(&encoder.batch().0[..4], &2u32.to_le_bytes());
+                    assert_eq!(u16::from_le_bytes(encoder.batch().0[4..6].try_into().unwrap()), opcode as u16);
                     assert_eq!(
-                        u16::from_le_bytes(encoder.bytes()[6..8].try_into().unwrap()) as usize,
-                        encoder.bytes().len()
+                        u16::from_le_bytes(encoder.batch().0[6..8].try_into().unwrap()) as usize,
+                        encoder.batch().0.len()
                     );
-                    let mut fds = encoder.fds().clone();
-                    let decoded = decoder.next(&mut encoder.bytes(), &mut fds).unwrap().unwrap();
+                    let mut fds = encoder.batch().1.iter().copied().collect();
+                    let decoded = decoder.next(&mut encoder.batch().0, &mut fds).unwrap().unwrap();
                     assert_eq!(decoded.args, args, "{}.{}, {direction:?}", interface.name, spec.name);
                     assert_eq!(decoded.opcode, opcode as u16);
                     decoder.finish().unwrap();
@@ -103,6 +116,15 @@ fn every_argument_type_round_trips_every_message() {
 
 #[test]
 fn generated_metadata_has_versions_nullability_enums_and_bind_expansion() {
+    assert!(WL_SEAT.enums.iter().find(|e| e.name == "wl_seat.capability").unwrap().bitfield);
+    assert_eq!(
+        WL_DATA_DEVICE_MANAGER.enums.iter().find(|e| e.name == "wl_data_device_manager.dnd_action").unwrap().since,
+        3
+    );
+    let transform = WL_OUTPUT.enums.iter().find(|e| e.name == "wl_output.transform").unwrap();
+    assert_eq!(transform.entries.iter().find(|e| e.name == "flipped_270").unwrap().value, 7);
+    assert_eq!(WlOutputTransform::from_u32(7), Some(WlOutputTransform::Flipped270));
+    assert_eq!(WlOutputTransform::from_u32(8), None);
     assert_eq!(WL_REGISTRY.requests[0].signature, "usun");
     assert_eq!(WL_SURFACE.requests[1].signature, "?oii");
     assert_eq!(WL_SURFACE.requests[8].signature, "3i");
@@ -151,14 +173,17 @@ fn every_event_is_gated_at_its_since_version() {
                     newer += 1;
                     assert_eq!(
                         result,
-                        Err(WireError::Version {
+                        Err(EncodeError::Bug(WireError::Version {
                             object: map.get(2).unwrap(),
                             opcode: opcode as u16,
                             since: spec.since
-                        })
+                        }))
                     );
-                    assert!(encoder.bytes().is_empty());
-                    assert!(encoder.fds().is_empty());
+                    assert!(encoder.batch().0.is_empty());
+                    assert!(encoder.batch().1.is_empty());
+                } else if spec.deprecated_since.is_some_and(|v| version >= v) {
+                    assert!(matches!(result, Err(EncodeError::Bug(WireError::InvalidMethod { .. }))));
+                    assert!(encoder.batch().0.is_empty());
                 } else {
                     assert!(result.is_ok(), "{}.{}, v{version}", interface.name, spec.name);
                 }
@@ -265,6 +290,19 @@ fn malformed_lengths_nulls_objects_and_new_ids_are_invalid_arguments() {
             Err(WireError::InvalidArguments { .. })
         ));
     }
+    // Full new_id plus trailing bytes: only the alignment rule rejects these.
+    for size in [13u16, 14] {
+        let mut bytes = frame(1, 1, &[2, 0]);
+        bytes[6..8].copy_from_slice(&size.to_le_bytes());
+        assert!(matches!(
+            decode(&mut Decoder::new(), &bytes[..size as usize]),
+            Err(WireError::InvalidArguments { .. })
+        ));
+    }
+    assert!(matches!(
+        decode(&mut setup(&XDG_TOPLEVEL, 1), &frame(2, 2, &[4, 0x43420041])),
+        Err(WireError::InvalidArguments { .. })
+    ));
     let mut unaligned = frame(1, 0, &[2]);
     unaligned[6..8].copy_from_slice(&11u16.to_le_bytes());
     assert!(matches!(decode(&mut Decoder::new(), &unaligned[..11]), Err(WireError::InvalidArguments { .. })));
@@ -290,12 +328,24 @@ fn message_and_fd_limits_close_or_report_no_memory() {
         let error = decode(&mut Decoder::new(), &huge).unwrap_err();
         assert_eq!(error, WireError::OversizedMessage);
         assert!(error.protocol_error().is_none());
+        assert_eq!(error.close_reason(), Some("oversized message"));
     }
-    assert!(WireError::Backlog.protocol_error().is_none());
+    assert_eq!(EncodeError::Backlog.close_reason(), "not reading");
     assert!(WireError::Truncated.protocol_error().is_none());
+    assert_eq!(WireError::Truncated.close_reason(), Some("truncated message or unconsumed descriptors"));
+    assert_eq!(WireError::from(MapError::NoMemory), WireError::NoMemory);
+    assert!(WireError::NoMemory.close_reason().is_none());
+    for error in [MapError::InvalidId, MapError::InvalidVersion] {
+        let wire = WireError::from(error);
+        assert_eq!(wire, WireError::Map(error));
+        assert!(wire.protocol_error().is_none());
+        assert_eq!(wire.close_reason(), Some("invalid object-map operation"));
+    }
+    assert_eq!(EncodeError::Bug(WireError::InvalidObject(99)).close_reason(), "encoder bug");
     let mut decoder = Decoder::<u32>::new();
     let error = decoder.next(&mut &[][..], &mut (0..29).collect()).unwrap_err();
     assert_eq!(error, WireError::TooManyDescriptors);
+    assert_eq!(error.close_reason(), Some("too many descriptors"));
     assert!(error.protocol_error().is_none());
     let mut decoder = Decoder::<u32>::new();
     for n in [28, 28, 8] {
@@ -324,7 +374,7 @@ fn object_high_water_reuse_versions_and_cap() {
         map.destroy(id).unwrap();
         assert!(map.get(id).is_none());
         assert_eq!(map.insert(id, &WL_SURFACE, 1), Err(MapError::InvalidId));
-        map.delete_id_sent(id).unwrap();
+        Encoder::<u32>::new().delete_id(&mut map, id).unwrap();
     }
     assert_eq!(map.high_water(), 4);
     // A client reuses its free stack LIFO; high-water does not shrink.
@@ -332,7 +382,6 @@ fn object_high_water_reuse_versions_and_cap() {
         map.insert(id, &WL_SURFACE, 1).unwrap();
     }
     assert_eq!(map.high_water(), 5);
-    assert_eq!(map.delete_id_sent(3), Err(MapError::InvalidId));
     assert_eq!(map.destroy(1), Err(MapError::InvalidId));
     assert_eq!(map.insert(SERVER_ID_START + 1, &WL_BUFFER, 1), Err(MapError::InvalidId));
     map.insert(SERVER_ID_START, &WL_BUFFER, 1).unwrap();
@@ -343,7 +392,7 @@ fn object_high_water_reuse_versions_and_cap() {
     assert_eq!(map.len(), MAX_OBJECTS);
     assert_eq!(map.insert(MAX_OBJECTS as u32, &WL_SURFACE, 1), Err(MapError::NoMemory));
     map.destroy(3).unwrap();
-    map.delete_id_sent(3).unwrap();
+    Encoder::<u32>::new().delete_id(&mut map, 3).unwrap();
     map.insert(MAX_OBJECTS as u32, &WL_SURFACE, 1).unwrap();
 }
 
@@ -401,7 +450,10 @@ fn descriptors_drop_on_error_eof_backlog_and_disconnect() {
     for _ in 0..MAX_FDS {
         encoder.event(&map, 2, 0, vec![A::Uint(1), A::Fd(token(&count)), A::Uint(1)]).unwrap();
     }
-    assert_eq!(encoder.event(&map, 2, 0, vec![A::Uint(1), A::Fd(token(&count)), A::Uint(1)]), Err(WireError::Backlog));
+    assert_eq!(
+        encoder.event(&map, 2, 0, vec![A::Uint(1), A::Fd(token(&count)), A::Uint(1)]),
+        Err(EncodeError::Backlog)
+    );
     assert_eq!(count.get(), 6);
     assert!(encoder.consume_sent(1, MAX_RECEIVE_FDS));
     assert_eq!(count.get(), 6 + MAX_RECEIVE_FDS);
@@ -423,26 +475,29 @@ fn encoder_backlog_is_bounded_transactional_and_drains_partial_sends() {
     for _ in 0..MAX_OUTGOING / 8 {
         encoder.event(&map, 2, 1, vec![]).unwrap();
     }
-    assert_eq!(encoder.bytes().len(), MAX_OUTGOING);
-    let before = encoder.bytes().to_vec();
-    assert_eq!(encoder.event(&map, 2, 1, vec![]), Err(WireError::Backlog));
-    assert_eq!(encoder.bytes(), before);
+    assert_eq!(encoder.batch().0.len(), MAX_OUTGOING);
+    let before = encoder.batch().0.to_vec();
+    assert_eq!(encoder.event(&map, 2, 1, vec![]), Err(EncodeError::Backlog));
+    assert_eq!(encoder.batch().0, before);
     assert!(!encoder.consume_sent(MAX_OUTGOING + 1, 0));
     assert!(!encoder.consume_sent(0, 1));
-    assert_eq!(encoder.bytes(), before);
+    assert_eq!(encoder.batch().0, before);
     assert!(encoder.consume_sent(3, 0));
-    assert_eq!(encoder.bytes(), &before[3..]);
-    assert_eq!(encoder.event(&map, 2, 1, vec![]), Err(WireError::Backlog));
+    assert_eq!(encoder.batch().0, &before[3..]);
+    assert_eq!(encoder.event(&map, 2, 1, vec![]), Err(EncodeError::Backlog));
     assert!(encoder.consume_sent(5, 0));
     encoder.event(&map, 2, 1, vec![]).unwrap();
     assert!(encoder.consume_sent(MAX_OUTGOING, 0));
-    assert!(encoder.bytes().is_empty());
-    assert!(matches!(encoder.event(&map, 2, 1, vec![A::Int(1)]), Err(WireError::InvalidArguments { .. })));
+    assert!(encoder.batch().0.is_empty());
+    assert!(matches!(
+        encoder.event(&map, 2, 1, vec![A::Int(1)]),
+        Err(EncodeError::Bug(WireError::InvalidArguments { .. }))
+    ));
     assert_eq!(
         encoder.event(&map, 2, 0, vec![A::Int(1), A::Int(1), A::Array(vec![0; MAX_MESSAGE])]),
-        Err(WireError::OversizedMessage)
+        Err(EncodeError::Bug(WireError::OversizedMessage))
     );
-    assert!(encoder.bytes().is_empty());
+    assert!(encoder.batch().0.is_empty());
 }
 
 #[test]
@@ -459,7 +514,7 @@ fn title_and_app_id_decode_validate_and_sanitize() {
         let mut decoder = setup(&XDG_TOPLEVEL, 1);
         let mut encoder = Encoder::<u32>::new();
         encoder.request(decoder.objects(), 2, opcode, vec![A::String(Some(vec![b'a'; 300]))]).unwrap();
-        assert_eq!(decode(&mut decoder, encoder.bytes()).unwrap().args[0], A::String(Some(vec![b'a'; 256])));
+        assert_eq!(decode(&mut decoder, encoder.batch().0).unwrap().args[0], A::String(Some(vec![b'a'; 256])));
     }
 }
 
@@ -471,11 +526,11 @@ fn partial_sends_do_not_change_string_or_array_padding() {
     for consumed in 1..=11 {
         let mut encoder = Encoder::<u32>::new();
         encoder.event(&map, 2, 4, vec![A::String(Some(b"first".to_vec()))]).unwrap();
-        let mut wire = encoder.bytes()[..consumed].to_vec();
+        let mut wire = encoder.batch().0[..consumed].to_vec();
         assert!(encoder.consume_sent(consumed, 0));
         encoder.event(&map, 2, 4, vec![A::String(Some(b"second".to_vec()))]).unwrap();
         encoder.event(&map, 3, 0, vec![A::Int(4), A::Int(6), A::Array(vec![1, 2, 3])]).unwrap();
-        wire.extend_from_slice(encoder.bytes());
+        wire.extend_from_slice(encoder.batch().0);
         for split in 0..=wire.len() {
             let mut decoder = Decoder::<u32>::with_direction(Direction::Event);
             decoder.objects_mut().insert(2, &WL_OUTPUT, 4).unwrap();
@@ -504,25 +559,297 @@ fn wire_bytes_match_independent_little_endian_fixtures() {
     decoder.objects_mut().insert(4, &XDG_TOPLEVEL, 1).unwrap();
     let mut encoder = Encoder::<u32>::new();
     encoder.event(decoder.objects(), 2, 2, vec![A::Uint(0xfedcba98), A::Fixed(-385), A::Fixed(513)]).unwrap();
-    assert_eq!(encoder.bytes(), frame(2, 2, &[0xfedcba98, 0xfffffe7f, 0x201]));
+    assert_eq!(encoder.batch().0, frame(2, 2, &[0xfedcba98, 0xfffffe7f, 0x201]));
     assert_eq!(
         decode(&mut decoder, &frame(2, 2, &[0xfedcba98, 0xfffffe7f, 0x201])).unwrap().args,
         vec![A::Uint(0xfedcba98), A::Fixed(-385), A::Fixed(513)]
     );
     assert!(encoder.consume_sent(20, 0));
     encoder.event(decoder.objects(), 3, 0, vec![A::Uint(1), A::Fd(42), A::Uint(4096)]).unwrap();
-    assert_eq!(encoder.bytes(), frame(3, 0, &[1, 4096]));
-    assert_eq!(encoder.fds(), &VecDeque::from([42]));
+    assert_eq!(encoder.batch().0, frame(3, 0, &[1, 4096]));
+    assert_eq!(encoder.batch().1, &[42]);
     assert!(encoder.consume_sent(16, 1));
     encoder
         .event(decoder.objects(), 4, 0, vec![A::Int(-1), A::Int(0x12345678), A::Array(vec![0xa1, 0xb2, 0xc3])])
         .unwrap();
-    assert_eq!(encoder.bytes(), frame(4, 0, &[u32::MAX, 0x12345678, 3, 0x00c3b2a1]));
+    assert_eq!(encoder.batch().0, frame(4, 0, &[u32::MAX, 0x12345678, 3, 0x00c3b2a1]));
     assert!(encoder.consume_sent(24, 0));
     encoder.event(decoder.objects(), 1, 0, vec![A::Object(4), A::Uint(2), A::String(Some(b"abcde".to_vec()))]).unwrap();
-    assert_eq!(encoder.bytes(), frame(1, 0, &[4, 2, 6, 0x64636261, 0x65]));
+    assert_eq!(encoder.batch().0, frame(1, 0, &[4, 2, 6, 0x64636261, 0x65]));
     assert_eq!(
         decode(&mut decoder, &frame(1, 0, &[4, 2, 6, 0x64636261, 0x65])).unwrap().args,
         vec![A::Object(4), A::Uint(2), A::String(Some(b"abcde".to_vec()))]
     );
+}
+
+#[test]
+fn fd_batches_preserve_frames_for_29_and_64_keymaps() {
+    // Kills an unbounded byte prefix, orphaned fds, and reattaching rights on retry.
+    for count in [29, 64] {
+        for partial in [false, true] {
+            let mut decoder = Decoder::with_direction(Direction::Event);
+            decoder.objects_mut().insert(2, &WL_KEYBOARD, 1).unwrap();
+            let mut encoder = Encoder::new();
+            for n in 0..count {
+                encoder.event(decoder.objects(), 2, 0, vec![A::Uint(1), A::Fd(n), A::Uint(4096)]).unwrap();
+            }
+            assert_eq!(encoder.batch().0.len(), 28 * 16);
+            assert_eq!(encoder.batch().1.len(), 28);
+            let before = (encoder.batch().0.to_vec(), encoder.batch().1.to_vec());
+            for (bytes, fds) in [(count as usize * 16, 28), (1, 29), (0, 1), (28 * 16, 27)] {
+                assert!(!encoder.consume_sent(bytes, fds));
+                assert_eq!(encoder.batch(), (before.0.as_slice(), before.1.as_slice()));
+            }
+            let mut delivered = 0;
+            while !encoder.batch().0.is_empty() {
+                let (bytes, fds) = encoder.batch();
+                assert!(fds.len() <= MAX_RECEIVE_FDS);
+                let sent = if partial { 1 } else { bytes.len() };
+                let rights = fds.len();
+                let mut cursor = &bytes[..sent];
+                let mut incoming = fds.iter().copied().collect();
+                while let Some(mut message) = decoder.next(&mut cursor, &mut incoming).unwrap() {
+                    assert_eq!(message.take_fd(1).unwrap(), delivered);
+                    delivered += 1;
+                }
+                assert!(encoder.consume_sent(sent, rights));
+            }
+            assert_eq!(delivered, count);
+            assert!(encoder.batch().1.is_empty());
+            decoder.finish().unwrap();
+        }
+    }
+    // A no-fd frame following the 28th keymap belongs to the same maximal batch.
+    let mut map = ObjectMap::new();
+    map.insert(2, &WL_KEYBOARD, 1).unwrap();
+    let mut encoder = Encoder::new();
+    for n in 0..29 {
+        encoder.event(&map, 2, 0, vec![A::Uint(1), A::Fd(n), A::Uint(1)]).unwrap();
+        encoder.event(&map, 1, 1, vec![A::Uint(99)]).unwrap();
+    }
+    assert_eq!(encoder.batch().0.len(), 28 * (16 + 12));
+}
+
+#[test]
+fn shuffled_object_slots_remain_searchable() {
+    // Kills append/swap_remove instead of sorted insertion/removal under binary search.
+    let mut map = ObjectMap::new();
+    let mut encoder = Encoder::<u32>::new();
+    for id in 2..=MAX_OBJECTS as u32 {
+        map.insert(id, &WL_SURFACE, 1).unwrap();
+    }
+    for id in 2..=MAX_OBJECTS as u32 {
+        encoder.delete_id(&mut map, id).unwrap();
+        assert!(encoder.consume_sent(12, 0));
+    }
+    for i in 0..MAX_OBJECTS - 1 {
+        let id = ((i * 17) % (MAX_OBJECTS - 1) + 2) as u32;
+        map.insert(id, &WL_SURFACE, id % WL_SURFACE.version + 1).unwrap();
+    }
+    for id in 2..=MAX_OBJECTS as u32 {
+        let object = map.get(id).unwrap();
+        assert_eq!(object.id, id);
+        assert_eq!(object.version, id % WL_SURFACE.version + 1);
+    }
+    assert_eq!(map.len(), MAX_OBJECTS);
+    assert!(!map.is_empty());
+}
+
+#[test]
+fn reserved_interfaces_and_live_bindings_cannot_change() {
+    // Kills discarded typed reservation and overwriting a live binding.
+    let mut decoder = Decoder::new();
+    decode(&mut decoder, &frame(1, 0, &[2])).unwrap();
+    assert_eq!(decoder.objects_mut().insert(2, &WL_REGION, 1), Err(MapError::InvalidId));
+    assert!(Encoder::<u32>::new().delete_id(decoder.objects_mut(), 2).is_err());
+    assert!(decoder.objects().get(2).is_none());
+    decoder.objects_mut().insert(2, &WL_CALLBACK, 1).unwrap();
+    let first = decoder.objects().get(2);
+    assert_eq!(decoder.objects_mut().insert(2, &WL_REGION, 1), Err(MapError::InvalidId));
+    assert_eq!(decoder.objects().get(2), first);
+    let mut decoder = setup(&WL_REGISTRY, 1);
+    decode(&mut decoder, &frame(2, 0, &[1, 2, b'x' as u32, 1, 3])).unwrap();
+    decoder.objects_mut().insert(3, &WL_REGION, 1).unwrap(); // untyped bind
+}
+
+#[test]
+fn delete_id_is_atomic_and_server_ids_are_freed_immediately() {
+    // Kills freeing before an encode succeeds, server retirement, and stagnant server_high.
+    let mut map = ObjectMap::new();
+    map.insert(2, &WL_CALLBACK, 1).unwrap();
+    let mut encoder = Encoder::<u32>::new();
+    for _ in 0..MAX_OUTGOING / 12 {
+        encoder.event(&map, 2, 0, vec![A::Uint(1)]).unwrap();
+    }
+    let before = map.get(2);
+    let queued = encoder.batch().0.to_vec();
+    assert_eq!(encoder.delete_id(&mut map, 2), Err(EncodeError::Backlog));
+    assert_eq!(map.get(2), before);
+    assert_eq!(encoder.batch().0, queued);
+    map.destroy(2).unwrap();
+    assert_eq!(encoder.delete_id(&mut map, 2), Err(EncodeError::Backlog));
+    assert_eq!(map.insert(2, &WL_CALLBACK, 1), Err(MapError::InvalidId));
+    assert!(encoder.consume_sent(queued.len(), 0));
+    encoder.delete_id(&mut map, 2).unwrap();
+    assert_eq!(encoder.batch().0, frame(1, 1, &[2]));
+    map.insert(2, &WL_CALLBACK, 1).unwrap();
+    assert!(encoder.delete_id(&mut map, 1).is_err());
+    assert_eq!(encoder.batch().0, frame(1, 1, &[2]));
+    let a = map.new_server_id(&WL_DATA_OFFER, 1).unwrap();
+    let b = map.new_server_id(&WL_DATA_OFFER, 1).unwrap();
+    assert_eq!((a, b), (SERVER_ID_START, SERVER_ID_START + 1));
+    assert!(encoder.delete_id(&mut map, a).is_err());
+    map.destroy(a).unwrap();
+    assert!(map.get(a).is_none());
+    assert_eq!(map.new_server_id(&WL_DATA_OFFER, 1), Ok(a));
+    assert_eq!(map.check_new_id(3, Direction::Event), Err(MapError::InvalidId));
+    let mut decoder = Decoder::<u32>::with_direction(Direction::Event);
+    decoder.objects_mut().insert(2, &WL_DATA_DEVICE, 1).unwrap();
+    assert!(matches!(decode(&mut decoder, &frame(2, 0, &[3])), Err(WireError::InvalidArguments { .. })));
+}
+
+#[test]
+fn axis_discrete_is_forbidden_from_version_eight() {
+    // Kills dropping deprecated-since metadata or its version gate (A6 mutant).
+    let opcode = WL_POINTER.events.iter().position(|spec| spec.name == "axis_discrete").unwrap() as u16;
+    assert_eq!(WL_POINTER.events[opcode as usize].deprecated_since, Some(8));
+    for version in 5..=WL_POINTER.version {
+        let mut map = ObjectMap::new();
+        map.insert(2, &WL_POINTER, version).unwrap();
+        let mut encoder = Encoder::<u32>::new();
+        let result = encoder.event(&map, 2, opcode, vec![A::Uint(0), A::Int(1)]);
+        if version < 8 {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(EncodeError::Bug(WireError::InvalidMethod { .. }))));
+            assert!(encoder.batch().0.is_empty());
+            let mut decoder = Decoder::with_direction(Direction::Event);
+            decoder.objects_mut().insert(2, &WL_POINTER, version).unwrap();
+            assert!(matches!(decode(&mut decoder, &frame(2, opcode, &[0, 1])), Err(WireError::InvalidMethod { .. })));
+        }
+    }
+}
+
+#[test]
+fn encoder_negative_arguments_leave_bytes_and_fds_unchanged() {
+    // Kills each encoder object/new_id/string guard, plus > changed to >= at 4096.
+    let mut map = ObjectMap::new();
+    map.insert(2, &WL_KEYBOARD, 1).unwrap();
+    map.insert(3, &WL_DATA_DEVICE, 1).unwrap();
+    map.insert(4, &WL_DATA_OFFER, 1).unwrap();
+    map.insert(5, &XDG_TOPLEVEL, 1).unwrap();
+    let server_wrong = map.new_server_id(&WL_SURFACE, 1).unwrap();
+    let retired = map.new_server_id(&WL_DATA_OFFER, 1).unwrap();
+    map.destroy(retired).unwrap();
+    let mut encoder = Encoder::new();
+    encoder.event(&map, 2, 0, vec![A::Uint(1), A::Fd(7), A::Uint(1)]).unwrap();
+    let before = (encoder.batch().0.to_vec(), encoder.batch().1.to_vec());
+    for (id, opcode, args) in [
+        (2, 2, vec![A::Uint(1), A::Object(0)]),
+        (2, 2, vec![A::Uint(1), A::Object(999)]),
+        (2, 2, vec![A::Uint(1), A::Object(1)]),
+        (3, 0, vec![A::NewId(0)]),
+        (3, 0, vec![A::NewId(999)]),
+        (3, 0, vec![A::NewId(server_wrong)]),
+        (3, 0, vec![A::NewId(retired)]),
+        (3, 0, vec![A::NewId(4)]), // event NewId cannot use client range
+        (1, 0, vec![A::Object(1), A::Uint(1), A::String(None)]),
+        (1, 0, vec![A::Object(1), A::Uint(1), A::String(Some(b"a\0b".to_vec()))]),
+    ] {
+        assert!(matches!(
+            encoder.event(&map, id, opcode, args),
+            Err(EncodeError::Bug(WireError::InvalidArguments { .. }))
+        ));
+        assert_eq!(encoder.batch(), (before.0.as_slice(), before.1.as_slice()));
+    }
+    assert_eq!(encoder.event(&map, 999, 0, vec![]), Err(EncodeError::Bug(WireError::InvalidObject(999))));
+    assert_eq!(encoder.batch(), (before.0.as_slice(), before.1.as_slice()));
+    encoder.event(&map, 5, 0, vec![A::Int(1), A::Int(1), A::Array(vec![0; 4076])]).unwrap();
+    assert_eq!(encoder.batch().0.len(), before.0.len() + 4096);
+    let before = (encoder.batch().0.to_vec(), encoder.batch().1.to_vec());
+    assert_eq!(
+        encoder.event(&map, 5, 0, vec![A::Int(1), A::Int(1), A::Array(vec![0; 4080])]),
+        Err(EncodeError::Bug(WireError::OversizedMessage))
+    );
+    assert_eq!(encoder.batch(), (before.0.as_slice(), before.1.as_slice()));
+}
+
+#[test]
+fn accessors_are_fallible_and_take_fd_preserves_indices() {
+    // Kills wrong variant/index handling, shifted indices and duplicate fd extraction.
+    let drops = Rc::new(Cell::new(0));
+    let mut decoder = Decoder::new();
+    decoder.objects_mut().insert(2, &WL_SHM, 1).unwrap();
+    let mut message =
+        decoder.next(&mut &frame(2, 0, &[3, 4096])[..], &mut VecDeque::from([token(&drops)])).unwrap().unwrap();
+    assert_eq!(message.new_id(0), Ok(3));
+    assert_eq!(message.int(2), Ok(4096));
+    let expected = WireError::InvalidArguments { object: message.object, request: "create_pool" };
+    for i in [0, 1, 2, 99] {
+        assert_eq!(message.uint(i), Err(expected.clone()));
+        assert_eq!(message.fixed(i), Err(expected.clone()));
+        assert_eq!(message.object(i), Err(expected.clone()));
+        assert_eq!(message.string(i), Err(expected.clone()));
+        assert_eq!(message.array(i), Err(expected.clone()));
+    }
+    assert_eq!(message.int(0), Err(expected.clone()));
+    assert_eq!(message.int(99), Err(expected.clone()));
+    assert_eq!(message.new_id(2), Err(expected.clone()));
+    assert_eq!(message.new_id(99), Err(expected.clone()));
+    assert_eq!(message.take_fd(0), Err(expected.clone()));
+    assert_eq!(message.take_fd(99), Err(expected.clone()));
+    let fd = message.take_fd(1).unwrap();
+    assert_eq!(message.take_fd(1), Err(expected));
+    assert_eq!(message.int(2), Ok(4096));
+    drop(message);
+    assert_eq!(drops.get(), 0);
+    drop(fd);
+    assert_eq!(drops.get(), 1);
+    let message = decode(&mut setup(&WL_SURFACE, 1), &frame(2, 1, &[0, 3, 4])).unwrap();
+    assert_eq!(message.object(0), Ok(None));
+    let mut decoder = Decoder::with_direction(Direction::Event);
+    decoder.objects_mut().insert(2, &WL_POINTER, 1).unwrap();
+    decoder.objects_mut().insert(3, &WL_SURFACE, 1).unwrap();
+    let message = decode(&mut decoder, &frame(2, 0, &[7, 3, (-385i32) as u32, 513])).unwrap();
+    assert_eq!(message.uint(0), Ok(7));
+    assert_eq!(message.object(1), Ok(Some(3)));
+    assert_eq!(message.fixed(2), Ok(-385));
+    let message = decode(&mut setup(&XDG_TOPLEVEL, 1), &frame(2, 2, &[2, 65])).unwrap();
+    assert_eq!(message.string(0), Ok(Some(b"A".as_slice())));
+    let mut decoder = Decoder::with_direction(Direction::Event);
+    decoder.objects_mut().insert(2, &XDG_TOPLEVEL, 1).unwrap();
+    let message = decode(&mut decoder, &frame(2, 0, &[4, 6, 3, 0x030201])).unwrap();
+    assert_eq!(message.array(2), Ok([1, 2, 3].as_slice()));
+    // Nullable strings occur in events, e.g. wl_data_source.target.
+    let mut decoder = Decoder::with_direction(Direction::Event);
+    decoder.objects_mut().insert(2, &WL_DATA_SOURCE, 1).unwrap();
+    assert_eq!(decode(&mut decoder, &frame(2, 0, &[0])).unwrap().string(0), Ok(None));
+}
+
+#[test]
+fn eof_with_only_fds_and_retained_receive_queue_drop_every_token() {
+    // Kills finish ignoring fds and the error funnel not clearing the caller queue.
+    let drops = Rc::new(Cell::new(0));
+    let mut decoder = Decoder::new();
+    decoder.next(&mut &[][..], &mut VecDeque::from([token(&drops)])).unwrap();
+    assert_eq!(decoder.finish(), Err(WireError::Truncated));
+    assert_eq!(drops.get(), 1);
+    let mut decoder = Decoder::new();
+    let mut incoming = (0..29).map(|_| token(&drops)).collect::<VecDeque<_>>();
+    assert_eq!(decoder.next(&mut &[][..], &mut incoming), Err(WireError::TooManyDescriptors));
+    assert!(incoming.is_empty());
+    assert_eq!(drops.get(), 30);
+}
+
+#[test]
+fn registry_bind_strings_remain_raw() {
+    // Kills applying title UTF-8/control sanitising to every string.
+    for text in [b"a\x01".as_slice(), b"a\xff".as_slice()] {
+        let message = decode(
+            &mut setup(&WL_REGISTRY, 1),
+            &frame(2, 0, &[1, 3, u32::from_le_bytes([text[0], text[1], 0, 0]), 1, 3]),
+        )
+        .unwrap();
+        assert_eq!(message.string(1), Ok(Some(text)));
+    }
 }

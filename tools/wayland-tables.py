@@ -50,20 +50,48 @@ def generate():
     for interface in interfaces:
         name = interface.attrib["name"]
         const = name.upper()
+        enum_lines = [f"pub static {const}_ENUMS: &[EnumSpec] = &["]
         for enum in interface.findall("enum"):
             enum_name = camel(name + "_" + enum.attrib["name"])
+            since = int(enum.get("since", "1"))
+            bitfield = enum.get("bitfield") == "true"
+            entries = enum.findall("entry")
             lines += [
-                "#[rustfmt::skip]",
                 "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
                 "#[repr(u32)]",
                 f"pub enum {enum_name} {{",
             ]
-            for entry in enum.findall("entry"):
-                lines.append(f"    {camel(entry.attrib['name'])} = {entry.attrib['value']},")
+            enum_lines.append(
+                f"    EnumSpec {{ name: {quoted(name + '.' + enum.attrib['name'])}, "
+                f"since: {since}, bitfield: {str(bitfield).lower()}, entries: &["
+            )
+            conversions = []
+            for entry in entries:
+                variant = camel(entry.attrib["name"])
+                value = entry.attrib["value"]
+                lines.append(f"    {variant} = {value},")
+                conversions.append(f"            {value} => Some(Self::{variant}),")
+                enum_lines.append(
+                    f"        EnumEntry {{ name: {quoted(entry.attrib['name'])}, "
+                    f"value: {value}, since: {entry.get('since', str(since))} }},"
+                )
             lines += ["}", ""]
+            if not bitfield:
+                lines += [
+                    f"impl {enum_name} {{",
+                    "    pub const fn from_u32(value: u32) -> Option<Self> {",
+                    "        match value {",
+                    *conversions,
+                    "            _ => None,",
+                    "        }",
+                    "    }",
+                    "}",
+                    "",
+                ]
+            enum_lines.append("    ] },")
+        enum_lines += ["];", ""]
         for direction in ("request", "event"):
             lines += [
-                "#[rustfmt::skip]",
                 f"pub static {const}_{direction.upper()}S: &[MessageSpec] = &[",
             ]
             for message in interface.findall(direction):
@@ -75,8 +103,8 @@ def generate():
                     if arg.get("type") == "new_id" and arg.get("interface") is None:
                         args.extend(
                             [
-                                ('"interface"', "String", False, None, None),
-                                ('"version"', "Uint", False, None, None),
+                                ("interface", "String", False, None, None),
+                                ("version", "Uint", False, None, None),
                             ]
                         )
                         signature += "su"
@@ -85,18 +113,18 @@ def generate():
                     enum = arg.get("enum")
                     if enum is not None and "." not in enum:
                         enum = f"{name}.{enum}"
-                    args.append(
-                        (quoted(arg.attrib["name"]), kind, nullable, arg.get("interface"), enum)
-                    )
+                    args.append((arg.attrib["name"], kind, nullable, arg.get("interface"), enum))
                     signature += ("?" if nullable else "") + sig
+                deprecated = message.get("deprecated-since")
+                deprecated = "None" if deprecated is None else f"Some({int(deprecated)})"
                 destructor = str(message.get("type") == "destructor").lower()
                 lines.append(
                     f"    MessageSpec {{ name: {quoted(message.attrib['name'])}, "
-                    f"signature: {quoted(signature)}, since: {since}, destructor: {destructor}, args: &["
+                    f"signature: {quoted(signature)}, since: {since}, deprecated_since: {deprecated}, destructor: {destructor}, args: &["
                 )
                 for arg_name, kind, nullable, target, enum in args:
                     lines.append(
-                        f"        ArgSpec {{ name: {arg_name}, kind: ArgType::{kind}, "
+                        f"        ArgSpec {{ name: {quoted(arg_name)}, kind: ArgType::{kind}, "
                         f"nullable: {str(nullable).lower()}, interface: {optional(target)}, "
                         f"enumeration: {optional(enum)} }},"
                     )
@@ -105,31 +133,15 @@ def generate():
                 "];",
                 "",
             ]
-        lines += ["#[rustfmt::skip]", f"pub static {const}_ENUMS: &[EnumSpec] = &["]
-        for enum in interface.findall("enum"):
-            since = int(enum.get("since", "1"))
-            bitfield = str(enum.get("bitfield") == "true").lower()
-            lines.append(
-                f"    EnumSpec {{ name: {quoted(name + '.' + enum.attrib['name'])}, "
-                f"since: {since}, bitfield: {bitfield}, entries: &["
-            )
-            for entry in enum.findall("entry"):
-                lines.append(
-                    f"        EnumEntry {{ name: {quoted(entry.attrib['name'])}, "
-                    f"value: {entry.attrib['value']}, since: {entry.get('since', str(since))} }},"
-                )
-            lines.append("    ] },")
+        lines += enum_lines
         lines += [
-            "];",
-            "",
-            "#[rustfmt::skip]",
             f"pub static {const}: Interface = Interface {{",
             f"    name: {quoted(name)}, version: {interface.attrib['version']},",
             f"    requests: {const}_REQUESTS, events: {const}_EVENTS, enums: {const}_ENUMS,",
             "};",
             "",
         ]
-    lines += ["#[rustfmt::skip]", "pub static INTERFACES: &[&Interface] = &["]
+    lines += ["pub static INTERFACES: &[&Interface] = &["]
     lines += [f"    &{interface.attrib['name'].upper()}," for interface in interfaces]
     lines += ["];", ""]
     return "\n".join(lines)

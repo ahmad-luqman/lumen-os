@@ -18154,7 +18154,7 @@ read outside its pool, or block another client or the compositor.
 | Outgoing buffer | 64 KiB per client | `Encoder` (`Backlog`) | closed, `WARN` |
 | Outstanding configures | 16 per client | configure send | coalesced, never an error |
 | Region and damage | 32 rects, then their bounding box | `damage::Region` | merged, never an error |
-| Title and app id | 256 bytes, UTF-8, no control characters | `set_title`, `set_app_id` | cut or replaced; bad UTF-8 is `invalid_method` |
+| Title and app id | 256 bytes, UTF-8, no control characters, bidi controls (U+202A-202E, U+2066-2069) or zero-width characters (U+200B-200F) | `set_title`, `set_app_id` | cut, or replaced with U+FFFD; bad UTF-8 is `invalid_method` |
 | Windows | 4 per client, 8 per uid, 16 in all; 1024 opens per connection | `Desktop::open_window_in` | `no_memory` |
 | Surface memory | 32 MiB per uid, 64 MiB in all (both surfaces of each window, and W4's per-surface copies); one window no bigger than the screen | `Desktop::open_window_in` and `resize` (`try_reserve`) | `no_memory` |
 | Keyboards, pointers | 4 each per client (W3) | `get_keyboard`, `get_pointer` | `no_memory` |
