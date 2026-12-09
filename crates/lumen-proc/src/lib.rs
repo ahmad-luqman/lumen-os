@@ -109,6 +109,7 @@ extern crate std;
 
 pub mod budget;
 pub mod oom;
+pub mod store_quota;
 
 mod errno;
 mod exit;

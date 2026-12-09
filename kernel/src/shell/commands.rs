@@ -132,7 +132,7 @@ pub static COMMANDS: Table<Run> = Table(&[
     Command {
         name: "sandbox",
         args: &[],
-        usage: "[--uid N] [--gid N] [--caps cap,...] [--root DIR] [--bind SRC:DST[:ro]] [--net none|allow=PEERS] [--mem SIZE] -- cmd args...",
+        usage: "[--uid N] [--gid N] [--caps cap,...] [--root DIR] [--bind SRC:DST[:ro]] [--net none|allow=PEERS] [--mem SIZE] [--store SIZE] -- cmd args...",
         about: "run a Linux program with bounded capabilities, network peers and memory",
         run: crate::linux::sandbox::command,
     },
@@ -454,8 +454,8 @@ pub static COMMANDS: Table<Run> = Table(&[
     Command {
         name: "agent",
         args: &[],
-        usage: "--api A:P [--mem SIZE] -- task | stop N | allow N.R A:P | deny N.R | undo [K|all]",
-        about: "sandboxed background agent and whole-volume undo",
+        usage: "--api A:P [--mem SIZE] [--store SIZE] -- task | stop N | allow N.R A:P | deny N.R | undo [K|all]",
+        about: "sandboxed background agent (defaults: 512 MiB memory, 64 MiB store) and whole-volume undo",
         run: crate::linux::process::agent::command,
     },
 ]);
@@ -1160,6 +1160,22 @@ crate::ktest!(
         kassert_eq!(*ROUTED.lock(), Some(Routed::To(2)));
         kassert_eq!(term::shown(), 2);
         kassert!(!term::status().ok_or("no terminal")?.paused);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn sandbox_store_command_reports_option_errors() {
+        use crate::kassert;
+        for (line, expected) in [
+            ("sandbox --store 4K --uid 0 -- ignored", "sandbox: invalid ids or grant"),
+            ("sandbox --store 1K -- ignored", "sandbox: invalid store size (bytes or K, M, G)"),
+            ("sandbox --store 4K --store 8K -- ignored", "sandbox: repeated --store"),
+            ("sandbox --store", "sandbox: missing option value"),
+        ] {
+            let text = super::pipe::run_line(line, &[]).0;
+            kassert!(text.contains(expected));
+        }
         Ok(())
     }
 );

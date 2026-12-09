@@ -2881,6 +2881,45 @@ impl Ext4Inode {
         Ok(())
     }
 
+    /// Charge only linked snapshot-backed data accepted by a sandbox. The
+    /// gate is held by the caller; admission never acquires the store lock.
+    fn with_store_charge<T>(
+        &self,
+        range: core::ops::Range<u64>,
+        tail: Option<u64>,
+        write: impl FnOnce() -> Result<T, VfsError>,
+    ) -> Result<T, VfsError> {
+        if !self.is_detached()
+            && let Some(snap) = &self.shared.cache.snap
+            && let Some(thread) = crate::linux::process::try_current_thread()
+            && let Some(quota) = thread.process().store_quota()
+        {
+            let inode = (u64::from(self.generation) << 32) | u64::from(self.disk_ino);
+            quota.write(snap.quota_epoch(), inode, range, tail, write)
+        } else {
+            write()
+        }
+    }
+
+    /// Charge a shared write fault before installing its writable PTE. The
+    /// fault path has entered the snap gate and holds no page-table lock yet.
+    pub(super) fn with_store_fault(
+        &self,
+        index: u64,
+        install: impl FnOnce() -> crate::mm::user_vm::FaultResult,
+    ) -> crate::mm::user_vm::FaultResult {
+        if !self.is_detached()
+            && let Some(snap) = &self.shared.cache.snap
+            && let Some(thread) = crate::linux::process::try_current_thread()
+            && let Some(quota) = thread.process().store_quota()
+        {
+            let inode = (u64::from(self.generation) << 32) | u64::from(self.disk_ino);
+            quota.fault(snap.quota_epoch(), inode, index, install)
+        } else {
+            install()
+        }
+    }
+
     /// WritePos::At uses its offset; Append selects EOF under meta (Lock 4).
     /// Extend selects max(EOF, start) and clips to end under the same lock.
     /// Returns where the write began and how much was written.
@@ -2956,17 +2995,23 @@ impl Ext4Inode {
         // returns short, the pages before it taken while the volume was
         // healthy, as any write's bytes are until a sync (and those, like
         // every unsynced byte, now never reach the disk).
-        let done = pages.write_from(offset, buf, old_size, |span| {
-            if !detached && !span.whole_page() && span.page_start() < old_size {
-                let page = self.load_page(span.index(), old_size)?;
-                if self.shared.read_only() {
-                    return Err(VfsError::RoFs);
+        let done = pages.write_from_checked(
+            offset,
+            buf,
+            old_size,
+            |span| {
+                if !detached && !span.whole_page() && span.page_start() < old_size {
+                    let page = self.load_page(span.index(), old_size)?;
+                    if self.shared.read_only() {
+                        return Err(VfsError::RoFs);
+                    }
+                    Ok(page)
+                } else {
+                    CachePage::new_zeroed()
                 }
-                Ok(page)
-            } else {
-                CachePage::new_zeroed()
-            }
-        })?;
+            },
+            |index, tail, write| self.with_store_charge(index..index + 1, tail, write),
+        )?;
 
         let written_end = offset + done as u64;
         let now_ts = self.shared.now();
@@ -6412,10 +6457,13 @@ impl VfsInode for Ext4Inode {
                     meta.blocks_512 = disk.blocks();
                 }
             } else if new_size > old_size && !detached {
-                let mut inner = self.shared.state.lock();
-                let mut disk = self.read_checked_disk_inode(&mut inner)?;
-                ext4_truncate(&inner.ext4, &mut disk, new_size).map_err(map_ext4_err)?;
-                meta.blocks_512 = disk.blocks();
+                self.with_store_charge(old_size / PAGE_SIZE as u64..page::pages_in(new_size), None, || {
+                    let mut inner = self.shared.state.lock();
+                    let mut disk = self.read_checked_disk_inode(&mut inner)?;
+                    ext4_truncate(&inner.ext4, &mut disk, new_size).map_err(map_ext4_err)?;
+                    meta.blocks_512 = disk.blocks();
+                    Ok(())
+                })?;
             }
             // The cached pages, once the disk holds the new size.
             pages.resize(old_size, new_size);
@@ -14085,6 +14133,182 @@ crate::ktest!(
                 kassert_eq!(got.inode_type, kind);
                 kassert_eq!((got.uid, got.gid, got.mode & 0o7777), (70000, 65578, mode));
             }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ext4_sandbox_store_quota_refuses_without_latch_and_undo_resets() {
+        use crate::linux::process::{self, store_quota::StoreQuota};
+        use crate::{kassert, kassert_eq};
+        let s = ktest_util::snap_ext4(0x63, 32, 4, 663, true)?;
+        let fixtures = ktest_util::prepare_store_full_fixtures(&s.fs, 4)?;
+        s.snap.take_snapshot("quota", 0).map_err(|_| "snapshot")?;
+        let fs = s.fs.clone();
+        let snap = s.snap.clone();
+        let file = fixtures.big.clone();
+        process::in_test_process(move |_| {
+            let quota = Arc::new(StoreQuota::new(663, 2));
+            process::current_process().install_store_quota(quota.clone());
+            // The third page must remain untouched, even in this multi-page write.
+            kassert_eq!(file.write_at(0, &[0x22; 3 * PAGE_SIZE]), Ok(2 * PAGE_SIZE));
+            kassert_eq!(quota.charged(), 2);
+            kassert_eq!(file.write_at(2 * PAGE_SIZE as u64, b"X"), Err(VfsError::NoSpc));
+            let mut third = [0; PAGE_SIZE];
+            kassert_eq!(file.read_at(2 * PAGE_SIZE as u64, &mut third), Ok(PAGE_SIZE));
+            kassert_eq!(third, [0x11; PAGE_SIZE]);
+            fs.sync().map_err(|_| "accepted writeback")?;
+            for _ in 0..4 {
+                kassert_eq!(file.write_at(0, &[0x33; 2 * PAGE_SIZE]), Ok(2 * PAGE_SIZE));
+                file.sync(false).map_err(|_| "rewrite fsync")?;
+                kassert_eq!(quota.charged(), 2);
+            }
+            kassert!(!snap.is_store_full());
+            kassert_eq!(fs.trip_cause(), None);
+            kassert!(!fs.read_only());
+            let outside = file.clone();
+            process::in_test_process(move |_| {
+                kassert!(process::current_process().store_quota().is_none());
+                kassert_eq!(outside.write_at(2 * PAGE_SIZE as u64, b"outside"), Ok(7));
+                outside.sync(false).map_err(|_| "unquotaed sync")?;
+                Ok(())
+            })??;
+            kassert_eq!(quota.charged(), 2);
+            fs.live_undo(&snap, lumen_snap::UndoTarget::Latest).map_err(|_| "undo")?;
+            kassert_eq!(file.write_at(0, &[0x44; 2 * PAGE_SIZE]), Ok(2 * PAGE_SIZE));
+            kassert_eq!(quota.charged(), 2);
+            fs.sync().map_err(|_| "post undo sync")?;
+            // Sealing keeps the charge but makes even the same page a new request.
+            crate::shell::snap::take_snapshot_on(&fs, &snap, "sealed").map_err(|_| "seal")?;
+            kassert_eq!(file.write_at(0, b"X"), Err(VfsError::NoSpc));
+            kassert_eq!(quota.charged(), 2);
+            // Commit frees both layers and disables charging until the next snap.
+            let closed = fs.close_gate_and_sync_writable().map_err(|_| "commit sync")?;
+            snap.commit_layers().map_err(|_| "commit")?;
+            fs.update_base_marker(None).map_err(|_| "clear marker")?;
+            drop(closed);
+            kassert_eq!(file.write_at(0, &[0x55; 3 * PAGE_SIZE]), Ok(3 * PAGE_SIZE));
+            kassert_eq!(quota.charged(), 0);
+            Ok(())
+        })??;
+        // A caller without the quota can continue writing and syncing.
+        kassert_eq!(fixtures.big.write_at(3 * PAGE_SIZE as u64, &[0x66; PAGE_SIZE]), Ok(PAGE_SIZE));
+        s.fs.sync().map_err(|_| "outside sync")?;
+        kassert_eq!(s.fs.trip_cause(), None);
+        kassert!(!s.snap.is_store_full());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_sandbox_store_quota_growth_append_and_reused_inode() {
+        use crate::linux::process::{self, store_quota::StoreQuota};
+        use crate::{kassert, kassert_eq};
+        let s = ktest_util::snap_ext4(0x64, 64, 8, 664, true)?;
+        let file = s.root.create(b"growth", NewInode::root(0o644)).map_err(|_| "create")?;
+        s.fs.sync().map_err(|_| "sync")?;
+        process::in_test_process(move |_| {
+            let quota = Arc::new(StoreQuota::new(664, 2));
+            process::current_process().install_store_quota(quota.clone());
+            // No snapshot: even beyond the eventual quota, no refusal or charge.
+            kassert_eq!(file.truncate(3 * PAGE_SIZE as u64), Ok(()));
+            kassert_eq!(quota.charged(), 0);
+            kassert_eq!(file.truncate(0), Ok(()));
+            crate::shell::snap::take_snapshot_on(&s.fs, &s.snap, "growth").map_err(|_| "snap")?;
+            kassert_eq!(file.truncate(3 * PAGE_SIZE as u64), Err(VfsError::NoSpc));
+            kassert_eq!(file.stat().map_err(|_| "stat refused")?.size, 0);
+            kassert_eq!(quota.charged(), 0);
+            kassert_eq!(file.truncate(1), Ok(()));
+            kassert_eq!(quota.charged(), 1);
+            // Appending within a charged partial page is free.
+            kassert_eq!(file.append(b"x"), Ok((1, 1)));
+            kassert_eq!(quota.charged(), 1);
+            let inode = file.as_any().and_then(|a| a.downcast_ref::<Ext4Inode>()).ok_or("ext4")?;
+            // This is the same extension helper used by fallocate.
+            kassert_eq!(inode.extend_zeroed_chunk(0, 2 * PAGE_SIZE as u64), Ok(PAGE_SIZE as u64 + 2));
+            kassert_eq!(quota.charged(), 2);
+            kassert_eq!(inode.extend_zeroed_chunk(0, 2 * PAGE_SIZE as u64), Ok(2 * PAGE_SIZE as u64));
+            kassert_eq!(inode.extend_zeroed_chunk(0, 3 * PAGE_SIZE as u64), Err(VfsError::NoSpc));
+            kassert_eq!(file.stat().map_err(|_| "stat")?.size, 2 * PAGE_SIZE as u64);
+            s.fs.sync().map_err(|_| "growth sync")?;
+            // A fresh incarnation must not get the old inode's free rewrites.
+            let ino = file.ino();
+            drop(file);
+            s.root.unlink(b"growth").map_err(|_| "unlink")?;
+            let fresh = s.root.create(b"reused", NewInode::root(0o644)).map_err(|_| "recreate")?;
+            kassert_eq!(fresh.ino(), ino);
+            kassert_eq!(fresh.write_at(0, b"x"), Err(VfsError::NoSpc));
+            kassert_eq!(quota.charged(), 2);
+            kassert!(!s.snap.is_store_full());
+            kassert_eq!(s.fs.trip_cause(), None);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn ext4_sandbox_store_quota_shared_faults_are_transactional() {
+        use crate::linux::process::{self, store_quota::StoreQuota};
+        use crate::mm::user_vm::{
+            FaultResult, MapLock, Sharing, file_vm_leaf, file_vm_open, inject_fault_failures, remaining_fault_failures,
+        };
+        use crate::{kassert, kassert_eq};
+        use lumen_vm::{MapPlace, Prot};
+        let s = ktest_util::snap_ext4(0x65, 32, 8, 665, true)?;
+        let file = s.root.create(b"mapped", NewInode::root(0o644)).map_err(|_| "create")?;
+        file.write_at(0, &vec![0x11; 3 * PAGE_SIZE]).map_err(|_| "seed")?;
+        s.fs.sync().map_err(|_| "seed sync")?;
+        s.snap.take_snapshot("mapped", 0).map_err(|_| "snap")?;
+        process::in_test_process(move |_| {
+            let p = process::current_process();
+            let space = p.address_space().ok_or("mm")?;
+            let quota = Arc::new(StoreQuota::new(665, 1));
+            p.install_store_quota(quota.clone());
+            let base = space
+                .mmap_file(
+                    MapPlace::Hint(None),
+                    3 * PAGE_SIZE as u64,
+                    Prot::READ | Prot::WRITE,
+                    file_vm_open(&file)?,
+                    0,
+                    Sharing::Shared,
+                    MapLock::UNLIMITED,
+                )
+                .map_err(|_| "mmap")?;
+            let mapped = page_cache::mmap_page(&file, 0).map_err(|_| "pin page")?;
+            // The fault handler reclaims and retries once on OOM. Fail both
+            // installations; the spare injection proves there was no third attempt.
+            let failure = inject_fault_failures(space.root().as_u64(), 3);
+            kassert_eq!(space.handle_page_fault(base, 0x6), FaultResult::OutOfMemory);
+            kassert_eq!(remaining_fault_failures(), 1);
+            drop(failure);
+            kassert_eq!(quota.charged(), 0);
+            kassert!(!mapped.page().is_dirty());
+            kassert_eq!(mapped.page().writable_maps(), 0);
+            kassert!(file_vm_leaf(&space, base).is_none());
+            drop(mapped);
+            // A single failure is recovered by that retry, charging only the
+            // successful installation, even with a one-block quota.
+            let failure = inject_fault_failures(space.root().as_u64(), 1);
+            kassert!(matches!(space.handle_page_fault(base, 0x6), FaultResult::Resolved(_)));
+            kassert_eq!(remaining_fault_failures(), 0);
+            drop(failure);
+            kassert_eq!(quota.charged(), 1);
+            crate::user::copy_to_user(base, b"X").map_err(|_| "mapped write")?;
+            // A read remains free. Both present promotion and a missing write fault refuse.
+            kassert!(matches!(space.handle_page_fault(base + PAGE_SIZE as u64, 0x4), FaultResult::Resolved(_)));
+            kassert_eq!(space.handle_page_fault(base + PAGE_SIZE as u64, 0x7), FaultResult::BusError);
+            kassert_eq!(space.handle_page_fault(base + 2 * PAGE_SIZE as u64, 0x6), FaultResult::BusError);
+            kassert_eq!(quota.charged(), 1);
+            s.fs.sync().map_err(|_| "mapped sync")?;
+            crate::shell::snap::take_snapshot_on(&s.fs, &s.snap, "again").map_err(|_| "seal")?;
+            kassert_eq!(space.handle_page_fault(base, 0x7), FaultResult::BusError);
+            s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest).map_err(|_| "undo")?;
+            kassert!(matches!(space.handle_page_fault(base + PAGE_SIZE as u64, 0x6), FaultResult::Resolved(_)));
+            kassert_eq!(quota.charged(), 1);
+            kassert!(!s.snap.is_store_full());
+            kassert_eq!(s.fs.trip_cause(), None);
             Ok(())
         })?
     }

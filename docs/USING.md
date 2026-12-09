@@ -277,6 +277,21 @@ the whole machine runs out of frames. This does not bound kernel heap,
 pipe/socket buffers, unmapped page cache or tmpfs contents. Without
 `--mem` there is no per-sandbox memory limit.
 
+`sandbox --store SIZE` sets a snapshot write quota for the process and its
+descendants, across fork and exec. A plain sandbox has no default; `agent`
+defaults to 64 MiB, and `agent --store SIZE` overrides that limit.
+The SIZE grammar is the same as `--mem`; repeats are refused. A distinct
+4 KiB inode page costs one block while a snapshot exists. Rewrites in the
+same Open layer are free even after fsync. A new snapshot permits charging
+those pages again; `undo` or `snap commit` resets the quota and reclaims
+store space. With no snapshot, nothing is charged. Quota exhaustion returns
+ENOSPC (or a short write) without making the volume read-only.
+Growing truncate, fallocate extensions and shared writable file faults also
+count (a refused mapped store delivers SIGBUS). Metadata is not charged,
+so this is not a guarantee against a full store. Sandboxes without `--store`,
+unsandboxed processes and metadata writes can still fill it; tmpfs keeps its
+separate quota.
+
 The default uid is 100000 plus the sandbox number; the gid defaults to that
 uid and supplementary groups are empty. Sandbox numbers restart each boot;
 with a persistent disk, sandbox N can access files left by sandbox N from
@@ -534,8 +549,9 @@ agent holds the launch lock across `session_start` so a hung store blocks
 `sandbox` and `agent` as well.
 
 The agent runs in the background with a new uid, no capabilities, no new
-privileges, private mount/network namespaces and a default 512 MiB memory
-budget. `/srv/agent` is its writable `/`; `/bin`, `/lib`, `/usr`, and `/etc/ssl`
+privileges, private mount/network namespaces, a default 512 MiB memory
+budget and a default 64 MiB store quota. `--mem SIZE` and `--store SIZE`
+override those defaults. `/srv/agent` is its writable `/`; `/bin`, `/lib`, `/usr`, and `/etc/ssl`
 are read-only binds. Its stdin is `/dev/null`, and stdout/stderr are prefixed
 `[agent N]` with control bytes escaped. It has no controlling terminal. Its
 private fd 3 is closed on exec and cannot be reopened through procfs.

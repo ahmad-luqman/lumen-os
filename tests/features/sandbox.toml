@@ -336,3 +336,17 @@ tests = [
     "audit:flags",
     "harness:test_audit::test_sha2_workspace_dependency_uses_force_soft",
 ]
+
+[[feature]]
+name = "Sandbox snapshot store quotas with an agent default of 64 MiB (#663): bounded transactional page charges, layer epochs, short ENOSPC without a latch, growth, shared-fault OOM retry and fork/exec inheritance"
+milestone = "post-M11"
+tests = [
+    "cargo:lumen-proc",
+    "ktest:lumen_kernel::vfs::ext4::ext4_sandbox_store_quota_refuses_without_latch_and_undo_resets",
+    "ktest:lumen_kernel::vfs::ext4::ext4_sandbox_store_quota_growth_append_and_reused_inode",
+    "ktest:lumen_kernel::linux::sandbox::sandbox_store_size_and_repeat_are_refused",
+    "ktest:lumen_kernel::linux::process::sandbox_store_quota_fork_and_exec_keep_authority",
+    "ktest:lumen_kernel::linux::process::agent::tests::agent_store_option_reaches_launch_and_rejects_bad_values",
+    "ktest:lumen_kernel::vfs::ext4::ext4_sandbox_store_quota_shared_faults_are_transactional",
+    "ktest:lumen_kernel::shell::commands::sandbox_store_command_reports_option_errors",
+]

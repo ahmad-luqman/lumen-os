@@ -31,6 +31,7 @@ static START: SleepMutex<()> = SleepMutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
 const DEFAULT_MEMORY_PAGES: u64 = 512 * 1024 * 1024 / 4096;
+const DEFAULT_STORE_BLOCKS: u64 = 64 * 1024 * 1024 / 4096;
 const BUSY_REPLY: &[u8] = b"{\"ok\":false,\"error\":\"request busy\"}\n";
 const WAIT_SLEEP_NS: u64 = 1_000_000;
 const KILL_WARN_ROUNDS: u32 = 5_000;
@@ -699,7 +700,7 @@ fn undo(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
 }
 
 fn start(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
-    let number = start_with(ctx.out.place(), args, |place, api, memory, task| {
+    let number = start_with(ctx.out.place(), args, |place, api, memory, store, task| {
         let fs = crate::vfs::root_ext4().ok_or("no ext4 root")?;
         let snap = fs.snap_device().ok_or("no snapshot store")?;
         if !protocol::can_start(snap.status().layer_count, lumen_snap::format::MAX_LAYERS) {
@@ -712,7 +713,7 @@ fn start(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
         let policy = NetPolicy::new(alloc::vec![net_peer(api)?]).map_err(|_| "invalid api peer")?;
         let ns = NetNs::new(u64::from(sandbox), Some(Arc::new(policy))).map_err(|_| "network namespace allocation")?;
         let s = Session::new(NEXT.fetch_add(1, Ordering::Relaxed), sandbox, uid, ns, place);
-        sandbox::launch_agent(s.clone(), api, memory, task)?;
+        sandbox::launch_agent(s.clone(), api, memory, store, task)?;
         Ok(s)
     })?;
     let _ = writeln!(ctx.out, "agent {number} started");
@@ -722,10 +723,11 @@ fn start(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
 fn start_with(
     place: Place,
     args: &[String],
-    launch: impl FnOnce(Place, Peer, u64, String) -> Result<Arc<Session>, String>,
+    launch: impl FnOnce(Place, Peer, u64, Option<u64>, String) -> Result<Arc<Session>, String>,
 ) -> Result<u32, String> {
     let mut api = None;
     let mut memory: Option<u64> = None;
+    let mut store = None;
     let mut i = 0;
     while args.get(i).is_some_and(|s| s != "--") {
         let value = args.get(i + 1).ok_or("missing option value")?;
@@ -734,20 +736,22 @@ fn start_with(
             "--mem" if memory.is_none() => {
                 memory = Some(sandbox::memory_limit(value).ok_or("invalid memory size")?);
             }
-            _ => return Err("expected --api A:P [--mem SIZE] -- task".into()),
+            "--store" => sandbox::store_limit(&mut store, value)?,
+            _ => return Err("expected --api A:P [--mem SIZE] [--store SIZE] -- task".into()),
         }
         i += 2;
     }
-    let api = api.ok_or("expected --api A:P [--mem SIZE] -- task")?;
+    let api = api.ok_or("expected --api A:P [--mem SIZE] [--store SIZE] -- task")?;
     if args.len() <= i + 1 {
         return Err("missing task".into());
     }
     let memory = memory.unwrap_or(DEFAULT_MEMORY_PAGES);
+    let store = Some(store.unwrap_or(DEFAULT_STORE_BLOCKS));
     let _start = START.lock();
     if CURRENT.lock().as_ref().is_some_and(|s| s.active.load(Ordering::Acquire)) {
         return Err("an agent is already active".into());
     }
-    let s = launch(place, api, memory, args[i + 1..].join(" "))?;
+    let s = launch(place, api, memory, store, args[i + 1..].join(" "))?;
     let number = s.number;
     let retired = CURRENT.lock().replace(s);
     drop(retired);
@@ -1330,7 +1334,7 @@ mod tests {
                     kassert!(sandbox::check_and_record_agent_uid_for_test(next_uid, false).is_ok());
                     let args: Vec<String> =
                         ["--api", "10.0.2.100:8443", "--", "task"].into_iter().map(String::from).collect();
-                    let num = start_with(Place::Anywhere, &args, |place, api_peer, _, _| {
+                    let num = start_with(Place::Anywhere, &args, |place, api_peer, _, _, _| {
                         if api_peer != api {
                             return Err(String::from("api mismatch"));
                         }
@@ -1381,27 +1385,69 @@ mod tests {
     );
 
     crate::ktest!(
+        fn agent_store_option_reaches_launch_and_rejects_bad_values() {
+            let _guard = ClearCurrent;
+            for (options, expected) in [
+                (alloc::vec!["--store", "0"], "invalid store size (bytes or K, M, G)"),
+                (alloc::vec!["--store", "4K", "--store", "8K"], "repeated --store"),
+            ] {
+                let args: Vec<String> = ["--api", "10.0.2.100:8443"]
+                    .into_iter()
+                    .chain(options)
+                    .chain(["--", "task"])
+                    .map(String::from)
+                    .collect();
+                kassert_eq!(
+                    start_with(Place::Anywhere, &args, |_, _, _, _, _| panic!("bad option launched")),
+                    Err(String::from(expected))
+                );
+            }
+            for (options, expected) in [(alloc::vec![], Some(16384)), (alloc::vec!["--store", "4K"], Some(1))] {
+                let args: Vec<String> = ["--api", "10.0.2.100:8443", "--mem", "32M"]
+                    .into_iter()
+                    .chain(options)
+                    .chain(["--", "task"])
+                    .map(String::from)
+                    .collect();
+                let mut observed = None;
+                let launched = session();
+                let held = launched.clone();
+                kassert_eq!(
+                    start_with(Place::Anywhere, &args, |_, _, memory, store, task| {
+                        observed = Some((memory, store, task));
+                        Ok(launched)
+                    }),
+                    Ok(1)
+                );
+                kassert_eq!(observed, Some((8192, expected, String::from("task"))));
+                held.exited();
+            }
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
         fn agent_one_active_session_at_a_time() {
             let _guard = ClearCurrent;
             let args: Vec<String> = ["--api", "10.0.2.100:8443", "--", "task"].into_iter().map(String::from).collect();
             let s1 = Session::new(10, 500, 100500, NetNs::initial(), Place::Anywhere);
             let s1_ref = s1.clone();
-            let first = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s1));
+            let first = start_with(Place::Anywhere, &args, |_, _, _, _, _| Ok(s1));
             kassert_eq!(first, Ok(10));
             // A second start while active must be refused with its text.
-            let second = start_with(Place::Anywhere, &args, |_, _, _, _| panic!("launched second active agent"));
+            let second = start_with(Place::Anywhere, &args, |_, _, _, _, _| panic!("launched second active agent"));
             kassert_eq!(second, Err(String::from("an agent is already active")));
             // After exit, a new start succeeds.
             s1_ref.exited();
             let s2 = Session::new(11, 501, 100501, NetNs::initial(), Place::Anywhere);
-            let third = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s2));
+            let third = start_with(Place::Anywhere, &args, |_, _, _, _, _| Ok(s2));
             kassert_eq!(third, Ok(11));
             // While active again, refused; after `agent stop`, a new start succeeds.
-            let fourth = start_with(Place::Anywhere, &args, |_, _, _, _| panic!("launched while s2 active"));
+            let fourth = start_with(Place::Anywhere, &args, |_, _, _, _, _| panic!("launched while s2 active"));
             kassert_eq!(fourth, Err(String::from("an agent is already active")));
             stop("11").map_err(|_| "stop 11")?;
             let s3 = Session::new(12, 502, 100502, NetNs::initial(), Place::Anywhere);
-            let fifth = start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s3));
+            let fifth = start_with(Place::Anywhere, &args, |_, _, _, _, _| Ok(s3));
             kassert_eq!(fifth, Ok(12));
             Ok(())
         }
@@ -1429,7 +1475,7 @@ mod tests {
             // `exited()` clears `active`, `stop` reports not running, and `start_with` succeeds.
             let s1 = Session::new(20, 600, 100600, NetNs::initial(), Place::Anywhere);
             let s1_ref = s1.clone();
-            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s1)), Ok(20));
+            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _, _| Ok(s1)), Ok(20));
             s1_ref.started_logged.store(true, Ordering::Release);
             let _ = s1_ref.handle(Request::Done(String::from("end_turn")));
             kassert_eq!(s1_ref.handle(Request::Done(String::from("again"))), Err("session ended"));
@@ -1438,7 +1484,7 @@ mod tests {
             kassert_eq!(stop("20"), Err(String::from("agent 20 is not running")));
             let s2 = Session::new(21, 601, 100601, NetNs::initial(), Place::Anywhere);
             let s2_ref = s2.clone();
-            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s2)), Ok(21));
+            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _, _| Ok(s2)), Ok(21));
 
             // Started session exiting without `Done`: `exited()` clears `active` and `start_with` succeeds.
             s2_ref.started_logged.store(true, Ordering::Release);
@@ -1446,7 +1492,7 @@ mod tests {
             kassert!(!s2_ref.active.load(Ordering::Acquire));
             kassert_eq!(stop("21"), Err(String::from("agent 21 is not running")));
             let s3 = Session::new(22, 602, 100602, NetNs::initial(), Place::Anywhere);
-            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _| Ok(s3)), Ok(22));
+            kassert_eq!(start_with(Place::Anywhere, &args, |_, _, _, _, _| Ok(s3)), Ok(22));
 
             // Wrong-arity `stop`/`allow`/`deny` print their own usage.
             let vec_of = |items: &[&str]| items.iter().map(|s| String::from(*s)).collect::<Vec<_>>();

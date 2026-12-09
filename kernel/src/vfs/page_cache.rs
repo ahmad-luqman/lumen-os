@@ -703,6 +703,20 @@ impl MappedPage {
         mapped_read_only(&*self.owner)
     }
 
+    /// Wrap a shared writable PTE installation with the current sandbox's
+    /// snapshot admission. Private/read-only mappings and tmpfs bypass it.
+    pub(crate) fn with_store_fault(
+        &self,
+        writable: bool,
+        install: impl FnOnce() -> crate::mm::user_vm::FaultResult,
+    ) -> crate::mm::user_vm::FaultResult {
+        if writable && let Some(ext4) = self.owner.as_any().and_then(|a| a.downcast_ref::<super::ext4::Ext4Inode>()) {
+            ext4.with_store_fault(self.index, install)
+        } else {
+            install()
+        }
+    }
+
     /// Count one `PRESENT | WRITABLE | PTE_SHARED` mapping of the page: raise
     /// its writable-mapping count (which contributes to dirty accounting), before the
     /// caller makes the PTE writable. The returned [`WritableMap`] lowers
@@ -1293,13 +1307,29 @@ impl PageCache {
         offset: u64,
         buf: &[u8],
         old_size: u64,
+        fill: impl FnMut(&PageSpan) -> Result<CachePage, VfsError>,
+    ) -> Result<usize, VfsError> {
+        self.write_from_checked(offset, buf, old_size, fill, |_, _, write| write())
+    }
+
+    /// Ext4's transactional admission wraps each page write, including a
+    /// cached EOF tail dirtied by extension. Refusals preserve short counts.
+    pub(super) fn write_from_checked(
+        &mut self,
+        offset: u64,
+        buf: &[u8],
+        old_size: u64,
         mut fill: impl FnMut(&PageSpan) -> Result<CachePage, VfsError>,
+        mut admit: impl FnMut(u64, Option<u64>, &mut dyn FnMut() -> Result<(), VfsError>) -> Result<(), VfsError>,
     ) -> Result<usize, VfsError> {
         let spans = page::spans(offset, buf.len()).ok_or(VfsError::FBig)?;
         // At or before the end (`offset <= old_size`) nothing is zeroed: the
         // write overwrites the bytes it extends the file over.
         let tail = self.zero_tail(old_size, offset.max(old_size));
-        let done = page::short_count(spans, |span| self.write_span(span, &buf[span.buf()], &mut fill))?;
+        let tail_index = tail.as_ref().map(|_| old_size / PAGE_SIZE as u64);
+        let done = page::short_count(spans, |span| {
+            admit(span.index(), tail_index, &mut || self.write_span(span, &buf[span.buf()], &mut fill))
+        })?;
         if let Some(tail) = tail
             && done > 0
         {

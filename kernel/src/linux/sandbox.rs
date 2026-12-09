@@ -80,6 +80,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let mut net_policy = None;
     let mut net_seen = false;
     let mut memory_pages = None;
+    let mut store_blocks = None;
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
         let Some(value) = args.get(i + 1) else {
@@ -109,6 +110,11 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
                 match memory_limit(value) {
                     Some(pages) => memory_pages = Some(pages),
                     None => return ctx.fail("sandbox: invalid memory size (bytes or K, M, G)"),
+                }
+            }
+            "--store" => {
+                if let Err(message) = store_limit(&mut store_blocks, value) {
+                    return ctx.fail(format_args!("sandbox: {message}"));
                 }
             }
             "--bind" => match Bind::parse(value) {
@@ -187,6 +193,9 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         let pid = process::register_current(io, false, Vec::new(), None, stdio);
         let p = process::current_process();
         p.install_net_namespace(namespace);
+        if let Some(blocks) = store_blocks {
+            p.install_store_quota(Arc::new(process::store_quota::StoreQuota::new(u64::from(number), blocks)));
+        }
 
         // Resolve and load with the sandbox's credentials, including directory
         // search and interpreter permissions, before entering any user code.
@@ -418,6 +427,15 @@ crate::ktest!(
     }
 );
 
+/// Shared store option validation for sandbox and agent, with no default.
+pub(crate) fn store_limit(slot: &mut Option<u64>, value: &str) -> Result<(), &'static str> {
+    if slot.is_some() {
+        return Err("repeated --store");
+    }
+    *slot = Some(memory_limit(value).ok_or("invalid store size (bytes or K, M, G)")?);
+    Ok(())
+}
+
 /// Parse positive, page-aligned binary sizes without wrapping or rounding up.
 pub(crate) fn memory_limit(value: &str) -> Option<u64> {
     let (number, scale) = if let Some(number) = value.strip_suffix(['K', 'M', 'G']) {
@@ -490,6 +508,7 @@ pub(crate) fn launch_agent(
     session: Arc<process::agent::Session>,
     peer: lumen_shell::agent::Peer,
     pages: u64,
+    store_blocks: Option<u64>,
     task: String,
 ) -> Result<(), String> {
     use lumen_vfs::OpenFlags;
@@ -547,6 +566,9 @@ pub(crate) fn launch_agent(
             let pid = process::register_current(ConsoleIo::Serial, false, Vec::new(), None, stdio);
             let p = process::current_process();
             p.install_net_namespace(child.ns.clone());
+            if let Some(blocks) = store_blocks {
+                p.install_store_quota(Arc::new(process::store_quota::StoreQuota::new(u64::from(number), blocks)));
+            }
             let setup = (|| {
                 // register_current links a fresh root as its own group/session leader.
                 // A second setsid would correctly return EPERM for that leader.
@@ -621,3 +643,22 @@ pub(crate) fn check_and_record_agent_uid_for_test(uid: u32, record: bool) -> Res
     }
     Ok(())
 }
+
+crate::ktest!(
+    fn sandbox_store_size_and_repeat_are_refused() {
+        use crate::kassert_eq;
+        for (input, expected) in [("4096", 1), ("4K", 1), ("32M", 8192), ("1G", 262144)] {
+            let mut blocks = None;
+            kassert_eq!(store_limit(&mut blocks, input), Ok(()));
+            kassert_eq!(blocks, Some(expected));
+            kassert_eq!(store_limit(&mut blocks, "8K"), Err("repeated --store"));
+            kassert_eq!(blocks, Some(expected));
+        }
+        for input in ["+4K", "0", "1", "4097", "1K", "-1M", "32m", "18446744073709551615G", ""] {
+            let mut blocks = None;
+            kassert_eq!(store_limit(&mut blocks, input), Err("invalid store size (bytes or K, M, G)"));
+            kassert_eq!(blocks, None);
+        }
+        Ok(())
+    }
+);

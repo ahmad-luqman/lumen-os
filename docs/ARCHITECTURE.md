@@ -8039,7 +8039,7 @@ rebases:
   their commands; the second PR of a wave rebases.
 - **`kernel/src/linux/sandbox.rs`,** the `sandbox` shell command: S1 creates
   it (`--uid`, `--gid`, `--caps`), S2 adds `--root` and `--bind`, S3 adds
-  `--net` and `--mem`, and C2 calls it.
+  `--net` and `--mem`; #663 adds `--store`, and C2 calls it.
 - **`tools/harness/lumen_harness/syscalls.py`** and the kernel's syscall
   tables:
   - S1 adds the credential calls, plus `unshare`/`setns` with
@@ -9648,9 +9648,46 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   `undo` and boot recovery (which empties the Open layer) may reset it;
   nothing else can.
 - **Lumen departs** from dm-snapshot, which invalidates the snapshot instead.
-- There is no per-sandbox store quota. A sandbox writing heavily after a
-  snapshot can fill the store and make the volume read-only until an undo.
-  This is a named risk, for a backlog issue.
+- **Per-sandbox quota (#663):** `sandbox --store SIZE` and `agent --store
+  SIZE` share `--mem`'s positive, 4 KiB-aligned bytes/K/M/G grammar. A plain
+  sandbox has no default store quota; an agent defaults to 64 MiB (16384
+  blocks), overridden by `--store SIZE`. A kernel-installed `Process::store_quota` Arc
+  is shared by fork/clone and retained by exec; no syscall replaces it.
+  It is separate from the address space because it accounts filesystem
+  writes, including processes without a memory budget.
+  - One block is charged per distinct inode incarnation and 4 KiB page
+    dirtied by write/pwrite/writev/append or fallocate extension. Growing
+    truncate charges the pages in the extended range, including a partial
+    old EOF page, before changing the size (sparse growth is conservatively
+    charged even though ext4 initially changes only metadata).
+  - Rewrites in the same Open layer are free, including after fsync and
+    page-cache eviction. A seal clears the set but retains the count;
+    undo and commit clear both. With no layer, writes neither charge nor
+    refuse. `SnapDevice` publishes seal/reset epochs after successful
+    transitions; the quota observes them lazily under the snap gate,
+    without walking processes or taking the store lock on admission.
+  - The host-tested accounting uses a sorted vector of 16-byte
+    `(inode incarnation, page index)` keys, at most `limit_blocks` entries
+    and capacity. Each admission reserves space fallibly, then commits
+    charges only if its write succeeds. The kernel serializes it with a
+    sleeping lock after the page-cache lock and before filesystem state;
+    no spinlock, frame lock or page-table lock is held during allocation.
+  - Exhaustion returns ENOSPC before dirtying the refused page; preceding
+    pages return a short count. There is at most one `WARN snap` per
+    sandbox quota, and no StoreFull latch transition.
+  - This bounds requests, not exact store consumption. Metadata (bitmaps,
+    inode tables, directories and extents) is not charged. A new inode
+    reusing blocks freed in the Open layer is charged again. Shared
+    writable mmap faults also charge: process and page identity are available
+    before PTE installation. Refusal delivers SIGBUS (file-backed ENOSPC);
+    failed installations do not charge. Already writable PTEs need no new
+    charge until a seal write-protects them. Detached inodes and tmpfs retain
+    their existing memory quotas.
+- A sandbox started without `--store`, an unsandboxed process, and uncharged
+  metadata blocks can still fill the store and trip `StoreFull`. No headroom
+  threshold is applied: the blocks accepted pages will need at write-back,
+  including bitmaps, inode tables, extents and snapshot map pages, are not
+  bounded by anything countable when a write is accepted.
 
 **Shell commands** (USING.md gets each one):
 - `snap [label]`: takes a snapshot and prints its id;
@@ -10155,7 +10192,7 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     agent's environment is interim, until the keychain.
 
 **The sandbox and the step protocol.**
-- **`agent --api A:P [--mem SIZE] -- task text`**, a new shell command,
+- **`agent --api A:P [--mem SIZE] [--store SIZE] -- task text`**, a new shell command,
   starts the agent **in the background**:
   - It refuses to start with fewer than 61 free layers (60 steps, plus
     room).
@@ -10201,6 +10238,7 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     `/proc` and `/tmp`;
   - `--net allow=A:P`;
   - `--mem`, default 512 MiB;
+  - `--store`, snapshot data quota defaulting to 64 MiB (#663);
   - no capabilities, and `no_new_privs`.
 - **The control channel.** `agent` passes one extra descriptor: fd 3, an
   `AgentControl` file, installed after `node`'s image is loaded, with
@@ -14732,6 +14770,10 @@ charges with atomics and drops retired snapshots after both guards.
     (Lock 1 held), and from kreclaimd (no lock held), never from inside the
     frame allocator, which page-cache fills call under Locks 4 and 5; the
     allocator only sets the atomic LOW_MEM flag
+ 5a. Process store-quota accounting (SleepMutex, #663), during ext4 writes
+     or shared write faults. May allocate and take filesystem state/page
+     tables, never another inode's metadata/page cache or AddressSpace lock.
+     Snapshot closers publish epochs without acquiring this lock.
  6. Ext4 / Tmpfs filesystem lock (SleepMutex)
  6a. audit::Service::log (SleepMutex; C1, #660): serializes recovery,
     verification, bounded reads and the writer. Taken with no lock below Lock 0
