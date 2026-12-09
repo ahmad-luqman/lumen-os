@@ -395,13 +395,38 @@ move to a backlog issue.
 
 ## M12: GUI ecosystem and real hardware
 
-- **Wayland compositor bridge (optional GUI ecosystem):** expose a Wayland
-  socket (`wl_shm` first, then `virtio-gpu` 3D / Mesa) from Lumen's M4
-  compositor so unmodified Linux GUI apps (SDL/GTK/Qt/browsers) render in
-  Lumen windows. Brings in `signalfd`/`signalfd4` (libwayland-server's event
-  loop uses them for signal sources) and, if XWayland is in scope, SysV shared
-  memory (#432's `shm*` part, for MIT-SHM). Exit:
-  `scenario:test_wayland::test_weston_simple_shm_renders`.
+M12 has two halves: the Wayland bridge first, then the real-hardware half.
+The bridge's design is ARCHITECTURE section 11's "The Wayland bridge"
+(#PRNUM).
+
+The two choices, made by the user on 2026-12-09:
+
+- **The Wayland server runs in the kernel.** A kernel thread per client
+  speaks the protocol and owns its windows, as the PTY windows do. The byte
+  handling is a host-tested `no_std` crate, `lumen-wayland`. So M12 adds no
+  syscall: `signalfd` stays `-ENOSYS` by decision, since only a userspace
+  `libwayland-server` would need it.
+- **The scope is `wl_shm` clients, input, then real apps** (`foot`,
+  `gtk3-demo`). These go to the backlog: `virtio-gpu` 3D with Mesa/virgl,
+  `linux-dmabuf`, popups as windows, the clipboard, and XWayland (with
+  #432's SysV `shm*`, for MIT-SHM).
+
+**Lanes:** five PRs, one writer each, in four waves:
+- wave 1: W1 (the `lumen-wayland` codec crate) and I (the GUI image
+  `make rootfs-gui`, plus the raw-protocol probe client `wl_probe`);
+- wave 2: W2 (the server core);
+- wave 3: W3 (input: `wl_seat`);
+- wave 4: W4 (subsurfaces, server-side decorations, a data-device stub,
+  `foot` and `gtk3-demo`).
+
+| Feature | Exit criteria (tests) |
+|---|---|
+| W1: the wire-protocol codec. Framing, descriptor order, the object map, every limit, protocol tables generated from the vendored XML, the shm layout and transform helpers | `cargo:lumen-wayland` (including a seeded fuzz test: malformed streams never panic and always end in a message or an error) |
+| I: the GUI image. `make rootfs-gui` (deterministic) with a per-package file filter in `tools/alpine-lock.py`, so `weston-simple-shm` comes without `weston-clients`' 97 MiB closure; `wl_probe` | the harness tests for the file filter (including that each filtered binary's `DT_NEEDED` libraries are in the image) and the image's determinism test |
+| W2: the server core. `wayland start`/`stop`/`status`, the socket at `/tmp/wayland-0`, `wl_compositor` v4, `wl_shm`, `xdg_wm_base` v5 toplevels, `wl_output`, frame callbacks after a present, buffer release, protocol errors that end only the client, and the `surface` automation node | `scenario:test_wayland::test_weston_simple_shm_renders`, `scenario:test_wayland::test_probe_pixels_and_protocol_errors`, the W2 ktests |
+| W3: input. `wl_seat` with a keyboard (xkb keymaps per Lumen layout, sent as sealed memfds) and a pointer; `ui invoke` `type`/`key` on a `surface` node | `scenario:test_wayland::test_seat_delivers_keys_and_pointer`, `cargo:lumen-wayland` |
+| W4: real apps. `wl_subcompositor`, `zxdg_decoration_manager_v1` (server-side), a `wl_data_device_manager` stub | `scenario:test_wayland::test_foot_runs_a_shell` (heavy), `scenario:test_wayland::test_gtk3_demo_opens_a_window` (heavy) |
+
 - **Real hardware & product polish:** UEFI on a real x86-64 laptop, NVMe/AHCI,
   USB HID (xHCI), `e1000e` NIC, installer & login (`argon2`, on M11's `setuid`
   family), `uACPI` (if needed on target laptops), and a vDSO for
@@ -424,7 +449,7 @@ so the x86-64-only legacy calls still `-ENOSYS` (`creat`, `getdents`,
 Not in a milestone; revisit when a test of real software hits one:
 
 - **Backlog issues:** PI futexes (#397, libc-test's last real gap), musl after
-  1.2.5 (#398), SysV message queues and semaphores (#432), network edge cases
+  1.2.5 (#398), SysV IPC (#432; its `shm*` part would serve XWayland's MIT-SHM), network edge cases
   (#544, #545, #547), inotify naming edge cases (#622).
 - **Stays `-ENOSYS` by decision** (every known caller probes and falls back):
   `io_uring`, `pidfd_*`, `clone3`, `rseq`, `futex_waitv`, `userfaultfd`,

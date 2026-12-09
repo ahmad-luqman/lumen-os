@@ -16186,15 +16186,16 @@ anonymous inodes (`anon_inode:[eventfd]`, `anon_inode:[timerfd]`).
   `ktest:lumen_kernel::linux::evfd::eventfd_and_timerfd_syscall_edges_and_faults`
   and `scenario:test_linux_io::test_eventfd_and_timerfd` (section 15).
 
-## 11. GUI and the automation API (built in M4: designed in #146, built by #147 to #157)
+## 11. GUI and the automation API (built in M4: designed in #146, built by #147 to #157; the Wayland bridge designed in #PRNUM, M12)
 
 The desktop compositor and built-in toolkit windows run in the kernel on kernel
 threads (`kernel/src/desktop.rs`, `kernel/src/ui.rs`), and M5 WASM apps render
 into windows through the `lumen` host interface. In M11, M4's terminal windows
 (`kernel/src/termwin.rs`) attach to real `/dev/ptmx` PTYs so Linux shells and
 tools (`bash`, `vim`, `cargo`, `node`) run directly inside Lumen windows; an
-optional Wayland bridge (`wl_shm`, then `virtio-gpu` 3D / Mesa) in M12 allows
-unmodified Linux GUI apps to render through the same compositor. Each heading
+in-kernel Wayland server in M12 ("The Wayland bridge", below: `wl_shm`
+clients, input, then real apps; `virtio-gpu` 3D / Mesa is backlog) lets
+unmodified Linux GUI apps render through the same compositor. Each heading
 below names the issue that built M4.
 
 ### Desktop mode (#153)
@@ -17101,6 +17102,7 @@ impl Role { pub fn actions(self) -> &'static [ActionKind]; }
   | `menuitem` | none | `press` | `disabled`, `hidden` | the owner |
   | `terminal` (M11, T: a terminal window's grid) | `Text` (the visible rows, trailing spaces trimmed, ≤ 64 KiB) | `type <text>` (bytes to the program), `key <name>` (one named key, encoded as the keyboard does), `resize <cols>x<rows>` (PTY windows only), `focus` | `focused` | the owner |
   | `table` (M11, X: rows of cells, read-only) | `Text` (whole rows joined by `\n`, 5 cells per row joined by `\t`; both separators show as U+FFFD in `ui tree`; capped at `TABLE_TEXT_BYTES` = 4 KiB with a final `+N more\t\t\t\t` row when processes overflow) | `focus` | `focused`, `hidden` | the owner |
+  | `surface` (M12, W2: a Wayland client's toplevel) | `Text` (`pid=<pid> size=<w>x<h> commits=<n> frames=<n>`) | `focus`; `type <text>` and `key <name>` (W3) | `focused` | the owner (the client's server thread) |
 
   Every widget may carry `hidden` (#157: laid out past a bar's pinned
   widget: no bounds, not hit, and `ui invoke` refuses it, `not shown: it
@@ -17478,6 +17480,542 @@ Cost, for example (one TCG run on the text console; the times vary): about
 9 ms reading the pixels (interrupts off, under the lock), 62 to 64 ms
 encoding, 31 to 40 ms sending 47 to 63 KB of PNG. QEMU's UART doesn't pace
 output at the baud rate.
+
+### The Wayland bridge (M12, designed in #PRNUM)
+
+Unmodified Linux GUI programs draw in Lumen windows through a Wayland server
+that runs **in the kernel**, beside the compositor it feeds. It is the same
+arrangement as M11's PTY windows (`termwin.rs`): the kernel owns the window,
+and a Linux program reaches it through a file descriptor. This section is the
+design. M12's epic and lane issues are filed once it merges.
+
+**The two choices.** ROADMAP left two choices open, and the user made both
+on 2026-12-09:
+- **The server runs in the kernel, not in userspace.**
+  - A kernel thread owns a listening `AF_UNIX` socket. One kernel thread per
+    connection speaks the wire protocol and owns that client's windows.
+  - The protocol's byte handling is a host-tested `no_std` crate,
+    `crates/lumen-wayland`.
+  - The rejected alternative was a userspace bridge (`libwayland-server`,
+    or Rust `smithay`). It needs a new kernel interface for handing windows
+    and buffers from userspace to the compositor. It also needs `signalfd`
+    (libwayland-server's event loop uses it for signal sources), and that
+    stays `-ENOSYS` by decision (section 8, `ENOSYS_BY_DECISION`).
+  - In-kernel, the compositor reads a client's pixels straight from the
+    client's pool file, with `read_at` (below). So a client that truncates
+    its pool gets a protocol error, not a `SIGBUS` that a userspace server
+    would have to catch.
+- **Scope: `wl_shm` clients, input, then real apps.** Four lanes, in order:
+  1. the codec crate and the GUI image;
+  2. the server core: `weston-simple-shm` renders;
+  3. input (`wl_seat`);
+  4. `foot` and `gtk3-demo`.
+
+  These go to the backlog: `virtio-gpu` 3D with Mesa/virgl (QEMU's virgl
+  needs host GL, which headless macOS and CI runs don't have); `linux-dmabuf`;
+  XWayland with SysV shared memory (#432's `shm*` part, for MIT-SHM); and the
+  real-hardware half of M12.
+
+**What a client needs, measured.** These come from Alpine v3.21's own
+binaries (dynamic symbols and interface strings), not from recall.
+- **`weston-simple-shm`** (`weston-clients` 14.0.0) needs only
+  `libwayland-client.so.0` (1.23.1, which needs `libffi`) and musl. The
+  package's full closure is 56 packages and 97 MiB, because other clients in
+  it pull in Mesa and LLVM, but this one binary needs none of that.
+  - It uses `memfd_create`, `posix_fallocate`, `mmap`/`munmap`
+    (`MAP_SHARED`), `fcntl`, `sigaction`, and `mkostemp` + `unlink` as a
+    fallback.
+  - libwayland-client adds `socket`, `connect`, `sendmsg`/`recvmsg` with
+    `SCM_RIGHTS`, `poll`, `clock_gettime`, and pthread mutexes and condition
+    variables. Its `ffi_call` needs no executable trampolines.
+  - Lumen has all of these already (M9's `AF_UNIX`, M10's memfd, M8's
+    futexes). M12 adds **no syscall**, and `ENOSYS_BY_DECISION` is
+    unchanged.
+  - It binds `wl_compositor`, `wl_shm`, `xdg_wm_base`, `wl_seat` (for
+    `wl_keyboard`: Escape quits; optional) and `wl_output`.
+- **`foot` 1.19** also needs `wl_subcompositor`, `wl_data_device_manager`,
+  `zxdg_decoration_manager_v1` (optional), and the `wl_pointer` cursor path.
+  - Its libc set is all built: `epoll`, `timerfd`, `eventfd`,
+    `posix_openpt`, `fork`/`execvp`.
+  - It doesn't call `signalfd`.
+- **`gtk3-demo`** is measured in-guest by W4, from the server's own log of
+  binds and the client's error text. That is the only way to see which
+  missing global it gives up on.
+
+**Lanes.** One writer each. A lane starts once its dependencies have merged.
+Codex lanes come first, to use its resets before they expire (Dec 13 and
+Dec 26):
+
+| Lane | Wave | Depends on | Writer | Owns |
+|---|---|---|---|---|
+| W1: the codec crate | wave 1 | none | Codex | `crates/lumen-wayland` (new), its vendored protocol XML |
+| I: the GUI image and the probe client | wave 1 | none | agy | `tools/alpine-gui.txt` and `.lock`, `tools/alpine-lock.py`'s file filter, `tools/mkrootfs-gui.sh`, `make rootfs-gui`, `tools/linux-m12/wl_probe.c` |
+| W2: the server core | wave 2 | W1, I | Codex | `kernel/src/wayland/` (new), the `wayland` shell command, the desktop's present hook and wait set, `tests/scenarios/test_wayland.py` |
+| W3: input | wave 3 | W2 | agy | `kernel/src/wayland/seat.rs`, the keymaps, the `surface` node's `type`/`key` actions |
+| W4: real apps | wave 4 | W3 | Codex | `kernel/src/wayland/{subsurface,decoration,data_device}.rs`, `foot` and `gtk+3.0-demo` in the GUI lock |
+
+**Shared files.**
+- `kernel/src/desktop.rs`: W2 adds the present sequence and the wait set
+  (below). Nothing else changes.
+- `kernel/src/shell/commands.rs`: W2 registers `wayland`.
+- `kernel/src/linux/mod.rs`: W2 adds `XDG_RUNTIME_DIR=/tmp` and
+  `WAYLAND_DISPLAY=wayland-0` to `LINUX_ENVP` and `PTY_ENVP`.
+- `tests/scenarios/test_wayland.py`: W2 creates it, and W3 and W4 add their
+  tests.
+- `tools/harness/lumen_harness/klog.py`: each lane adds its own lines.
+
+#### The codec: `crates/lumen-wayland` (W1)
+
+A `no_std` + `alloc` crate with no kernel types, so every byte path is a
+host test.
+
+- **Protocol tables are generated, not hand-written.**
+  - `build.rs` reads the vendored `protocols/wayland.xml` (libwayland
+    1.23.1) and `protocols/xdg-shell.xml` (wayland-protocols 1.38).
+  - W4 adds `xdg-decoration-unstable-v1.xml`.
+  - The XML files are MIT-licensed and keep their copyright headers.
+  - It emits, per interface: its name, its version, and each request's and
+    event's signature (`i u f s o n a h`, with the `?` nullable flag and
+    `since` version). It also emits typed enums for errors and enum
+    arguments.
+  - The parser is the `quick-xml` build-dependency. It runs on the host, so
+    the kernel image gets only the generated tables.
+- **Framing.**
+  - A message is a header (object id `u32`, then `size << 16 | opcode`) and
+    its arguments, 32-bit aligned, little-endian.
+  - `Decoder::next(&mut self, bytes, fds) -> Result<Option<Message>, WireError>`
+    takes the bytes received so far and the queue of descriptors received
+    with them. It returns one message once it is complete.
+  - Each `h` argument takes the oldest queued descriptor, in order, as
+    libwayland does (`connection.c`, `wl_connection_demarshal`).
+- **Limits.** A message can't break them; the client's connection ends
+  instead:
+  - a message is at most 4096 bytes (`WL_MAX_MESSAGE_SIZE`);
+  - size < 8, or not a multiple of 4: `WireError::BadSize`;
+  - a string must be NUL-terminated inside its length, and valid UTF-8 for
+    titles and app ids;
+  - an `h` argument with no queued descriptor: `WireError::MissingFd`;
+  - at most 28 descriptors per `recvmsg` (`MAX_FDS_OUT`) and 64 held per
+    client;
+  - a `new_id` must be a free slot no further than one past the highest
+    id in use, as libwayland's `wl_map_insert_at` requires (else
+    `wl_display.error invalid_object`, "invalid new id"). Client ids run
+    from 1 to 0xfeffffff, server ids from 0xff000000.
+- **The object map** (`ObjectMap`) holds at most 4096 live objects per
+  client.
+  - A destroyed client id is free for reuse once the server has sent
+    `wl_display.delete_id` for it.
+  - A request to an unknown id is `wl_display.error invalid_object`
+    ("invalid object N").
+- **Encoding.** `Encoder` writes events into a bounded outgoing buffer
+  (64 KiB per client) and queues their descriptors.
+  - When the buffer is full, the call returns `WireError::Backlog`, and the
+    server ends the connection with one `WARN`.
+  - libwayland also ends a client whose outgoing buffer fills. Either way,
+    a client that stops reading can't make the kernel allocate without
+    bound.
+- **Pure helpers, host-tested here:**
+  - `shm::BufferLayout::new(pool_size, offset, width, height, stride,
+    format)`: every `wl_shm_pool.create_buffer` check, with overflow-checked
+    arithmetic;
+  - `transform::to_surface(rect, transform, scale, buffer_size)`: maps
+    damage between buffer and surface coordinates, for all eight
+    `wl_output.transform` values and any integer scale;
+  - `damage::Region`: a bounded rectangle union (at most 32 rectangles,
+    then their bounding box), as `desktop::Damage` does;
+  - `keymap::evdev(KeyCode) -> Option<u32>` (W3);
+  - `Serial`: a per-client wrapping `u32`.
+- **Tests** (`cargo:lumen-wayland`):
+  - round trips of every argument type;
+  - descriptor ordering across partial reads;
+  - every `WireError`;
+  - a message split at each byte offset decodes the same;
+  - the transform table against hand-worked examples;
+  - a fuzz-style test: 10,000 seeded random and mutated streams, where
+    decoding never panics, never allocates past the limits, and always ends
+    in a message or an error.
+
+#### The GUI image and the probe (I)
+
+- **`make rootfs-gui`** builds `build/alpine-gui.ext4` deterministically, as
+  `rootfs-dev` does: the minirootfs plus `tools/alpine-gui.lock`.
+- **A per-package file filter** is new in `tools/alpine-lock.py`. A line
+  `weston-clients usr/bin/weston-simple-shm` in `tools/alpine-gui.txt`
+  works like this:
+  - the package is locked and its sha256 checked as usual;
+  - only the listed paths are extracted;
+  - its dependencies aren't followed. The listed binary's real needs
+    (`wayland-libs-client`, `libffi`) are named on their own lines.
+
+  A harness test checks that each filtered binary's `DT_NEEDED` libraries
+  are in the image. That way, the filter can't drop a library the binary
+  needs.
+- The lead uploads the new `.apk` files to the `alpine-apk-mirror` release
+  before the lane's CI run. W4 adds `foot`, `font-dejavu` and
+  `gtk+3.0-demo` the same way.
+- **`tools/linux-m12/wl_probe.c`** is the deterministic test client.
+  - It is a static binary built with zig, as `tools/linux-m11/*.c` are.
+  - It speaks the wire protocol by hand, with no libwayland, so it can also
+    send what libwayland never would.
+  - Modes:
+    - `wl_probe paint`: one 64x48 XRGB8888 toplevel titled `wl_probe`, in
+      four solid quadrants (`#ff0000`, `#00ff00`, `#0000ff`, `#ffffff`). It
+      waits for its first frame callback, then prints
+      `ready <window title>`, then sleeps until killed.
+    - `wl_probe frames N`: commits N frames, each one after the previous
+      frame's callback, then prints `frames N` and exits 0.
+    - `wl_probe bad <case>`: sends one malformed request and prints the
+      `wl_display.error` it gets back as `error <object> <code> <message>`,
+      then exits 0. A close with no error event exits 1. The cases are
+      `opcode`, `object`, `size`, `fd`, `newid`, `stride`, `format`,
+      `shrink` and `truncate` (`truncate` shrinks the memfd under a live
+      buffer, then commits).
+    - `wl_probe seat` (W3): binds `wl_seat` and prints one line per
+      keyboard or pointer event: `key <evdev> <state>`,
+      `button <code> <state>`, `enter`, `leave`, `modifiers <depressed>`.
+
+#### The server (W2)
+
+**Starting it.**
+- The shell command `wayland start` starts the server, and `wayland stop`
+  stops it. `wayland status` prints the socket, then one row per client:
+  its pid, uid, objects, windows, commits and frames.
+- It needs the desktop (`wayland: needs the desktop (desktop)`) and a
+  writable `/tmp`.
+- `start` binds the listening socket at `/tmp/wayland-0`, then sets its mode
+  to 0666, so any local user can connect, as with X11's
+  `/tmp/.X11-unix`.
+- `/tmp` is a tmpfs, so no stale socket survives a reboot. If the path
+  already exists, `start` refuses: `wayland: /tmp/wayland-0 exists`.
+- Clients find it through `XDG_RUNTIME_DIR=/tmp` and
+  `WAYLAND_DISPLAY=wayland-0`, which every Linux process the kernel starts
+  now gets. libwayland-client connects to
+  `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` and doesn't check that directory's
+  mode.
+- **Sandboxes see it only if granted (Principle 2).** A sandbox with its
+  own mount namespace and its own `/tmp` can't reach the socket. A
+  `sandbox --bind /tmp/wayland-0` grants it.
+- The socket is a pathname socket, so it works across network namespaces,
+  as on Linux.
+
+**Threads.**
+- The `wayland-accept` kernel thread blocks in `accept`. It reads the peer's
+  `SO_PEERCRED` and starts one `wayland-<pid>` thread per client.
+- At most `MAX_CLIENTS` (8) at once. The ninth connection is closed at once
+  with `WARN  wayland: refusing client pid P: 8 clients connected`.
+- The kernel's socket calls need kernel-buffer I/O outside ktests.
+  W2 makes `UserIovec`'s kernel source (today behind `cfg(feature =
+  "ktest")`, `SendIo::kernel`) a normal constructor. Received
+  `InFlightFile`s become `Arc<KernelFile>`s owned by the client's thread,
+  never installed in any fd table.
+- **A client thread owns all its state:** its object map, its surfaces and
+  every `desktop::WindowHandle` of its windows (`Send`, not `Sync`, as
+  M4 designed). No other thread touches them, so per-client state needs no
+  lock.
+- **It waits on one wait set:**
+  - its socket's `KernelPollHead` (readable or hung up);
+  - every window's events;
+  - every window's presents (below);
+  - the server's stop flag.
+- **The wait set is new in `desktop.rs`:**
+  `desktop::WaitSet::wait_until(&[&WindowHandle], deadline, extra: &dyn Pollable)`.
+  - It subscribes to everything before its final check, so no wakeup is
+    lost (the M11 PTY window's rule).
+  - Like `wait_event`, it sets each window's idle bit while it blocks, so
+    `settled` still means every owner drained its events.
+  - It is built on the same private `Window::wait` path as every other
+    wait.
+- The thread **never holds a desktop or socket lock while it reads a
+  pool**. A pool may be an ext4 file whose read sleeps.
+
+**Globals and versions.** The server advertises only these. A bind above a
+global's version is `wl_display.error invalid_object`, as libwayland
+answers.
+
+| Global | Version | Notes |
+|---|---|---|
+| `wl_compositor` | 4 | `wl_surface` with `damage_buffer`; `wl_region` is stored but only the opaque region is read (unused: windows are opaque) |
+| `wl_shm` | 1 | formats `ARGB8888` (0) and `XRGB8888` (1), the two the protocol requires; any other is `invalid_format` |
+| `xdg_wm_base` | 5 | toplevels; `wm_capabilities` lists `minimize` only; popups are dismissed (below) |
+| `wl_output` | 4 | one output, the screen: mode `width x height @ 60 Hz`, scale 1, name `LUMEN-1`, make `Lumen`, model `virtual` |
+| `wl_seat` | 5 (W3) | `pointer` and `keyboard` |
+| `wl_subcompositor` | 1 (W4) | |
+| `wl_data_device_manager` | 3 (W4) | a stub (below) |
+| `zxdg_decoration_manager_v1` | 1 (W4) | always `server_side` |
+
+**Pools and buffers.**
+- **`wl_shm.create_pool(fd, size)`:**
+  - `size ≤ 0` is `invalid_stride` ("invalid size"), as libwayland
+    answers.
+  - The descriptor must be a regular file (memfd, tmpfs or ext4) of at
+    least `size` bytes. Anything else is `invalid_fd`, the code libwayland
+    posts when its `mmap` fails.
+  - The pool keeps the file (`Arc<KernelFile>`), not a mapping. Nothing is
+    mapped into the kernel.
+- `wl_shm_pool.resize` may only grow. A shrink is `invalid_stride`
+  ("shrinking pool invalid"), as libwayland answers. `wl_shm`'s error enum
+  has only `invalid_format`, `invalid_stride` and `invalid_fd`.
+- **`create_buffer`** checks `BufferLayout::new`. Each failure is the
+  `wl_shm` error libwayland posts:
+  - offset < 0, width or height ≤ 0, or offset + stride x height past the
+    pool, overflow-checked: `invalid_stride` (libwayland uses that code for
+    every size error);
+  - stride < width x 4: `invalid_stride`. **Lumen departs:** libwayland
+    checks only stride < width, because it doesn't know the format's bytes
+    per pixel. No real client passes a smaller stride;
+  - a format not offered: `invalid_format`.
+  - A buffer larger than the screen is valid. It fails only when it would
+    open or resize a window (below).
+- **The compositor never maps client memory.** At a commit, the client
+  thread copies each damaged row from the pool file into the window's
+  owner surface with `read_at`, then calls `WindowHandle::commit(rects)`.
+  - Both are M4's existing paths: an owner draws, then commits.
+  - It then sends `wl_buffer.release` at once. The pixels are copied, so
+    the client may reuse the buffer, as Weston's shm path does after its
+    upload.
+- **A short read** means the client shrank the file under a live buffer.
+  The server sends `wl_display.error(buffer, invalid_fd, "error accessing
+  SHM buffer")`, libwayland's text, and ends the connection. There is no
+  `SIGBUS` handler, because nothing is mapped.
+- **`ARGB8888`** is shown opaque: the alpha byte is dropped, as Lumen
+  windows are opaque. W4's subsurfaces blend their alpha into the
+  parent's (below).
+- **Buffer scale and transform** go through `transform::to_surface`.
+  - The window's client size is the buffer size, transformed and divided
+    by the scale.
+  - A scale above 1 is sampled nearest-pixel. Every advertised output has
+    scale 1, so clients don't ask for one.
+
+**Windows.**
+- `xdg_wm_base.get_xdg_surface` then `get_toplevel` makes a toplevel, but
+  **no window yet**.
+- **The first commit**, with no buffer, is answered with
+  `xdg_toplevel.configure(0, 0, [])` then `xdg_surface.configure(serial)`.
+  Width and height 0 mean "you choose", because Lumen windows can't be
+  resized by dragging.
+  - Attaching a buffer before acking the configure is
+    `xdg_surface.error unconfigured_buffer`.
+- **The first commit with a buffer** opens the window:
+  `desktop::open_window(title, w, h)`. The title is the toplevel's title,
+  else its app id, else `wayland`.
+  - `OpenError::TooMany` or `TooBig` is a protocol error
+    (`wl_display.error no_memory`, with the reason as the message).
+  - At most 4 windows per client.
+- A commit with a new buffer size calls `WindowHandle::resize`.
+- **A null attach unmaps:** the handle is dropped, and the window closes.
+  The next buffer opens a new window, with a new id (ids are never reused
+  in a boot).
+- `set_title` updates the window's title.
+- `set_minimized` minimizes the window (`lumen-wm`'s minimize).
+- `set_maximized`, `set_fullscreen`, `move`, `resize`, `set_parent` and
+  the size hints are accepted and ignored. A configure follows, as the
+  protocol asks.
+- **Focus:** on `FocusGained` and `FocusLost`, the server sends a configure
+  with and without `activated`.
+- **Close:** the close box or `ui invoke <root> close` sends
+  `xdg_toplevel.close`. The window stays until the client destroys or
+  unmaps it, so a client may ask "save changes?".
+- **Disconnect:** a hangup, a protocol error, or `wayland stop` drops every
+  handle, so all the client's windows close. The client's files are
+  released.
+- **Popups:** `get_popup` gets a configure, then `xdg_popup.popup_done` at
+  once. The compositor may dismiss a popup at any time, and Lumen has no
+  window kind for one yet (backlog).
+
+**Frame callbacks and presents.**
+- `wl_surface.frame` callbacks are answered with `done(time_ms)` once the
+  compositor has **presented** a commit that includes them. `time_ms` is
+  `time::now_ns() / 1_000_000` as a wrapping `u32`.
+- **The desktop gains a present sequence per window.**
+  - `WindowHandle::commit` returns the commit's sequence number.
+  - Each presenting pass records, for every window in its scene that isn't
+    minimized, the newest sequence it composed. It then wakes the window's
+    owner after `COMPOSITOR` is released.
+  - The wake path is the existing `desktop::Waker` one. It doesn't
+    allocate, and runs under no lock of the owner's.
+- **A minimized window, or a desktop paused at the cut, presents
+  nothing**, so its callbacks wait. That is Wayland's throttling: a hidden
+  client stops drawing.
+- An owner never waits for a present itself: M4's rule holds. Only the
+  wait set sees presents.
+
+**Errors and limits.** A client can't make the kernel do any of these:
+- **Panic.** Every decode path returns `WireError`. A protocol error
+  sends `wl_display.error`, flushes, and closes.
+- **Allocate without bound.** The limits:
+  - per client: 4096 objects, 64 descriptors, 4 windows, a 64 KiB
+    outgoing buffer, and a 4 KiB incoming message;
+  - window surfaces: M4's `MAX_WINDOWS` (32) and screen-size cap;
+  - `try_reserve` for each surface (`OpenError::OutOfMemory`).
+- **Block another client, or the compositor.** Each client has its own
+  thread. Sends to a client never block: a full socket queues into the
+  64 KiB buffer, and past that the client is dropped.
+- **Read outside its pool.** `BufferLayout` is checked at create, and the
+  pool may only grow.
+
+**Automation.**
+- A Wayland window's root is role `window`, as every window's is. Its
+  name is the title.
+- **One child node, role `surface`** (new, added to the roles table):
+  - **name:** the app id, or `surface`;
+  - **value:** `Text`, `pid=<pid> size=<w>x<h> commits=<n> frames=<n>`.
+    `commits` counts commits with a buffer. `frames` counts frame
+    callbacks answered.
+  - **actions:** `focus`, plus `type <text>` and `key <name>` from W3.
+- `ui tree` shows a client's progress without timing: two reads with a
+  larger `commits` prove it is drawing.
+
+**Locks.**
+- `wayland::SERVER`, a `SleepMutex<Server>` holding the listener, the
+  client list (pid, thread, counters for `wayland status`) and the stop
+  flag. It is a leaf: nothing else is taken under it, and no socket or file
+  I/O happens under it.
+- Per-client state has no lock: its thread owns it.
+- The desktop's new present sequence lives under the window's existing
+  lock and `COMPOSITOR`, in their existing order (section 9). The wake
+  happens after both are released.
+- No allocation happens under the page-table or frame-allocator locks (the
+  server takes neither).
+
+**Log lines** (added to `klog.py` by W2):
+- `INFO  wayland: listening on /tmp/wayland-0`
+- `INFO  wayland: client pid P (comm) connected`
+- `INFO  wayland: client pid P: window N opened (title)`
+- `INFO  wayland: client pid P disconnected: <reason>`. The reason is
+  `hangup`, `stopped`, or `protocol error on <interface>@<id>: <code> <message>`.
+- `WARN  wayland: refusing client pid P: 8 clients connected`
+- `WARN  wayland: client pid P is not reading: dropped`
+- `INFO  wayland: stopped`
+
+#### Input: `wl_seat` (W3)
+
+- **The seat:** one `wl_seat` named `seat0`, with capabilities `pointer |
+  keyboard`.
+- **Keyboard focus is the window manager's focus.**
+  - `wl_keyboard.enter` is sent on `FocusGained`, with the keys held as an
+    empty array, since none are delivered to a window before its focus.
+  - `leave` is sent on `FocusLost`, `Lost` and unmap.
+- **Keys:**
+  - each `KeyEvent` press or release becomes `wl_keyboard.key(serial,
+    time, evdev, state)`, with `keymap::evdev(code)` mapping Lumen's
+    physical `KeyCode` to the evdev code;
+  - repeats from Lumen's keyboard are dropped (a press while already
+    pressed). Clients repeat on their own from
+    `repeat_info(rate 25, delay 600)`;
+  - `modifiers` is sent when `Mods` changes. It uses the keymap's
+    standard indices (Shift 0, Lock 1, Control 2, Mod1 3, Mod2 4, Mod4 6,
+    Mod5 7).
+- **The keymap:** `wl_keyboard.keymap(XKB_V1, fd, size)`.
+  - The fd is a sealed, read-only memfd holding the text keymap for the
+    active Lumen layout.
+  - The fd is private to each client: mapping it `MAP_PRIVATE` is
+    required since `wl_seat` v7, and allowed before.
+  - One keymap per Lumen layout, under `kernel/assets/xkb/`. Each is
+    generated once with `xkbcli compile-keymap --rules evdev --model pc105
+    --layout <xkb name>` from the pinned image's `xkeyboard-config`, with
+    that command and version in a header comment.
+  - A host test checks that every Lumen layout has a keymap, and that every
+    evdev code `keymap::evdev` can produce is in each one.
+  - A layout switch sends a new keymap to every keyboard.
+- **The pointer:**
+  - `wl_pointer.enter` at a window's first pointer event after a leave;
+  - `motion` for each `PointerMove`;
+  - `button` for `PointerDown`/`PointerUp` (`BTN_LEFT` 0x110, `BTN_RIGHT`
+    0x111, `BTN_MIDDLE` 0x112);
+  - `frame` after each, as v5 asks;
+  - `leave` on `FocusLost`, `Lost` and unmap.
+
+  Lumen's events have no wheel, so there is no `axis`. Its pointer events
+  go to the window under the pointer or the grab, as M4's do.
+- **Cursors:** `set_cursor` is accepted, and its surface gets the cursor
+  role. Its commits are released without being drawn, because Lumen draws
+  its own pointer.
+- **The `surface` node gains `type <text>` and `key <name>`.**
+  - Each character becomes a press and a release through the active
+    layout's keymap. A character the layout can't type answers `Failed`.
+  - Named keys use the T lane's names. This lets `ui invoke` drive a
+    Wayland app as it drives a terminal window.
+- **Log line:** `INFO  wayland: client pid P bound wl_seat`.
+
+#### Real apps (W4)
+
+- **`wl_subcompositor`:** subsurfaces are composited by the client thread
+  into the toplevel's owner surface, before the commit. Each layer is drawn
+  over the one below it in stacking order, ARGB premultiplied.
+  - Synchronized subsurfaces cache their state until the parent's commit.
+    Desynchronized ones apply at their own commit.
+  - `place_above`/`place_below` and `set_position` follow the protocol.
+  - The window's size is the toplevel's buffer size. Subsurfaces are
+    clipped to it.
+- **`zxdg_decoration_manager_v1`:** every toplevel is configured
+  `server_side`. Lumen draws the frame, so `foot` draws none.
+  - GTK3 doesn't use this protocol and draws its own decorations inside
+    Lumen's frame. The extra frame is accepted.
+- **`wl_data_device_manager` is a stub.**
+  - `get_data_device` returns a device that never offers.
+  - `create_data_source` is accepted. `set_selection` is ignored.
+  - Clipboard and drag-and-drop are backlog.
+- **`gtk3-demo`:** W4 adds whatever else it binds, as measured in-guest,
+  if it is a stub of this size. Anything bigger is filed as an issue, and
+  its row says what is missing.
+
+#### Tests
+
+- **W1:** `cargo:lumen-wayland`, the codec tests listed above.
+- **I:**
+  - harness tests for the file filter (the lock line's syntax; only the
+    listed paths extracted; the `DT_NEEDED` check);
+  - `make rootfs-gui` built twice, byte-identical, as the other images'
+    determinism tests do.
+- **W2, the exit criterion:**
+  `scenario:test_wayland::test_weston_simple_shm_renders`.
+  1. With the desktop up and the GUI image attached, `wayland start`.
+  2. `terminal linux /usr/bin/weston-simple-shm` starts the client, in a
+     PTY window, so the serial shell stays free.
+  3. `ui tree` shows a window `simple-shm` whose `surface` node says
+     `size=250x250`.
+  4. A second `ui tree` read shows `commits` larger than the first, and
+     `frames ≥ 2`. That proves frame callbacks drive it, with no timing.
+  5. A screenshot of the window's client area has at least two distinct
+     colours.
+  6. `ui invoke <root> close` makes simple-shm exit. Its window leaves
+     the tree, and `wayland status` lists no client.
+
+  The test needs no golden image: simple-shm animates by the clock, so its
+  pixels differ on every run.
+- **W2:** `scenario:test_wayland::test_probe_pixels_and_protocol_errors`.
+  - `wl_probe paint` gives exact pixels at the four quadrants' centres.
+  - `wl_probe frames 3` exits 0.
+  - Each `wl_probe bad <case>` prints the expected error line, and the
+    `disconnected: protocol error` log names it.
+  - After all the cases, the shell still answers, and no window or client
+    is left.
+- **W2 ktests:**
+  - `wayland_refuses_ninth_client`;
+  - `wayland_window_closes_on_disconnect`;
+  - `wayland_frame_done_only_after_present` (a minimized window gets no
+    `done`);
+  - `wayland_short_pool_read_is_invalid_fd`;
+  - `desktop_wait_set_loses_no_wakeup`;
+  - `wayland_backlog_drops_a_client_that_does_not_read`.
+- **W3:** `scenario:test_wayland::test_seat_delivers_keys_and_pointer`.
+  - `wl_probe seat` in a focused window gets `enter`, then QMP
+    `send-key a` gives `key 30 1`/`key 30 0`.
+  - A QMP click in the window gives `button 272 1`/`0`.
+  - `ui invoke <surface> type hi` gives the keys for `h` and `i`.
+  - Focusing another window gives `leave`.
+- **W3 host tests:** `cargo:lumen-wayland`'s keymap tests (every layout,
+  every code).
+- **W4:** `scenario:test_wayland::test_foot_runs_a_shell` (heavy).
+  - `foot` opens a window titled `foot`.
+  - `ui invoke <surface> type 'echo ok > /tmp/foot-ok'` then `key Enter`.
+  - `cat /tmp/foot-ok` on the serial shell prints `ok`.
+- **W4:** `scenario:test_wayland::test_gtk3_demo_opens_a_window` (heavy).
+  `ui tree` shows a window whose `surface` value has `commits ≥ 1`.
+
+All of them follow the busy-host rule. Each step is an effect confirmed
+before the next (`ui tree` counters, a file's contents, the probe's lines),
+never a time bound.
 
 ## 12. The Claude service (M11 builds the sandboxed agent, C; the rest planned)
 
