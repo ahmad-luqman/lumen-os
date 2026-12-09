@@ -17590,7 +17590,8 @@ host test.
     libwayland does (`connection.c`, `wl_connection_demarshal`).
 - **Limits.** A message can't break them; the client's connection ends
   instead:
-  - a message is at most 4096 bytes (`WL_MAX_MESSAGE_SIZE`);
+  - a message is at most 4096 bytes, libwayland-server's default buffer
+    size (`WL_BUFFER_DEFAULT_MAX_SIZE`, `wayland-private.h:51`);
   - size < 8, or not a multiple of 4: `WireError::BadSize`;
   - a string must be NUL-terminated inside its length, and valid UTF-8 for
     titles and app ids;
@@ -17752,9 +17753,10 @@ answers.
     posts when its `mmap` fails.
   - The pool keeps the file (`Arc<KernelFile>`), not a mapping. Nothing is
     mapped into the kernel.
-- `wl_shm_pool.resize` may only grow. A shrink is `invalid_stride`
-  ("shrinking pool invalid"), as libwayland answers. `wl_shm`'s error enum
-  has only `invalid_format`, `invalid_stride` and `invalid_fd`.
+- `wl_shm_pool.resize` may only grow. A shrink is `invalid_fd`
+  ("shrinking pool invalid"), as libwayland answers (`wayland-shm.c:280`).
+  `wl_shm`'s error enum has only `invalid_format`, `invalid_stride` and
+  `invalid_fd`.
 - **`create_buffer`** checks `BufferLayout::new`. Each failure is the
   `wl_shm` error libwayland posts:
   - offset < 0, width or height ≤ 0, or offset + stride x height past the
