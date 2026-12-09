@@ -1280,7 +1280,9 @@ crate::ktest!(
                 _ => return Err("registry read"),
             }
         }
-        kassert_eq!(received, 680 * 156);
+        // 156 bytes of W2/W3 globals, plus W4's wl_subcompositor (40),
+        // wl_data_device_manager (44) and zxdg_decoration_manager_v1 (48).
+        kassert_eq!(received, 680 * (156 + 40 + 44 + 48));
         let cb = r.id();
         r.request(1, 0, &[cb])?;
         Ok(())
@@ -2799,6 +2801,291 @@ crate::ktest!(
                 if m == format!("client buffer full after {completed} characters")));
             kassert_eq!(r.client.encoder.batch().0.len(), before + bytes);
         }
+        Ok(())
+    }
+);
+
+// W4 exercises the actual wire dispatcher, copied pixels and present sequence.
+impl Rig {
+    fn bind_w4(&mut self, name: u32) -> Result<u32> {
+        let (interface, version) = GLOBALS[(name - 1) as usize];
+        let id = self.id();
+        let mut body = name.to_le_bytes().to_vec();
+        body.extend(wire_string(interface.name));
+        body.extend(version.to_le_bytes());
+        body.extend(id.to_le_bytes());
+        self.raw(2, 0, body, vec![])?;
+        Ok(id)
+    }
+    fn plain_surface(&mut self) -> Result<u32> {
+        let id = self.id();
+        self.send(3, 0, &[id])?;
+        Ok(id)
+    }
+    fn sub(&mut self, manager: u32, sid: u32, parent: u32) -> Result<u32> {
+        let id = self.id();
+        self.send(manager, 1, &[id, sid, parent])?;
+        Ok(id)
+    }
+    fn solid(&mut self, pixel: u32, argb: bool) -> Result<(u32, Arc<dyn lumen_vfs::VfsInode>)> {
+        let (pool, mut buffer, inode) = self.buffer(4, 4)?;
+        inode
+            .write_at(0, &[pixel; 16].iter().flat_map(|p| p.to_le_bytes()).collect::<Vec<_>>())
+            .map_err(|_| memory("pixels"))?;
+        if argb {
+            buffer = self.id();
+            self.send(pool, 0, &[buffer, 0, 4, 4, 16, 0])?;
+        }
+        Ok((buffer, inode))
+    }
+    fn attach_commit(&mut self, sid: u32, buffer: u32) -> Result<()> {
+        self.send(sid, 1, &[buffer, 0, 0])?;
+        self.send(sid, 9, &[0, 0, 4, 4])?;
+        self.send(sid, 6, &[])
+    }
+}
+
+crate::ktest!(
+    fn wayland_subsurface_sync_desync_caching() {
+        let desktop = Desktop::without_screen();
+        let mut r = Rig::new(Hub::new(desktop.clone()), 1)?;
+        let manager = r.bind_w4(6).map_err(|_| "manager")?;
+        let (root, _, _) = r.surface().map_err(|_| "root")?;
+        let child = r.plain_surface().map_err(|_| "child")?;
+        let sub = r.sub(manager, child, root).map_err(|_| "sub")?;
+        let (blue, _) = r.solid(0xff, false).map_err(|_| "blue")?;
+        let (red, red_file) = r.solid(0xff0000, false).map_err(|_| "red")?;
+        r.attach_commit(root, blue).map_err(|_| "map")?;
+        r.clear();
+        let cb = r.id();
+        r.request(child, 3, &[cb])?;
+        r.attach_commit(child, red).map_err(|_| "cache")?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff));
+        kassert!(!r.events().contains(&(red, 0)));
+        desktop.present_for_test();
+        r.client.service().map_err(|_| "service")?;
+        kassert!(!r.events().contains(&(cb, 0)));
+        // Uncommitted null attach must not overwrite the cache being applied.
+        r.request(child, 1, &[0, 0, 0])?;
+        r.request(root, 6, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff0000));
+        kassert!(r.events().contains(&(red, 0)));
+        kassert!(!r.events().contains(&(cb, 0)));
+        desktop.present_for_test();
+        r.client.service().map_err(|_| "present")?;
+        kassert!(r.events().contains(&(cb, 0)));
+        // A released buffer can change; restacking/parent commits cannot read it again.
+        red_file.truncate(0).map_err(|_| "truncate")?;
+        r.request(root, 6, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff0000));
+        r.request(child, 6, &[])?;
+        r.request(sub, 5, &[])?; // set_desync flushes the cached null immediately.
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff));
+        let (green, _) = r.solid(0xff00, false).map_err(|_| "green")?;
+        let pending_root_cb = r.id();
+        r.request(root, 3, &[pending_root_cb])?;
+        r.attach_commit(child, green).map_err(|_| "desync")?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff00));
+        desktop.present_for_test();
+        r.client.service().map_err(|_| "child present")?;
+        kassert!(!r.events().contains(&(pending_root_cb, 0)));
+        r.request(root, 6, &[])?;
+        desktop.present_for_test();
+        r.client.service().map_err(|_| "root present")?;
+        kassert!(r.events().contains(&(pending_root_cb, 0)));
+        let grand = r.plain_surface().map_err(|_| "grandchild")?;
+        let gs = r.sub(manager, grand, child).map_err(|_| "grand sub")?;
+        r.request(gs, 5, &[])?;
+        r.request(sub, 4, &[])?; // synchronized ancestor overrides desynchronized child.
+        r.attach_commit(grand, blue).map_err(|_| "grand cache")?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff00));
+        r.request(root, 6, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff));
+        // A mode request without cached surface state must not act as a commit.
+        r.request(gs, 1, &[2, 0])?;
+        r.request(sub, 5, &[])?;
+        r.request(sub, 5, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff));
+        r.request(child, 6, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff00));
+        kassert_eq!(r.pixel(root, 2, 0), Some(0xff));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_subsurface_bad_parent_and_detached_caps() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let manager = r.bind_w4(6).map_err(|_| "manager")?;
+        let root = r.plain_surface().map_err(|_| "root")?;
+        let child = r.plain_surface().map_err(|_| "child")?;
+        r.sub(manager, child, root).map_err(|_| "sub")?;
+        kassert!(
+            matches!(r.sub(manager, root, child), Err(Fault::Protocol(e)) if e.interface=="wl_subcompositor" && e.code==0)
+        );
+        // Use fresh connections after fatal protocol errors (new_id reservations remain live).
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 2)?;
+        let manager = r.bind_w4(6).map_err(|_| "manager")?;
+        let root = r.plain_surface().map_err(|_| "root")?;
+        for _ in 0..16 {
+            let child = r.plain_surface().map_err(|_| "child")?;
+            r.sub(manager, child, root).map_err(|_| "sixteen")?;
+        }
+        let child = r.plain_surface().map_err(|_| "child")?;
+        kassert!(matches!(r.sub(manager, child, root), Err(Fault::Protocol(e)) if e.object_id==1 && e.code==2));
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 3)?;
+        let manager = r.bind_w4(6).map_err(|_| "manager")?;
+        let root = r.plain_surface().map_err(|_| "root")?;
+        let mut tail = root;
+        for _ in 0..4 {
+            let child = r.plain_surface().map_err(|_| "child")?;
+            r.sub(manager, child, tail).map_err(|_| "depth four")?;
+            tail = child;
+        }
+        let new_root = r.plain_surface().map_err(|_| "new root")?;
+        // Attaching a pre-grown detached tree must include the entire descendant depth.
+        kassert!(
+            matches!(r.sub(manager, root, new_root), Err(Fault::Protocol(e)) if e.code==2 && e.message=="subsurface tree exceeds depth 4")
+        );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_subsurface_stacking_position_alpha_and_destroy() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let manager = r.bind_w4(6).map_err(|_| "manager")?;
+        let (root, _, _) = r.surface().map_err(|_| "root")?;
+        let a = r.plain_surface().map_err(|_| "a")?;
+        let b = r.plain_surface().map_err(|_| "b")?;
+        let sa = r.sub(manager, a, root).map_err(|_| "sa")?;
+        let sb = r.sub(manager, b, root).map_err(|_| "sb")?;
+        let (blue, _) = r.solid(0xff, false).map_err(|_| "blue")?;
+        let (red, _) = r.solid(0xff0000, false).map_err(|_| "red")?;
+        let (green, _) = r.solid(0x80008000, true).map_err(|_| "alpha")?;
+        r.attach_commit(a, red).map_err(|_| "a commit")?;
+        r.attach_commit(b, green).map_err(|_| "b commit")?;
+        r.attach_commit(root, blue).map_err(|_| "root commit")?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0x7f8000));
+        kassert_eq!(r.client.counters.memory.load(Ordering::Acquire), 16 * 4 * 5);
+        r.request(sb, 3, &[a])?; // below sibling is double-buffered.
+        kassert_eq!(r.pixel(root, 0, 0), Some(0x7f8000));
+        r.request(root, 6, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff0000));
+        r.request(sb, 2, &[a])?;
+        r.request(sb, 1, &[2, 0])?;
+        r.request(root, 6, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff0000));
+        kassert_eq!(r.pixel(root, 2, 0), Some(0x7f8000));
+        r.request(sa, 3, &[root])?;
+        r.request(root, 6, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff));
+        kassert_eq!(r.pixel(root, 2, 0), Some(0x00807f));
+        r.request(sb, 0, &[])?;
+        kassert_eq!(r.pixel(root, 2, 0), Some(0xff));
+        r.request(a, 0, &[])?; // surface destruction removes the tree link too.
+        r.request(root, 6, &[])?;
+        kassert_eq!(r.pixel(root, 0, 0), Some(0xff));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_decoration_configure_order_and_errors() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let manager = r.bind_w4(8).map_err(|_| "manager")?;
+        let surface = r.plain_surface().map_err(|_| "surface")?;
+        let xdg = r.id();
+        r.request(5, 2, &[xdg, surface])?;
+        let top = r.id();
+        r.request(xdg, 1, &[top])?;
+        let decoration = r.id();
+        r.request(manager, 1, &[decoration, top])?;
+        r.request(decoration, 1, &[1])?; // client-side preference is overridden.
+        r.clear();
+        r.request(surface, 6, &[])?;
+        let ev = decode_wire_events(r.client.encoder.batch().0);
+        let at = ev.iter().position(|e| e.0 == top && e.1 == 0).ok_or("toplevel configure")?;
+        kassert_eq!(ev[at + 1].clone(), (decoration, 0, vec![2]));
+        kassert_eq!(ev[at + 2].0, xdg);
+        let second = r.id();
+        kassert!(
+            matches!(r.send(manager, 1, &[second,top]), Err(Fault::Protocol(e)) if e.object_id==second && e.code==1)
+        );
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 2)?;
+        let manager = r.bind_w4(8).map_err(|_| "manager")?;
+        let (_, top, _) = r.map().map_err(|_| "map")?;
+        let decoration = r.id();
+        kassert!(
+            matches!(r.send(manager, 1, &[decoration,top]), Err(Fault::Protocol(e)) if e.object_id==decoration && e.code==0)
+        );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_data_device_stub_never_offers() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let manager = r.bind_w4(7).map_err(|_| "manager")?;
+        let seat = r.bind_seat(5).map_err(|_| "seat")?;
+        let source = r.id();
+        r.request(manager, 0, &[source])?;
+        let device = r.id();
+        r.request(manager, 1, &[device, seat])?;
+        r.clear();
+        r.raw(source, 0, wire_string("text/plain"), vec![]).map_err(|_| "offer")?;
+        r.request(source, 2, &[1])?;
+        r.request(device, 1, &[source, 1])?;
+        r.request(device, 1, &[0, 2])?;
+        kassert!(r.events().is_empty());
+        r.request(device, 2, &[])?;
+        r.request(source, 1, &[])?;
+        kassert!(r.client.decoder.objects().get(device).is_none());
+        kassert!(r.client.decoder.objects().get(source).is_none());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_seat_preserves_order_across_surfaces() {
+        use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods};
+        let desktop = Desktop::without_screen();
+        desktop.resume_for_test();
+        let mut r = Rig::new(Hub::new(desktop.clone()), 1)?;
+        let seat = r.bind_seat(5).map_err(|_| "seat")?;
+        let kbd = r.id();
+        r.request(seat, 1, &[kbd])?;
+        let (a, _, _) = r.map().map_err(|_| "a")?;
+        let (b, _, _) = r.map().map_err(|_| "b")?;
+        r.client.service().map_err(|_| "initial focus")?;
+        r.clear();
+        for (sid, code) in [(b, KeyCode::B), (a, KeyCode::A), (b, KeyCode::C)] {
+            desktop.focus(r.window(sid).id());
+            for action in [KeyAction::Press { text: None }, KeyAction::Release] {
+                desktop.deliver_key_for_test(KeyEvent {
+                    code,
+                    action,
+                    mods: Mods::NONE,
+                    altgr_composed: false,
+                    after_drop: false,
+                });
+            }
+        }
+        r.client.service().map_err(|_| "interleaved events")?;
+        let mut focused = a;
+        let mut keys = Vec::new();
+        for (id, op, words) in decode_wire_events(r.client.encoder.batch().0) {
+            if id != kbd {
+                continue;
+            }
+            if op == 1 {
+                focused = words[1];
+            }
+            if op == 3 {
+                keys.push((focused, words[2], words[3]));
+            }
+        }
+        kassert_eq!(keys, vec![(b, 48, 1), (b, 48, 0), (a, 30, 1), (a, 30, 0), (b, 46, 1), (b, 46, 0)]);
         Ok(())
     }
 );

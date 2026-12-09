@@ -88,6 +88,11 @@ def require_gui_rootfs() -> Path:
     return require_image(BUILD_DIR / "alpine-gui.ext4", "make rootfs-gui")
 
 
+def require_gui_apps_rootfs() -> Path:
+    """Skip locally without the heavy apps image; fail if CI forgot to build it."""
+    return require_image(BUILD_DIR / "alpine-gui-apps.ext4", "make rootfs-gui-apps")
+
+
 def require_runtime_rootfs(path: Path | None = None) -> Path:
     """Skip locally when `build/alpine-runtimes.ext4` hasn't been built; fail on Linux CI."""
     return require_image(
@@ -106,7 +111,8 @@ def require_runtime_rootfs(path: Path | None = None) -> Path:
 # - shard 2: MM scale (`test_mm_scale.py`).
 # - shard 3: PTY gate (`test_gui.py`).
 # - shard 4: `agent-heavy` (`test_agent.py`).
-# Gates placed since run 48002447020: none yet.
+# Gates placed since run 48002447020: W4 foot/GTK on shard 4 (#698).
+# Their combined boot/step watchdog budget is under 16 min: 19.3 + 16 < 50.
 def require_heavy_shard(name: str, slot: int) -> None:
     """Run a non-gVisor heavy test once across `heavy.yml`'s KVM shards."""
     import pytest

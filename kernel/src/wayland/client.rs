@@ -25,6 +25,13 @@ use lumen_wayland::{
     tables as t, transform,
 };
 
+#[path = "data_device.rs"]
+mod data_device;
+#[path = "decoration.rs"]
+mod decoration;
+#[path = "subsurface.rs"]
+mod subsurface;
+
 pub(super) type Result<T> = core::result::Result<T, Fault>;
 #[derive(Debug)]
 pub(super) enum Fault {
@@ -129,6 +136,11 @@ impl Drop for Mapped {
 pub(super) struct Surface {
     pub(super) xdg: Option<u32>,
     top: Option<u32>,
+    decoration: Option<u32>,
+    pub(super) sub_role: bool,
+    sub: Option<subsurface::Subsurface>,
+    tree: subsurface::Tree,
+    copy: Option<subsurface::Copy>,
     popup: Option<u32>,
     pub(super) cursor: bool,
     title: String,
@@ -149,6 +161,7 @@ pub(super) struct Surface {
     configure_pending: bool,
     pub(super) focused: bool,
     callbacks: Vec<u32>,
+    ready_callbacks: Vec<u32>,
     /// Frame callbacks paired with the commit sequence they await.
     waiting: Vec<(u32, u64)>,
     /// Cursor-surface callbacks paired with `(callback, target_surface_id, target_window_id, commit_seq)`.
@@ -163,6 +176,11 @@ impl Surface {
         Self {
             xdg: None,
             top: None,
+            decoration: None,
+            sub_role: false,
+            sub: None,
+            tree: subsurface::Tree::default(),
+            copy: None,
             popup: None,
             cursor: false,
             title: String::new(),
@@ -181,6 +199,7 @@ impl Surface {
             configure_pending: false,
             focused: false,
             callbacks: Vec::new(),
+            ready_callbacks: Vec::new(),
             waiting: Vec::new(),
             cursor_waiting: Vec::new(),
             map_epoch: 0,
@@ -215,12 +234,22 @@ pub(super) enum State {
     Xdg(u32),
     Top(u32),
     Popup(u32),
+    Decoration(u32),
+    Subsurface(u32),
     Region(Region),
     Other,
 }
 
-const GLOBALS: [(&Interface, u32); 5] =
-    [(&t::WL_COMPOSITOR, 4), (&t::WL_SHM, 1), (&t::XDG_WM_BASE, 5), (&t::WL_OUTPUT, 4), (&t::WL_SEAT, 5)];
+const GLOBALS: [(&Interface, u32); 8] = [
+    (&t::WL_COMPOSITOR, 4),
+    (&t::WL_SHM, 1),
+    (&t::XDG_WM_BASE, 5),
+    (&t::WL_OUTPUT, 4),
+    (&t::WL_SEAT, 5),
+    (&t::WL_SUBCOMPOSITOR, 1),
+    (&t::WL_DATA_DEVICE_MANAGER, 3),
+    (&t::ZXDG_DECORATION_MANAGER_V1, 1),
+];
 pub(super) struct Client {
     pub(super) hub: Arc<Hub>,
     socket: Arc<dyn SockOps>,
@@ -229,6 +258,7 @@ pub(super) struct Client {
     uid: u32,
     accepted_keys: u64,
     opens: usize,
+    tree_changed: bool,
     #[cfg(feature = "ktest")]
     stop_after_dispatch: bool,
     pub(super) decoder: Decoder<Rc<Received>>,
@@ -262,6 +292,7 @@ impl Client {
             uid,
             accepted_keys,
             opens: 0,
+            tree_changed: false,
             #[cfg(feature = "ktest")]
             stop_after_dispatch: false,
             decoder: Decoder::new(),
@@ -351,6 +382,7 @@ impl Client {
         let mut input = bytes;
         while let Some(message) = self.decoder.next(&mut input, &mut incoming)? {
             self.dispatch(message)?;
+            self.refresh_trees()?;
             #[cfg(feature = "ktest")]
             if self.stop_after_dispatch {
                 self.hub.stop.store(true, Ordering::Release);
@@ -452,7 +484,7 @@ impl Client {
                 let sid = m.object(1)?.ok_or(WireError::InvalidObject(0))?;
                 let xdg = m.new_id(0)?;
                 self.with_surface(sid, |c, s| {
-                    if s.xdg.is_some() || s.cursor {
+                    if s.xdg.is_some() || s.cursor || s.sub_role {
                         return Err(error(
                             "xdg_wm_base",
                             id,
@@ -494,12 +526,20 @@ impl Client {
                     subtract(region, cut);
                 }
             }
+            ("wl_subcompositor", _) | ("wl_subsurface", _) => self.subsurface_request(&m)?,
+            ("zxdg_decoration_manager_v1", _) | ("zxdg_toplevel_decoration_v1", _) => self.decoration_request(&m)?,
+            ("wl_data_device_manager", _) | ("wl_data_source", _) | ("wl_data_device", _) => {
+                self.data_device_request(&m)?
+            }
             ("wl_seat", _) | ("wl_keyboard", _) | ("wl_pointer", _) => self.seat_request(&m)?,
             (_, "destroy" | "release") => {
                 self.delete(id)?;
             }
             ("xdg_positioner", _) | ("xdg_wm_base", "pong") => {}
-            _ => return Err(WireError::InvalidMethod { object: m.object, opcode: m.opcode }.into()),
+            _ => {
+                log::debug!(target: "wayland", "client pid {} unhandled {}#{}.{}", self.pid, m.object.interface.name, id, m.spec.name);
+                return Err(WireError::InvalidMethod { object: m.object, opcode: m.opcode }.into());
+            }
         }
         Ok(())
     }
@@ -600,11 +640,13 @@ impl Client {
                         "surface destroyed before its role object",
                     ));
                 }
+                self.destroy_surface_tree(id, s)?;
                 self.seat_keyboard_leave(id)?;
                 self.seat_pointer_leave(id)?;
                 for callback in s
                     .callbacks
                     .drain(..)
+                    .chain(s.ready_callbacks.drain(..))
                     .chain(s.waiting.drain(..).map(|(id, _)| id))
                     .chain(s.cursor_waiting.drain(..).map(|(id, _, _, _)| id))
                 {
@@ -641,7 +683,7 @@ impl Client {
             "set_opaque_region" | "set_input_region" => {
                 let _ = m.object(0)?;
             }
-            "commit" => self.commit(id, s)?,
+            "commit" => self.commit_tree(id, s)?,
             _ => return Err(WireError::InvalidMethod { object: m.object, opcode: m.opcode }.into()),
         }
         Ok(())
@@ -732,6 +774,14 @@ impl Client {
             }
             (_, "destroy") => {
                 if s.top == Some(id) {
+                    if let Some(decoration) = s.decoration {
+                        return Err(error(
+                            "zxdg_toplevel_decoration_v1",
+                            decoration,
+                            2,
+                            "toplevel destroyed before decoration",
+                        ));
+                    }
                     s.top = None;
                     self.unmap(sid, s)?;
                     s.current = None;
@@ -769,6 +819,7 @@ impl Client {
         // Reassign callbacks to the next window's first commit, whose sequence starts afresh.
         s.callbacks.extend(s.waiting.drain(..).map(|(id, _)| id));
         s.mapped = None;
+        s.copy = None;
         s.focused = false;
         s.configured = false;
         s.acked = false;
@@ -806,6 +857,9 @@ impl Client {
             self.event(popup, 0, vec![A::Int(0), A::Int(0), A::Int(1), A::Int(1)])?;
         } else {
             return Ok(());
+        }
+        if let Some(decoration) = s.decoration {
+            self.event(decoration, 0, vec![A::Uint(2)])?;
         }
         let serial = self.serial.next_serial();
         self.event(xdg, 0, vec![A::Uint(serial)])?;
@@ -937,6 +991,9 @@ impl Client {
             self.counters.memory.fetch_sub(reserved - bytes, Ordering::AcqRel);
             mapped.bytes = bytes;
         }
+        if !s.tree.pending.is_empty() || s.copy.is_some() || layout.format() == t::WlShmFormat::Argb8888 as u32 {
+            self.ensure_copy(s, w, h)?;
+        }
         let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
         mapped.geometry_origin = (geometry.x, geometry.y);
         let full_copy = mapped.copy_key != Some(copy_key);
@@ -966,16 +1023,22 @@ impl Client {
         if attaching {
             let live =
                 matches!(self.states.get(&attached.id), Some(State::Buffer(b)) if Rc::ptr_eq(b, &attached.buffer));
-            copy_pixels(
+            copy_pixels_inner(
+                s.copy.is_some(),
                 &attached,
                 geometry,
                 s.scale,
                 s.transform,
                 damage.rectangles(),
-                mapped.handle.surface_mut(),
+                s.copy.as_mut().map_or_else(|| mapped.handle.surface_mut(), |copy| &mut copy.pixels),
                 &self.hub.stop,
             )
             .map_err(|e| buffer_copy_fault(e, live))?;
+            if s.copy.is_none() {
+                for pixel in mapped.handle.surface_mut().pixels_mut() {
+                    *pixel &= 0xff_ffff;
+                }
+            }
             if full_copy {
                 mapped.copy_key = Some(copy_key);
             }
@@ -1032,11 +1095,25 @@ impl Client {
     fn service(&mut self) -> Result<()> {
         let surfaces: Vec<_> =
             self.states.iter().filter_map(|(&id, s)| matches!(s, State::Surface(_)).then_some(id)).collect();
-        for sid in surfaces {
+        let mut focused_requests = Vec::new();
+        loop {
+            let windows: Vec<_> = surfaces
+                .iter()
+                .filter_map(|sid| match self.states.get(sid) {
+                    Some(State::Surface(s)) => s.mapped.as_ref().map(|m| &m.handle),
+                    _ => None,
+                })
+                .collect();
+            let Some(wid) = self.hub.desktop.oldest_seat_window(&windows) else { break };
+            // `wid` came from this list of mapped surfaces, so the search finds it.
+            let Some(sid) = surfaces.iter().copied().find(|sid| {
+                matches!(self.states.get(sid), Some(State::Surface(s)) if s.mapped.as_ref().is_some_and(|m| m.handle.id() == wid))
+            }) else {
+                break;
+            };
             self.with_surface(sid, |c, s| {
-                let mut focused_requests = Vec::new();
                 let drain_result: Result<()> = (|| {
-                    while let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
+                    if let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
                         let (gx, gy) = s.mapped.as_ref().map_or((0, 0), |m| m.geometry_origin);
                         let position = |x: i32, y: i32| (x.saturating_add(gx), y.saturating_add(gy));
                         match event {
@@ -1097,8 +1174,8 @@ impl Client {
                                                     c.hub.desktop.focus(mapped.handle.id());
                                                 }
                                                 // Answer after draining the resulting FocusGained event.
-                                                focused_requests.push(started);
-                                                continue;
+                                                focused_requests.push((sid, started));
+                                                return Ok(());
                                             }
                                             Action::Type(text) => c.surface_type(sid, s, text),
                                             Action::Key(name) => c.surface_key(sid, s, name),
@@ -1122,16 +1199,24 @@ impl Client {
                     Ok(())
                 })();
                 if let Err(fault) = drain_result {
-                    for request in focused_requests {
+                    for (_, request) in focused_requests.drain(..) {
                         request.finish(disconnected_answer());
                     }
                     return Err(fault);
                 }
                 s.publish(c.pid);
-                for request in focused_requests {
-                    let served = super::seat::surface_row(s);
-                    request.finish(crate::ui::Answer::Ran(served));
-                }
+                Ok(())
+            })?;
+        }
+        for (sid, request) in focused_requests {
+            let served = match self.states.get(&sid) {
+                Some(State::Surface(s)) => super::seat::surface_row(s),
+                _ => lumen_ui::Served::Failed(String::from("surface destroyed")),
+            };
+            request.finish(crate::ui::Answer::Ran(served));
+        }
+        for sid in surfaces {
+            self.with_surface(sid, |c, s| {
                 if s.configure_pending {
                     c.configure(s)?;
                 }
@@ -1342,7 +1427,8 @@ fn bound_damage(damage: &mut Region, w: u32, h: u32) {
 /// Copy damaged pixels by source row spans, including rotated/scaled buffers.
 /// Scratch space is bounded by the source pixel row (never its stride padding).
 #[allow(clippy::too_many_arguments, reason = "copy geometry, destination and cancellation are independent")]
-fn copy_pixels(
+fn copy_pixels_inner(
+    alpha: bool,
     a: &Attached,
     geometry: Rect,
     scale: i32,
@@ -1406,7 +1492,16 @@ fn copy_pixels(
                 let (bx, _) = source(dx, dy);
                 let pixel = if valid && bx >= left && bx < right {
                     let at = (bx - left) as usize * 4;
-                    u32::from_le_bytes(row[at..at + 4].try_into().unwrap()) & 0xff_ffff
+                    {
+                        let pixel = u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+                        if !alpha {
+                            pixel & 0xff_ffff
+                        } else if layout.format() == t::WlShmFormat::Xrgb8888 as u32 {
+                            pixel | 0xff00_0000
+                        } else {
+                            pixel
+                        }
+                    }
                 } else {
                     0
                 };
@@ -1415,6 +1510,19 @@ fn copy_pixels(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "ktest")]
+fn copy_pixels(
+    a: &Attached,
+    geometry: Rect,
+    scale: i32,
+    transform: t::WlOutputTransform,
+    damage: &[Rect],
+    target: &mut lumen_gfx::Surface,
+    stop: &core::sync::atomic::AtomicBool,
+) -> Result<()> {
+    copy_pixels_inner(false, a, geometry, scale, transform, damage, target, stop)
 }
 
 #[cfg(feature = "ktest")]

@@ -2028,7 +2028,15 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
             False,
         ),
         ("kernel/src/tty.rs", "+// change\n", False),
-        ("crates/lumen-wm/src/wm.rs", "+// change\n", False),
+        ("crates/lumen-wm/src/wm.rs", "+// change\n", True),
+        ("kernel/src/wayland/subsurface.rs", "+// change\n", True),
+        ("kernel/src/desktop.rs", "+// change\n", True),
+        ("crates/lumen-wayland/src/composition.rs", "+// change\n", True),
+        ("tools/linux-m12/wl_probe.c", "+// change\n", True),
+        ("tools/alpine-gui-apps.lock", "+pkg\n", True),
+        ("tools/mkrootfs-gui-apps.sh", "+echo changed\n", True),
+        ("tools/gui-apps-caches/VERSIONS", "+hash\n", True),
+        ("tests/scenarios/test_wayland.py", "+    pass\n", True),
         ("pyproject.toml", "+line-length = 99\n", False),
         ("tests/scenarios/test_net.py", " @pytest.mark.heavy\n+    pass\n", False),
     ],
@@ -2058,6 +2066,11 @@ def test_heavy_pr_filter_selects_only_relevant_changes(
         "rootfs-runtimes",
         "$(BUILD)/deps/alpine-runtimes/.lock",
         "$(BUILD)/alpine-runtimes.ext4",
+        "deps-gui-apps",
+        "rootfs-gui-apps",
+        "$(BUILD)/deps/alpine-gui-apps/.lock",
+        "$(BUILD)/alpine-gui-apps.ext4",
+        "$(BUILD)/gui/wl_probe",
         "deps-agent",
         "rootfs-agent",
         "$(BUILD)/deps/agent/.lock",
@@ -2085,6 +2098,11 @@ def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
         "rootfs-runtimes:\n\trootfs\n"
         "$(BUILD)/deps/alpine-runtimes/.lock:\n\tlock\n"
         "$(BUILD)/alpine-runtimes.ext4:\n\timage\n"
+        "deps-gui-apps:\n\tdeps\n"
+        "rootfs-gui-apps:\n\trootfs\n"
+        "$(BUILD)/deps/alpine-gui-apps/.lock:\n\tlock\n"
+        "$(BUILD)/alpine-gui-apps.ext4:\n\timage\n"
+        "$(BUILD)/gui/wl_probe:\n\tprobe\n"
         "deps-agent:\n\tdeps\n"
         "rootfs-agent:\n\trootfs\n"
         "$(BUILD)/deps/agent/.lock:\n\tlock\n"

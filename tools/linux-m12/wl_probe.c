@@ -51,7 +51,7 @@
  *                        SIGINT; 1 on setup/protocol/I/O error; 2 on malformed
  *                        event.
  *
- * `sub` (W4) is a later lane's mode.
+ *   wl_probe sub         opaque red and half-transparent premultiplied green children.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -377,7 +377,8 @@ enum global_idx {
     GLOBAL_XDG_WM_BASE = 2,
     GLOBAL_OUTPUT = 3,
     GLOBAL_SEAT = 4,
-    GLOBAL_COUNT = 5,
+    GLOBAL_SUBCOMPOSITOR = 5,
+    GLOBAL_COUNT = 6,
 };
 
 struct global {
@@ -474,6 +475,7 @@ static void client_init(struct wl_client *c, int fd) {
         .max_ver = VER_WL_OUTPUT,
         .required = false,
     };
+    c->globals[GLOBAL_SUBCOMPOSITOR] = (struct global){ .iface = "wl_subcompositor", .max_ver = 1U };
     c->globals[GLOBAL_SEAT] = (struct global){
         .iface = "wl_seat",
         .max_ver = VER_WL_SEAT,
@@ -1518,7 +1520,7 @@ static bool bind_globals(struct wl_client *c) {
         }
     }
     for (size_t i = 0; i < GLOBAL_COUNT; i++) {
-        if (c->globals[i].has && i != GLOBAL_SEAT) {
+        if (c->globals[i].has && i != GLOBAL_SEAT && i != GLOBAL_SUBCOMPOSITOR) {
             c->globals[i].id = req_registry_bind(
                 c,
                 c->globals[i].name,
@@ -1712,6 +1714,63 @@ static bool open_window(
         return false;
     }
     return true;
+}
+
+/* --- W4 subsurface helpers and mode ----------------------------------------- */
+
+static bool bind_subcompositor(struct wl_client *c) {
+    struct global *g = &c->globals[GLOBAL_SUBCOMPOSITOR];
+    if (!g->has) { fprintf(stderr, "wl_probe: missing wl_subcompositor\n"); return false; }
+    g->id = req_registry_bind(c, g->name, g->iface, 1);
+    return roundtrip(c);
+}
+
+static uint32_t req_subsurface(struct wl_client *c, uint32_t surface, uint32_t parent) {
+    uint32_t sub = alloc_id(c, "wl_subsurface");
+    struct msg_buf b;
+    msg_begin(&b);
+    msg_put_u32(&b, sub);
+    msg_put_u32(&b, surface);
+    msg_put_u32(&b, parent);
+    send_msg(c, &b, c->globals[GLOBAL_SUBCOMPOSITOR].id, 1);
+    return sub;
+}
+
+static int run_sub(void) {
+    struct wl_client c;
+    struct toplevel_window win;
+    struct shm_buffer root, opaque, alpha;
+    if (!open_window(&c, 64, 48, &win, &root)) return c.malformed ? 2 : 1;
+    int rc = 1;
+    memset(&opaque, 0, sizeof(opaque)); opaque.memfd = -1;
+    memset(&alpha, 0, sizeof(alpha)); alpha.memfd = -1;
+    if (!bind_subcompositor(&c) || !create_shm_buffer(&c, 32, 32, &opaque)
+        || !create_shm_buffer(&c, 32, 32, &alpha)) goto out;
+    alpha.buf_id = req_pool_create_buffer(&c, alpha.pool_id, 0, 32, 32, 128, 0);
+    fill_solid(root.pixels, 64, 48, 0x000000ff);
+    fill_solid(opaque.pixels, 32, 32, 0x00ff0000);
+    fill_solid(alpha.pixels, 32, 32, 0x80008000);
+    uint32_t children[2] = {req_compositor_create_surface(&c), req_compositor_create_surface(&c)};
+    for (int i = 0; i < 2; i++) {
+        uint32_t sub = req_subsurface(&c, children[i], win.surf_id);
+        struct msg_buf b;
+        msg_begin(&b); msg_put_i32(&b, 8 + 16*i); msg_put_i32(&b, 8);
+        send_msg(&c, &b, sub, 1);
+        commit_buffer(&c, children[i], i == 0 ? opaque.buf_id : alpha.buf_id, 32, 32, false);
+    }
+    c.auto_ack_configure = true;
+    uint32_t cb = commit_buffer(&c, win.surf_id, root.buf_id, 64, 48, true);
+    if (!wait_callback(&c, cb)) { report_setup_failure(&c, "sub frame failed"); goto out; }
+    printf("ready sub\n");
+    while (!g_stop_signal && (!c.closed || c.rx_drain_on_close) && !c.got_error && !c.malformed && !c.toplevel_closed) {
+        if (pump_once(&c, &g_wait_mask) <= 0) break;
+    }
+    rc = c.malformed ? 2 : (c.got_error || c.poll_errno || c.recv_errno || is_local_send_error(&c) ? 1 : 0);
+    if (c.got_error) print_wl_error(stderr, "wl_probe: ", &c);
+out:
+    destroy_shm_buffer_local(&alpha); destroy_shm_buffer_local(&opaque); destroy_shm_buffer_local(&root);
+    close(c.fd);
+    return rc;
 }
 
 /* --- Mode: paint ------------------------------------------------------------ */
@@ -2252,6 +2311,26 @@ static int bad_big(struct wl_client *c) {
     return rc;
 }
 
+static int bad_cycle(struct wl_client *c) {
+    if (!bind_subcompositor(c)) return setup_failed(c, "subcompositor bind failed");
+    uint32_t a = req_compositor_create_surface(c), b = req_compositor_create_surface(c);
+    req_subsurface(c, b, a);
+    if (!roundtrip(c)) return setup_failed(c, "first subsurface failed");
+    req_subsurface(c, a, b);
+    return wait_bad_result(c);
+}
+
+static int bad_subsurfaces(struct wl_client *c) {
+    if (!bind_subcompositor(c)) return setup_failed(c, "subcompositor bind failed");
+    uint32_t root = req_compositor_create_surface(c);
+    for (int i = 0; i < 16; i++) {
+        req_subsurface(c, req_compositor_create_surface(c), root);
+        if (!roundtrip(c)) return setup_failed(c, "subsurface limit tripped early");
+    }
+    req_subsurface(c, req_compositor_create_surface(c), root);
+    return wait_bad_result(c);
+}
+
 struct bad_case {
     const char *name;
     int (*run)(struct wl_client *c);
@@ -2278,6 +2357,8 @@ static const struct bad_case BAD_CASES[] = {
     {"windows", bad_windows, true},
     {"fds", bad_fds, true},
     {"big", bad_big, true},
+    {"cycle", bad_cycle, true},
+    {"subsurfaces", bad_subsurfaces, true},
 };
 
 static int run_bad(const char *kind) {
@@ -2316,8 +2397,12 @@ int main(int argc, char **argv) {
     }
 
     if (argc < 2) {
-        fprintf(stderr, "usage: wl_probe paint | seat | frames <N> | bad <case>\n");
+        fprintf(stderr, "usage: wl_probe paint | seat | sub | frames <N> | bad <case>\n");
         return 2;
+    }
+    if (strcmp(argv[1], "sub") == 0) {
+        if (argc != 2) return 2;
+        return run_sub();
     }
     if (strcmp(argv[1], "paint") == 0) {
         if (argc != 2) {

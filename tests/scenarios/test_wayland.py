@@ -2,7 +2,8 @@
 
 import re
 
-from lumen_harness import gui, require_gui_rootfs
+import pytest
+from lumen_harness import gui, require_gui_apps_rootfs, require_gui_rootfs, require_heavy_shard
 from lumen_harness.klog import (
     WAYLAND_DISCONNECTED_INFO,
     WAYLAND_LISTENING_INFO,
@@ -323,5 +324,105 @@ def test_seat_delivers_keys_and_pointer(boot, tmp_path):
         60,
     )
     assert "key 45" not in text.split("key 21 0", 1)[0]
+    run(m, "wayland stop", 60)
+    wait_gone(m)
+
+
+def test_subsurfaces_composite(boot, tmp_path):
+    """W4: premultiplied layers, clipping and the cycle/count protocol errors."""
+    m = start(boot, tmp_path)
+    wid = terminal(m, f"{PROBE} sub")
+    gui.wait_for(
+        m,
+        "subsurface frame presented",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: "ready sub" in text,
+        60,
+    )
+    row = gui.wait_for(m, "subsurface toplevel", lambda: surfaces(m), bool, 60)[0]
+    gui.invoke(m, row["id"], "focus", animating=True)
+    x, y, w, h = gui.bounds(row)
+    assert (w, h) == (64, 48)
+    with Image.open(m.screendump("subsurfaces.png")) as image:
+        pixels = image.convert("RGB")
+        # Check every pixel, including the untouched border and both overlap edges.
+        for py in range(h):
+            for px in range(w):
+                expected = (0, 0, 255)
+                if 8 <= px < 40 and 8 <= py < 40:
+                    expected = (255, 0, 0)
+                if 24 <= px < 56 and 8 <= py < 40:
+                    expected = (127, 128, 0) if px < 40 else (0, 128, 127)
+                assert pixels.getpixel((x + px, y + py)) == expected, (px, py)
+    run(m, "wayland stop", 60)
+    wait_gone(m)
+    run(m, "wayland start")
+    for case, expected in {
+        "cycle": r"error wl_subcompositor#\d+ 0 subsurface parent would create a cycle",
+        "subsurfaces": r"error wl_display#1 2 too many subsurfaces",
+    }.items():
+        out = run(m, f"linux {PROBE} bad {case}", 60)
+        assert re.search(rf"^{expected}$", out, re.MULTILINE), out
+        assert f"linux: {PROBE} exit=0 leaked_frames=0" in out, out
+        wait_gone(m)
+    run(m, "wayland stop")
+
+
+def start_apps(boot, tmp_path):
+    disk = copy_gui_rootfs(tmp_path, src=require_gui_apps_rootfs(), name="alpine-gui-apps.ext4")
+    m = boot("qemutest", devices=Devices(blk_image=disk), cmdline="lumen.log=debug")
+    m.expect(PROMPT, 120)
+    gui.start_desktop(m)
+    run(m, "wayland start")
+    return m
+
+
+@pytest.mark.heavy
+def test_foot_runs_a_shell(boot, tmp_path):
+    """W4's four steps: foot window, focus, type/key, shell-created file."""
+    require_heavy_shard("Wayland real apps", 4)
+    m = start_apps(boot, tmp_path)
+    terminal(m, "/usr/bin/foot --title=foot /bin/sh")
+    rows = gui.wait_for(
+        m,
+        "foot window",
+        lambda: gui.ui_tree(m),
+        lambda rows: (
+            any(r["role"] == "window" and r["name"] == "foot" for r in rows)
+            and any(r["role"] == "surface" for r in rows)
+        ),
+        120,
+    )
+    window = next(r["window"] for r in rows if r["role"] == "window" and r["name"] == "foot")
+    row = next(r for r in rows if r["role"] == "surface" and r["window"] == window)
+    gui.invoke(m, row["id"], "focus", animating=True)
+    reply = gui.invoke(m, row["id"], "type", "echo ok > /tmp/foot-ok", animating=True)
+    assert reply.row is not None and reply.message is None, reply
+    reply = gui.invoke(m, row["id"], "key", "Enter", animating=True)
+    assert reply.row is not None and reply.message is None, reply
+    gui.wait_for(
+        m,
+        "foot's shell writes ok",
+        lambda: run(m, "linux /bin/cat /tmp/foot-ok", 60),
+        lambda text: re.search(r"^ok$", text, re.MULTILINE) is not None,
+        120,
+    )
+    run(m, "wayland stop", 60)
+    wait_gone(m)
+
+
+@pytest.mark.heavy
+def test_gtk3_demo_opens_a_window(boot, tmp_path):
+    """W4 measurement gate: GTK must create a surface and commit its first buffer."""
+    require_heavy_shard("Wayland real apps", 4)
+    m = start_apps(boot, tmp_path)
+    terminal(m, "/usr/bin/gtk3-demo")
+    gui.wait_for(
+        m,
+        "GTK demo commits a buffer",
+        lambda: surfaces(m),
+        lambda rows: any(progress(r)[3] >= 1 for r in rows),
+        120,
+    )
     run(m, "wayland stop", 60)
     wait_gone(m)

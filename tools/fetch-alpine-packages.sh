@@ -60,6 +60,7 @@ APK_DEFAULT=alpine-packages
 case "$LOCK" in
 *alpine-runtimes.lock) APK_DEFAULT=alpine-runtimes ;;
 *alpine-gui.lock) APK_DEFAULT=alpine-gui ;;
+*alpine-gui-apps.lock) APK_DEFAULT=alpine-gui-apps ;;
 esac
 DIR=${2:-$ROOT/build/deps/$APK_DEFAULT}
 # tools/mirror-alpine-packages.sh uploads to this release (its REPO and TAG);

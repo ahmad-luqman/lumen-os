@@ -746,6 +746,7 @@ impl Owners {
                         }
                     }
                     Next::Focus(true) | Next::Close => {}
+                    Next::FocusState { .. } => unreachable!("ordinary model queues"),
                     Next::Event(Entry::Key(_) | Entry::Request(())) => unreachable!("no keys or requests here"),
                 }
             }

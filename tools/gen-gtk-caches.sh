@@ -31,7 +31,10 @@ EPOCH=$(sed -n 's/^FIXED_EPOCH=\([0-9]*\)$/\1/p' tools/ext4-image.sh)
 [ -n "$EPOCH" ] || { echo "gen-gtk-caches: no FIXED_EPOCH in tools/ext4-image.sh" >&2; exit 1; }
 
 tools/fetch-alpine-packages.sh "$LOCK" "$APKDIR"
-APKS=$(uv run --frozen python tools/alpine-lock.py files --lock "$LOCK" | awk '{printf "%s/work/%s", (n++ ? " " : ""), $2}')
+# Filtered packages (`paths=` in the lock) put only their listed files in the
+# image, none of which feeds a cache, and their dependencies aren't locked, so
+# they are left out here.
+APKS=$(awk '$1 !~ /^#/ && NF >= 4 && $5 !~ /^paths=/ {printf "%s/work/%s-%s.apk", (n++ ? " " : ""), $1, $2}' "$LOCK")
 
 rm -rf "$OUT"
 mkdir -p "$OUT"

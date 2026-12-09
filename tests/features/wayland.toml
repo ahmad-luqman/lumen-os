@@ -155,3 +155,61 @@ tests = [
     "ktest:lumen_kernel::termwin::hover_crossing_does_not_queue_or_wake_termwin",
     "scenario:test_wayland::test_seat_delivers_keys_and_pointer",
 ]
+
+
+[[feature]]
+name = "M12 W4 bounded subsurface trees: synchronized caches, detached-tree limits, parent-buffered stacking/position, charged copies and premultiplied composition (#698)"
+milestone = "M12"
+tests = [
+    "cargo:lumen-wayland",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_subsurface_sync_desync_caching",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_subsurface_bad_parent_and_detached_caps",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_subsurface_stacking_position_alpha_and_destroy",
+    "scenario:test_wayland::test_subsurfaces_composite",
+]
+
+[[feature]]
+name = "M12 W4 server-side xdg decoration configures/errors and data-device source/device lifecycle without clipboard offers (#698)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::wayland::client::tests::wayland_decoration_configure_order_and_errors",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_data_device_stub_never_offers",
+]
+
+[[feature]]
+name = "Wayland preserves one client's seat input and focus/modifier order across several toplevels (#706, W4 #698)"
+milestone = "M12"
+tests = [
+    "cargo:lumen-wm",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_seat_preserves_order_across_surfaces",
+]
+
+[[feature]]
+name = "Pinned foot/GTK apps image with verified committed caches, install-script allowlist and optional harness image gate (#698)"
+milestone = "M12"
+tests = [
+    "harness:test_rootfs_gui_apps::test_gui_apps_caches_copy_and_refuse_stale_inputs",
+    "harness:test_rootfs_gui_apps::test_gui_apps_install_scripts_are_pinned",
+    "harness:test_rootfs_gui_apps::test_require_gui_apps_rootfs",
+]
+
+[[feature]]
+name = "foot opens a terminal, receives focus and typed input, and its shell writes the requested file (#698)"
+milestone = "M12"
+tier = "heavy"
+tests = ["scenario:test_wayland::test_foot_runs_a_shell"]
+
+[[feature]]
+name = "GTK3 demo opens a Wayland toplevel and commits its first buffer; in-guest compatibility measurement gate (#698)"
+milestone = "M12"
+tier = "heavy"
+tests = ["scenario:test_wayland::test_gtk3_demo_opens_a_window"]
+
+
+[[feature]]
+name = "W4 heavy change detector includes Wayland/seat sources, app-image inputs and their Make targets (#698)"
+milestone = "M12"
+tests = [
+    "harness:test_ci_config::test_heavy_pr_filter_selects_only_relevant_changes[*]",
+    "harness:test_ci_config::test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status[*]",
+]

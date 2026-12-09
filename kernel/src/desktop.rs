@@ -262,6 +262,8 @@ impl WindowEvent {
             Next::Lost => WindowEvent::Lost,
             Next::Focus(true) => WindowEvent::FocusGained { mods, logo },
             Next::Focus(false) => WindowEvent::FocusLost,
+            Next::FocusState { gained: true, mods, logo } => WindowEvent::FocusGained { mods, logo },
+            Next::FocusState { gained: false, .. } => WindowEvent::FocusLost,
             Next::Close => WindowEvent::Close,
             Next::Event(Entry::Key(k)) => WindowEvent::Key(k),
             Next::Event(Entry::Pointer(PointerEntry::Enter { x, y })) => WindowEvent::PointerEnter { x, y },
@@ -783,7 +785,17 @@ impl State {
                 if matches!(d, lumen_wm::Delivery::FocusGained(_)) {
                     inner.focus_mods = mods;
                 }
-                lumen_wm::deliver(&mut inner.queue, d)
+                match d {
+                    lumen_wm::Delivery::FocusGained(_) => {
+                        inner.queue.set_focus_state(true, mods.0, mods.1);
+                        None
+                    }
+                    lumen_wm::Delivery::FocusLost(_) => {
+                        inner.queue.set_focus_state(false, mods.0, mods.1);
+                        None
+                    }
+                    _ => lumen_wm::deliver(&mut inner.queue, d),
+                }
             });
         }
     }
@@ -949,6 +961,13 @@ impl Desktop {
         result
     }
 
+    /// Select the oldest seat event while routing is excluded by the desktop lock.
+    /// Later producers can only append events newer than the selected event.
+    pub fn oldest_seat_window(&self, windows: &[&WindowHandle]) -> Option<u32> {
+        let _routing = self.home.lock();
+        windows.iter().filter_map(|w| w.next_seat_order().map(|order| (order, w.id()))).min().map(|(_, id)| id)
+    }
+
     /// Open a window of `width` x `height` client pixels titled `title`,
     /// with the requested focus policy, its frame's corner placed by how many
     /// are open. `NoDesktop` until the desktop's start completed.
@@ -1026,6 +1045,7 @@ impl Desktop {
         committed.fill(theme().client);
         let title: Arc<str> = Arc::from(title);
         let owner = crate::sched::running_here().map_or(ThreadName::new("boot"), |(_, name)| name);
+        let queue = if seat { Queue::for_seat() } else { Queue::new() };
         let mut after = After::default();
         let win = {
             let mut g = self.home.lock();
@@ -1060,7 +1080,7 @@ impl Desktop {
                     sequence: 0,
                     presented: 0,
                     committed,
-                    queue: if seat { Queue::for_seat() } else { Queue::new() },
+                    queue,
                     focus_mods: (lumen_input::Mods::NONE, 0),
                     owner,
                     top: Vec::new(),
@@ -1380,9 +1400,12 @@ impl WindowHandle {
         sequence
     }
 
-    /// The next event, if one is waiting (never blocks): the theme to draw
-    /// with first (the window's first event, then after each switch), then
-    /// the queue's.
+    /// Ordering key for a seat event; themes precede the input stream.
+    pub fn next_seat_order(&self) -> Option<u64> {
+        if self.win.pending.theme_behind() { Some(0) } else { self.win.inner.lock().queue.next_order() }
+    }
+
+    /// The next event without blocking: the pending theme, then the input queue.
     pub fn next_event(&mut self) -> Option<WindowEvent> {
         if self.win.pending.take_theme() {
             self.theme = theme();

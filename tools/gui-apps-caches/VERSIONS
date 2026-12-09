@@ -1,5 +1,5 @@
 # tools/gui-apps-caches: written by tools/gen-gtk-caches.sh; do not edit.
-# From Alpine v3.21 x86_64 apks in tools/alpine-gui-apps.lock (sha256 a5b033c2bac805ec52eba8e71fbf0241fd964965e6fe2f4d7caa4822f1c77e8c),
+# From Alpine v3.21 x86_64 apks in tools/alpine-gui-apps.lock (sha256 e3d67e90195e8e2360416a5be71fb13d5b7144873f2bf6e32f35af44d5dfe045),
 # run in docker.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab with --network none; font directories at mtime 1700000000.
 # font-dejavu 2.37-r5
 # fontconfig 2.15.0-r1

@@ -231,7 +231,7 @@ impl Client {
                 }
                 if let Some(sid) = surface {
                     self.with_surface(sid, |_c, s| {
-                        if s.xdg.is_some() {
+                        if s.xdg.is_some() || s.sub_role {
                             return Err(error(
                                 "wl_pointer",
                                 id,

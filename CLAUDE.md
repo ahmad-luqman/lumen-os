@@ -14,6 +14,7 @@ make deps            # pinned Limine + OVMF + Alpine busybox + Alpine minirootfs
 make build           # the apps (build/apps/<name>.wasm, test apps build/apps/tests/), Linux binaries, then both kernels
 make rootfs          # deterministic Alpine minirootfs ext4 image (build/alpine-rootfs.ext4) + M7/M8 Linux binaries
 make deps-dev        # pinned Alpine developer packages (tools/alpine-packages.lock, sha256-checked)
+make deps-gui-apps rootfs-gui-apps # pinned heavy GUI apps image (foot, DejaVu, gtk3-demo)
 make deps-gui        # pinned Alpine GUI packages (tools/alpine-gui.lock, sha256-checked)
 make deps-agent      # pinned official Anthropic SDK into build/deps/agent (sha256-checked)
 make rootfs-agent    # deterministic runtime + agent image (build/alpine-agent.ext4)

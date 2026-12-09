@@ -458,6 +458,29 @@ wayland status
 wayland stop
 ```
 
+The separate heavy apps image (#698) contains `foot`, DejaVu fonts and
+`gtk3-demo`, with pinned GTK startup caches:
+
+```bash
+make deps-gui-apps rootfs-gui-apps
+PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness run \
+    --iso build/lumen.iso --rootfs build/alpine-gui-apps.ext4
+```
+
+The apps image's `ncurses-terminfo` package contains case-distinct filenames.
+Build it on Linux, or set `TMPDIR` to a directory on a case-sensitive macOS
+volume. The builder refuses a case-insensitive staging directory before
+extracting packages; it leaves any existing image untouched.
+
+Start `desktop`, then `wayland start`, then
+`terminal linux /usr/bin/foot --title=foot /bin/sh` or
+`terminal linux /usr/bin/gtk3-demo`. The heavy scenarios measure their
+in-guest startup; GTK's supported needs remain subject to that measurement.
+The bridge composites synchronized/desynchronized subsurfaces, negotiates
+server-side decorations, and accepts data-device objects without offering
+clipboard or drag-and-drop data. `wl_probe sub` is the deterministic blended
+pixel probe in both GUI images.
+
 Wayland logs also distinguish accept failures (`WARN wayland: accept: errno N`),
 refused credentials or thread creation (`refusing client pid P: <why>`, with pid 0
 when `SO_PEERCRED` fails), and socket failures (`disconnected: errno N`).

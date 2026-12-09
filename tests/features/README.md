@@ -83,6 +83,15 @@ succeeds without installing dependencies, building images or running heavy
 scenarios. Dispatch and nightly runs always enable the KVM job; there is no
 merge-queue trigger.
 
+M12 W4 (#698) adds `test_wayland.py`'s foot-shell and GTK-window gates on
+heavy shard 4. `make deps-gui-apps rootfs-gui-apps` builds their separate
+`alpine-gui-apps.ext4`; missing images skip locally and fail on Linux CI.
+The workflow's paths and detector include the Wayland bridge/codec, desktop,
+probe, apps lock, cache files, image script and GUI harness helpers, plus the
+new Make targets. APKs are cached by the lock/fetch/staging inputs; the image
+is rebuilt, so changes to committed GTK caches cannot reuse a stale image.
+The exact `wl_probe sub` pixel/error scenario stays in the PR tier.
+
 `PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status
 --check --tier pr|heavy|all` selects the feature gate (`pr` is the default).
 `make status-check` checks PR features only; the heavy workflow checks heavy

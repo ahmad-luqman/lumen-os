@@ -49,6 +49,10 @@ case "$LOCK" in
     APK_DEFAULT=alpine-gui
     DEPS=deps-gui
     ;;
+*alpine-gui-apps.lock)
+    APK_DEFAULT=alpine-gui-apps
+    DEPS=deps-gui-apps
+    ;;
 esac
 DIR=${3:-$ROOT/build/deps/$APK_DEFAULT}
 UPLOAD="tools/mirror-alpine-packages.sh upload"
