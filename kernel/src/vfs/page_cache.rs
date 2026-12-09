@@ -703,6 +703,20 @@ impl MappedPage {
         mapped_read_only(&*self.owner)
     }
 
+    /// Wrap a shared writable PTE installation with the current sandbox's
+    /// snapshot admission. Private/read-only mappings and tmpfs bypass it.
+    pub(crate) fn with_store_fault(
+        &self,
+        writable: bool,
+        install: impl FnOnce() -> crate::mm::user_vm::FaultResult,
+    ) -> crate::mm::user_vm::FaultResult {
+        if writable && let Some(ext4) = self.owner.as_any().and_then(|a| a.downcast_ref::<super::ext4::Ext4Inode>()) {
+            ext4.with_store_fault(self.index, install)
+        } else {
+            install()
+        }
+    }
+
     /// Count one `PRESENT | WRITABLE | PTE_SHARED` mapping of the page: raise
     /// its writable-mapping count (which contributes to dirty accounting), before the
     /// caller makes the PTE writable. The returned [`WritableMap`] lowers
@@ -1176,7 +1190,7 @@ impl PageCache {
     /// couldn't get below it (the dirty data can't be written back, or
     /// mappings pin the pages), the caller's own write added more pages
     /// than the gap, or other threads added pages while a fill slept (a
-    /// disk read), which is why [`Self::write_from`] and [`Self::map_page`]
+    /// disk read), which is why [`Self::write_from_checked`] and [`Self::map_page`]
     /// ask again after their fill. Quotas (`tmpfs`, detached) are reserved
     /// by `insert_new` itself. The caller holds this lock (Lock 5).
     fn admit_unreclaimable(&self) -> Result<(), VfsError> {
@@ -1288,18 +1302,35 @@ impl PageCache {
     /// past `u64::MAX`, before anything changes. The caller holds the
     /// inode's Lock 4 (`old_size` is the size it read under it) and this
     /// lock (Lock 5), and sets the size and times.
-    pub fn write_from(
+    /// This variant performs no snapshot store-quota admission.
+    pub(super) fn write_from_uncharged(
+        &mut self,
+        offset: u64,
+        buf: &[u8],
+        old_size: u64,
+        fill: impl FnMut(&PageSpan) -> Result<CachePage, VfsError>,
+    ) -> Result<usize, VfsError> {
+        self.write_from_checked(offset, buf, old_size, fill, |_, _, write| write())
+    }
+
+    /// Ext4's transactional admission wraps each page write, including a
+    /// cached EOF tail dirtied by extension. Refusals preserve short counts.
+    pub(super) fn write_from_checked(
         &mut self,
         offset: u64,
         buf: &[u8],
         old_size: u64,
         mut fill: impl FnMut(&PageSpan) -> Result<CachePage, VfsError>,
+        mut admit: impl FnMut(u64, Option<u64>, &mut dyn FnMut() -> Result<(), VfsError>) -> Result<(), VfsError>,
     ) -> Result<usize, VfsError> {
         let spans = page::spans(offset, buf.len()).ok_or(VfsError::FBig)?;
         // At or before the end (`offset <= old_size`) nothing is zeroed: the
         // write overwrites the bytes it extends the file over.
         let tail = self.zero_tail(old_size, offset.max(old_size));
-        let done = page::short_count(spans, |span| self.write_span(span, &buf[span.buf()], &mut fill))?;
+        let tail_index = tail.as_ref().map(|_| old_size / PAGE_SIZE as u64);
+        let done = page::short_count(spans, |span| {
+            admit(span.index(), tail_index, &mut || self.write_span(span, &buf[span.buf()], &mut fill))
+        })?;
         if let Some(tail) = tail
             && done > 0
         {
@@ -1308,7 +1339,7 @@ impl PageCache {
         Ok(done)
     }
 
-    /// One page's part of [`Self::write_from`].
+    /// One page's part of [`Self::write_from_checked`].
     fn write_span(
         &mut self,
         span: &PageSpan,
@@ -1359,7 +1390,7 @@ impl PageCache {
     /// a change of the size from `old_size` to `new_size` zeroes, leaving
     /// the page's dirty bit as it is; the page zeroed, if any. Its callers
     /// mark it dirty if it is written back: [`Self::resize`] at once, a
-    /// write past the end ([`Self::write_from`]) once it has written
+    /// write past the end ([`Self::write_from_checked`]) once it has written
     /// something.
     #[must_use = "a grown tail page's zeros reach the disk only once it is marked dirty"]
     fn zero_tail(&self, old_size: u64, new_size: u64) -> Option<Arc<CachePage>> {
@@ -1910,9 +1941,9 @@ crate::ktest!(
         let (new_page, spanning, in_detached) = hard_limit_crossing(|| {
             reach_hard_limit();
             (
-                pc.write_from(PAGE_SIZE as u64, &data[..10], size, &mut fill),
-                pc.write_from(PAGE_SIZE as u64 - 6, &data, size, &mut fill),
-                detached.write_from(2 * PAGE_SIZE as u64, &data[..10], size, &mut fill),
+                pc.write_from_uncharged(PAGE_SIZE as u64, &data[..10], size, &mut fill),
+                pc.write_from_uncharged(PAGE_SIZE as u64 - 6, &data, size, &mut fill),
+                detached.write_from_uncharged(2 * PAGE_SIZE as u64, &data[..10], size, &mut fill),
             )
         });
         kassert_eq!(new_page, Err(VfsError::NoSpc));
@@ -1947,9 +1978,9 @@ crate::ktest!(
         let data = [0x5a; 16];
         let size = 3 * PAGE_SIZE as u64;
         let (first, spanning) = hard_limit_crossing(|| {
-            let first = pc.write_from(PAGE_SIZE as u64, &data[..10], size, &mut fill);
+            let first = pc.write_from_uncharged(PAGE_SIZE as u64, &data[..10], size, &mut fill);
             set_ext4_limits_for_test(None);
-            (first, pc.write_from(PAGE_SIZE as u64 - 6, &data, size, &mut fill))
+            (first, pc.write_from_uncharged(PAGE_SIZE as u64 - 6, &data, size, &mut fill))
         });
         kassert_eq!(first, Err(VfsError::NoSpc));
         kassert_eq!(spanning, Ok(6)); // the cached page's part
@@ -2017,7 +2048,7 @@ crate::ktest!(
         let mut pc = ext4_cache_with_page0()?;
         let tail = Arc::clone(pc.get(0).ok_or("page 0")?);
         tail.write_bytes(200, b"junk"); // past the end, as a mapping stores
-        let refused = pc.write_from(2 * p, b"ab", size, |_| Err(VfsError::Io));
+        let refused = pc.write_from_uncharged(2 * p, b"ab", size, |_| Err(VfsError::Io));
         kassert_eq!(refused, Err(VfsError::Io));
         kassert!(!tail.is_dirty());
         let mut stale = [1u8; 4];
@@ -2025,19 +2056,19 @@ crate::ktest!(
         kassert_eq!(stale, [0; 4]); // zeroed all the same
         kassert_eq!(pc.len(), 1);
         // Page 1's byte written, page 2's fill failing: a short count.
-        let short = pc.write_from(2 * p - 1, b"ab", size, |span| {
+        let short = pc.write_from_uncharged(2 * p - 1, b"ab", size, |span| {
             if span.index() == 1 { CachePage::new_zeroed() } else { Err(VfsError::Io) }
         });
         kassert_eq!(short, Ok(1));
         kassert!(tail.is_dirty());
         let mut whole = ext4_cache_with_page0()?;
-        kassert_eq!(whole.write_from(2 * p, b"ab", size, |_| CachePage::new_zeroed()), Ok(2));
+        kassert_eq!(whole.write_from_uncharged(2 * p, b"ab", size, |_| CachePage::new_zeroed()), Ok(2));
         kassert!(whole.get(0).ok_or("page 0")?.is_dirty());
         // A tmpfs file's pages are never written back: its tail page isn't
         // marked dirty either.
         let mut tmp = PageCache::new_tmpfs(Arc::new(QuotaCounter::new_pages("ktest", 4)));
         tmp.insert_new(0, Arc::new(CachePage::new_zeroed().map_err(|_| "frame")?)).map_err(|_| "insert")?;
-        kassert_eq!(tmp.write_from(2 * p, b"ab", size, |_| CachePage::new_zeroed()), Ok(2));
+        kassert_eq!(tmp.write_from_uncharged(2 * p, b"ab", size, |_| CachePage::new_zeroed()), Ok(2));
         kassert!(!tmp.get(0).ok_or("tmpfs page 0")?.is_dirty());
         Ok(())
     }
@@ -2133,7 +2164,7 @@ crate::ktest!(
 );
 
 /// `write_at` over a file's cached pages on `root`'s filesystem (through
-/// [`PageCache::write_from`]): an overwrite inside the file, at an offset
+/// [`PageCache::write_from_checked`]): an overwrite inside the file, at an offset
 /// inside a page, keeps the rest of that page (it is no shrink, and zeroes
 /// no tail); and a write starting past the end zeroes the old last page's
 /// bytes past the end, where a mapping stored, so the gap it opens reads

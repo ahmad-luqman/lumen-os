@@ -37,6 +37,7 @@ mod clone;
 mod files;
 pub(crate) use clone::{ProcessClone, clone_flags};
 mod signal;
+pub(crate) mod store_quota;
 mod table;
 #[path = "timer.rs"]
 pub mod timer;
@@ -853,6 +854,8 @@ pub struct Process {
     /// allocates it, before its thread enters ring 3; pid 1's by
     /// `start_init` before it is linked.
     pid: AtomicU32,
+    /// Kernel-installed once, inherited by every descendant and retained by exec.
+    store_quota: SpinLock<Option<Arc<store_quota::StoreQuota>>>,
     /// Its address space, whose one process user it holds (B4's
     /// `AddressSpace::drop_user` at its takedown): the `Arc` its thread also
     /// holds in its scheduler state. Pid 1's is an empty placeholder that is
@@ -1088,6 +1091,7 @@ impl Process {
             .then(|| crate::vfs::namespace::initial().expect("VFS precedes process initialization"));
         Self {
             pid: AtomicU32::new(0),
+            store_quota: SpinLock::new(None),
             mm: SpinLock::new(mm),
             files: SpinLock::new(files),
             files_access: FilesAccess::new(),
@@ -1124,6 +1128,18 @@ impl Process {
             vfork_done: SpinLock::new(None),
             trace: TraceCounters::new(),
         }
+    }
+
+    pub(crate) fn store_quota(&self) -> Option<Arc<store_quota::StoreQuota>> {
+        self.store_quota.lock().clone()
+    }
+
+    /// Install immutable authority before userspace runs. There is no syscall
+    /// setter; an already installed quota cannot be replaced or removed.
+    pub(crate) fn install_store_quota(&self, quota: Arc<store_quota::StoreQuota>) {
+        let mut slot = self.store_quota.lock();
+        assert!(slot.is_none(), "store quota already installed");
+        *slot = Some(quota);
     }
 
     /// Sockets snapshot this Arc; switching namespaces never moves them.
@@ -1642,6 +1658,9 @@ impl Process {
             parent.net_namespace()
         };
         new.process.install_net_namespace(net_ns);
+        if let Some(quota) = parent.store_quota() {
+            new.process.install_store_quota(quota);
+        }
         let (namespace, fs) = parent.mount_fs_snapshot();
         // Fork shares the credential Arc, so identical ids also pass linkat's f_cred identity check.
         let creds = Credentials::new(creds);
@@ -7632,5 +7651,34 @@ crate::ktest!(
         })??;
         kassert_eq!(budget.charged(), 0);
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn sandbox_store_quota_fork_and_exec_keep_authority() {
+        use crate::{kassert, kassert_eq};
+        let _image = crate::linux::exec::ExecFixture::new("/tmp/c3-exec", &crate::mm::user_vm::build_relro_test_elf())?;
+        in_test_process(|_| {
+            let parent = current_process();
+            let quota = Arc::new(store_quota::StoreQuota::new(663, 1));
+            parent.install_store_quota(quota.clone());
+            let mut epoch = lumen_proc::store_quota::Epoch { seal: 1, active: true, ..Default::default() };
+            epoch.lineage[0] = 1;
+            kassert_eq!(quota.write([1; 16], epoch, 1, 0..1, None, || Ok(())), Ok(()));
+            for flags in [0, general::CLONE_VM, general::CLONE_NEWNET] {
+                let child = Process::copy_for_fork(&parent, flags).map_err(|_| "fork")?;
+                let inherited = child.process.store_quota().ok_or("child quota")?;
+                kassert!(Arc::ptr_eq(&inherited, &quota));
+                kassert_eq!(inherited.write([1; 16], epoch, 1, 1..2, None, || Ok(())), Err(VfsError::NoSpc));
+                kassert_eq!(inherited.write([1; 16], epoch, 1, 0..1, None, || Ok(())), Ok(()));
+                drop(child);
+            }
+            kassert_eq!(ktest_exec(), 0);
+            let kept = current_process().store_quota().ok_or("exec quota")?;
+            kassert!(Arc::ptr_eq(&kept, &quota));
+            kassert_eq!(kept.charged(), 1);
+            kassert_eq!(kept.write([1; 16], epoch, 1, 1..2, None, || Ok(())), Err(VfsError::NoSpc));
+            Ok(())
+        })?
     }
 );

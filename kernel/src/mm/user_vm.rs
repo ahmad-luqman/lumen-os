@@ -3162,34 +3162,36 @@ impl AddressSpace {
         if !writable {
             attrs = attrs.without_writable();
         }
-        let guard = writable.then(|| mapped.map_writable());
-        let page = mapped.page();
-        debug_assert!(!writable || page.writable_maps() > 0, "a shared PTE made writable uncounted");
-        // SAFETY: `self.root` is owned by `self`, `inner` lock is held, and
-        // `page_va` is in `USER_MIN..USER_MAX` and not present. The frame
-        // stays the page cache's: `PTE_SHARED` keeps every unmap and
-        // teardown path from freeing it, and the pin stored in
-        // `pinned_pages` below (before `mapped` lets go of its own) keeps it
-        // allocated for as long as the PTE maps it.
-        let result = if self.injected_fault_failure() {
-            Err(MapError::OutOfMemory)
-        } else {
-            // SAFETY: Lock 1 and the cache pin protect this missing leaf.
-            unsafe { self.map_leaf(page_va, page.phys_frame(), attrs, reservation) }
-        };
-        if let Err(err) = result {
-            if let Some(guard) = guard {
-                guard.release_without_dirty();
+        mapped.with_store_fault(writable, || {
+            let guard = writable.then(|| mapped.map_writable());
+            let page = mapped.page();
+            debug_assert!(!writable || page.writable_maps() > 0, "a shared PTE made writable uncounted");
+            // SAFETY: `self.root` is owned by `self`, `inner` lock is held, and
+            // `page_va` is in `USER_MIN..USER_MAX` and not present. The frame
+            // stays the page cache's: `PTE_SHARED` keeps every unmap and
+            // teardown path from freeing it, and the pin stored in
+            // `pinned_pages` below (before `mapped` lets go of its own) keeps it
+            // allocated for as long as the PTE maps it.
+            let result = if self.injected_fault_failure() {
+                Err(MapError::OutOfMemory)
+            } else {
+                // SAFETY: Lock 1 and the cache pin protect this missing leaf.
+                unsafe { self.map_leaf(page_va, page.phys_frame(), attrs, reservation) }
+            };
+            if let Err(err) = result {
+                if let Some(guard) = guard {
+                    guard.release_without_dirty();
+                }
+                return map_error_fault(err);
             }
-            return map_error_fault(err);
-        }
-        let pinned_before = inner.pinned_pages.insert(page_va.as_u64(), Arc::clone(page));
-        debug_assert!(pinned_before.is_none(), "pinned_pages out of step at {page_va}");
-        if let Some(guard) = guard {
-            let counted_before = inner.writable_maps.insert(page_va.as_u64(), guard);
-            debug_assert!(counted_before.is_none(), "writable_maps out of step at {page_va}");
-        }
-        FaultResult::Resolved(Resolution::File)
+            let pinned_before = inner.pinned_pages.insert(page_va.as_u64(), Arc::clone(page));
+            debug_assert!(pinned_before.is_none(), "pinned_pages out of step at {page_va}");
+            if let Some(guard) = guard {
+                let counted_before = inner.writable_maps.insert(page_va.as_u64(), guard);
+                debug_assert!(counted_before.is_none(), "writable_maps out of step at {page_va}");
+            }
+            FaultResult::Resolved(Resolution::File)
+        })
     }
 
     /// Map a private copy of `mapped` (its bytes below the file's size,
@@ -3295,22 +3297,24 @@ impl AddressSpace {
         if prepare_shared_write(inner, fm.file_id).is_err() {
             return FaultResult::BusError;
         }
-        let guard = mapped.map_writable();
-        debug_assert!(mapped.page().writable_maps() > 0, "a shared PTE made writable uncounted");
-        let attrs = prot_to_attrs(vma.prot).with_shared(true);
-        // SAFETY: `self.root` is owned by `self`, `inner` lock is held, and
-        // the leaf at `page_va` maps the page pinned in `pinned_pages`.
-        if let Err(err) = unsafe { paging::protect_user_page(self.root, page_va, attrs) } {
-            log::error!(target: "mm", "promoting the shared page at {page_va}: {err}");
-            debug_assert!(false, "the walk just found the leaf at {page_va}");
-            return FaultResult::Invalid; // `guard` dropped: never writable
-        }
-        if arch::paging::active_root() == self.root {
-            arch::paging::invalidate(page_va);
-        }
-        let counted_before = inner.writable_maps.insert(va, guard);
-        debug_assert!(counted_before.is_none(), "writable_maps out of step at {page_va}");
-        FaultResult::Resolved(Resolution::File)
+        mapped.with_store_fault(true, || {
+            let guard = mapped.map_writable();
+            debug_assert!(mapped.page().writable_maps() > 0, "a shared PTE made writable uncounted");
+            let attrs = prot_to_attrs(vma.prot).with_shared(true);
+            // SAFETY: `self.root` is owned by `self`, `inner` lock is held, and
+            // the leaf at `page_va` maps the page pinned in `pinned_pages`.
+            if let Err(err) = unsafe { paging::protect_user_page(self.root, page_va, attrs) } {
+                log::error!(target: "mm", "promoting the shared page at {page_va}: {err}");
+                debug_assert!(false, "the walk just found the leaf at {page_va}");
+                return FaultResult::Invalid; // `guard` dropped: never writable
+            }
+            if arch::paging::active_root() == self.root {
+                arch::paging::invalidate(page_va);
+            }
+            let counted_before = inner.writable_maps.insert(va, guard);
+            debug_assert!(counted_before.is_none(), "writable_maps out of step at {page_va}");
+            FaultResult::Resolved(Resolution::File)
+        })
     }
 
     /// Release all user leaf references (present and `PTE_PROTNONE`) and

@@ -441,7 +441,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
-  `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`, #658 `prepare_live_undo`/`execute_live_undo`/`clear_store_full`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
+  `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`; #663
+  `quota_epoch` exposes atomic seal/reset/layer-presence and lineage mirrors for admission;
+  `seal` is the newest layer identity issued (advancing on undo too), while
+  `reset` re-arms warnings only; lineage restores the accounting;
+  #658 `prepare_live_undo`/`execute_live_undo`/`clear_store_full`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
   `flush`, straight to the device, past its cache; `set_write_protected` makes `blk write` refuse snapshot stores and their snapshotted base). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
   `sources`, `stats` (the shell's `random`, rhai's `random()`),
   `is_seeded`, `poll_seeded`, `SEED_WAIT` and `mix_seed` (seeding wait queue for devfs, #547), RDRAND and
@@ -596,8 +600,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   PTY descriptions retain their original mount across endpoint attachment;
   the last mount of a device evicts its global inode/dentry cache entries.
   `linux/sandbox.rs` builds private roots and restricted binds before dropping
-  credentials (shared `uid_in_use` and `load_initial` helpers also serve C2's
-  `launch_agent` and `agent_identity`, #661); `tools/linux-m11/m11_escape.c`
+  credentials (#663: `--store` uses the `memory_limit` grammar via
+  `store_limit`; both sandbox and agent install immutable process quotas;
+  `linux/process/agent.rs::DEFAULT_STORE_BLOCKS` supplies the agent's 64 MiB
+  default; `AgentLimits` carries named memory/store budgets and default
+  provenance into `launch_agent`; `store_install_limit` clamps to the boot store pool before
+  the spawned thread installs it).
+  Shared `uid_in_use` and `load_initial` helpers also serve C2's
+  `launch_agent` and `agent_identity`, #661; `tools/linux-m11/m11_escape.c`
   and `test_sandbox.py` exercise
   the resulting filesystem boundary and the busybox namespace commands.
   `mount_namespace_fork_inherits_private_tree_and_paths` checks both private
@@ -631,15 +641,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   an ext4 ktest covers reclaim beyond a writable-mapped dirty prefix.
   Deterministic ktests cover synthetic 4 GiB limits and scan counts/cursor progress. One check, `admit_unreclaimable`, for a dirty or mapped
   page, `QuotaCounter` (bytes; a leak logged and its shared charge released when dropped), the detached-inode
-  quota; `read_into`/`write_from`/`resize`/`map_page`, the page I/O ext4 and
-  tmpfs share, #264; a failure past the first page a short count (`page::short_count`), #321; `mmap_page`,
+  quota; `read_into`/`resize`/`map_page` and the write variants
+  `write_from_checked` (ext4) / `write_from_uncharged` (tmpfs), the shared page I/O, #264; a failure past the first page a short count (`page::short_count`), #321; `mmap_page`,
   re-exported as `vfs::mmap_page`: an ext4 or tmpfs file's own cached page
   for a mapping, through `VfsInode::as_any`, and `MappedPage::copy_to_frame` (under the cache lock)
   for copy-on-write, #255; `WritableMap`, the guard counting a writable
   shared PTE, made by `MappedPage::map_writable`; the last writable unmap
   leaving a page dirty, #266; `ktest_files`, scratch tmpfs and ext4 volumes
   for `mm::user_vm`'s file-backed ktests and `linux::syscall::io`'s
-  positional I/O, `fsync` and `sync` ktests); `vfs/ext4.rs`
+  positional I/O, `fsync` and `sync` ktests).
+  #663: `vfs/ext4.rs::store_charge` resolves the process quota and page key;
+  `with_store_charge` admits writes and truncate tails/ranges;
+  `PageCache::write_from_checked` supplies per-page admission callbacks,
+  using the quota/epoch resolved once per `Ext4Inode::write_locked` call.
+  `MappedPage::with_store_fault` connects
+  `mm/user_vm.rs`'s shared-write PTE installations to quota admission.
+  `vfs/ext4.rs`
   the writable adapter over `ext4plus` and the `BlockCache` (writeback,
   Gate 6 open-unlinked detach (#600 regression test: quota refusal preserves the
   entry and reclaimable data, rolls back partial reservations, and closing
@@ -1105,7 +1122,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   rejects boot-port binds, checks sends and received datagrams;
   `unix.rs` keys abstract names by namespace and type. `Process::net_ns`,
   NEWNET clone/unshare/setns, and procfs net nsfs inodes retain namespace
-  identity. `sandbox.rs` parses `--net` and `--mem` and hosts C2's `agent_identity` /
+  identity. `sandbox.rs` parses `--net`, `--mem` and `--store` and hosts C2's `agent_identity` /
   `launch_agent` (#661); `tools/linux-m11/m11_net.c`
   and `m11_mem.c` drive the S3 rows in `tests/scenarios/test_sandbox.py`.
   `net/` (M9; ARCHITECTURE sections 7, 8 and 10): `net/mod.rs` (`net::init`,
@@ -1942,11 +1959,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (host-tested, incl. a model, `tests/alloc.rs`: what each operation
   allocates, `tests/threads.rs` (#382), and `src/tests/pid.rs` (#341, #388)).
   M11 S3 (#657): `budget::MemBudget`, `PageCharges` and `Reservation` own
-  atomic resident/table charges, charge-neutral moves and refunds; `RateLimit`
-  tests warning admission and suppression counts. `MovingReservation` carries
+  atomic resident/table charges, charge-neutral moves and refunds;
+  `RateLimit` tests warning admission and suppression counts. `MovingReservation` carries
   charge-neutral CoW/mremap ownership; partial rollback and guard tests pin
   its invariants. The kernel process table scopes candidates by budget Arc
   identity before `oom::choose_victim` applies the host-tested badness ordering.
+  #663: `store_quota::StoreQuota` owns bounded transactional page accounting,
+  single-volume binding and cumulative counts for a 64-layer lineage.
+  `linux/process/store_quota.rs` supplies the sleeping admission lock and
+  reset-rearmed refusal warnings; `Process::store_quota` retains authority
+  across fork/clone and exec independently of MemBudget.
 
 - `crates/lumen-trace`: lock-free trace ring (host-tested, incl. threads;
   `read_since`: a polling reader's events since a sequence number, each

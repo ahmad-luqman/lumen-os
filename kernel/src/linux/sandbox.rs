@@ -1,5 +1,5 @@
 //! Kernel launcher for M11 credentials, private mount roots, `--net` peer
-//! grants and `--mem` memory budgets.
+//! grants, `--mem` memory budgets and `--store` snapshot quotas.
 //! Failed mount or credential setup never enters userspace.
 use super::{
     exec::Exec,
@@ -80,6 +80,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let mut net_policy = None;
     let mut net_seen = false;
     let mut memory_pages = None;
+    let mut store_blocks = None;
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
         let Some(value) = args.get(i + 1) else {
@@ -109,6 +110,15 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
                 match memory_limit(value) {
                     Some(pages) => memory_pages = Some(pages),
                     None => return ctx.fail("sandbox: invalid memory size (bytes or K, M, G)"),
+                }
+            }
+            "--store" => {
+                if store_blocks.is_some() {
+                    return ctx.fail("sandbox: repeated --store");
+                }
+                match store_limit(value) {
+                    Ok(blocks) => store_blocks = Some(blocks),
+                    Err(message) => return ctx.fail(format_args!("sandbox: {message}")),
                 }
             }
             "--bind" => match Bind::parse(value) {
@@ -176,6 +186,11 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         Ok(s) => s,
         Err(_) => return ctx.fail("sandbox: stdio failed"),
     };
+    let store_blocks = store_blocks.and_then(|blocks| {
+        store_install_limit(blocks, |message| {
+            let _ = writeln!(ctx.out, "sandbox {number}: {message}");
+        })
+    });
     let thread_name = lumen_trace::ThreadName::from_path(&path);
     let out = Arc::new(crate::sync::SpinLock::new(None));
     let output = out.clone();
@@ -188,6 +203,16 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         let pid = process::register_current(io, false, Vec::new(), None, stdio);
         let p = process::current_process();
         p.install_net_namespace(namespace);
+        if let Some(blocks) = store_blocks {
+            p.install_store_quota(Arc::new(process::store_quota::StoreQuota::new(u64::from(number), blocks)));
+        }
+
+        #[cfg(feature = "ktest")]
+        if capture_store_launch(&p) {
+            process::take_current();
+            published.store(true, Ordering::Release);
+            return;
+        }
 
         // Resolve and load with the sandbox's credentials, including directory
         // search and interpreter permissions, before entering any user code.
@@ -419,6 +444,36 @@ crate::ktest!(
     }
 );
 
+/// Parse the shared positive, block-aligned store size grammar.
+pub(crate) fn store_limit(value: &str) -> Result<u64, &'static str> {
+    memory_limit(value).ok_or("invalid store size (bytes or K, M, G)")
+}
+
+fn store_install_limit(blocks: u64, report: impl FnOnce(&str)) -> Option<u64> {
+    #[cfg(feature = "ktest")]
+    let probe = STORE_LAUNCH_PROBE.lock().clone();
+    #[cfg(feature = "ktest")]
+    let pool = if let Some(probe) = probe { probe.pool } else { boot_store_pool() };
+    #[cfg(not(feature = "ktest"))]
+    let pool = boot_store_pool();
+    match pool {
+        Some(pool) => {
+            if blocks > pool {
+                report(&format!("store quota clamped from {blocks} to {pool} blocks"));
+            }
+            Some(blocks.min(pool))
+        }
+        None => {
+            report("no snapshot store attached; --store is inert");
+            None
+        }
+    }
+}
+
+fn boot_store_pool() -> Option<u64> {
+    Some(crate::vfs::root_ext4()?.snap_device()?.status().pool_blocks)
+}
+
 /// Parse positive, page-aligned binary sizes without wrapping or rounding up.
 pub(crate) fn memory_limit(value: &str) -> Option<u64> {
     let (number, scale) = if let Some(number) = value.strip_suffix(['K', 'M', 'G']) {
@@ -533,15 +588,37 @@ pub(crate) fn agent_identity() -> Result<(u32, u32), String> {
     Ok((number, uid))
 }
 
+/// Named launch budgets keep memory pages and store blocks distinct at call sites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AgentLimits {
+    pub memory_pages: u64,
+    pub store_blocks: u64,
+    pub store_is_default: bool,
+}
+
 /// Launch C2 through the same checked mount setup and credential transition as
 /// `sandbox`. Only null/pipe stdio exists before node loads; fd 3 is added last.
 pub(crate) fn launch_agent(
     session: Arc<process::agent::Session>,
     peer: lumen_shell::agent::Peer,
-    pages: u64,
+    limits: AgentLimits,
     task: String,
 ) -> Result<(), String> {
     use lumen_vfs::OpenFlags;
+    let store_blocks = store_install_limit(limits.store_blocks, |message| {
+        let default =
+            if limits.store_is_default && message.starts_with("store quota clamped") { "default " } else { "" };
+        let notice = format!("agent {}: {default}{message}", session.number);
+        #[cfg(feature = "ktest")]
+        {
+            let probe = STORE_LAUNCH_PROBE.lock().clone();
+            if let Some(probe) = probe {
+                let captured = notice.clone();
+                *probe.notice.lock() = Some(captured);
+            }
+        }
+        session.print(&notice);
+    });
     let mut agent_uids = LAUNCH.lock();
     let number = session.sandbox;
     let uid = session.uid;
@@ -558,18 +635,24 @@ pub(crate) fn launch_agent(
     // `/proc/<pid>/environ`, `mem` or ptrace, so the key is reachable only
     // inside node; leaving `dumpable` at 0 keeps node's other `/proc/<pid>`
     // entries root-owned.
-    let config = process::open_kernel_file(b"/etc/lumen-agent.env", OpenFlags::O_RDONLY, 0)
-        .map_err(|e| format!("/etc/lumen-agent.env: {e}"))?;
-    let metadata = config.inode().stat().map_err(|e| format!("agent environment metadata: {e}"))?;
-    check_env_metadata(metadata.uid, metadata.mode)?;
-    let mut bytes = [0; lumen_shell::agent::LINE_LIMIT + 1];
-    let n = config.read_at(0, &mut bytes).map_err(|e| format!("agent environment: {e}"))?;
-    for entry in lumen_shell::agent::parse_env(&bytes[..n])? {
-        env.push(entry.into());
+    #[cfg(feature = "ktest")]
+    let probe = STORE_LAUNCH_PROBE.lock().is_some();
+    #[cfg(not(feature = "ktest"))]
+    let probe = false;
+    if !probe {
+        let config = process::open_kernel_file(b"/etc/lumen-agent.env", OpenFlags::O_RDONLY, 0)
+            .map_err(|e| format!("/etc/lumen-agent.env: {e}"))?;
+        let metadata = config.inode().stat().map_err(|e| format!("agent environment metadata: {e}"))?;
+        check_env_metadata(metadata.uid, metadata.mode)?;
+        let mut bytes = [0; lumen_shell::agent::LINE_LIMIT + 1];
+        let n = config.read_at(0, &mut bytes).map_err(|e| format!("agent environment: {e}"))?;
+        for entry in lumen_shell::agent::parse_env(&bytes[..n])? {
+            env.push(entry.into());
+        }
+        drop(config);
     }
-    drop(config);
     let creds = agent_creds(uid)?;
-    let budget = Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), pages));
+    let budget = Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), limits.memory_pages));
     let space = crate::mm::user_vm::AddressSpace::new_with_budget(Some(budget)).map_err(|_| "agent address space")?;
     let (reader, writer) = super::pipe::new_pipe(false).map_err(|_| "agent pipe")?;
     let result: Arc<crate::sync::SpinLock<Option<Result<(), String>>>> = Arc::new(crate::sync::SpinLock::new(None));
@@ -596,6 +679,16 @@ pub(crate) fn launch_agent(
             let pid = process::register_current(ConsoleIo::Serial, false, Vec::new(), None, stdio);
             let p = process::current_process();
             p.install_net_namespace(child.ns.clone());
+            if let Some(blocks) = store_blocks {
+                p.install_store_quota(Arc::new(process::store_quota::StoreQuota::new(u64::from(number), blocks)));
+            }
+            #[cfg(feature = "ktest")]
+            if capture_store_launch(&p) {
+                process::take_current();
+                child.exited();
+                *out.lock() = Some(Ok(()));
+                return;
+            }
             let setup = (|| {
                 // register_current links a fresh root as its own group/session leader.
                 // A second setsid would correctly return EPERM for that leader.
@@ -671,6 +764,97 @@ pub(crate) fn check_and_record_agent_uid_for_test(uid: u32, record: bool) -> Res
     }
     Ok(())
 }
+
+crate::ktest!(
+    fn sandbox_store_size_and_repeat_are_refused() {
+        use crate::kassert_eq;
+        kassert_eq!(store_limit("4K"), Ok(1));
+        kassert_eq!(store_limit("1K"), Err("invalid store size (bytes or K, M, G)"));
+        let mut console = crate::shell::Captured::default();
+        let history = lumen_shell::History::new(0);
+        let args = ["--store", "4K", "--store", "8K", "--", "ignored"].map(String::from);
+        command(&mut Ctx::new(&mut console, false, &history), &args);
+        kassert_eq!(console.text.as_str(), "sandbox: repeated --store\n");
+        Ok(())
+    }
+);
+
+// A launch test substitutes the boot store capacity and work after registration;
+// the agent also skips reading and checking /etc/lumen-agent.env. It runs the
+// real parser, clamp, spawn and install statements; observations come from the
+// launched thread's current process, and notices retain the printed text.
+#[cfg(feature = "ktest")]
+static STORE_LAUNCH_PROBE: crate::sync::SpinLock<Option<Arc<StoreLaunchObservation>>> =
+    crate::sync::SpinLock::new(None);
+#[cfg(feature = "ktest")]
+struct StoreLaunchObservation {
+    pool: Option<u64>,
+    limit: crate::sync::SpinLock<Option<Option<u64>>>,
+    notice: crate::sync::SpinLock<Option<String>>,
+}
+#[cfg(feature = "ktest")]
+pub(crate) struct StoreLaunchProbe(Arc<StoreLaunchObservation>);
+#[cfg(feature = "ktest")]
+impl StoreLaunchProbe {
+    pub(crate) fn new(pool: Option<u64>) -> Self {
+        let observation = Arc::new(StoreLaunchObservation {
+            pool,
+            limit: crate::sync::SpinLock::new(None),
+            notice: crate::sync::SpinLock::new(None),
+        });
+        assert!(STORE_LAUNCH_PROBE.lock().replace(observation.clone()).is_none());
+        Self(observation)
+    }
+    pub(crate) fn take_notice(&self) -> Option<String> {
+        self.0.notice.lock().take()
+    }
+    pub(crate) fn observed(&self) -> Option<Option<u64>> {
+        *self.0.limit.lock()
+    }
+}
+#[cfg(feature = "ktest")]
+impl Drop for StoreLaunchProbe {
+    fn drop(&mut self) {
+        *STORE_LAUNCH_PROBE.lock() = None;
+    }
+}
+#[cfg(feature = "ktest")]
+fn capture_store_launch(p: &process::Process) -> bool {
+    let probe = STORE_LAUNCH_PROBE.lock().clone();
+    if let Some(probe) = probe {
+        *probe.limit.lock() = Some(p.store_quota().map(|q| q.limit()));
+        true
+    } else {
+        false
+    }
+}
+
+crate::ktest!(
+    fn sandbox_store_options_install_clamped_quota_in_launched_thread() {
+        use crate::kassert_eq;
+        for (option, pool, expected, message) in [
+            (None, Some(8), None, None),
+            (Some("4K"), Some(8), Some(1), None),
+            (Some("4G"), Some(8), Some(8), Some("store quota clamped from 1048576 to 8 blocks")),
+            (Some("4K"), None, None, Some("no snapshot store attached; --store is inert")),
+        ] {
+            let probe = StoreLaunchProbe::new(pool);
+            let mut args = Vec::new();
+            if let Some(value) = option {
+                args.extend([String::from("--store"), String::from(value)]);
+            }
+            args.extend([String::from("--"), String::from("ignored")]);
+            let mut console = crate::shell::Captured::default();
+            let history = lumen_shell::History::new(0);
+            command(&mut Ctx::new(&mut console, false, &history), &args);
+            kassert_eq!(probe.observed(), Some(expected));
+            if let Some(message) = message {
+                kassert_eq!(console.text.matches(message).count(), 1);
+            }
+        }
+        Ok(())
+    }
+);
 
 crate::ktest!(
     fn sandbox_agent_workspace_shared_group_allows_later_session_writes() {

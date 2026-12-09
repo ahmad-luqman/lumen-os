@@ -994,7 +994,7 @@ impl TmpfsInode {
             mode: meta.mode,
             directory: false,
         });
-        let done = self.pages.lock().write_from(offset, buf, meta.size, |_| CachePage::new_zeroed())?;
+        let done = self.pages.lock().write_from_uncharged(offset, buf, meta.size, |_| CachePage::new_zeroed())?;
         let written_end = offset + done as u64;
         let now = time::realtime_timespec();
         if written_end > meta.size {

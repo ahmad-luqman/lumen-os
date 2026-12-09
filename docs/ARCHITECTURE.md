@@ -8039,7 +8039,7 @@ rebases:
   their commands; the second PR of a wave rebases.
 - **`kernel/src/linux/sandbox.rs`,** the `sandbox` shell command: S1 creates
   it (`--uid`, `--gid`, `--caps`), S2 adds `--root` and `--bind`, S3 adds
-  `--net` and `--mem`, and C2 calls it.
+  `--net` and `--mem`; #663 adds `--store`, and C2 calls it.
 - **`tools/harness/lumen_harness/syscalls.py`** and the kernel's syscall
   tables:
   - S1 adds the credential calls, plus `unshare`/`setns` with
@@ -9648,9 +9648,77 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   `undo` and boot recovery (which empties the Open layer) may reset it;
   nothing else can.
 - **Lumen departs** from dm-snapshot, which invalidates the snapshot instead.
-- There is no per-sandbox store quota. A sandbox writing heavily after a
-  snapshot can fill the store and make the volume read-only until an undo.
-  This is a named risk, for a backlog issue.
+- **Per-sandbox quota (#663):** `sandbox --store SIZE` and `agent --store
+  SIZE` share `--mem`'s positive, 4 KiB-aligned bytes/K/M/G grammar. A plain
+  sandbox has no default; an agent defaults to 64 MiB (16384 blocks).
+  At installation the limit is clamped to the boot store's pool size, with
+  one shell line if clamped (the agent identifies a clamped default).
+  Without a store, `sandbox --store` is accepted and inert, with one shell
+  line explaining this; `agent` needs a store to start. The kernel-installed
+  `Process::store_quota` Arc is inherited by every descendant and retained
+  by exec; no syscall replaces it. It is separate from the address space.
+  A quota binds to the first snapshot volume it charges and refuses another
+  snapshot volume with ENOSPC only while that volume has layers, without
+  changing its accounting.
+  - One block is charged per distinct inode incarnation and 4 KiB page
+    dirtied by write/pwrite/writev/append or fallocate extension. Growing
+    truncate counts every page of the new range, sparse ones too, including
+    a partial old EOF page: `truncate -s 1G` under the agent's 64 MiB default
+    returns ENOSPC. A shrinking truncate charges the kept partial tail only
+    when disk zeroing or cached-page resize writes it; refusal leaves the
+    size unchanged. Aligned shrinks, truncate(0), O_TRUNC and unlink are
+    never refused by this quota.
+  - Rewrites in the same Open layer are free, including after fsync and
+    page-cache eviction. A seal clears the set but retains the count, so
+    after `snap`, rewriting a page costs a block again; a sandbox already
+    at its limit stays refused. Deleting or truncating returns no quota.
+    `undo K` drops layers above K and reopens K empty: the quota restores
+    the cumulative count of the layers strictly below K. `undo all` leaves
+    the first layer open and empty, with count zero; `snap commit` removes
+    all layers and resets to zero. With no layer, writes neither charge nor
+    refuse. `SnapDevice` publishes a bounded lineage of at most 64 layer
+    identities and seal/reset epochs after successful transitions. `seal` is
+    the newest layer identity issued; it also advances on an undo. `reset`
+    re-arms warnings only; accounting restoration follows the lineage.
+    The quota stores cumulative counts per layer and observes them lazily
+    under the gate; missed seals inherit the same count, while changed lineage detects
+    even missed undo/reseal sequences. No process traversal or store lock
+    is needed on admission.
+  - The sorted page set is reserved fallibly before writing, bounded by the
+    clamped limit. It occupies kernel heap outside the memory budget, at most
+    16 bytes per block of that limit, plus fixed per-layer accounting.
+    Charges commit only after a successful write. Failure to grow the set
+    returns ENOMEM for write/truncate or invokes the fault path's
+    out-of-memory handling for a shared write fault, with a once-only
+    `WARN snap` describing the allocation failure. Exhaustion returns ENOSPC
+    before dirtying the refused page; preceding pages return a short count. Warnings give limit, count and
+    remedy (undo below these writes or snap commit), distinguish ENOSPC from
+    mapped-store SIGBUS, and re-arm on a reset epoch; neither refusal trips
+    StoreFull.
+    `df`/`statfs` reports filesystem space, not this quota.
+  - All ext4 writes and shared write faults of one sandbox serialize on
+    the quota's sleeping lock. Write/truncate holds Locks 4 and 5 before it,
+    then may take Locks 6 through 8. Shared write faults hold Lock 1 alone
+    before it, then take the page-table lock. Write-back, reclaim and gate
+    closers never acquire it; allocations hold no spinlock, page-table or
+    frame-allocator lock.
+  - This bounds requests, not exact store consumption. Metadata (bitmaps,
+    inode tables, extent blocks) and data outside the admitted write path
+    (long symlink targets and directory blocks) are not charged. A new inode
+    reusing freed blocks is charged again. Page keys survive shrink, so
+    rewriting after truncate/O_TRUNC is free even if ext4 places the data
+    on blocks not yet in the Open layer; this undercount is bounded by the
+    pre-snapshot data the sandbox may modify. Shared writable mmap faults
+    charge before PTE publication, with no charge on failed installation.
+    A refused userspace mapped store delivers SIGBUS; a kernel-mode store
+    into that mapping (for example `read()` into it) returns EFAULT, as on
+    Linux. A seal write-protects writable PTEs. Detached inodes and tmpfs
+    retain their existing memory quotas.
+- A sandbox started without `--store`, an unsandboxed process, and uncharged
+  metadata blocks can still fill the store and trip `StoreFull`. No headroom
+  threshold is applied: the blocks accepted pages will need at write-back,
+  including bitmaps, inode tables, extents and snapshot map pages, are not
+  bounded by anything countable when a write is accepted.
 
 **Shell commands** (USING.md gets each one):
 - `snap [label]`: takes a snapshot and prints its id;
@@ -10155,7 +10223,7 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     agent's environment is interim, until the keychain.
 
 **The sandbox and the step protocol.**
-- **`agent --api A:P [--mem SIZE] -- task text`**, a new shell command,
+- **`agent --api A:P [--mem SIZE] [--store SIZE] -- task text`**, a new shell command,
   starts the agent **in the background**:
   - It refuses to start with fewer than 61 free layers (60 steps, plus
     room).
@@ -10216,6 +10284,7 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     `/proc` and `/tmp`;
   - `--net allow=A:P`;
   - `--mem`, default 512 MiB;
+  - `--store`, snapshot data quota defaulting to 64 MiB (#663);
   - no capabilities, and `no_new_privs`.
 - **The control channel.** `agent` passes one extra descriptor: fd 3, an
   `AgentControl` file, installed after `node`'s image is loaded, with
@@ -13083,7 +13152,7 @@ per-inode `PageCache` holding 4 KiB `Arc<CachePage>` entries keyed by
   `PageCache::admit_unreclaimable` (private to `page_cache.rs`), for a new
   page of a linked `ext4` file that reclaim can't drop: `insert_new` asks
   it for a page that is dirty when inserted, whichever path made it
-  (`write_from` also asks before making the page, and the insert asks again
+  (`write_from_checked` also asks before making the page, and the insert asks again
   in case the cache filled meanwhile), and `map_page` asks it before making
   a page a mapping will pin (a disk read) and again after it (the page is
   clean, so the insert lets it in); a clean page (a read's, which reclaim
@@ -13097,12 +13166,13 @@ per-inode `PageCache` holding 4 KiB `Arc<CachePage>` entries keyed by
   recording it in the inode leaks that block (its free is crate-private):
   `e2fsck` reclaims it.
 - **Shared page I/O (#264, #265):** `tmpfs` and `ext4` move a file's bytes
-  through the same four `PageCache` methods, under the inode's Lock 4 and
+  through the shared `PageCache` read, write, resize and map operations, under the inode's Lock 4 and
   Lock 5: `read_into(offset, buf, file_size, miss)` (a page not cached is
   `miss`'s: a page read from disk, inserted after the copy, or `None`, a
   hole read as zeros without a frame; an error past the first page is a
   short count, the bytes before it, as Linux's `filemap_read` gives, #321),
-  `write_from(offset, buf, old_size, fill)` (a page not cached is
+  `write_from_checked(offset, buf, old_size, fill, admit)` for ext4 and
+  `write_from_uncharged(offset, buf, old_size, fill)` for tmpfs (a page not cached is
   `fill`'s, a zero page or one holding the disk's bytes a partial write
   keeps, through the same `Ext4Inode::load_page` as a read, which logs a
   failed disk read, first page or not; a write starting past
@@ -14748,6 +14818,11 @@ charges with atomics and drops retired snapshots after both guards.
     (Lock 1 held), and from kreclaimd (no lock held), never from inside the
     frame allocator, which page-cache fills call under Locks 4 and 5; the
     allocator only sets the atomic LOW_MEM flag
+ 5a. Process store-quota accounting (SleepMutex, #663): under Locks 4 and 5
+     for ext4 write/truncate, then Locks 6 through 8; or under Lock 1 alone
+     for a shared write fault, then the page-table lock. It may allocate,
+     never acquires Locks 1, 4 or 5, and is never acquired by write-back,
+     reclaim or a gate closer.
  6. Ext4 / Tmpfs filesystem lock (SleepMutex)
  6a. audit::Service::log (SleepMutex; C1, #660): serializes recovery,
     verification, bounded reads and the writer. Taken with no lock below Lock 0

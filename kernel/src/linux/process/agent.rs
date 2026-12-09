@@ -31,6 +31,7 @@ static START: SleepMutex<()> = SleepMutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
 const DEFAULT_MEMORY_PAGES: u64 = 512 * 1024 * 1024 / 4096;
+const DEFAULT_STORE_BLOCKS: u64 = 64 * 1024 * 1024 / 4096;
 const BUSY_REPLY: &[u8] = b"{\"ok\":false,\"error\":\"request busy\"}\n";
 const WAIT_SLEEP_NS: u64 = 1_000_000;
 const KILL_WARN_ROUNDS: u32 = 5_000;
@@ -82,7 +83,7 @@ fn kill_uid(uid: u32) {
 }
 
 pub(crate) struct Session {
-    number: u32,
+    pub(crate) number: u32,
     pub(crate) sandbox: u32,
     pub(crate) uid: u32,
     pub(crate) ns: Arc<NetNs>,
@@ -122,7 +123,7 @@ impl Session {
         self.cancelled.store(true, Ordering::Release);
         self.wait.wake_all();
     }
-    fn print(&self, text: &str) {
+    pub(crate) fn print(&self, text: &str) {
         match self.place {
             Place::Anywhere => {
                 let _ = writeln!(crate::klog::LockedSerial, "{text}");
@@ -699,7 +700,7 @@ fn undo(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
 }
 
 fn start(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
-    let number = start_with(ctx.out.place(), args, |place, api, memory, task| {
+    let number = start_with(ctx.out.place(), args, |place, api, limits, task| {
         let fs = crate::vfs::root_ext4().ok_or("no ext4 root")?;
         let snap = fs.snap_device().ok_or("no snapshot store")?;
         if !protocol::can_start(snap.status().layer_count, lumen_snap::format::MAX_LAYERS) {
@@ -712,7 +713,7 @@ fn start(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
         let policy = NetPolicy::new(alloc::vec![net_peer(api)?]).map_err(|_| "invalid api peer")?;
         let ns = NetNs::new(u64::from(sandbox), Some(Arc::new(policy))).map_err(|_| "network namespace allocation")?;
         let s = Session::new(NEXT.fetch_add(1, Ordering::Relaxed), sandbox, uid, ns, place);
-        sandbox::launch_agent(s.clone(), api, memory, task)?;
+        sandbox::launch_agent(s.clone(), api, limits, task)?;
         Ok(s)
     })?;
     let _ = writeln!(ctx.out, "agent {number} started");
@@ -722,32 +723,46 @@ fn start(ctx: &mut Ctx<'_>, args: &[String]) -> Result<(), String> {
 fn start_with(
     place: Place,
     args: &[String],
-    launch: impl FnOnce(Place, Peer, u64, String) -> Result<Arc<Session>, String>,
+    launch: impl FnOnce(Place, Peer, sandbox::AgentLimits, String) -> Result<Arc<Session>, String>,
 ) -> Result<u32, String> {
     let mut api = None;
     let mut memory: Option<u64> = None;
+    let mut store = None;
     let mut i = 0;
     while args.get(i).is_some_and(|s| s != "--") {
         let value = args.get(i + 1).ok_or("missing option value")?;
         match args[i].as_str() {
             "--api" if api.is_none() => api = Some(Peer::parse(value).ok_or("expected exact IPv4:port")?),
-            "--mem" if memory.is_none() => {
+            "--mem" => {
+                if memory.is_some() {
+                    return Err("repeated --mem".into());
+                }
                 memory = Some(sandbox::memory_limit(value).ok_or("invalid memory size")?);
             }
-            _ => return Err("expected --api A:P [--mem SIZE] -- task".into()),
+            "--store" => {
+                if store.is_some() {
+                    return Err("repeated --store".into());
+                }
+                store = Some(sandbox::store_limit(value)?);
+            }
+            _ => return Err("expected --api A:P [--mem SIZE] [--store SIZE] -- task".into()),
         }
         i += 2;
     }
-    let api = api.ok_or("expected --api A:P [--mem SIZE] -- task")?;
+    let api = api.ok_or("expected --api A:P [--mem SIZE] [--store SIZE] -- task")?;
     if args.len() <= i + 1 {
         return Err("missing task".into());
     }
-    let memory = memory.unwrap_or(DEFAULT_MEMORY_PAGES);
+    let limits = sandbox::AgentLimits {
+        memory_pages: memory.unwrap_or(DEFAULT_MEMORY_PAGES),
+        store_blocks: store.unwrap_or(DEFAULT_STORE_BLOCKS),
+        store_is_default: store.is_none(),
+    };
     let _start = START.lock();
     if CURRENT.lock().as_ref().is_some_and(|s| s.active.load(Ordering::Acquire)) {
         return Err("an agent is already active".into());
     }
-    let s = launch(place, api, memory, args[i + 1..].join(" "))?;
+    let s = launch(place, api, limits, args[i + 1..].join(" "))?;
     let number = s.number;
     let retired = CURRENT.lock().replace(s);
     drop(retired);
@@ -1377,6 +1392,85 @@ mod tests {
                 kassert_eq!(woke2.lock().take(), Some(sched::Wake::Interrupted));
                 Ok(())
             })?
+        }
+    );
+
+    crate::ktest!(
+        fn agent_store_option_reaches_launch_and_rejects_bad_values() {
+            let _guard = ClearCurrent;
+            for (options, expected) in [
+                (alloc::vec!["--store", "0"], "invalid store size (bytes or K, M, G)"),
+                (alloc::vec!["--mem", "4K", "--mem", "8K"], "repeated --mem"),
+                (alloc::vec!["--store", "4K", "--store", "8K"], "repeated --store"),
+            ] {
+                let args: Vec<String> = ["--api", "10.0.2.100:8443"]
+                    .into_iter()
+                    .chain(options)
+                    .chain(["--", "task"])
+                    .map(String::from)
+                    .collect();
+                kassert_eq!(
+                    start_with(Place::Anywhere, &args, |_, _, _, _| panic!("bad option launched")),
+                    Err(String::from(expected))
+                );
+            }
+            for (options, expected, is_default) in
+                [(alloc::vec![], 16384, true), (alloc::vec!["--store", "4K"], 1, false)]
+            {
+                let args: Vec<String> = ["--api", "10.0.2.100:8443", "--mem", "32M"]
+                    .into_iter()
+                    .chain(options)
+                    .chain(["--", "task"])
+                    .map(String::from)
+                    .collect();
+                let mut observed = None;
+                let launched = session();
+                let held = launched.clone();
+                kassert_eq!(
+                    start_with(Place::Anywhere, &args, |_, _, limits, task| {
+                        observed = Some((limits.memory_pages, limits.store_blocks, limits.store_is_default, task));
+                        Ok(launched)
+                    }),
+                    Ok(1)
+                );
+                kassert_eq!(observed, Some((8192, expected, is_default, String::from("task"))));
+                held.exited();
+            }
+            for (options, pool, expected, notice) in [
+                (alloc::vec![], Some(32768), Some(16384), None),
+                (alloc::vec!["--store", "4K"], Some(32768), Some(1), None),
+                (
+                    alloc::vec!["--store", "4G"],
+                    Some(32),
+                    Some(32),
+                    Some("agent 1: store quota clamped from 1048576 to 32 blocks"),
+                ),
+                (
+                    alloc::vec![],
+                    Some(32),
+                    Some(32),
+                    Some("agent 1: default store quota clamped from 16384 to 32 blocks"),
+                ),
+                // Only the install probe can reach this; real agent start requires a store.
+                (alloc::vec![], None, None, Some("agent 1: no snapshot store attached; --store is inert")),
+            ] {
+                let probe = sandbox::StoreLaunchProbe::new(pool);
+                let args: Vec<String> = ["--api", "10.0.2.100:8443"]
+                    .into_iter()
+                    .chain(options)
+                    .chain(["--", "task"])
+                    .map(String::from)
+                    .collect();
+                let launched = session();
+                start_with(Place::Anywhere, &args, |_, peer, limits, task| {
+                    sandbox::launch_agent(launched.clone(), peer, limits, task)?;
+                    Ok(launched)
+                })
+                .map_err(|_| "launch probe")?;
+                kassert_eq!(probe.observed(), Some(expected));
+                kassert_eq!(probe.take_notice().as_deref(), notice);
+            }
+            Ok(())
         }
     );
 
