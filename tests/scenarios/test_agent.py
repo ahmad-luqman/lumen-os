@@ -237,6 +237,7 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
             assert (
                 run_line
                 and '"code":1' in run_line[0]
+                # The line is JSON, and the console escapes its backslash: a JSON newline escape arrives as \x5cn.
                 and re.search(r'(?:"|\\x5cn)99000\\x5cn', run_line[0])
             ), m.output[start:]
             assert len(mock.requests) == 4 and net.accepted("http") == 0

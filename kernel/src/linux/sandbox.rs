@@ -454,6 +454,7 @@ crate::ktest!(
 
 const LAUNCH_WAIT_SLEEP_NS: u64 = 1_000_000;
 const LAUNCH_WARN_ROUNDS: u32 = 30_000;
+/// Default sandbox and agent uids are this plus the sandbox number, which starts at 1.
 const SANDBOX_UID_BASE: u32 = 100_000;
 /// Shared primary group for every agent session so later sessions can edit,
 /// rename and remove files earlier sessions created in `/srv/agent`. Chosen

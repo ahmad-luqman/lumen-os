@@ -2865,11 +2865,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux/sandbox.rs::launch_agent` reuses `setup_mounts`, `uid_in_use` and
   `load_initial`, refuses while any earlier agent UID is live, validates
   `/etc/lumen-agent.env` via `check_env_metadata` and
-  `lumen_shell::agent::parse_env`, builds session credentials with shared
-  primary group `AGENT_GID` via `agent_creds` while `sandbox_creds` reserves
-  that gid from plain `sandbox`, sets `/srv/agent` to `uid:AGENT_GID` mode
-  `02775` without walking existing children via `prepare_agent_workspace`
-  (#676), keeps `dumpable` at 0, creates a session without a controlling tty
+  `lumen_shell::agent::parse_env`, gives sessions the shared group
+  `AGENT_GID` (`agent_creds`; plain `sandbox` refuses it, `sandbox_creds`)
+  and prepares `/srv/agent` with `prepare_agent_workspace` (#676), keeps `dumpable` at 0, creates a session without a controlling tty
   and installs CLOEXEC fd 3 after loading node.
   `Stdio::agent` gives it only null stdin and an output pipe.
   `crates/lumen-shell/src/agent.rs` owns the dependency-free protocol parser,
