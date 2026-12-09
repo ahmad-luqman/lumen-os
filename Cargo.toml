@@ -48,6 +48,7 @@ lumen-ui = { path = "crates/lumen-ui" }
 lumen-vfs = { path = "crates/lumen-vfs" }
 lumen-view = { path = "crates/lumen-view" }
 lumen-vm = { path = "crates/lumen-vm" }
+lumen-wayland = { path = "crates/lumen-wayland" }
 lumen-wm = { path = "crates/lumen-wm" }
 lumen-xray = { path = "crates/lumen-xray" }
 lumen-proc = { path = "crates/lumen-proc" }

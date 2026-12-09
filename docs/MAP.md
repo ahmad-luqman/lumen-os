@@ -1418,6 +1418,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   presented to a span at a time (a surface; the desktop's front buffer,
   `term::ScreenCanvas`) (host-tested, incl. randomized coverage and
   every-edge clipping).
+- `crates/lumen-wayland`: M12 W1's bounded `no_std` Wayland codec (#694):
+  `protocol` and generated `tables` describe core Wayland 1.23.1 and xdg-shell
+  1.38 (vendored MIT XML in `protocols/`; `tools/wayland-tables.py` regenerates
+  the metadata and typed enum/error values). `wire::{Decoder, Encoder}` owns
+  partial frames and FIFO descriptor tokens, checks requests in libwayland's
+  order, gates event versions, and bounds messages (4096 bytes), pending rights
+  (64, at most 28 per receive) and outgoing bytes (64 KiB). `ObjectMap` stores
+  bound versions, reserved/retired IDs and nonshrinking high-water marks in at
+  most 4096 sparse slots; reuse follows acknowledged `delete_id`.
+  `WireError` maps failures to protocol error payloads or a silent close.
+  `shm::BufferLayout`, `transform`, `damage::{Rect, Region}`, `Serial` and
+  `sanitize_text` validate pool ranges, inverse transforms/scales, clipped
+  bounded damage and client strings. Host tests cover every generated message
+  and event gate, errors/lifetimes/limits, helper boundaries and 10,000 seeded
+  streams with allocator accounting; `tests/harness/test_wayland_tables.py`
+  checks regeneration. Kernel server state and input remain W2/W3's owners.
 - `crates/lumen-wm`: the desktop's window-manager logic (#152): frame
   geometry (`Metrics`: title bar, close and minimize boxes, client, borders; `Part`),
   minimize/restore and panels (#157: `open_panel`, frameless, kept in front, never
