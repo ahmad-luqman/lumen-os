@@ -81,14 +81,6 @@ fn wait_ready(socket: &InetSocket, deadline: Option<u64>, mut ready: impl FnMut(
     block_on(socket, deadline, || ready(readiness(socket)))
 }
 
-/// `SIGPIPE` to the calling thread (Linux `sk_stream_error`'s
-/// `send_sig(SIGPIPE, current, 0)`), when the caller is a Linux thread.
-fn raise_sigpipe() {
-    if crate::linux::process::try_current_thread().is_some() {
-        crate::linux::pipe::deliver_sigpipe();
-    }
-}
-
 pub(super) fn bind(socket: &InetSocket, addr: &SockAddr) -> Result<(), u32> {
     let ep = endpoint(socket.family(), addr)?;
     let (reuse_addr, reuse_port) = {
@@ -239,7 +231,7 @@ pub(super) fn send(socket: &InetSocket, io: &mut SendIo<'_>) -> Result<usize, u3
         Ok(()) => Ok(0),
         Err(errno::EPIPE) => {
             if io.flags & MSG_NOSIGNAL == 0 {
-                raise_sigpipe();
+                crate::linux::pipe::deliver_sigpipe();
             }
             Err(errno::EPIPE)
         }

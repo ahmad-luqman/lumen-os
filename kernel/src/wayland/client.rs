@@ -2,7 +2,7 @@
 use super::{Counters, Hub};
 use crate::{
     desktop::{Focus, WaitSet, WindowEvent, WindowHandle},
-    linux::{errno, net},
+    linux::errno,
     net::sock::{InFlightFile, RecvIo, SendIo, SockOps, UserIovec},
 };
 use alloc::{
@@ -91,6 +91,8 @@ struct Attached {
 }
 struct Mapped {
     handle: WindowHandle,
+    /// Effective rectangle last copied from an attached buffer, not a geometry-only commit.
+    copied_geometry: Rect,
     bytes: usize,
     counters: Arc<Counters>,
 }
@@ -111,6 +113,7 @@ struct Surface {
     mapped: Option<Mapped>,
     /// None: no attach; Some(None): an explicit null attach since the last commit.
     pending_attach: Option<Option<Attached>>,
+    /// Retained size/layout only after release; pixels are read only on a new attach.
     current: Option<Attached>,
     damage: Region,
     buffer_damage: Region,
@@ -124,6 +127,7 @@ struct Surface {
     callbacks: Vec<u32>,
     /// Frame callbacks paired with the commit sequence they await.
     waiting: Vec<(u32, u64)>,
+    /// Unmap generation: older configure serials remain ackable but cannot enable this map.
     map_epoch: u64,
     commits: u64,
     frames: u64,
@@ -205,6 +209,7 @@ struct Client {
     held: Arc<AtomicUsize>,
     set: WaitSet,
     serial: Serial,
+    /// Outstanding (serial, xdg_surface id, map epoch), oldest first.
     configures: VecDeque<(u32, u32, u64)>,
 }
 impl Client {
@@ -318,7 +323,6 @@ impl Client {
             return Ok(());
         }
         let mut io = SendIo::kernel(bytes, true);
-        io.flags = net::MSG_NOSIGNAL;
         // W2 has no descriptor-bearing events.
         debug_assert!(rights.is_empty());
         let count = rights.len();
@@ -468,7 +472,7 @@ impl Client {
         }
         if version > offered {
             return Err(err(format!(
-                "invalid version for global {requested} ({name}): have {version}, wanted {offered}"
+                "invalid version for global {requested} ({name}): have {offered}, wanted {version}"
             )));
         }
         let id = m.new_id(3)?;
@@ -641,6 +645,10 @@ impl Client {
                 let text = core::str::from_utf8(m.string(0)?.unwrap_or(b""))
                     .map_err(|_| WireError::InvalidArguments { object: m.object, request: m.spec.name })?
                     .to_string();
+                if (m.spec.name == "set_title" && s.title == text) || (m.spec.name == "set_app_id" && s.app_id == text)
+                {
+                    return Ok(());
+                }
                 if m.spec.name == "set_title" {
                     s.title = text;
                 } else {
@@ -659,13 +667,10 @@ impl Client {
                 }
             }
             (_, "destroy") => {
-                s.mapped = None;
                 if s.top == Some(id) {
                     s.top = None;
-                    s.configured = false;
-                    s.acked = false;
+                    self.unmap(s);
                     s.current = None;
-                    s.map_epoch = s.map_epoch.wrapping_add(1);
                 }
                 if s.popup == Some(id) {
                     s.popup = None;
@@ -694,11 +699,28 @@ impl Client {
         }
         Ok(())
     }
+    fn unmap(&mut self, s: &mut Surface) {
+        // Reassign callbacks to the next window's first commit, whose sequence starts afresh.
+        s.callbacks.extend(s.waiting.drain(..).map(|(id, _)| id));
+        s.mapped = None;
+        s.focused = false;
+        s.configured = false;
+        s.acked = false;
+        s.configure_pending = false;
+        s.map_epoch = s.map_epoch.wrapping_add(1);
+        s.damage.clear();
+        s.buffer_damage.clear();
+    }
     fn configure(&mut self, s: &mut Surface) -> Result<()> {
         let Some(xdg) = s.xdg else { return Ok(()) };
         if self.configures.len() == 16 {
-            s.configure_pending = true;
-            return Ok(());
+            if let Some(at) = self.configures.iter().position(|&(_, x, epoch)| x == xdg && epoch != s.map_epoch) {
+                // Bound the queue without letting an old map starve the new one's handshake.
+                self.configures.remove(at);
+            } else {
+                s.configure_pending = true;
+                return Ok(());
+            }
         }
         if let Some(top) = s.top {
             if !s.configured && self.decoder.objects().get(top).is_some_and(|o| o.version >= 5) {
@@ -740,17 +762,8 @@ impl Client {
         if let Some(next) = s.pending_attach.take() {
             s.current = next;
         }
-        if null && (s.configured || s.mapped.is_some()) {
-            s.mapped = None;
-            // Keep frame callbacks across unmap; reassign them to the new map's first commit.
-            s.callbacks.extend(s.waiting.drain(..).map(|(id, _)| id));
-            s.focused = false;
-            s.configured = false;
-            s.acked = false;
-            s.configure_pending = false;
-            s.map_epoch = s.map_epoch.wrapping_add(1);
-            s.damage.clear();
-            s.buffer_damage.clear();
+        if null && s.mapped.is_some() {
+            self.unmap(s);
             return Ok(());
         }
         let Some(attached) = s.current.clone() else {
@@ -767,7 +780,7 @@ impl Client {
                 self.release_buffer(&attached)?;
             }
             for callback in s.callbacks.drain(..) {
-                self.done(callback, 0)?;
+                self.done(callback, (crate::time::now_ns() / 1_000_000) as u32)?;
             }
             return Ok(());
         }
@@ -796,6 +809,7 @@ impl Client {
             .and_then(|n| n.checked_mul(8))
             .ok_or_else(|| memory("surface size overflow"))?;
         let first = s.mapped.is_none();
+        let geometry_changed = s.mapped.as_ref().is_some_and(|m| m.copied_geometry != geometry);
         let resized = s.mapped.as_mut().is_some_and(|m| {
             let surface = m.handle.surface_mut();
             (surface.width(), surface.height()) != (w, h)
@@ -816,7 +830,7 @@ impl Client {
                     }
                 };
             log::info!(target: "wayland", "client pid {}: window {} opened ({})", self.pid, handle.id(), EscapedField(s.title()));
-            s.mapped = Some(Mapped { handle, bytes, counters: self.counters.clone() });
+            s.mapped = Some(Mapped { handle, copied_geometry: geometry, bytes, counters: self.counters.clone() });
             self.opens += 1;
         } else if resized {
             let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
@@ -833,7 +847,7 @@ impl Client {
             mapped.bytes = bytes;
         }
         let mut damage = Region::new((w as i32, h as i32));
-        if first || resized {
+        if first || resized || geometry_changed {
             damage.add(Rect::new(0, 0, w as i32, h as i32));
         } else {
             for r in s.damage.rectangles() {
@@ -868,14 +882,8 @@ impl Client {
                 mapped.handle.surface_mut(),
                 &self.hub.stop,
             )
-            .map_err(|e| match e {
-                Fault::Protocol(mut e) if !live => {
-                    e.interface = "wl_surface";
-                    e.object_id = sid;
-                    Fault::Protocol(e)
-                }
-                other => other,
-            })?;
+            .map_err(|e| buffer_copy_fault(e, live))?;
+            mapped.copied_geometry = geometry;
         } else if !resized {
             damage.clear();
         }
@@ -953,7 +961,7 @@ impl Client {
                     };
                     request.finish(crate::ui::Answer::Ran(served));
                 }
-                if s.configure_pending && c.configures.len() < 16 {
+                if s.configure_pending {
                     c.configure(s)?;
                 }
                 let presented = s.mapped.as_ref().map_or(0, |m| m.handle.presented());
@@ -1017,7 +1025,7 @@ impl Client {
     }
     fn backlog_reason(&self) -> String {
         super::warn_once(&super::BACKLOG_WARNING, format_args!("client pid {} is not reading: dropped", self.pid));
-        String::from("not reading")
+        EncodeError::Backlog.close_reason().to_string()
     }
     fn finish(&mut self, fault: Fault) -> String {
         let protocol = match &fault {
@@ -1026,12 +1034,12 @@ impl Client {
             _ => None,
         };
         let mut reason = match &fault {
-            Fault::Wire(e) => e.close_reason().unwrap_or("protocol error").to_string(),
+            Fault::Wire(e) => e.close_reason().unwrap_or_default().to_string(),
             Fault::Protocol(_) => String::from("protocol error"),
             Fault::Encode(EncodeError::Backlog) => self.backlog_reason(),
             Fault::Encode(e) => {
                 log::error!(target: "wayland", "client pid {}: encoder bug: {e:?}", self.pid);
-                String::from("encoder bug")
+                e.close_reason().to_string()
             }
             Fault::Closed(reason) => (*reason).to_string(),
             Fault::Socket(e) => format!("errno {e}"),
@@ -1044,6 +1052,8 @@ impl Client {
                     Fault::Encode(EncodeError::Backlog) => {
                         reason = self.backlog_reason();
                     }
+                    Fault::Closed(why) => reason = why.to_string(),
+                    Fault::Socket(errno) => reason = format!("errno {errno}"),
                     other => {
                         super::warn_once(
                             &super::ERROR_WARNING,
@@ -1053,7 +1063,11 @@ impl Client {
                 }
             }
         }
-        let _ = self.flush();
+        match self.flush() {
+            Err(Fault::Closed(why)) => reason = why.to_string(),
+            Err(Fault::Socket(errno)) => reason = format!("errno {errno}"),
+            _ => {}
+        }
         super::close(&*self.socket);
         self.states.clear();
         if self.hub.stop.load(Ordering::Acquire) {
@@ -1104,6 +1118,18 @@ fn subtract(region: &mut Region, cut: Rect) {
 
 fn rect(m: &Message<Rc<Received>>) -> Result<Rect> {
     Ok(Rect::new(m.int(0)?, m.int(1)?, m.int(2)?, m.int(3)?))
+}
+
+fn buffer_copy_fault(fault: Fault, live: bool) -> Fault {
+    match fault {
+        Fault::Protocol(mut e) if !live && e.interface == "wl_buffer" => {
+            e.interface = "wl_display";
+            e.object_id = 1;
+            e.code = t::WlDisplayError::Implementation as u32;
+            Fault::Protocol(e)
+        }
+        other => other,
+    }
 }
 
 fn socket_fault(e: u32) -> Fault {

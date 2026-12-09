@@ -517,6 +517,18 @@ impl Rig {
         let State::Surface(s) = self.client.states.get_mut(&sid)? else { return None };
         s.mapped.as_mut()?.handle.surface_mut().pixel(x, y)
     }
+    fn callback_time(&self, callback: u32) -> Option<u32> {
+        let mut bytes = self.client.encoder.batch().0;
+        while bytes.len() >= 8 {
+            let id = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+            let word = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+            if id == callback && word as u16 == 0 {
+                return Some(u32::from_le_bytes(bytes[8..12].try_into().ok()?));
+            }
+            bytes = &bytes[(word >> 16) as usize..];
+        }
+        None
+    }
     fn error_event(&mut self, fault: Fault) -> core::result::Result<(u32, u32, String), &'static str> {
         self.clear();
         self.client.finish(fault);
@@ -618,9 +630,50 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn wayland_geometry_origin_change_recopies_on_attach() {
+        for geometry_only_commit in [false, true] {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            let (sid, xdg, _) = r.surface().map_err(|_| "surface")?;
+            let (_, buffer, inode) = r.buffer(4, 4).map_err(|_| "buffer")?;
+            inode.write_at(0, &(1..=16u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>()).map_err(|_| "write")?;
+            r.request(xdg, 3, &[0, 0, 2, 2])?;
+            r.request(sid, 1, &[buffer, 0, 0])?;
+            r.request(sid, 6, &[])?;
+            kassert_eq!(r.pixel(sid, 0, 0), Some(1));
+            kassert_eq!(r.pixel(sid, 1, 1), Some(6));
+            r.clear();
+            inode.write_at(0, &(101..=116u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>()).map_err(|_| "rewrite")?;
+            r.request(xdg, 3, &[1, 1, 2, 2])?;
+            if geometry_only_commit {
+                // A2: neither read released pixels nor forget the last copied geometry.
+                COPY_READS.store(0, Ordering::Relaxed);
+                r.request(sid, 6, &[])?;
+                kassert_eq!(COPY_READS.load(Ordering::Relaxed), 0);
+                kassert_eq!(r.pixel(sid, 0, 0), Some(1));
+                kassert_eq!(r.pixel(sid, 1, 1), Some(6));
+                kassert!(!r.events().contains(&(buffer, 0)));
+            }
+            // Kills the size-only-recopy mutant: the origin moved but the size did not.
+            r.request(sid, 1, &[buffer, 0, 0])?;
+            r.request(sid, 6, &[])?;
+            kassert_eq!(r.pixel(sid, 0, 0), Some(106));
+            kassert_eq!(r.pixel(sid, 1, 0), Some(107));
+            kassert_eq!(r.pixel(sid, 0, 1), Some(110));
+            kassert_eq!(r.pixel(sid, 1, 1), Some(111));
+            kassert_eq!(r.pixel(sid, 2, 0), None);
+            kassert_eq!(r.pixel(sid, 0, 2), None);
+            kassert!(r.events().contains(&(buffer, 0)));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
     fn wayland_ack_retirement_and_unmap_epoch() {
         let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
-        let (sid, xdg, top) = r.surface().map_err(|_| "surface")?;
+        let (sid, top, _) = r.map().map_err(|_| "map")?;
+        let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+        let xdg = s.xdg.ok_or("xdg")?;
         for _ in 0..3 {
             r.request(top, 9, &[])?;
         }
@@ -736,16 +789,22 @@ crate::ktest!(
 
 crate::ktest!(
     fn wayland_error_events_survive_long_names_and_dead_buffers() {
-        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
-        let mut bind = 99u32.to_le_bytes().to_vec();
-        bind.extend(wire_string(&"x".repeat(4060)));
-        bind.extend(1u32.to_le_bytes());
-        bind.extend(r.id().to_le_bytes());
-        let fault = r.raw(2, 0, bind, vec![]).unwrap_err();
-        let (object, code, text) = r.error_event(fault)?;
-        kassert_eq!((object, code), (2, 0));
-        kassert_eq!(text.len(), 127);
-        kassert!(text.starts_with("invalid global "));
+        // The diagnostic prefix has odd length: the leading ASCII byte puts
+        // byte 127 inside an é, so a plain truncate(127) would panic.
+        for (name, length) in
+            [("x".repeat(4060), 127), ("é".repeat(2030), 127), (format!("a{}", "é".repeat(2030)), 126)]
+        {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            let mut bind = 99u32.to_le_bytes().to_vec();
+            bind.extend(wire_string(&name));
+            bind.extend(1u32.to_le_bytes());
+            bind.extend(r.id().to_le_bytes());
+            let fault = r.raw(2, 0, bind, vec![]).unwrap_err();
+            let (object, code, text) = r.error_event(fault)?;
+            kassert_eq!((object, code), (2, 0));
+            kassert_eq!(text.len(), length);
+            kassert!(text.starts_with("invalid global "));
+        }
         for reuse in [false, true] {
             let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
             let (sid, _, _) = r.surface().map_err(|_| "surface")?;
@@ -757,7 +816,7 @@ crate::ktest!(
             }
             inode.truncate(0).map_err(|_| "truncate")?;
             let fault = r.send(sid, 6, &[]).unwrap_err();
-            kassert_eq!(r.error_event(fault)?, (sid, 2, String::from("error accessing SHM buffer")));
+            kassert_eq!(r.error_event(fault)?, (1, 3, String::from("error accessing SHM buffer")));
         }
         Ok(())
     }
@@ -774,8 +833,18 @@ crate::ktest!(
         r.text(top, 2, &raw).map_err(|_| "title")?;
         r.text(top, 3, &raw).map_err(|_| "app id")?;
         let title = r.window(sid).title();
+        // Clear the publication to detect any otherwise invisible republish.
+        let State::Surface(s) = r.client.states.get_mut(&sid).ok_or("surface")? else { return Err("surface") };
+        let node_id = s.node.get();
+        s.mapped.as_mut().ok_or("mapped")?.handle.publish(vec![], vec![]);
         r.text(top, 2, &raw).map_err(|_| "same title")?;
+        r.text(top, 3, &raw).map_err(|_| "same app id")?;
         kassert!(Arc::ptr_eq(&title, &r.window(sid).title()));
+        kassert!(r.window(sid).published_node(node_id).is_none());
+        // Changing only the app id still publishes even though the title stays the same.
+        r.text(top, 3, "changed-app").map_err(|_| "changed app id")?;
+        kassert_eq!(r.window(sid).published_node(node_id).ok_or("changed node")?.1.name(), "changed-app");
+        r.text(top, 3, &raw).map_err(|_| "restore app id")?;
         kassert!(
             title.len() <= 256 && title.contains('\u{fffd}') && !title.chars().any(lumen_wayland::is_unsafe_text_char)
         );
@@ -803,7 +872,7 @@ crate::ktest!(
 crate::ktest!(
     fn wayland_protocol_errors_table() {
         // Each row independently removes one validation or changes its exact diagnostic.
-        for case in 0..14 {
+        for case in 0..15 {
             let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
             let sid = r.id();
             r.request(3, 0, &[sid])?;
@@ -826,10 +895,25 @@ crate::ktest!(
                     let other = r.id();
                     (r.send(5, 2, &[other, sid]), "xdg_wm_base", 5, 0, String::from("surface already has a role"))
                 }
-                2 | 3 => {
+                2 | 3 | 14 => {
                     r.request(5, 2, &[xdg, sid])?;
                     (
-                        r.send(xdg, 3, &[0, 0, if case == 2 { 0 } else { u32::MAX }, 1]),
+                        r.send(
+                            xdg,
+                            3,
+                            &[
+                                0,
+                                0,
+                                if case == 2 {
+                                    0
+                                } else if case == 14 {
+                                    1
+                                } else {
+                                    u32::MAX
+                                },
+                                if case == 14 { 0 } else { 1 },
+                            ],
+                        ),
                         "xdg_surface",
                         xdg,
                         5,
@@ -861,7 +945,7 @@ crate::ktest!(
                             0,
                             "invalid version for global wl_compositor (1): 0 is not a valid version",
                         ),
-                        _ => (1, "wl_compositor", 5, "invalid version for global wl_compositor (1): have 5, wanted 4"),
+                        _ => (1, "wl_compositor", 5, "invalid version for global wl_compositor (1): have 4, wanted 5"),
                     };
                     let mut body = (name as u32).to_le_bytes().to_vec();
                     body.extend(wire_string(interface));
@@ -957,6 +1041,13 @@ crate::ktest!(
             .map_err(|_| "memfd")?;
         let file = crate::linux::process::KernelFile::new_memfd(inode).map_err(|_| "file")?;
         let right = InFlightFile::from_kernel(file);
+        let mut accepted = Rig::new(Hub::new(Desktop::without_screen()), 2)?;
+        let mut boundary = Vec::new();
+        for _ in 0..28 {
+            boundary.push(right.kernel_clone().map_err(|_| "clone")?);
+        }
+        accepted.client.receive(&[], boundary).map_err(|_| "28 descriptors refused")?;
+        kassert_eq!(accepted.client.held.load(Ordering::Acquire), 28);
         let mut rights = Vec::new();
         for _ in 0..29 {
             rights.push(right.kernel_clone().map_err(|_| "clone")?);
@@ -981,6 +1072,7 @@ crate::ktest!(
         r.clear();
         r.request(sid, 6, &[])?;
         kassert!(r.events().contains(&(buffer, 0)) && r.events().contains(&(cb, 0)));
+        kassert!(r.callback_time(cb).is_some_and(|time| time != 0));
         let (sid, xdg, top) = r.surface().map_err(|_| "surface")?;
         r.request(sid, 1, &[buffer, 0, 0])?;
         let cb = r.id();
@@ -1026,6 +1118,7 @@ crate::ktest!(
         r.request(popsid, 1, &[buffer, 0, 0])?;
         r.request(popsid, 6, &[])?;
         kassert!(r.events().contains(&(buffer, 0)) && r.events().contains(&(cb, 0)));
+        kassert!(r.callback_time(cb).is_some_and(|time| time != 0));
         Ok(())
     }
 );
@@ -1159,6 +1252,173 @@ crate::ktest!(
         r.request(sid, 0, &[])?;
         kassert!(r.client.decoder.objects().get(cb).is_none());
         kassert_eq!(r.events(), vec![(1, 1), (1, 1)]);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_toplevel_remap_completes_waiting_callback() {
+        let desktop = Desktop::without_screen();
+        desktop.resume_for_test();
+        let mut r = Rig::new(Hub::new(desktop.clone()), 1)?;
+        let (sid, top, _) = r.map().map_err(|_| "map")?;
+        r.client.service().map_err(|_| "focus")?;
+        // Wait on sequence 4 of the old window, without ever presenting it.
+        for _ in 0..2 {
+            r.request(sid, 6, &[])?;
+        }
+        let cb = r.id();
+        r.request(sid, 3, &[cb])?;
+        for _ in 0..3 {
+            r.request(sid, 6, &[])?;
+        }
+        let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+        let xdg = s.xdg.ok_or("xdg")?;
+        kassert!(s.focused);
+        r.request(top, 0, &[])?;
+        let top = r.id();
+        r.request(xdg, 1, &[top])?;
+        r.clear();
+        r.request(sid, 6, &[])?;
+        // Inspect the first toplevel configure's states on the wire.
+        let bytes = r.client.encoder.batch().0;
+        let mut at = 0;
+        let mut activated = true;
+        while at < bytes.len() {
+            let id = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            let word = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+            if id == top && word as u16 == 0 {
+                activated = u32::from_le_bytes(bytes[at + 16..at + 20].try_into().unwrap()) != 0;
+            }
+            at += (word >> 16) as usize;
+        }
+        let serial = r.client.configures.back().ok_or("configure")?.0;
+        r.request(xdg, 4, &[serial])?;
+        let (_, buffer, _) = r.buffer(4, 4).map_err(|_| "buffer")?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        desktop.present_for_test();
+        r.client.service().map_err(|_| "present")?;
+        kassert!(r.events().contains(&(cb, 0)));
+        kassert!(!activated);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_null_commits_before_mapping_keep_configure() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let (sid, xdg, top) = r.bare_top().map_err(|_| "top")?;
+        r.request(sid, 1, &[0, 0, 0])?;
+        r.clear();
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.events(), vec![(top, 3), (top, 0), (xdg, 0)]);
+        let serial = r.client.configures.back().ok_or("configure")?.0;
+        r.clear();
+        r.request(sid, 1, &[0, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        kassert!(r.events().is_empty());
+        r.request(xdg, 4, &[serial])?;
+        let (_, buffer, _) = r.buffer(4, 4).map_err(|_| "buffer")?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.client.counters.windows.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_old_configures_do_not_starve_remap() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let (sid, top, _) = r.map().map_err(|_| "map")?;
+        let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+        let xdg = s.xdg.ok_or("xdg")?;
+        for _ in 0..16 {
+            r.request(top, 9, &[])?;
+        }
+        kassert_eq!(r.client.configures.len(), 16);
+        let old = r.client.configures.back().ok_or("old configure")?.0;
+        r.request(sid, 1, &[0, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        r.clear();
+        r.request(sid, 6, &[])?;
+        kassert!(r.events().contains(&(xdg, 0)));
+        kassert_eq!(r.client.configures.len(), 16);
+        kassert!(r.client.configures.back().ok_or("new configure")?.0 != old);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_failed_resize_refunds_reservation() {
+        for attaching in [false, true] {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            let (sid, xdg, _) = r.surface().map_err(|_| "surface")?;
+            let (_, buffer, _) = r.buffer(8, 8).map_err(|_| "buffer")?;
+            r.request(xdg, 3, &[0, 0, 2, 2])?;
+            r.request(sid, 1, &[buffer, 0, 0])?;
+            r.request(sid, 6, &[])?;
+            let State::Surface(s) = r.client.states.get_mut(&sid).ok_or("surface")? else { return Err("surface") };
+            s.mapped.as_mut().ok_or("mapped")?.handle.fail_next_resize_for_test();
+            r.request(xdg, 3, &[0, 0, 8, 8])?;
+            if attaching {
+                r.request(sid, 1, &[buffer, 0, 0])?;
+            }
+            kassert!(matches!(r.send(sid, 6, &[]), Err(Fault::Protocol(e)) if e.code == 2));
+            kassert_eq!(r.client.counters.memory.load(Ordering::Acquire), 32);
+            kassert_eq!(r.client.counters.windows.load(Ordering::Acquire), 1);
+            let State::Surface(s) = r.client.states.get_mut(&sid).ok_or("surface")? else { return Err("surface") };
+            kassert_eq!(s.mapped.as_mut().ok_or("mapped")?.handle.surface_mut().width(), 2);
+            r.client.states.remove(&sid);
+            kassert_eq!(r.client.counters.memory.load(Ordering::Acquire), 0);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_copy_fault_preserves_non_buffer_errors() {
+        for live in [false, true] {
+            let fault = buffer_copy_fault(memory("copy row allocation"), live);
+            kassert!(matches!(fault, Fault::Protocol(e) if e.interface == "wl_display"
+                && e.object_id == 1 && e.code == 2 && e.message == "copy row allocation"));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_disconnect_uses_codec_and_socket_reasons() {
+        for (fault, reason) in [
+            (WireError::Truncated, "truncated message or unconsumed descriptors"),
+            (WireError::Map(lumen_wayland::MapError::InvalidId), "invalid object-map operation"),
+        ] {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            kassert_eq!(r.client.finish(Fault::Wire(fault)), reason);
+        }
+        // Exercise both the error-event backlog flush and the final flush.
+        for backlog in [false, true] {
+            let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+            if backlog {
+                loop {
+                    match r.client.encoder.event(
+                        r.client.decoder.objects(),
+                        1,
+                        0,
+                        vec![A::Object(1), A::Uint(3), string(&"x".repeat(127))],
+                    ) {
+                        Ok(()) => {}
+                        Err(EncodeError::Backlog) => break,
+                        Err(_) => return Err("encode"),
+                    }
+                }
+            }
+            super::super::ERROR_WARNING.store(u64::MAX, Ordering::Release);
+            super::super::close(&*r.peer);
+            let fault = error("wl_display", 1, 3, "x".repeat(127));
+            kassert_eq!(r.client.finish(fault), "hangup");
+            kassert_eq!(super::super::ERROR_WARNING.load(Ordering::Acquire), u64::MAX);
+        }
         Ok(())
     }
 );

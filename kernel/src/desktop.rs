@@ -1003,7 +1003,15 @@ impl Desktop {
         let (win, theme) = win;
         after.finish();
         self.home.wake();
-        Ok(WindowHandle { win, surface, theme, home: self.home.clone(), _not_sync: PhantomData })
+        Ok(WindowHandle {
+            win,
+            surface,
+            theme,
+            home: self.home.clone(),
+            _not_sync: PhantomData,
+            #[cfg(feature = "ktest")]
+            fail_resize: false,
+        })
     }
 }
 
@@ -1153,6 +1161,8 @@ fn bands(r: Rect) -> impl Iterator<Item = Rect> {
 /// events. `Send` (a thread may open a window and hand it on), not `Sync`
 /// and not `Clone`. Dropping it closes the window.
 pub struct WindowHandle {
+    #[cfg(feature = "ktest")]
+    fail_resize: bool,
     win: Arc<Window>,
     surface: Surface,
     /// The theme the owner was last told of (at the open, the theme then).
@@ -1194,7 +1204,16 @@ impl WindowHandle {
         self.resize_with_pixels(width, height, true)
     }
 
+    #[cfg(feature = "ktest")]
+    pub(crate) fn fail_next_resize_for_test(&mut self) {
+        self.fail_resize = true;
+    }
+
     fn resize_with_pixels(&mut self, width: u32, height: u32, preserve: bool) -> Result<(), OpenError> {
+        #[cfg(feature = "ktest")]
+        if core::mem::take(&mut self.fail_resize) {
+            return Err(OpenError::OutOfMemory);
+        }
         if width == self.surface.width() && height == self.surface.height() {
             return Ok(());
         }
@@ -4175,7 +4194,7 @@ impl WaitSet {
     /// Wait from the sole owner thread, passing every window opened into this set.
     /// Drain their events before waiting; never pass windows belonging to another set.
     pub fn wait(&self, socket: &dyn lumen_vfs::Pollable, output: bool, windows: &[&WindowHandle], stop: &AtomicBool) {
-        self.wait_with(socket, output, windows, stop, || {});
+        self.wait_with(socket, output, windows, stop, || {}, || {});
     }
 
     fn wait_with(
@@ -4185,6 +4204,7 @@ impl WaitSet {
         windows: &[&WindowHandle],
         stop: &AtomicBool,
         hook: impl FnOnce(),
+        after_scan: impl FnOnce(),
     ) {
         use lumen_vfs::{AccessMode, PollMask, PollWaker};
         let interest =
@@ -4198,6 +4218,7 @@ impl WaitSet {
         for h in windows {
             poked |= h.win.poked.swap(false, Ordering::AcqRel);
         }
+        after_scan();
         if ready.bits() & interest.bits() == 0 && !poked {
             for h in windows {
                 h.win.idle.store(true, Ordering::Release);
@@ -4397,14 +4418,25 @@ crate::ktest!(
         set.signal.fired.store(false, Ordering::SeqCst);
         // No readiness remains: only the notification between subscribe and check
         // can prevent a lost wake and permanent sleep.
-        set.wait_with(&source, false, &[&a, &b], &stop, || source.0.notify(PollMask::IN));
+        set.wait_with(&source, false, &[&a, &b], &stop, || source.0.notify(PollMask::IN), || {});
         kassert!(!a.win.poked.load(Ordering::Acquire));
         kassert!(!a.win.idle.load(Ordering::Acquire));
         kassert!(!b.win.idle.load(Ordering::Acquire));
         // Writable output is also a source, including a client with no windows.
-        set.wait_with(&source, true, &[], &stop, || source.0.notify(PollMask::OUT));
+        set.wait_with(&source, true, &[], &stop, || source.0.notify(PollMask::OUT), || {});
         a.waker().wake();
-        set.wait(&source, false, &[&a, &b], &stop);
+        let idle_after_scan = Cell::new(true);
+        set.wait_with(
+            &source,
+            false,
+            &[&a, &b],
+            &stop,
+            || {},
+            || {
+                idle_after_scan.set(a.win.idle.load(Ordering::Acquire) || b.win.idle.load(Ordering::Acquire));
+            },
+        );
+        kassert!(!idle_after_scan.get());
         kassert!(!a.win.poked.load(Ordering::Acquire));
         kassert_eq!(source.0.subscriber_count(), 0);
         set.signal.fired.store(false, Ordering::SeqCst);
@@ -4420,6 +4452,11 @@ crate::ktest!(
         let d = Desktop::without_screen();
         let set = WaitSet::new();
         let mut h = d.open_window_in(&set, "sequence", 8, 8, Focus::Take).map_err(|_| "window")?;
+        {
+            let g = d.home.lock();
+            let s = g.as_ref().ok_or("state")?;
+            kassert!(Arc::ptr_eq(&s.wm.window(h.win.id).ok_or("wm window")?.shared_title(), &h.win.inner.lock().title));
+        }
         let first = h.commit(&[]);
         h.request_present();
         let mut captured = Vec::with_capacity(MAX_WINDOWS);
@@ -4442,6 +4479,11 @@ crate::ktest!(
         kassert!(!h.win.poked.load(Ordering::Acquire));
         d.set_title(h.id(), "updated");
         kassert_eq!(&*h.title(), "updated");
+        {
+            let g = d.home.lock();
+            let s = g.as_ref().ok_or("state")?;
+            kassert!(Arc::ptr_eq(&s.wm.window(h.win.id).ok_or("wm window")?.shared_title(), &h.win.inner.lock().title));
+        }
         let scene = d.home.lock().as_ref().map(snapshot).ok_or("scene")?;
         kassert_eq!(&*scene.windows[0].title, "updated");
         Ok(())
@@ -4483,14 +4525,19 @@ crate::ktest!(
                 crate::net::unix::create_socketpair(crate::net::sock::SockKind::Stream, 0).map_err(|_| "pair")?;
             let phase = Arc::new(core::sync::atomic::AtomicUsize::new(0));
             let phase_thread = phase.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = stop.clone();
             let waiter = crate::sched::spawn("wait-set-events", move || {
                 while a.next_event().is_some() {}
                 while b.next_event().is_some() {}
                 set.signal.fired.store(false, Ordering::SeqCst);
-                let stop = AtomicBool::new(false);
                 for round in 0..2 {
                     loop {
-                        set.wait(&*socket, false, &[&a, &b], &stop);
+                        set.wait(&*socket, false, &[&a, &b], &stop_thread);
+                        if stop_thread.load(Ordering::Acquire) {
+                            socket.release();
+                            return;
+                        }
                         let mut saw = false;
                         while let Some(event) = a.next_event() {
                             saw |= if round == 0 {
@@ -4509,22 +4556,36 @@ crate::ktest!(
                 socket.release();
             })
             .map_err(|_| "spawn")?;
-            for round in 0..2 {
+            let result = (|| {
+                for round in 0..2 {
+                    let deadline = crate::time::now_ns() + 5_000_000_000;
+                    while phase.load(Ordering::Acquire) != round || !signal.has_blocked_waiter(waiter.thread()) {
+                        if crate::time::now_ns() >= deadline {
+                            return Err("wait-set did not block");
+                        }
+                        crate::sched::yield_now();
+                    }
+                    kassert!(d.home.lock().as_ref().is_some_and(|s| windows_quiet(s) == (true, true)));
+                    if round == 0 {
+                        kassert!(d.focus(bid));
+                    } else {
+                        kassert!(switch_theme(&d.home, ThemeId::Dark));
+                    }
+                }
                 let deadline = crate::time::now_ns() + 5_000_000_000;
-                while phase.load(Ordering::Acquire) != round || !signal.has_blocked_waiter(waiter.thread()) {
-                    kassert!(crate::time::now_ns() < deadline);
+                while phase.load(Ordering::Acquire) != 2 {
+                    if crate::time::now_ns() >= deadline {
+                        return Err("wait-set did not receive focus/theme");
+                    }
                     crate::sched::yield_now();
                 }
-                kassert!(d.home.lock().as_ref().is_some_and(|s| windows_quiet(s) == (true, true)));
-                if round == 0 {
-                    kassert!(d.focus(bid));
-                } else {
-                    kassert!(switch_theme(&d.home, ThemeId::Dark));
-                }
-            }
+                Ok(())
+            })();
+            stop.store(true, Ordering::Release);
+            signal.fire();
             waiter.join();
             peer.release();
-            kassert!(phase.load(Ordering::Acquire) == 2);
+            result?;
             Ok(())
         })
     }

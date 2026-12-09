@@ -215,7 +215,7 @@ fn partial(bytes: usize, error: u32) -> Result<usize, u32> {
 }
 
 fn epipe(bytes: usize, flags: u32) -> Result<usize, u32> {
-    if bytes == 0 && flags & MSG_NOSIGNAL == 0 && crate::linux::process::try_current_thread().is_some() {
+    if bytes == 0 && flags & MSG_NOSIGNAL == 0 {
         deliver_sigpipe();
     }
     partial(bytes, errno::EPIPE)

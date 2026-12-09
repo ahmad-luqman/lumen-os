@@ -178,6 +178,7 @@ fn accept_loop(hub: Arc<Hub>, listener: Arc<dyn SockOps>) {
             Err(e) if hub.stop.load(Ordering::Acquire) || e == crate::linux::errno::EINVAL => break,
             Err(e) => {
                 warn_once(&ACCEPT_WARNING, format_args!("accept: errno {e}"));
+                crate::sched::yield_now();
                 continue;
             }
         };

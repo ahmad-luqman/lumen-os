@@ -405,7 +405,13 @@ def test_snap_log_patterns_match_kernel_strings(pattern, source, snippets, examp
             "WARN  wayland: client pid 42 is not reading: dropped",
             {"pid": "42"},
         ),
-        ("WAYLAND_STOPPED_INFO", "mod", '"stopped"', "INFO  wayland: stopped", {}),
+        (
+            "WAYLAND_STOPPED_INFO",
+            "mod",
+            'target: "wayland", "stopped"',
+            "INFO  wayland: stopped",
+            {},
+        ),
         (
             "WAYLAND_ACCEPT_WARN",
             "mod",

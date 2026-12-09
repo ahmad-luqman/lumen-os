@@ -395,6 +395,7 @@ pub struct SendIo<'a> {
 }
 
 impl<'a> SendIo<'a> {
+    /// Defaults to MSG_NOSIGNAL, protecting kernel senders from SIGPIPE.
     pub fn kernel(buf: &'a [u8], nonblock: bool) -> Self {
         Self {
             under_pipe_lock: false,

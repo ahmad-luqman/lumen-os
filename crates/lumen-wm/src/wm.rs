@@ -199,6 +199,11 @@ impl Window {
         self.id
     }
 
+    /// Share the title allocation with consumers that retain it.
+    pub fn shared_title(&self) -> Arc<str> {
+        self.title.clone()
+    }
+
     pub fn title(&self) -> &str {
         &self.title
     }

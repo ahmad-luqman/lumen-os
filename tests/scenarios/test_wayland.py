@@ -76,7 +76,13 @@ def test_weston_simple_shm_renders(boot, tmp_path):
         with Image.open(m.screendump("simple-shm-changing.png")) as image:
             return image.convert("RGB").crop((x, y, x + w, y + h)).tobytes()
 
-    first_pixels = crop()
+    first_pixels = gui.wait_for(
+        m,
+        "client pixels presented",
+        crop,
+        lambda pixels: len(set(zip(pixels[::3], pixels[1::3], pixels[2::3]))) >= 2,
+        60,
+    )
     first = progress(rows[0])
     rows = gui.wait_for(
         m,
@@ -133,6 +139,18 @@ def test_probe_pixels_and_protocol_errors(boot, tmp_path):
         60,
     )
     row = gui.wait_for(m, "paint surface", lambda: surfaces(m), bool, 60)[0]
+    terminal_root = next(
+        r for r in gui.ui_tree(m) if r["role"] == "window" and str(r["window"]) == wid
+    )
+    gui.invoke(m, terminal_root["id"], "focus", animating=True)
+    row = gui.wait_for(
+        m,
+        "surface loses focus",
+        lambda: surfaces(m),
+        lambda rows: bool(rows) and "focused" not in rows[0]["state"],
+        60,
+    )[0]
+    assert "focused" not in row["state"], row
     reply = gui.invoke(m, row["id"], "focus", animating=True)
     assert reply.row is not None and "focused" in reply.row["state"], reply
     pid, w, h, _, _ = progress(row)

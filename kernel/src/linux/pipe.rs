@@ -945,9 +945,11 @@ impl Pollable for PipeObject {
     }
 }
 
-/// Deliver `SIGPIPE` to the calling thread (Linux `send_sig(SIGPIPE, current, 0)`).
+/// Deliver `SIGPIPE` only when the caller is a Linux thread (Linux `send_sig(SIGPIPE, current, 0)`).
 pub fn deliver_sigpipe() {
-    process::send_current_signal(Signal::PIPE);
+    if process::try_current_thread().is_some() {
+        process::send_current_signal(Signal::PIPE);
+    }
 }
 
 /// Per-FIFO-inode slot holding the attached `PipeObject` while open
