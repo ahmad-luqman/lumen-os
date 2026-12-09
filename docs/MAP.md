@@ -216,8 +216,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   #696: commit/present sequences with marks swapped in the pass snapshot under `COMPOSITOR`,
   `WaitSet` (socket readiness, window notifications and present wakes),
   `Desktop::open_window_in`/`open_window_in_since` (key generation checked at
-  insertion), explicit `Focus::{Take, Keep}`, atomic `Arc<str>` title swaps,
-  desktop key generation and `present_for_test` sharing the real present helpers;
+  insertion; seat-window flag through the open path filters hover before M4 queues), explicit `Focus::{Take, Keep}`, atomic `Arc<str>` title swaps,
+  routed modifiers captured under the desktop lock in `FocusGained`,
+  `WindowEvent::is_hover` for owner defence, desktop key generation and `present_for_test` sharing the real present helpers;
   `next_event`/`wait_event`/`wait_event_until`, a `Waker` for another thread, `Desktop::without_screen` for the
   ktests; `publish`: a toolkit's tree), each window's root node, the two demo windows, panels
   (#157: `open_panel`, the taskbar: frameless, in front, never focused, left out of `windows`), minimized
@@ -1455,7 +1456,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   order, gates event versions/deprecations, and bounds messages (4096 bytes),
   queued decoder and unsent encoder rights (64 each, at most 28 per frame and
   receive/send batch; already-sent rights can accumulate at a slow reader), and
-  outgoing bytes (64 KiB). `Encoder::batch` couples frame bytes to their rights;
+  outgoing bytes (64 KiB). `Encoder::available_bytes` supports whole-stroke room checks. `Encoder::batch` couples frame bytes to their rights;
   `consume_sent` requires the full batch fd count whenever any byte was sent.
   `Encoder::delete_id` atomically queues client-ID release. `ObjectMap` stores
   bound versions, typed reserved/retired IDs and nonshrinking high-water marks in
@@ -1496,12 +1497,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `EventQueue` of `Entry`s (key events through `KeyLike`, which
   `lumen_input::KeyEvent` implements; pointer events (`Pointer::from_read`
   carries a ring read's gap, #151; `PointerEntry::Enter` rationed past 48
-  without merging with moves, paired `Leave` queued in any free slot or setting
+  without merging with moves, unconditional `Leave` queued in any free slot or setting
   `Lost` if full, #697),
   requests, a refused one handed back by `push_request` and the queued
   ones returned by `kill`; sticky `Lost`/focus/`Close` flags delivered in place and never
   pushable, presses, moves and requests rationed past 48 of 64, releases
-  only after their press, unpaired releases counted apart: keys, buttons
+  only after their press (seat queues keep unpaired key releases for modifiers),
+  M4 unpaired releases counted apart: keys, buttons
   forgotten, buttons never pressed), `deliver` (a `Delivery` onto its
   window's queue) and the light and dark `Theme`s (host-tested, incl. a
   randomized model of damage-only repainting with focus, and

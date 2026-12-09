@@ -280,6 +280,14 @@ def test_seat_delivers_keys_and_pointer(boot, tmp_path):
         lambda text: _lines_in_order(text, ["key 35 1", "key 35 0", "key 23 1", "key 23 0"]),
         60,
     )
+    gui.invoke(m, row["id"], "type", "H", animating=True)
+    gui.wait_for(
+        m,
+        "Shift modifiers delivered",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: re.search(r"modifiers 1 ", text) is not None,
+        60,
+    )
     # Step 5: raising the terminal covers the click point, so hover emits ptr-leave
     # (FocusLost itself only emits kbd-leave).
     tx, ty, tw, th = gui.bounds(terminal_root)
@@ -305,6 +313,15 @@ def test_seat_delivers_keys_and_pointer(boot, tmp_path):
     # and emits no key event for x (evdev 45).
     reply = gui.invoke(m, row["id"], "type", "x", animating=True)
     assert reply.row is None and reply.message == "ui invoke: not focused", reply
-    assert "key 45 1" not in run(m, f"term text {wid}")
+    gui.invoke(m, row["id"], "focus", animating=True)
+    gui.invoke(m, row["id"], "type", "y", animating=True)
+    text = gui.wait_for(
+        m,
+        "refocused y release barrier",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: "key 21 0" in text,
+        60,
+    )
+    assert "key 45" not in text.split("key 21 0", 1)[0]
     run(m, "wayland stop", 60)
     wait_gone(m)

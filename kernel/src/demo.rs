@@ -512,7 +512,7 @@ fn mandelbrot_owner(mut h: crate::desktop::WindowHandle) {
             | WindowEvent::PointerDown { .. }
             | WindowEvent::PointerMove { .. }
             | WindowEvent::PointerUp { .. }
-            | WindowEvent::FocusGained
+            | WindowEvent::FocusGained { .. }
             | WindowEvent::FocusLost
             | WindowEvent::Lost => {}
         }

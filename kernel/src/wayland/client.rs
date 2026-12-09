@@ -1038,11 +1038,16 @@ impl Client {
                 let drain_result: Result<()> = (|| {
                     while let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
                         let (gx, gy) = s.mapped.as_ref().map_or((0, 0), |m| m.geometry_origin);
+                        let position = |x: i32, y: i32| (x.saturating_add(gx), y.saturating_add(gy));
                         match event {
-                            WindowEvent::FocusGained => {
+                            WindowEvent::FocusGained { mods, logo } => {
                                 s.focused = true;
                                 c.configure(s)?;
-                                c.seat_keyboard_enter(sid)?;
+                                c.seat_keyboard_enter(
+                                    sid,
+                                    lumen_wayland::keymap::xkb_modifiers(mods, logo != 0, c.hub.keymap.has_altgr),
+                                    logo,
+                                )?;
                             }
                             WindowEvent::FocusLost => {
                                 s.focused = false;
@@ -1057,19 +1062,23 @@ impl Client {
                                 c.seat_key(sid, s.focused, ke)?;
                             }
                             WindowEvent::PointerEnter { x, y } => {
-                                c.seat_pointer_enter(sid, x.saturating_add(gx), y.saturating_add(gy))?;
+                                let (x, y) = position(x, y);
+                                c.seat_pointer_enter(sid, x, y)?;
                             }
                             WindowEvent::PointerLeave => {
                                 c.seat_pointer_leave(sid)?;
                             }
                             WindowEvent::PointerMove { x, y, .. } => {
-                                c.seat_pointer_motion(sid, x.saturating_add(gx), y.saturating_add(gy))?;
+                                let (x, y) = position(x, y);
+                                c.seat_pointer_motion(sid, x, y)?;
                             }
                             WindowEvent::PointerDown { x, y, button, .. } => {
-                                c.seat_pointer_button(sid, x.saturating_add(gx), y.saturating_add(gy), button, true)?;
+                                let (x, y) = position(x, y);
+                                c.seat_pointer_button(sid, x, y, button, true)?;
                             }
                             WindowEvent::PointerUp { x, y, button, .. } => {
-                                c.seat_pointer_button(sid, x.saturating_add(gx), y.saturating_add(gy), button, false)?;
+                                let (x, y) = position(x, y);
+                                c.seat_pointer_button(sid, x, y, button, false)?;
                             }
                             WindowEvent::Close => {
                                 if let Some(top) = s.top {
@@ -1101,9 +1110,7 @@ impl Client {
                                     match res {
                                         Ok(served) => started.finish(crate::ui::Answer::Ran(served)),
                                         Err(fault) => {
-                                            started.finish(crate::ui::Answer::Ran(Served::Failed(String::from(
-                                                "client disconnected",
-                                            ))));
+                                            started.finish(disconnected_answer());
                                             return Err(fault);
                                         }
                                     }
@@ -1116,19 +1123,13 @@ impl Client {
                 })();
                 if let Err(fault) = drain_result {
                     for request in focused_requests {
-                        request.finish(crate::ui::Answer::Ran(lumen_ui::Served::Failed(String::from(
-                            "client disconnected",
-                        ))));
+                        request.finish(disconnected_answer());
                     }
                     return Err(fault);
                 }
                 s.publish(c.pid);
                 for request in focused_requests {
-                    let node = s.mapped.as_ref().and_then(|m| m.handle.published_node(s.node.get()));
-                    let served = match node {
-                        Some((depth, node)) => lumen_ui::Served::Row { depth, node },
-                        None => lumen_ui::Served::Error(lumen_ui::InvokeError::NoNode),
-                    };
+                    let served = super::seat::surface_row(s);
                     request.finish(crate::ui::Answer::Ran(served));
                 }
                 if s.configure_pending {
@@ -1166,9 +1167,7 @@ impl Client {
                 Ok(())
             })?;
         }
-        // The queue drops a release whose press it never saw (a modifier pressed
-        // in another window), so reconcile with the live modifiers on every pass.
-        self.seat_sync_modifiers()
+        Ok(())
     }
     fn run_loop(&mut self) -> Fault {
         let mut buf = vec![0; 4096];
@@ -1440,6 +1439,10 @@ pub(super) fn run(
     let reason = client.finish(fault);
     drop(client);
     log::info!(target: "wayland", "client pid {pid} disconnected: {}", EscapedField(&reason));
+}
+
+fn disconnected_answer() -> crate::ui::Answer {
+    crate::ui::Answer::Ran(lumen_ui::Served::Failed(String::from("client disconnected")))
 }
 
 #[cfg(feature = "ktest")]

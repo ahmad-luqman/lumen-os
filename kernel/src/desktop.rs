@@ -57,7 +57,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use lumen_gfx::{Damage, Mask, Rect, Surface, Target};
 use lumen_input::cursor::{SPRITE_H, SPRITE_W, draw_arrow};
@@ -220,7 +220,10 @@ pub enum WindowEvent {
         button: Button,
         buttons: Buttons,
     },
-    FocusGained,
+    FocusGained {
+        mods: lumen_input::Mods,
+        logo: u8,
+    },
     /// Lost the focus: every key and button counts as released.
     FocusLost,
     /// Events for this window were dropped: every key and button counts as
@@ -253,11 +256,11 @@ impl WindowEvent {
     }
 }
 
-impl From<Next<Entry<KeyEvent, Request>>> for WindowEvent {
-    fn from(n: Next<Entry<KeyEvent, Request>>) -> WindowEvent {
+impl WindowEvent {
+    fn from_queue(n: Next<Entry<KeyEvent, Request>>, (mods, logo): (lumen_input::Mods, u8)) -> WindowEvent {
         match n {
             Next::Lost => WindowEvent::Lost,
-            Next::Focus(true) => WindowEvent::FocusGained,
+            Next::Focus(true) => WindowEvent::FocusGained { mods, logo },
             Next::Focus(false) => WindowEvent::FocusLost,
             Next::Close => WindowEvent::Close,
             Next::Event(Entry::Key(k)) => WindowEvent::Key(k),
@@ -280,6 +283,8 @@ impl From<Next<Entry<KeyEvent, Request>>> for WindowEvent {
 /// A window as the compositor and its owner share it.
 pub struct Window {
     id: WindowId,
+    /// Wayland seat window: accepts hover and unpaired key releases.
+    seat: bool,
     /// Its root in the automation tree (role `window`: the compositor's).
     root: lumen_ui::NodeId,
     inner: SpinLock<WindowInner>,
@@ -403,6 +408,8 @@ struct WindowInner {
     /// The surface the compositor reads.
     committed: Surface,
     queue: Queue,
+    /// Captured with the pending focus gain, under the desktop and window locks.
+    focus_mods: (lumen_input::Mods, u8),
     /// The thread that last read its events (the opener's until then).
     owner: ThreadName,
     /// Its toolkit's tree as last published ([`WindowHandle::publish`]):
@@ -647,6 +654,8 @@ struct Stats {
 /// [`Desktop::without_screen`]).
 struct State {
     wm: Wm,
+    /// Last routed key state, captured when focus changes; never read from the decoder.
+    routed_mods: (lumen_input::Mods, u8),
     /// The open windows (in no order: found by id).
     windows: Vec<Arc<Window>>,
     damage: Gathered,
@@ -700,6 +709,7 @@ impl State {
         let _no_windows = wm.interrupt(Interruption::Pause);
         State {
             wm,
+            routed_mods: (lumen_input::Mods::NONE, 0),
             windows: Vec::new(),
             damage: Gathered::new(),
             width,
@@ -760,7 +770,21 @@ impl State {
             self.damage.add(*r);
         }
         for d in &out.deliveries {
-            let _ = self.push(d.window(), after, |q| lumen_wm::deliver(q, d));
+            let hover = match d {
+                lumen_wm::Delivery::PointerEnter { .. } | lumen_wm::Delivery::PointerLeave(_) => true,
+                lumen_wm::Delivery::PointerMove { buttons, .. } => buttons.is_empty(),
+                _ => false,
+            };
+            if hover && self.window(d.window()).is_some_and(|w| !w.seat) {
+                continue;
+            }
+            let mods = self.routed_mods;
+            let _ = self.push_inner(d.window(), after, |inner| {
+                if matches!(d, lumen_wm::Delivery::FocusGained(_)) {
+                    inner.focus_mods = mods;
+                }
+                lumen_wm::deliver(&mut inner.queue, d)
+            });
         }
     }
 
@@ -774,11 +798,33 @@ impl State {
         after: &mut After,
         f: impl FnOnce(&mut Queue) -> Option<Pushed>,
     ) -> Option<Pushed> {
+        self.push_inner(id, after, |inner| f(&mut inner.queue))
+    }
+
+    /// Count a key the compositor routes and remember its modifiers (and the
+    /// logo keys), which the next `FocusGained` carries to a seat window. The
+    /// compositor's key pass and the ktests' delivery both come through here.
+    fn note_routed_key(&mut self, k: &KeyEvent) {
+        self.stats.key_generation = self.stats.key_generation.wrapping_add(1);
+        self.routed_mods = (k.mods, lumen_input::logo_after(self.routed_mods.1, k));
+    }
+
+    fn push_inner(
+        &mut self,
+        id: WindowId,
+        after: &mut After,
+        f: impl FnOnce(&mut WindowInner) -> Option<Pushed>,
+    ) -> Option<Pushed> {
         let Some(win) = self.window(id) else {
             self.stats.dead_pushes += 1;
             return None;
         };
-        let pushed = with_queue(win, f);
+        let pushed = {
+            let mut inner = win.inner.lock();
+            let pushed = f(&mut inner);
+            win.pending.set_queued(!inner.queue.is_idle());
+            pushed
+        };
         if let Some(Pushed::Dropped { first_in_burst: true }) = pushed {
             after.behind.push(id.get());
         }
@@ -820,17 +866,16 @@ impl After {
     }
 }
 
-/// Isolated test desktop state plus its lock-free live-modifiers snapshot.
+/// Isolated test desktop state.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "made by `Desktop::without_screen`, for the ktests"))]
 struct OwnDesktop {
     state: SpinLock<Option<State>>,
-    live_mods: AtomicU16,
 }
 
 impl OwnDesktop {
     #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "made by `Desktop::without_screen`, for the ktests"))]
     fn new(state: Option<State>) -> Arc<Self> {
-        Arc::new(Self { state: SpinLock::new(state), live_mods: AtomicU16::new(0) })
+        Arc::new(Self { state: SpinLock::new(state) })
     }
 }
 
@@ -885,14 +930,6 @@ impl Desktop {
         Desktop { home: Home::Own(OwnDesktop::new(Some(state))) }
     }
 
-    /// Lock-free snapshot of the keyboard's live `(Mods, logo_bits)` for this desktop.
-    pub fn live_mods(&self) -> (lumen_input::Mods, u8) {
-        match &self.home {
-            Home::Live => crate::keyboard::live_mods(),
-            Home::Own(own) => crate::keyboard::unpack_live_mods(own.live_mods.load(Ordering::Relaxed)),
-        }
-    }
-
     /// Decode `png` as this desktop's wallpaper, as a start decodes the
     /// embedded one (not cached): `Err` with why if it isn't shown, the
     /// theme's flat colour drawn instead and one warning logged (`Err("no
@@ -916,7 +953,7 @@ impl Desktop {
     /// with the requested focus policy, its frame's corner placed by how many
     /// are open. `NoDesktop` until the desktop's start completed.
     pub fn open_window(&self, title: &str, width: u32, height: u32, focus: Focus) -> Result<WindowHandle, OpenError> {
-        self.open(title, width, height, Place::Auto, false, Requests::Many, focus, None, None)
+        self.open(title, width, height, Place::Auto, false, false, Requests::Many, focus, None, None)
     }
 
     /// Whether window `id` is open on this desktop (for the ktests: a
@@ -936,7 +973,7 @@ impl Desktop {
         requests: Requests,
         focus: Focus,
     ) -> Result<WindowHandle, OpenError> {
-        self.open(title, width, height, Place::Auto, false, requests, focus, None, None)
+        self.open(title, width, height, Place::Auto, false, false, requests, focus, None, None)
     }
 
     /// Open a panel (#157, the taskbar) docked along the bottom, `rows`
@@ -946,7 +983,7 @@ impl Desktop {
     /// whenever a window opens or closes.
     pub fn open_panel(&self, title: &str, rows: u32) -> Result<WindowHandle, OpenError> {
         let width = self.home.lock().as_ref().map_or(0, |s| s.width);
-        let h = self.open(title, width, rows, Place::Panel, false, Requests::Many, Focus::Take, None, None)?;
+        let h = self.open(title, width, rows, Place::Panel, false, false, Requests::Many, Focus::Take, None, None)?;
         if let Some(s) = self.home.lock().as_mut() {
             s.taskbar = Some(h.waker());
         }
@@ -961,6 +998,7 @@ impl Desktop {
         height: u32,
         at: Place,
         spin: bool,
+        seat: bool,
         requests: Requests,
         focus: Focus,
         wait_set: Option<Arc<WaitSignal>>,
@@ -1013,6 +1051,7 @@ impl Desktop {
             let (switches, theme) = (THEME_GEN.load(Ordering::Acquire), theme());
             let win = Arc::new(Window {
                 id,
+                seat,
                 root: lumen_ui::NodeId::fresh(),
                 wait_set,
                 wants_present: AtomicBool::new(false),
@@ -1021,7 +1060,8 @@ impl Desktop {
                     sequence: 0,
                     presented: 0,
                     committed,
-                    queue: Queue::new(),
+                    queue: if seat { Queue::for_seat() } else { Queue::new() },
+                    focus_mods: (lumen_input::Mods::NONE, 0),
                     owner,
                     top: Vec::new(),
                     nodes: Vec::new(),
@@ -1086,7 +1126,7 @@ pub fn open_window_at(
     y: i32,
     focus: Focus,
 ) -> Result<WindowHandle, OpenError> {
-    Desktop::LIVE.open(title, width, height, Place::At(x, y), false, Requests::Many, focus, None, None)
+    Desktop::LIVE.open(title, width, height, Place::At(x, y), false, false, Requests::Many, focus, None, None)
 }
 
 /// Where [`Desktop::open`] puts a window.
@@ -1354,7 +1394,7 @@ impl WindowHandle {
         }
         let next = inner.queue.next_event();
         self.win.pending.set_queued(!inner.queue.is_idle());
-        next.map(WindowEvent::from)
+        next.map(|n| WindowEvent::from_queue(n, inner.focus_mods))
     }
 
     /// The next event, waiting for one: blocked until the owner has one
@@ -1896,7 +1936,7 @@ impl Compositor {
             }
             let r = *r;
             self.key_queue.pop_front();
-            s.stats.key_generation = s.stats.key_generation.wrapping_add(1);
+            s.note_routed_key(&r.event);
             if r.gap() {
                 let out = s.wm.interrupt(Interruption::KeyGap);
                 s.apply(out, after);
@@ -2763,6 +2803,7 @@ fn open_demo_windows() {
             h,
             Place::At(at.0, at.1),
             false,
+            false,
             Requests::Many,
             Focus::Take,
             None,
@@ -2929,7 +2970,7 @@ fn spin() -> Result<u32, String> {
     let stop = ui.button(None, "Stop");
     let area = Rect::new(0, SPIN_STRIP as i32, w, h - SPIN_STRIP);
     let handle = Desktop::LIVE
-        .open("spin", w, h, Place::Auto, true, Requests::Many, Focus::Take, None, None)
+        .open("spin", w, h, Place::Auto, true, false, Requests::Many, Focus::Take, None, None)
         .map_err(|e| alloc::format!("no window: {e}"))?;
     let tk = crate::ui::Toolkit::new(Spin { ui, stop, x: 0 }, area, handle.theme())?;
     let id = handle.id();
@@ -4295,10 +4336,21 @@ impl Desktop {
         height: u32,
         focus: Focus,
     ) -> Result<WindowHandle, OpenError> {
-        self.open(title, width, height, Place::Auto, false, Requests::Many, focus, Some(set.signal.clone()), None)
+        self.open(
+            title,
+            width,
+            height,
+            Place::Auto,
+            false,
+            false,
+            Requests::Many,
+            focus,
+            Some(set.signal.clone()),
+            None,
+        )
     }
 
-    /// Open a connection's first window only taking focus if its key snapshot
+    /// Open a seat window, only taking focus for a connection's first window if its key snapshot
     /// still matches at insertion. Later windows pass `Keep`.
     pub fn open_window_in_since(
         &self,
@@ -4314,6 +4366,7 @@ impl Desktop {
             size.1,
             Place::Auto,
             false,
+            true,
             Requests::Many,
             focus,
             Some(set.signal.clone()),
@@ -4405,12 +4458,9 @@ impl Desktop {
     /// Route a key event to whichever window currently has focus, as the compositor does.
     #[cfg(feature = "ktest")]
     pub fn deliver_key_for_test(&self, k: KeyEvent) {
-        if let Home::Own(own) = &self.home {
-            crate::keyboard::update_live_mods_atomic(&own.live_mods, &k);
-        }
         let mut after = After::default();
         if let Some(s) = self.home.lock().as_mut() {
-            s.stats.key_generation = s.stats.key_generation.wrapping_add(1);
+            s.note_routed_key(&k);
             if k.after_drop {
                 let out = s.wm.interrupt(Interruption::KeyGap);
                 s.apply(out, &mut after);
@@ -4435,12 +4485,30 @@ impl Desktop {
         after.finish();
     }
 
-    /// Directly set the isolated test desktop's live modifier snapshot (e.g., Caps toggled elsewhere).
+    /// Check a hover crossing before the owner drains anything, including wake work.
     #[cfg(feature = "ktest")]
-    pub fn set_live_mods_for_test(&self, mods: lumen_input::Mods, logo_bits: u8) {
-        if let Home::Own(own) = &self.home {
-            own.live_mods.store(crate::keyboard::pack_live_mods(mods, logo_bits), Ordering::Relaxed);
+    pub fn check_m4_hover_for_test(&self, h: &WindowHandle) -> Result<(), &'static str> {
+        use crate::{kassert, kassert_eq};
+        let rect = self.client_rect_for_test(h.id()).ok_or("client rect")?;
+        let snapshot = || {
+            let inner = h.win.inner.lock();
+            (inner.queue.len(), inner.queue.counts(), inner.queue.is_idle())
+        };
+        let before = snapshot();
+        let mut wakes = 0;
+        for (x, y) in [(rect.x() + 1, rect.y() + 1), (rect.x() + 2, rect.y() + 1), (0, 0)] {
+            let mut after = After::default();
+            if let Some(s) = self.home.lock().as_mut() {
+                let out = s.wm.pointer(Pointer::at(x, y, Buttons::NONE));
+                kassert!(!out.deliveries.is_empty());
+                s.apply(out, &mut after);
+            }
+            wakes += after.wake.iter().filter(|w| w.id == h.win.id).count();
+            after.finish();
         }
+        kassert_eq!(snapshot(), before);
+        kassert_eq!(wakes, 0);
+        Ok(())
     }
 
     /// Feed one pointer frame through the isolated test WM.

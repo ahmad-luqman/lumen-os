@@ -45,7 +45,7 @@
 //! The shell's `kbd` shows how it went ([`stats`]).
 
 use core::fmt;
-use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use log::{debug, info, warn};
 use lumen_input::{AfterDrop, KeyDecoder, LayoutInfo, Mods, Presses};
@@ -111,43 +111,6 @@ const _: () = {
 
 /// Active index into [`LAYOUTS`] (published once in [`init`]).
 static LAYOUT_INDEX: AtomicUsize = AtomicUsize::new(0);
-
-/// Lock-free snapshot of the keyboard's live modifiers plus held logo keys:
-/// low 8 bits are `Mods::bits()`, bit 8 is `LWin`, bit 9 is `RWin`.
-static LIVE_MODS: AtomicU16 = AtomicU16::new(0);
-
-const LOGO_L: u8 = 1 << 0;
-const LOGO_R: u8 = 1 << 1;
-
-pub(crate) fn pack_live_mods(mods: Mods, logo_bits: u8) -> u16 {
-    u16::from(mods.bits()) | (u16::from(logo_bits & (LOGO_L | LOGO_R)) << 8)
-}
-
-pub(crate) fn unpack_live_mods(raw: u16) -> (Mods, u8) {
-    (Mods::from_bits(raw as u8), ((raw >> 8) as u8) & (LOGO_L | LOGO_R))
-}
-
-/// Update an atomic live-modifiers slot from a decoded key event.
-pub(crate) fn update_live_mods_atomic(slot: &AtomicU16, event: &lumen_input::KeyEvent) {
-    let (_, mut logo) = unpack_live_mods(slot.load(Ordering::Relaxed));
-    if event.after_drop {
-        logo = 0;
-    }
-    let pressed = matches!(event.action, lumen_input::KeyAction::Press { .. });
-    match event.code {
-        KeyCode::LWin if pressed => logo |= LOGO_L,
-        KeyCode::LWin => logo &= !LOGO_L,
-        KeyCode::RWin if pressed => logo |= LOGO_R,
-        KeyCode::RWin => logo &= !LOGO_R,
-        _ => {}
-    }
-    slot.store(pack_live_mods(event.mods, logo), Ordering::Relaxed);
-}
-
-/// Lock-free snapshot of the keyboard's current `(Mods, logo_bits)` (bit 0 = LWin, bit 1 = RWin).
-pub fn live_mods() -> (Mods, u8) {
-    unpack_live_mods(LIVE_MODS.load(Ordering::Relaxed))
-}
 
 /// The active keyboard layout's `lumen.keymap=` name (lock-free).
 pub fn layout_name() -> &'static str {
@@ -349,7 +312,6 @@ pub fn init() {
     }
     let name = layout.name();
     let decoder = new_decoder(layout);
-    LIVE_MODS.store(pack_live_mods(Mods::from(decoder.modifiers()), 0), Ordering::Relaxed);
     *KEYBOARD.lock() = Some(Keyboard { decoder, layout: name, drops: AfterDrop::new(QUEUE.dropped()) });
     let status = start();
     match (status.route, status.result) {
@@ -658,7 +620,6 @@ pub fn read_key() -> Option<Key> {
         || QUEUE.pop(),
         drops,
         |event| {
-            update_live_mods_atomic(&LIVE_MODS, &event);
             crate::input::KEYS.push(event);
         },
     )

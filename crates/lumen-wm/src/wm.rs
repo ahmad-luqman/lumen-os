@@ -742,7 +742,6 @@ impl Wm {
                 if let Some(h) = self.hovered.take() {
                     out.deliveries.push(Delivery::PointerLeave(h));
                 }
-                self.pointer_seen = false;
                 self.ignore_held();
             }
             Interruption::KeyGap if grabbing => self.gesture = Gesture::Ignore,

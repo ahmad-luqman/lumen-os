@@ -118,24 +118,6 @@ fn button_code(b: Button) -> u32 {
     }
 }
 
-/// Whether `code` is a numpad key whose XKB symbol changes under Num Lock (`Mod2`).
-const fn is_numpad_char_key(code: KeyCode) -> bool {
-    matches!(
-        code,
-        KeyCode::Numpad0
-            | KeyCode::Numpad1
-            | KeyCode::Numpad2
-            | KeyCode::Numpad3
-            | KeyCode::Numpad4
-            | KeyCode::Numpad5
-            | KeyCode::Numpad6
-            | KeyCode::Numpad7
-            | KeyCode::Numpad8
-            | KeyCode::Numpad9
-            | KeyCode::NumpadPeriod
-    )
-}
-
 impl Client {
     /// Emit initial `wl_seat` events right after a `wl_registry.bind`.
     pub(super) fn on_bind_seat(&mut self, id: u32, version: u32) -> Result<()> {
@@ -145,32 +127,6 @@ impl Client {
             self.event(id, 1, vec![string("seat0")])?;
         }
         Ok(())
-    }
-
-    fn live_xkb_mods(&self) -> ((u32, u32), u8) {
-        let (mods, logo_bits) = self.hub.desktop.live_mods();
-        (keymap::xkb_modifiers(mods, logo_bits != 0, self.hub.keymap.has_altgr), logo_bits)
-    }
-
-    /// Send `modifiers` to the focused client when the live modifiers differ
-    /// from what it was last told. Covers modifier changes whose key events
-    /// never reach this client (a release whose press went to another window).
-    pub(super) fn seat_sync_modifiers(&mut self) -> Result<()> {
-        if self.seat.keyboard_focus.is_none() {
-            return Ok(());
-        }
-        let (mods, logo_bits) = self.live_xkb_mods();
-        if mods == self.seat.last_mods {
-            return Ok(());
-        }
-        self.seat.last_mods = mods;
-        self.seat.logo_held = logo_bits;
-        let keyboards = self.seat.keyboards.clone();
-        if keyboards.is_empty() {
-            return Ok(());
-        }
-        let serial = self.serial.next_serial();
-        self.send_modifiers(&keyboards, serial, mods.0, mods.1)
     }
 
     fn send_key(&mut self, keyboards: &[u32], serial: u32, time: u32, ev: u32, state: u32) -> Result<()> {
@@ -188,9 +144,7 @@ impl Client {
     }
 
     fn send_enter_and_modifiers(&mut self, keyboards: &[u32], sid: u32) -> Result<()> {
-        let (mods, logo_bits) = self.live_xkb_mods();
-        self.seat.logo_held = logo_bits;
-        self.seat.last_mods = mods;
+        let mods = self.seat.last_mods;
         if keyboards.is_empty() || self.decoder.objects().get(sid).is_none() {
             return Ok(());
         }
@@ -198,7 +152,7 @@ impl Client {
         let mod_serial = self.serial.next_serial();
         for &kbd in keyboards {
             self.event(kbd, 1, vec![A::Uint(enter_serial), A::Object(sid), A::Array(Vec::new())])?;
-            self.event(kbd, 4, vec![A::Uint(mod_serial), A::Uint(mods.0), A::Uint(0), A::Uint(mods.1), A::Uint(0)])?;
+            self.send_modifiers(&[kbd], mod_serial, mods.0, mods.1)?;
         }
         Ok(())
     }
@@ -214,11 +168,11 @@ impl Client {
                 let ptr = m.new_id(0)?;
                 self.child(ptr, &t::WL_POINTER, id, State::Other)?;
                 self.seat.pointers.push(ptr);
+                // seat_pointer_enter mints the serial whenever it sets the focus.
                 if let Some((sid, x, y)) = self.seat.pointer_focus
+                    && let Some(serial) = self.seat.pointer_enter_serial
                     && self.decoder.objects().get(sid).is_some()
                 {
-                    let serial = self.serial.next_serial();
-                    self.seat.pointer_enter_serial = Some(serial);
                     self.event(
                         ptr,
                         0,
@@ -270,7 +224,9 @@ impl Client {
                 let serial = m.uint(0)?;
                 let surface = m.object(1)?;
                 let (_hx, _hy) = (m.int(2)?, m.int(3)?);
-                if self.seat.pointer_focus.is_none() || self.seat.pointer_enter_serial != Some(serial) {
+                if self.seat.pointer_focus.is_none()
+                    || self.seat.pointer_enter_serial.is_none_or(|focus| focus.wrapping_sub(serial) > u32::MAX / 2)
+                {
                     return Ok(());
                 }
                 if let Some(sid) = surface {
@@ -304,7 +260,7 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn seat_keyboard_enter(&mut self, sid: u32) -> Result<()> {
+    pub(super) fn seat_keyboard_enter(&mut self, sid: u32, mods: (u32, u32), logo: u8) -> Result<()> {
         if self.seat.keyboard_focus == Some(sid) {
             return Ok(());
         }
@@ -312,6 +268,8 @@ impl Client {
             self.seat_keyboard_leave(old)?;
         }
         self.seat.keyboard_focus = Some(sid);
+        self.seat.last_mods = mods;
+        self.seat.logo_held = logo;
         self.seat.pressed_keys.clear();
         let keyboards = self.seat.keyboards.clone();
         self.send_enter_and_modifiers(&keyboards, sid)
@@ -343,20 +301,29 @@ impl Client {
         if ke.after_drop && self.seat.keyboard_focus == Some(sid) {
             self.seat_keyboard_leave(sid)?;
         }
+        let logo = lumen_input::logo_after(self.seat.logo_held, &ke);
+        let mods = keymap::xkb_modifiers(ke.mods, logo != 0, self.hub.keymap.has_altgr);
         if self.seat.keyboard_focus != Some(sid) {
-            self.seat_keyboard_enter(sid)?;
+            self.seat_keyboard_enter(sid, mods, logo)?;
         }
-        // Track logo keys even when the key event itself is dropped (e.g. a release
-        // whose press happened before focus arrived).
-        let pressed = matches!(ke.action, KeyAction::Press { .. });
-        match ke.code {
-            KeyCode::LWin if pressed => self.seat.logo_held |= 1 << 0,
-            KeyCode::LWin => self.seat.logo_held &= !(1 << 0),
-            KeyCode::RWin if pressed => self.seat.logo_held |= 1 << 1,
-            KeyCode::RWin => self.seat.logo_held &= !(1 << 1),
-            _ => {}
-        }
+        self.seat.logo_held = logo;
         let keyboards = self.seat.keyboards.clone();
+        let modifier = matches!(
+            ke.code,
+            KeyCode::LShift
+                | KeyCode::RShift
+                | KeyCode::LControl
+                | KeyCode::RControl
+                | KeyCode::LAlt
+                | KeyCode::RAltGr
+                | KeyCode::LWin
+                | KeyCode::RWin
+                | KeyCode::CapsLock
+                | KeyCode::NumpadLock
+        );
+        if !modifier {
+            self.update_modifiers(&keyboards, mods)?;
+        }
         if let Some(ev) = keymap::evdev(ke.code) {
             let state = match ke.action {
                 KeyAction::Press { .. } => {
@@ -384,13 +351,17 @@ impl Client {
                 self.send_key(&keyboards, serial, now_ms(), ev, state)?;
             }
         }
-        let mods = keymap::xkb_modifiers(ke.mods, self.seat.logo_held != 0, self.hub.keymap.has_altgr);
+        if modifier {
+            self.update_modifiers(&keyboards, mods)?;
+        }
+        Ok(())
+    }
+
+    fn update_modifiers(&mut self, keyboards: &[u32], mods: (u32, u32)) -> Result<()> {
         if mods != self.seat.last_mods {
+            let serial = self.serial.next_serial();
+            self.send_modifiers(keyboards, serial, mods.0, mods.1)?;
             self.seat.last_mods = mods;
-            if !keyboards.is_empty() {
-                let mod_serial = self.serial.next_serial();
-                self.send_modifiers(&keyboards, mod_serial, mods.0, mods.1)?;
-            }
         }
         Ok(())
     }
@@ -404,12 +375,12 @@ impl Client {
             self.seat_pointer_leave(old)?;
         }
         self.seat.pointer_focus = Some((sid, x, y));
+        let serial = self.serial.next_serial();
+        self.seat.pointer_enter_serial = Some(serial);
         let pointers = self.seat.pointers.clone();
         if pointers.is_empty() || self.decoder.objects().get(sid).is_none() {
             return Ok(());
         }
-        let serial = self.serial.next_serial();
-        self.seat.pointer_enter_serial = Some(serial);
         let (fx, fy) = (to_fixed(x), to_fixed(y));
         for ptr in pointers {
             self.event(ptr, 0, vec![A::Uint(serial), A::Object(sid), A::Fixed(fx), A::Fixed(fy)])?;
@@ -479,36 +450,27 @@ impl Client {
     /// Inject one keystroke (modifier presses + modifiers, key press + release,
     /// modifier releases + modifiers) queued together and flushed once.
     ///
-    /// Returns `Ok(true)` if the stroke was queued (or skipped because the key is
-    /// physically held), or `Ok(false)` if the encoder lacks room for the whole
+    /// Returns `Ok(true)` if the stroke was queued, or `Ok(false)` if the encoder lacks room for the whole
     /// stroke even after flushing (nothing of this stroke is sent).
     fn inject_stroke(&mut self, sid: u32, stroke: KeyStroke) -> Result<bool> {
         let Some(ev) = keymap::evdev(stroke.code) else {
             return Ok(true);
         };
         let keyboards = self.seat.keyboards.clone();
-        if keyboards.is_empty() {
-            return Ok(true);
-        }
-        // Never re-press or release a key the user is physically holding.
-        if self.seat.pressed_keys.contains(&stroke.code) {
-            return Ok(true);
-        }
         let need_enter = self.seat.keyboard_focus != Some(sid);
-        let ((base_depressed, base_locked), _) = self.live_xkb_mods();
+        let (base_depressed, base_locked) = self.seat.last_mods;
         let want_depressed = stroke.mods.xkb_depressed();
-        let clear_locked = keymap::MOD_LOCK | if is_numpad_char_key(stroke.code) { keymap::MOD_MOD2 } else { 0 };
-        let want_locked = base_locked & !clear_locked;
+        let want_locked = base_locked & !keymap::MOD_LOCK;
         let change_mods = (want_depressed, want_locked) != (base_depressed, base_locked);
 
         // Only press/release modifier keys not currently held by the user.
-        let mut mod_evdevs = [None; 4];
+        let mut mod_evdevs: [u32; 4] = [0; 4];
         let mut mod_count = 0usize;
         for code in stroke.mods.keys().into_iter().flatten() {
             if !self.seat.pressed_keys.contains(&code)
                 && let Some(mev) = keymap::evdev(code)
             {
-                mod_evdevs[mod_count] = Some(mev);
+                mod_evdevs[mod_count] = mev;
                 mod_count += 1;
             }
         }
@@ -516,7 +478,9 @@ impl Client {
         // Verify the encoder has room for the entire stroke before sending any of it.
         let per_kbd = (mod_count + 1) * (2 * KEY_EVENT_BYTES)
             + if change_mods { 2 * MODIFIERS_EVENT_BYTES } else { 0 }
-            + if need_enter { EMPTY_ENTER_EVENT_BYTES + MODIFIERS_EVENT_BYTES } else { 0 };
+            + if need_enter { EMPTY_ENTER_EVENT_BYTES + MODIFIERS_EVENT_BYTES } else { 0 }
+            // Surface queues can drain out of focus order; entering may first leave another surface.
+            + if self.seat.keyboard_focus.is_some_and(|old| old != sid) { 16 } else { 0 };
         let need_bytes = keyboards.len() * per_kbd;
         if self.encoder.available_bytes() < need_bytes {
             self.flush()?;
@@ -526,14 +490,14 @@ impl Client {
         }
 
         if need_enter {
-            self.seat_keyboard_enter(sid)?;
+            self.seat_keyboard_enter(sid, (base_depressed, base_locked), self.seat.logo_held)?;
         }
 
         let time = now_ms();
         let pressed = t::WlKeyboardKeyState::Pressed as u32;
         let released = t::WlKeyboardKeyState::Released as u32;
 
-        for mev in mod_evdevs[..mod_count].iter().copied().flatten() {
+        for mev in mod_evdevs[..mod_count].iter().copied() {
             let serial = self.serial.next_serial();
             self.send_key(&keyboards, serial, time, mev, pressed)?;
         }
@@ -549,7 +513,7 @@ impl Client {
             self.event(kbd, 3, vec![A::Uint(release_serial), A::Uint(time), A::Uint(ev), A::Uint(released)])?;
         }
 
-        for mev in mod_evdevs[..mod_count].iter().rev().copied().flatten() {
+        for mev in mod_evdevs[..mod_count].iter().rev().copied() {
             let serial = self.serial.next_serial();
             self.send_key(&keyboards, serial, time, mev, released)?;
         }
@@ -580,11 +544,14 @@ impl Client {
             let Some(stroke) = keymap::char_stroke(layout, ch) else {
                 return Ok(Served::Failed(format!("cannot type '{ch}' in layout {layout}")));
             };
+            if self.seat.pressed_keys.contains(&stroke.code) {
+                return Ok(Served::Failed(String::from("key held")));
+            }
             strokes.push(stroke);
         }
-        for stroke in strokes {
+        for (sent, stroke) in strokes.into_iter().enumerate() {
             if !self.inject_stroke(sid, stroke)? {
-                return Ok(Served::Failed(String::from("client buffer full")));
+                return Ok(Served::Failed(format!("client buffer full after {sent} characters")));
             }
         }
         Ok(surface_row(s))
@@ -601,6 +568,9 @@ impl Client {
         let Some(stroke) = keymap::named_key(self.hub.keymap.layout, name) else {
             return Ok(Served::Error(InvokeError::Arguments));
         };
+        if self.seat.pressed_keys.contains(&stroke.code) {
+            return Ok(Served::Failed(String::from("key held")));
+        }
         if !self.inject_stroke(sid, stroke)? {
             return Ok(Served::Failed(String::from("client buffer full")));
         }
@@ -608,7 +578,7 @@ impl Client {
     }
 }
 
-fn surface_row(s: &Surface) -> Served {
+pub(super) fn surface_row(s: &Surface) -> Served {
     match s.mapped.as_ref().and_then(|m| m.handle.published_node(s.node.get())) {
         Some((depth, node)) => Served::Row { depth, node },
         None => Served::Error(InvokeError::NoNode),

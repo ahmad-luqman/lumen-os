@@ -12,6 +12,9 @@
 # the command and both pinned versions. xkeyboard-config's COPYING goes beside
 # the files as LICENSE.
 #
+# dl-cdn keeps only the current -rN: an Alpine rebuild can 404 the pinned URL;
+# the sha256 check fails safely if a different package is supplied.
+#
 # Usage: tools/gen-xkb-keymaps.sh        (needs curl, shasum or sha256sum, docker)
 set -eu
 cd "$(dirname "$0")/.."

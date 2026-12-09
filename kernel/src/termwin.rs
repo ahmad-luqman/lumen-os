@@ -815,7 +815,7 @@ impl View {
                     self.tree_dirty = true;
                 }
             }
-            WindowEvent::FocusGained => self.focus_gained(),
+            WindowEvent::FocusGained { .. } => self.focus_gained(),
             WindowEvent::FocusLost => {
                 self.focused = false;
                 self.tree_dirty = true;
@@ -2428,5 +2428,18 @@ crate::ktest!(
 
         drop(other);
         finish_pty_test(&d, id, &tty, owner_thread, check)
+    }
+);
+
+crate::ktest!(
+    fn hover_crossing_does_not_queue_or_wake_termwin() {
+        // Mutant: remove the !seat hover filter in State::apply.
+        let d = desktop::Desktop::without_screen();
+        d.resume_for_test();
+        let (shared, mut h) = test_shared(&d)?;
+        let _close = CloseAfter(shared);
+        while h.next_event().is_some() {}
+        d.check_m4_hover_for_test(&h)?;
+        Ok(())
     }
 );

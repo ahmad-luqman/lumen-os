@@ -257,7 +257,7 @@ pub fn keymap_text(layout: &str) -> Option<&'static str> {
 
 /// Look up the keystroke that types `ch` under `layout`, from `char_tables`
 /// (generated from and checked against the committed XKB keymaps).
-/// Dead keys (e.g. `^`, `` ` ``, `~` on `de`/`no`/`se`) are not typable and return `None`.
+/// Dead keys (`^` and `` ` `` on `de`; `^`, `` ` `` and `~` on `no` and `se`) return `None`.
 pub fn char_stroke(layout: &str, ch: char) -> Option<KeyStroke> {
     let table = char_tables::for_layout(layout)?;
     let idx = table.binary_search_by_key(&ch, |&(c, _, _, _)| c).ok()?;
@@ -1175,7 +1175,27 @@ mod tests {
     }
 
     #[test]
+    fn non_iso_layouts_prefer_their_own_typing_keys() {
+        // Mutant: CHARS_US's less-than key becomes Oem5. Generator equality also kills iso=false.
+        for layout in ["us", "dvorak", "colemak", "jp"] {
+            assert_ne!(char_stroke(layout, '<').unwrap().code, KeyCode::Oem5);
+        }
+        assert_eq!(
+            char_stroke("us", '<').unwrap(),
+            KeyStroke { code: KeyCode::OemComma, mods: KeyMods { shift: true, ..KeyMods::NONE } }
+        );
+    }
+
+    #[test]
     fn named_keys_and_modifiers_map_terminal_names() {
+        // Mutants: omit the character's Shift; map AltGr to LAlt in keys().
+        assert_eq!(
+            named_key("us", "!"),
+            Some(KeyStroke { code: KeyCode::Key1, mods: KeyMods { shift: true, ..KeyMods::NONE } })
+        );
+        let at = named_key("de", "Ctrl+@").unwrap();
+        assert_eq!(at, KeyStroke { code: KeyCode::Q, mods: KeyMods { ctrl: true, altgr: true, ..KeyMods::NONE } });
+        assert_eq!(at.mods.keys().into_iter().flatten().collect::<Vec<_>>(), [KeyCode::LControl, KeyCode::RAltGr]);
         // Every row in the shared NAMED_KEYS table resolves to its exact KeyCode.
         for &(name, code) in lumen_input::NAMED_KEYS {
             assert_eq!(named_key("us", name), Some(KeyStroke { code, mods: KeyMods::NONE }), "named key {name}");
@@ -1296,8 +1316,8 @@ mod tests {
                     by_name.entry(want).or_insert((ev, kc));
                 }
             }
-            // Prefer lowest (altgr, shift, evdev) when multiple keys produce the same char.
-            let mut best: BTreeMap<char, (bool, bool, u32, KeyCode)> = BTreeMap::new();
+            // Prefer non-ISO keys on non-ISO layouts, then lowest (altgr, shift, evdev).
+            let mut best: BTreeMap<char, (bool, bool, bool, u32, KeyCode)> = BTreeMap::new();
             for (&name, &(ev, kc)) in &by_name {
                 let Some((key_type, syms)) = symbols.get(name) else { continue };
                 if key_type.as_deref() == Some("PC_ALT_LEVEL2") {
@@ -1307,9 +1327,10 @@ mod tests {
                     if let Some(ch) = keysym_to_char(sym) {
                         let shift = (level & 1) != 0;
                         let altgr = (level & 2) != 0;
-                        let cand = (altgr, shift, ev, kc);
+                        let iso = name == "LSGT" && matches!(layout.name, "us" | "dvorak" | "colemak" | "jp");
+                        let cand = (iso, altgr, shift, ev, kc);
                         match best.get(&ch) {
-                            Some(&cur) if (cur.0, cur.1, cur.2) <= (cand.0, cand.1, cand.2) => {}
+                            Some(&cur) if (cur.0, cur.1, cur.2, cur.3) <= (cand.0, cand.1, cand.2, cand.3) => {}
                             _ => {
                                 best.insert(ch, cand);
                             }
@@ -1319,7 +1340,7 @@ mod tests {
             }
             let const_name = layout.name.to_ascii_uppercase();
             let _ = writeln!(out, "\npub(crate) const CHARS_{const_name}: &[CharEntry] = &[");
-            for (ch, (altgr, shift, _, kc)) in best {
+            for (ch, (_, altgr, shift, _, kc)) in best {
                 let _ = writeln!(out, "    ({ch:?}, KeyCode::{kc:?}, {shift}, {altgr}),");
             }
             out.push_str("];\n");

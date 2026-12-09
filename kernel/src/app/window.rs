@@ -340,13 +340,10 @@ enum WireEvent {
 }
 
 fn wire_event(e: WindowEvent) -> WireEvent {
-    if e.is_hover() {
-        return WireEvent::Skip;
-    }
     WireEvent::Send(match e {
         WindowEvent::Theme(t) => Event::theme(t.id, &crate::ui::palette(t)),
         WindowEvent::Key(k) => Event::key(&k),
-        WindowEvent::PointerEnter { .. } | WindowEvent::PointerLeave => return WireEvent::Skip,
+        e if e.is_hover() => return WireEvent::Skip,
         WindowEvent::PointerDown { x, y, button, buttons } => {
             Event::PointerDown { x, y, button: button.into(), buttons: buttons.into() }
         }
@@ -354,11 +351,13 @@ fn wire_event(e: WindowEvent) -> WireEvent {
             Event::PointerUp { x, y, button: button.into(), buttons: buttons.into() }
         }
         WindowEvent::PointerMove { x, y, buttons } => Event::PointerMove { x, y, buttons: buttons.into() },
-        WindowEvent::FocusGained => Event::FocusGained,
+        WindowEvent::FocusGained { .. } => Event::FocusGained,
         WindowEvent::FocusLost => Event::FocusLost,
         WindowEvent::Lost => Event::Lost,
         WindowEvent::Close => Event::Close,
         WindowEvent::Request(r) => return WireEvent::Request(r),
+        // The guard above covers both; guards do not contribute to exhaustiveness.
+        _ => unreachable!("hover guard"),
     })
 }
 

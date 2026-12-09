@@ -603,6 +603,19 @@ fn text_of(decoded: Option<DecodedKey>) -> Option<char> {
     }
 }
 
+/// Logo bits after one routed event (bit 0 = LWin, bit 1 = RWin).
+pub fn logo_after(mut bits: u8, event: &crate::KeyEvent) -> u8 {
+    if event.after_drop {
+        bits = 0;
+    }
+    let mask = match event.code {
+        KeyCode::LWin => 1,
+        KeyCode::RWin => 2,
+        _ => 0,
+    };
+    if matches!(event.action, crate::KeyAction::Press { .. }) { bits | mask } else { bits & !mask }
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec::Vec;
@@ -1057,5 +1070,60 @@ mod tests {
             assert!(!LAYOUTS[..i].iter().any(|prev| prev.name == name));
         }
         assert_eq!(layout_by_name("klingon"), None);
+    }
+}
+
+#[cfg(test)]
+mod named_key_contract {
+    use super::*;
+    #[test]
+    fn all_39_aliases_have_independent_expected_codes() {
+        // Mutant: ("pgdn", PageDown) -> ("pgdn", PageUp), or delete any alias.
+        use KeyCode::*;
+        let expected = [
+            ("Enter", Return),
+            ("return", Return),
+            ("backspace", Backspace),
+            ("bs", Backspace),
+            ("space", Spacebar),
+            ("spc", Spacebar),
+            ("escape", Escape),
+            ("esc", Escape),
+            ("tab", Tab),
+            ("up", ArrowUp),
+            ("arrowup", ArrowUp),
+            ("down", ArrowDown),
+            ("arrowdown", ArrowDown),
+            ("left", ArrowLeft),
+            ("arrowleft", ArrowLeft),
+            ("right", ArrowRight),
+            ("arrowright", ArrowRight),
+            ("home", Home),
+            ("end", End),
+            ("insert", Insert),
+            ("ins", Insert),
+            ("delete", Delete),
+            ("del", Delete),
+            ("pageup", PageUp),
+            ("pgup", PageUp),
+            ("pagedown", PageDown),
+            ("PgDn", PageDown),
+            ("f1", F1),
+            ("f2", F2),
+            ("f3", F3),
+            ("f4", F4),
+            ("f5", F5),
+            ("f6", F6),
+            ("f7", F7),
+            ("f8", F8),
+            ("f9", F9),
+            ("F10", F10),
+            ("f11", F11),
+            ("f12", F12),
+        ];
+        assert_eq!(NAMED_KEYS.len(), 39);
+        for (alias, code) in expected {
+            assert_eq!(parse_key_name(alias), Some((KeyName::Named(code), KeyNameMods::NONE)), "{alias}");
+        }
     }
 }

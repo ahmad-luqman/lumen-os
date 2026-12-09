@@ -447,6 +447,9 @@ impl<A: App> Toolkit<A> {
     /// asker sees the effect in `ui tree`. A window to close is
     /// [`Step::Close`] (its request answered once it is gone).
     pub fn step(&mut self, h: &mut WindowHandle, e: WindowEvent) -> Step {
+        if e.is_hover() {
+            return Step::Carry;
+        }
         let then = match e {
             WindowEvent::Close => Then::Close,
             WindowEvent::Request(req) => return self.request(h, req),
@@ -456,7 +459,7 @@ impl<A: App> Toolkit<A> {
                 self.app.ui_mut().invalidate();
                 Then::Carry
             }
-            WindowEvent::FocusGained => {
+            WindowEvent::FocusGained { .. } => {
                 self.app.ui_mut().set_window_focused(true);
                 Then::Carry
             }
@@ -469,13 +472,13 @@ impl<A: App> Toolkit<A> {
             WindowEvent::PointerUp { x, y, button: Button::Left, .. } => self.input(Input::Up { x, y }),
             WindowEvent::Key(k) => match key(&k) {
                 Some(k) => self.input(Input::Key(k)),
-                None => return Step::Carry,
+                None => Then::Carry,
             },
             WindowEvent::PointerEnter { .. }
             | WindowEvent::PointerLeave
             | WindowEvent::PointerDown { .. }
             | WindowEvent::PointerUp { .. }
-            | WindowEvent::PointerMove { .. } => return Step::Carry,
+            | WindowEvent::PointerMove { .. } => Then::Carry,
         };
         if matches!(then, Then::Close) {
             return Step::Close(None);
@@ -946,6 +949,8 @@ crate::ktest!(
             tk.step(&mut h, WindowEvent::PointerDown { x: px, y: py, button: Button::Left, buttons: Buttons::LEFT }),
             Step::Carry
         ));
+        // Mutant: remove the !seat hover filter in State::apply.
+        d.check_m4_hover_for_test(&h)?;
         let layouts_before = tk.layouts;
         let commits_before = h.commit_seq_for_test();
         let rect = d.client_rect_for_test(h.id()).ok_or("rect")?;
@@ -961,7 +966,7 @@ crate::ktest!(
             }
             kassert!(matches!(tk.step(&mut h, e), Step::Carry));
         }
-        kassert!(saw_hover >= 3);
+        kassert_eq!(saw_hover, 0);
         for ev in [
             WindowEvent::PointerEnter { x: px, y: py },
             WindowEvent::PointerMove { x: px + 1, y: py, buttons: Buttons::NONE },

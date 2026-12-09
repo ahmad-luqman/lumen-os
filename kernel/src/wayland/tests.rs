@@ -2064,6 +2064,15 @@ crate::ktest!(
         kassert_eq!(evs5.iter().map(|e| e.1).collect::<Vec<_>>(), vec![0, 5]);
         kassert_eq!((evs5[0].2[2], evs5[0].2[3]), ((1 + 5) * 256, (1 + 7) * 256));
 
+        // Mutants: mint a fresh serial in get_pointer; require exact equality in set_cursor.
+        kassert_eq!(evs5[0].2[0], evs4[0].2[0]);
+        for serial in [evs4[0].2[0], evs4[0].2[0].wrapping_sub(1)] {
+            let cursor = r.id();
+            r.request(3, 0, &[cursor])?;
+            r.request(ptr4, 0, &[serial, cursor, 0, 0])?;
+            kassert!(matches!(&r.client.states[&cursor], State::Surface(s) if s.cursor));
+        }
+
         // Motion and button also add the (5, 7) geometry offset, and v4/v1 still emit no frame.
         r.clear();
         desktop.pointer_for_test(Pointer::at(rect.x() + 2, rect.y() + 3, Buttons::NONE));
@@ -2197,9 +2206,9 @@ crate::ktest!(
 );
 
 crate::ktest!(
-    fn wayland_live_modifiers_and_loss_recovery() {
-        // C4: live modifiers on enter (Shift released elsewhere, Caps toggled elsewhere),
-        // modifier update on a dropped unpaired release, and C10/C15(f): Lost/Pause/after_drop
+    fn wayland_routed_modifiers_and_loss_recovery() {
+        // D3: routed modifiers on enter (Shift released elsewhere, Caps toggled elsewhere),
+        // modifiers-only update on an unpaired release, and C10/C15(f): Lost/Pause/after_drop
         // send leave and clear pressed_keys so a subsequent press re-enters cleanly.
         use lumen_input::{Buttons, KeyAction, KeyCode, KeyEvent, Mods};
         use lumen_wm::{Interruption, Pointer};
@@ -2250,7 +2259,7 @@ crate::ktest!(
             .collect();
         kassert_eq!(b_mods, vec![(1, 0)]);
 
-        // 2. Shift released in B (unpaired release is dropped, yet B gets modifiers(0, 0)).
+        // 2. Shift released in B (unpaired release carries only modifiers(0, 0)).
         b.clear();
         desktop.deliver_key_for_test(release(KeyCode::LShift, Mods::NONE));
         b.client.service().map_err(|_| "b release shift")?;
@@ -2287,7 +2296,6 @@ crate::ktest!(
             .map(|e| (e.2[1], e.2[3]))
             .collect();
         kassert_eq!(a_mods, vec![(0, 2)]);
-        desktop.set_live_mods_for_test(Mods::NONE, 0);
 
         // 5. C10 & C15(f): Lost sends both keyboard leave and pointer leave; next key re-enters
         //    and does not drop a re-press of the previously held key as a repeat.
@@ -2319,13 +2327,17 @@ crate::ktest!(
         a.client.service().map_err(|_| "a post-resume A")?;
         kassert!(a.events().contains(&(kbd_a, 3)));
 
-        // 7. after_drop while key A is held forces leave + re-enter so key A is not stuck.
+        // 7. KeyGap emits Lost but no PointerLeave. Lost alone must leave the pointer.
+        // Mutant: remove seat_pointer_leave from WindowEvent::Lost.
+        desktop.pointer_for_test(Pointer::at(rect_a.x() + 1, rect_a.y() + 1, Buttons::NONE));
+        a.client.service().map_err(|_| "hover before key gap")?;
         a.clear();
         desktop.deliver_key_for_test(press(KeyCode::A, Mods::NONE, true));
         a.client.service().map_err(|_| "a after_drop")?;
         let drop_ops: Vec<_> =
             decode_wire_events(a.client.encoder.batch().0).into_iter().filter(|e| e.0 == kbd_a).map(|e| e.1).collect();
         kassert_eq!(drop_ops, vec![2, 1, 4, 3]);
+        kassert!(a.events().contains(&(ptr_a, 1)));
         Ok(())
     }
 );
@@ -2365,7 +2377,15 @@ crate::ktest!(
         kassert!(r.drain_peer()?.0.is_empty());
 
         // C5: `type aA` with Caps Lock ON clears Lock during each stroke and restores it after.
-        desktop.set_live_mods_for_test(Mods::NONE.with_capslock(), 0);
+        desktop.deliver_key_for_test(KeyEvent {
+            code: KeyCode::CapsLock,
+            action: KeyAction::Release,
+            mods: Mods::NONE.with_capslock(),
+            altgr_composed: false,
+            after_drop: false,
+        });
+        r.client.service().map_err(|_| "caps stream")?;
+        r.clear();
         let (req, reply) = crate::ui::Request::new(node, Action::Type(String::from("aA")));
         let _ = desktop.push_request(r.window(sid).id(), req);
         r.client.service().map_err(|_| "type aA caps")?;
@@ -2400,7 +2420,6 @@ crate::ktest!(
 
         // C5: `type a` with physical Ctrl held has NO Ctrl during the stroke, then restores Ctrl;
         // `key Ctrl+c` while LControl is physically held does NOT re-press or release LControl.
-        desktop.set_live_mods_for_test(Mods::NONE, 0);
         desktop.deliver_key_for_test(KeyEvent {
             code: KeyCode::LControl,
             action: KeyAction::Press { text: None },
@@ -2479,7 +2498,9 @@ crate::ktest!(
         let (req, reply) = crate::ui::Request::new(node, Action::Type(String::from("a")));
         let _ = desktop.push_request(r.window(sid).id(), req);
         r.client.service().map_err(|_| "full buffer type")?;
-        kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Failed(m))) if m == "client buffer full"));
+        kassert!(
+            matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Failed(m))) if m == "client buffer full after 0 characters")
+        );
         kassert_eq!(r.client.encoder.batch().0.len(), queued_before);
         // Drain everything back out cleanly.
         let _ = r.drain_peer()?;
@@ -2558,6 +2579,226 @@ crate::ktest!(
         r.request(sid, 1, &[buffer, 0, 0])?;
         r.request(sid, 6, &[])?;
         kassert_eq!(&*r.window(sid).title(), "wayland");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_modifiers_precede_nonmodifier_keys() {
+        // Mutant: always send key before modifiers (5281291b's seat_key).
+        // The mirror leaves last_mods=0, then routes A with Shift: its level must be 1.
+        use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods};
+        for release_first in [false, true] {
+            let d = Desktop::without_screen();
+            d.resume_for_test();
+            let mut r = Rig::new(Hub::new(d.clone()), 1)?;
+            let seat = r.bind_seat(5).map_err(|_| "seat")?;
+            let kbd = r.id();
+            r.request(seat, 1, &[kbd])?;
+            r.map().map_err(|_| "map")?;
+            r.client.service().map_err(|_| "focus")?;
+            let key = |code, action, mods| KeyEvent { code, action, mods, altgr_composed: false, after_drop: false };
+            d.deliver_key_for_test(key(KeyCode::LShift, KeyAction::Press { text: None }, Mods::NONE.with_shift()));
+            r.client.service().map_err(|_| "shift")?;
+            if release_first {
+                d.deliver_key_for_test(key(KeyCode::LShift, KeyAction::Release, Mods::NONE));
+                r.client.service().map_err(|_| "shift release")?;
+            }
+            r.client.service().map_err(|_| "unrelated service")?;
+            d.deliver_key_for_test(key(KeyCode::A, KeyAction::Press { text: Some('A') }, Mods::NONE.with_shift()));
+            r.client.service().map_err(|_| "a")?;
+            let events = decode_wire_events(r.client.encoder.batch().0);
+            let at = events.iter().position(|e| e.0 == kbd && e.1 == 3 && e.2[2..] == [30, 1]).ok_or("A down")?;
+            let mods = events[..at].iter().rev().find(|e| e.0 == kbd && e.1 == 4).ok_or("modifiers before A")?;
+            kassert_eq!(mods.2[1], 1);
+            // Modifier key ordering remains key -> modifiers.
+            let at = events.iter().position(|e| e.0 == kbd && e.1 == 3 && e.2[2..] == [42, 1]).ok_or("Shift down")?;
+            kassert_eq!(events[at + 1].1, 4);
+            kassert_eq!(events[at + 1].2[1], 1);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_focus_captures_logo_and_keyboard_bind_state() {
+        // Mutants: don't capture routed logo on FocusGained; get_keyboard resets last_mods.
+        use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods};
+        let d = Desktop::without_screen();
+        d.resume_for_test();
+        let mut r = Rig::new(Hub::new(d.clone()), 1)?;
+        let seat = r.bind_seat(5).map_err(|_| "seat")?;
+        let kbd = r.id();
+        r.request(seat, 1, &[kbd])?;
+        let (sid, _, _) = r.map().map_err(|_| "map")?;
+        r.client.service().map_err(|_| "init")?;
+        let other = d.open_window("other", 8, 8, crate::desktop::Focus::Take).map_err(|_| "other")?;
+        r.client.service().map_err(|_| "leave")?;
+        let key = |code, action| KeyEvent { code, action, mods: Mods::NONE, altgr_composed: false, after_drop: false };
+        d.deliver_key_for_test(key(KeyCode::LWin, KeyAction::Press { text: None }));
+        d.deliver_key_for_test(key(KeyCode::RWin, KeyAction::Press { text: None }));
+        d.deliver_key_for_test(key(KeyCode::LWin, KeyAction::Release));
+        d.focus(r.window(sid).id());
+        // A later routed release must not rewrite the already queued focus gain.
+        d.deliver_key_for_test(key(KeyCode::RWin, KeyAction::Release));
+        r.clear();
+        r.client.service().map_err(|_| "enter and unpaired logo release")?;
+        let events = decode_wire_events(r.client.encoder.batch().0);
+        let mods: Vec<_> = events.iter().filter(|e| e.0 == kbd && e.1 == 4).map(|e| e.2[1]).collect();
+        kassert_eq!(mods, vec![64, 0]);
+        kassert!(!events.iter().any(|e| e.0 == kbd && e.1 == 3));
+        d.deliver_key_for_test(KeyEvent {
+            mods: Mods::NONE.with_shift(),
+            ..key(KeyCode::LShift, KeyAction::Press { text: None })
+        });
+        r.client.service().map_err(|_| "shift")?;
+        r.clear();
+        let late = r.id();
+        r.request(seat, 1, &[late])?;
+        let events = decode_wire_events(r.client.encoder.batch().0);
+        kassert!(events.iter().any(|e| e.0 == late && e.1 == 1));
+        kassert!(events.iter().any(|e| e.0 == late && e.1 == 4 && e.2[1] == 1));
+        kassert!(!events.iter().any(|e| e.0 == kbd && e.1 == 4));
+        drop(other);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_type_held_key_shift_restore_and_256() {
+        // Mutants: skip held strokes; use base=(0,0); MAX_TYPE_CHARS=255.
+        use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods};
+        use lumen_ui::{Action, Served};
+        let d = Desktop::without_screen();
+        d.resume_for_test();
+        let mut r = Rig::new(Hub::new(d.clone()), 1)?;
+        let seat = r.bind_seat(5).map_err(|_| "seat")?;
+        let kbd = r.id();
+        r.request(seat, 1, &[kbd])?;
+        let (sid, _, _) = r.map().map_err(|_| "map")?;
+        r.client.service().map_err(|_| "init")?;
+        let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+        let node = s.node.get();
+        let key = |code, action, mods| KeyEvent { code, action, mods, altgr_composed: false, after_drop: false };
+        d.deliver_key_for_test(key(KeyCode::A, KeyAction::Press { text: None }, Mods::NONE));
+        r.client.service().map_err(|_| "hold a")?;
+        r.clear();
+        for action in [Action::Type(String::from("ba")), Action::Key(String::from("a"))] {
+            let (req, reply) = crate::ui::Request::new(node, action);
+            let _ = d.push_request(r.window(sid).id(), req);
+            r.client.service().map_err(|_| "held")?;
+            kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Failed(m))) if m == "key held"));
+            kassert!(r.client.encoder.batch().0.is_empty());
+            kassert!(r.drain_peer()?.0.is_empty());
+        }
+        d.deliver_key_for_test(key(KeyCode::A, KeyAction::Release, Mods::NONE));
+        d.deliver_key_for_test(key(KeyCode::LShift, KeyAction::Press { text: None }, Mods::NONE.with_shift()));
+        r.client.service().map_err(|_| "hold Shift")?;
+        r.clear();
+        let (req, reply) = crate::ui::Request::new(node, Action::Type(String::from("a")));
+        let _ = d.push_request(r.window(sid).id(), req);
+        r.client.service().map_err(|_| "type a")?;
+        kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Row { .. }))));
+        let events = decode_wire_events(&r.drain_peer()?.0);
+        let mods: Vec<_> = events.iter().filter(|e| e.0 == kbd && e.1 == 4).map(|e| e.2[1]).collect();
+        kassert_eq!(mods, vec![0, 1]);
+        d.deliver_key_for_test(key(KeyCode::LShift, KeyAction::Release, Mods::NONE));
+        r.client.service().map_err(|_| "release Shift")?;
+        r.clear();
+        let (req, reply) = crate::ui::Request::new(node, Action::Type("a".repeat(256)));
+        let _ = d.push_request(r.window(sid).id(), req);
+        r.client.service().map_err(|_| "256 chars")?;
+        kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Row { .. }))));
+        let events = decode_wire_events(&r.drain_peer()?.0);
+        kassert_eq!(events.iter().filter(|e| e.0 == kbd && e.1 == 3).count(), 512);
+        Ok(())
+    }
+);
+
+impl Rig {
+    /// Fill the socket to EAGAIN, then leave at most `room` bytes in the encoder.
+    /// Twelve-byte delete_id events make the remaining room fall within 11 bytes of it.
+    fn leave_encoder_room(&mut self, room: usize) -> core::result::Result<(), &'static str> {
+        let filler = "x".repeat(120);
+        loop {
+            self.client
+                .encoder
+                .event(self.client.decoder.objects(), 1, 0, no_fd_args(vec![A::Object(1), A::Uint(3), string(&filler)]))
+                .map_err(|_| "fill socket event")?;
+            let before = self.client.encoder.batch().0.len();
+            self.client.flush().map_err(|_| "fill socket flush")?;
+            if self.client.encoder.batch().0.len() == before {
+                break;
+            }
+        }
+        while self.client.encoder.available_bytes() > room {
+            self.client
+                .encoder
+                .event(self.client.decoder.objects(), 1, 1, no_fd_args(vec![A::Uint(999)]))
+                .map_err(|_| "fill encoder")?;
+        }
+        kassert!(self.client.encoder.available_bytes() > room - 12);
+        Ok(())
+    }
+}
+
+crate::ktest!(
+    fn wayland_type_room_terms_and_partial_count() {
+        // Mutants: omit mod_count, change_mods, need_enter, or the 16-byte leave;
+        // return generic "client buffer full" instead of reporting the completed count.
+        use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods};
+        use lumen_ui::{Action, Served};
+        for case in 0..4 {
+            let d = Desktop::without_screen();
+            d.resume_for_test();
+            let mut r = Rig::new(Hub::new(d.clone()), 1)?;
+            let seat = r.bind_seat(5).map_err(|_| "seat")?;
+            let kbd = r.id();
+            r.request(seat, 1, &[kbd])?;
+            let (sid, _, _) = r.map().map_err(|_| "map")?;
+            r.client.service().map_err(|_| "init")?;
+            let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+            let node = s.node.get();
+            let (text, room, completed, bytes) = match case {
+                0 => {
+                    d.deliver_key_for_test(KeyEvent {
+                        code: KeyCode::CapsLock,
+                        action: KeyAction::Release,
+                        mods: Mods::NONE.with_capslock(),
+                        altgr_composed: false,
+                        after_drop: false,
+                    });
+                    r.client.service().map_err(|_| "caps")?;
+                    // True need=152, missing mod_count=104, missing change_mods=96.
+                    ("A", 128, 0, 0)
+                }
+                1 => {
+                    d.interrupt_for_test(lumen_wm::Interruption::KeyGap);
+                    r.client.service().map_err(|_| "Lost")?;
+                    // True need=96 (enter + modifiers + stroke), mutant=48.
+                    ("a", 80, 0, 0)
+                }
+                2 => {
+                    let (other, _, _) = r.map().map_err(|_| "other map")?;
+                    r.client.service().map_err(|_| "other service")?;
+                    // Reproduce surface queues drained out of focus order: another surface
+                    // has entered while this surface's focused flag still names its old focus.
+                    r.client.seat_keyboard_enter(other, (0, 0), 0).map_err(|_| "other enter")?;
+                    // True need=112, mutant omitting leave=96.
+                    ("a", 108, 0, 0)
+                }
+                _ => ("aaa", 128, 2, 96),
+            };
+            r.clear();
+            r.leave_encoder_room(room)?;
+            let before = r.client.encoder.batch().0.len();
+            let (req, reply) = crate::ui::Request::new(node, Action::Type(String::from(text)));
+            let _ = d.push_request(r.window(sid).id(), req);
+            r.client.service().map_err(|_| "room check must not fault")?;
+            kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Failed(m)))
+                if m == format!("client buffer full after {completed} characters")));
+            kassert_eq!(r.client.encoder.batch().0.len(), before + bytes);
+        }
         Ok(())
     }
 );
