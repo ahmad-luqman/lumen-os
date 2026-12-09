@@ -273,15 +273,15 @@ const DGRAM_SLOT_BYTES: usize = size_of::<Datagram<InFlightFile, (), DgramSender
 const LISTENER_SLOT_BYTES: usize = size_of::<usize>() * 4;
 
 fn current_ucred() -> UnixUcred {
-    let p = process::current_process();
+    let pid = process::try_current_pid().unwrap_or(0);
     let c = crate::vfs::cred::current();
-    UnixUcred::new(p.pid() as i32, c.uids().real, c.gids().real)
+    UnixUcred::new(pid as i32, c.uids().real, c.gids().real)
 }
 
 fn current_peercred() -> UnixUcred {
-    let p = process::current_process();
+    let pid = process::try_current_pid().unwrap_or(0);
     let c = crate::vfs::cred::current();
-    UnixUcred::new(p.pid() as i32, c.uids().effective, c.gids().effective)
+    UnixUcred::new(pid as i32, c.uids().effective, c.gids().effective)
 }
 
 const fn to_unix_cred(c: AbiUcred) -> UnixUcred {
@@ -6713,5 +6713,92 @@ crate::ktest!(
             p.install_net_namespace(boot);
             Ok(())
         })?
+    }
+);
+
+crate::ktest!(
+    fn unix_socket_from_a_kernel_thread() {
+        use crate::{kassert, kassert_eq};
+        let result = Arc::new(crate::sync::SleepMutex::new(None));
+        let saved = result.clone();
+        let thread = crate::sched::spawn("kernel-unix", move || {
+            let test = (|| -> crate::ktest::TestResult {
+                kassert!(process::try_current_thread().is_none());
+                kassert_eq!(process::current_umask(), 0);
+                kassert_eq!(current_ucred(), UnixUcred::new(0, 0, 0));
+                let listener = create_socket(SockKind::Stream, 0).map_err(|_| "listener")?;
+                let client = create_socket(SockKind::Stream, 0).map_err(|_| "client")?;
+                let addr = SockAddr::Unix(UnixName::path(b"/tmp/kernel-unix-test").map_err(|_| "path")?);
+                let outcome = (|| -> crate::ktest::TestResult {
+                    listener.bind(&addr).map_err(|_| "kernel bind")?;
+                    listener.listen(1).map_err(|_| "kernel listen")?;
+                    client.connect(&addr, true).map_err(|_| "kernel connect")?;
+                    let (server, _) = listener.accept(true).map_err(|_| "kernel accept")?;
+                    let io_result = (|| -> crate::ktest::TestResult {
+                        kassert_eq!(
+                            server.get_opt(SockOpt::PeerCred),
+                            Ok(OptVal::Ucred(AbiUcred { pid: 0, uid: 0, gid: 0 }))
+                        );
+                        let inode = crate::vfs::tmpfs::new_memfd(
+                            b"kernel-right",
+                            crate::vfs::tmpfs::MemfdSealing::AllowSealing,
+                        )
+                        .map_err(|_| "memfd")?;
+                        inode.write_at(0, b"pixels").map_err(|_| "write")?;
+                        let file = process::KernelFile::new_memfd(inode).map_err(|_| "file")?;
+                        let right = InFlightFile::from_kernel(file);
+                        let weak = right.downgrade();
+                        let mut send = SendIo::kernel(b"frame", true);
+                        send.flags = MSG_NOSIGNAL;
+                        send.rights.push(right.kernel_clone().map_err(|_| "clone")?);
+                        kassert_eq!(client.send(&mut send), Ok(5));
+                        drop(send);
+                        drop(right);
+                        let mut bytes = [0; 16];
+                        let got = server
+                            .recv(&mut RecvIo {
+                                iov: UserIovec::from_kernel_output(&mut bytes),
+                                flags: 0,
+                                nonblock: true,
+                            })
+                            .map_err(|_| "kernel recv")?;
+                        kassert_eq!(&bytes[..got.bytes], b"frame");
+                        kassert_eq!(got.rights.len(), 1);
+                        let mut pixels = [0; 6];
+                        kassert_eq!(got.rights[0].file().read_at(0, &mut pixels), Ok(6));
+                        kassert_eq!(&pixels, b"pixels");
+                        drop(got);
+                        kassert!(weak.upgrade().is_none());
+                        let mut reply = SendIo::kernel(b"done", true);
+                        reply.flags = MSG_NOSIGNAL;
+                        kassert_eq!(server.send(&mut reply), Ok(4));
+                        let got = client
+                            .recv(&mut RecvIo {
+                                iov: UserIovec::from_kernel_output(&mut bytes),
+                                flags: 0,
+                                nonblock: true,
+                            })
+                            .map_err(|_| "reply")?;
+                        kassert_eq!(&bytes[..got.bytes], b"done");
+                        Ok(())
+                    })();
+                    let _ = server.shutdown(ShutdownHow::Both);
+                    server.release();
+                    io_result
+                })();
+                let _ = client.shutdown(ShutdownHow::Both);
+                client.release();
+                let _ = listener.shutdown(ShutdownHow::Both);
+                listener.release();
+                let (root, cwd) = process::current_fs_paths();
+                let start = lumen_vfs::resolve::LookupStart::Path { root: &root, start: &cwd };
+                let _ = lumen_vfs::unlink_at(crate::vfs::tables(), start, b"/tmp/kernel-unix-test", false);
+                outcome
+            })();
+            *saved.lock() = Some(test);
+        })
+        .map_err(|_| "spawn")?;
+        thread.join();
+        result.lock().take().ok_or("thread result")?
     }
 );

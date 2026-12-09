@@ -213,6 +213,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   pointer drawn on the screen only, both input rings through `lumen_wm::Wm`, the cut), windows
   (`open_window`, `open_window_at`, `WindowHandle`: an owner's surface and a committed one, `commit`,
   `resize` (#652: allocates fresh surfaces outside locks and swaps atomically with `Wm::resize`),
+  #696: commit/present sequences with marks captured at the compositor cut,
+  `WaitSet` (socket readiness, window notifications and present wakes),
+  `Desktop::open_window_in`/`open_window_in_since` (key generation checked at
+  insertion), explicit `Focus::{Take, Keep}`, atomic `Arc<str>` title swaps,
+  desktop key generation and `present_for_test` sharing the real present helpers;
   `next_event`/`wait_event`/`wait_event_until`, a `Waker` for another thread, `Desktop::without_screen` for the
   ktests; `publish`: a toolkit's tree), each window's root node, the two demo windows, panels
   (#157: `open_panel`, the taskbar: frameless, in front, never focused, left out of `windows`), minimized
@@ -1418,6 +1423,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   presented to a span at a time (a surface; the desktop's front buffer,
   `term::ScreenCanvas`) (host-tested, incl. randomized coverage and
   every-edge clipping).
+- `kernel/src/wayland/` (M12 W2, #696): `mod.rs` owns the
+  `wayland start|stop|status` lifecycle, `/tmp/wayland-0` listener, per-uid/global
+  admission and surface-memory accounting, nonblocking client shutdown and joins.
+  `client.rs` owns each connection's codec, descriptors, bounded protocol objects,
+  registry/output, shm pools and pixel copies, xdg toplevels, coalesced configures,
+  desktop windows, present-driven callbacks and the `surface` automation node.
+  `tests.rs` drives the same dispatcher and socket paths on isolated desktops.
+  `net/unix.rs` and `linux/process.rs` fall back to pid/uid/gid/umask zero on bare
+  kernel threads; `net/sock.rs` exposes `SendIo::kernel` and counted
+  `InFlightFile::{from_kernel, kernel_clone}` for SCM_RIGHTS. Linux and PTY envp
+  include the Wayland socket location. `test_wayland.py` exercises real
+  weston-simple-shm, exact probe pixels/damage, errors, callbacks and restart.
 - `crates/lumen-wayland`: M12 W1's bounded `no_std` Wayland codec (#694):
   `protocol` and generated `tables` describe core Wayland 1.23.1 and xdg-shell
   1.38 (vendored MIT XML in `protocols/`; `tools/wayland-tables.py` regenerates
@@ -1448,7 +1465,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `crates/lumen-wm`: the desktop's window-manager logic (#152): frame
   geometry (`Metrics`: title bar, close and minimize boxes, client, borders; `Part`),
   minimize/restore and panels (#157: `open_panel`, frameless, kept in front, never
-  focused, its rows reserved),
+  focused, its rows reserved), #696's `Focus::Keep` opening behind the focused
+  window without changing focus, `Arc<str>` titles and `Wm::set_title`,
   `Wm` (stacking, focus: a click focuses and raises, closing the focused
   one focuses the front one; `resize` (#652: updates a window's client bounds and damages old and new frames); hit testing; a left drag from a title bar
   clamped to keep a strip on the screen; the implicit grab of a client
@@ -1477,7 +1495,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `paint_in`); layout,
   hit testing, dispatch, painting through a `Text` trait, `FixedText` for
   tests), every widget an automation node (`NodeId` from one counter,
-  `Role` with its actions, value kind and flags (incl. `Role::Terminal` and `Action::{Type, Key, Resize}`, #652; `Role::Table`, #654), `Value`, `Action`,
+  `Role` with its actions, value kind and flags (incl. `Role::Terminal` and `Action::{Type, Key, Resize}`, #652; `Role::Table`, #654; `Role::Surface`, #696: text progress, focused flag and
+  focus action, reserved for kernel Wayland windows), `Value`, `Action`,
   `StateFlags`, `AutomationNode`), `Ui::invoke` through the click's own
   handler, `App` (`ui_mut`, `apply`, `paint_over` handed an `Over`: surface, text, palette, the rects
   repainted; `take_drawn`: the app's own damage), `serve` (a request run on an app, what to answer)
@@ -2084,6 +2103,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (host-tested, incl. a refusing allocator, a golden file PIL decodes,
   every truncation and every flipped byte of a file).
 - `crates/lumen-app-api`: the WASM app interface's types (#199, section 8),
+  with #696's kernel-only `surface` role excluded from app-published trees,
+  as for `terminal`;
   shared by the kernel and the apps (built for wasm32 too): `Error` codes,
   `LogLevel`, `Kind`, `Grant`, `Listable`, `Grants`, `manifest::find`
   (walking the module's sections itself, never panicking), `limits` (each

@@ -310,6 +310,17 @@ impl InFlightFile {
         Self(ManuallyDrop::new(Arc::new(file)), None)
     }
 
+    /// Own a fresh kernel file as a queueable right charged to uid zero.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "kernel-created rights, also used by W3 keymaps"))]
+    pub fn from_kernel(file: KernelFile) -> Self {
+        Self(ManuallyDrop::new(Arc::new(file)), Some(super::unix_gc::user_counter(0)))
+    }
+
+    /// Duplicate a counted reference, including the unix collector's barrier.
+    pub fn kernel_clone(&self) -> Result<Self, u32> {
+        super::unix_gc::peek_clone(core::slice::from_ref(self))?.pop().ok_or(errno::ENOMEM)
+    }
+
     /// Borrow the underlying open file description.
     #[allow(dead_code)] // used by C2 (`unix_gc`) and ktests
     pub fn file(&self) -> &KernelFile {
@@ -379,7 +390,6 @@ pub struct SendIo<'a> {
     pub nonblock: bool,
 }
 
-#[cfg(feature = "ktest")]
 impl<'a> SendIo<'a> {
     pub fn kernel(buf: &'a [u8], nonblock: bool) -> Self {
         Self {

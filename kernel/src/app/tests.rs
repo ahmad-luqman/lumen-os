@@ -1118,7 +1118,7 @@ crate::ktest!(
 crate::ktest!(
     fn a_kill_wakes_the_app_s_window_wait() {
         let desktop = crate::desktop::Desktop::without_screen();
-        let mut window = desktop.open_window("app", 16, 16).map_err(|_| "no window")?;
+        let mut window = desktop.open_window("app", 16, 16, crate::desktop::Focus::Take).map_err(|_| "no window")?;
         let state = test_state();
         state.set_window(Some(window.waker()));
         // Its first event (the theme) taken: nothing more to read.
@@ -1524,7 +1524,7 @@ crate::ktest!(
         store.set_fuel(SLICE_FUEL).map_err(|_| "no fuel")?;
         let h = main.call(&mut store, ()).map_err(|_| "lumen_main trapped")?;
         crate::kassert!(h > 0);
-        let title = alloc::string::String::from(store.data_mut().window_mut(h).map_err(|_| "no window")?.title());
+        let title = alloc::string::String::from(&*store.data_mut().window_mut(h).map_err(|_| "no window")?.title());
         crate::kassert_eq!(title.as_str(), "a\u{fffd}b\u{fffd}");
         Ok(())
     }

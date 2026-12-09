@@ -75,6 +75,7 @@ mod user;
 mod vfs;
 mod virtio;
 mod vt;
+mod wayland;
 
 use log::{LevelFilter, debug, info, warn};
 use lumen_mm::stacks::{StackKind, StackRange};

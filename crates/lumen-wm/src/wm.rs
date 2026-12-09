@@ -16,7 +16,7 @@
 //! [`Pointer::from_state`] is the one place they are converted
 //! (saturating at `i32::MAX`, which no screen reaches).
 
-use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
@@ -173,11 +173,18 @@ pub enum Hit {
     Window(WindowId, Part),
 }
 
+/// Whether opening a window takes focus or preserves the current recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Take,
+    Keep,
+}
+
 /// A window as the window manager knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
     id: WindowId,
-    title: String,
+    title: Arc<str>,
     frame: Rect,
     /// Off the screen (#157): not drawn, not hit, never focused; its place
     /// kept for [`Wm::restore`].
@@ -420,20 +427,44 @@ impl Wm {
 
     /// Opens a window with a `client_w` by `client_h` client area, its
     /// frame's corner at (`x`, `y`) (moved as [`Wm::move_to`] would to keep
-    /// its title bar reachable), in front (behind the panels) and focused.
-    pub fn open(&mut self, title: &str, client_w: u32, client_h: u32, x: i32, y: i32) -> (WindowId, Outcome) {
+    /// its title bar reachable). `Take` raises and focuses; `Keep` inserts
+    /// just behind the focused window and leaves focus unchanged.
+    pub fn open(
+        &mut self,
+        title: &str,
+        client_w: u32,
+        client_h: u32,
+        x: i32,
+        y: i32,
+        focus: Focus,
+    ) -> (WindowId, Outcome) {
         let id = self.take_id();
         // Clamped by its whole width: at x near i32::MAX, Rect::new would
         // shorten the frame and the strip would land off the screen.
         let (w, _) = self.metrics.frame_size(client_w, client_h);
         let (cx, cy) = self.clamp(w, x, y);
         let frame = self.metrics.frame_for(cx, cy, client_w, client_h);
-        let at = self.front_slot();
-        self.windows.insert(at, Window { id, title: String::from(title), frame, minimized: false, panel: false });
+        let at = if focus == Focus::Keep {
+            self.focused.and_then(|id| self.windows.iter().position(|w| w.id == id)).unwrap_or(self.front_slot())
+        } else {
+            self.front_slot()
+        };
+        self.windows.insert(at, Window { id, title: Arc::from(title), frame, minimized: false, panel: false });
         let mut out = Outcome::default();
         out.damage.add(frame);
-        self.set_focus(Some(id), &mut out);
+        if focus == Focus::Take {
+            self.set_focus(Some(id), &mut out);
+        }
         (id, out)
+    }
+
+    /// Swap a preallocated title and damage its frame; return the old title for unlocked disposal.
+    pub fn set_title(&mut self, id: WindowId, title: Arc<str>) -> Option<(Arc<str>, Outcome)> {
+        let w = self.windows.iter_mut().find(|w| w.id == id)?;
+        let old = core::mem::replace(&mut w.title, title);
+        let mut out = Outcome::default();
+        out.damage.add(w.frame);
+        Some((old, out))
     }
 
     /// The next window id (from 1, never reused).
@@ -454,7 +485,7 @@ impl Wm {
         let id = self.take_id();
         let rows = rows.min(self.height);
         let frame = Rect::new(0, (self.height - rows) as i32, self.width, rows);
-        self.windows.push(Window { id, title: String::from(title), frame, minimized: false, panel: true });
+        self.windows.push(Window { id, title: Arc::from(title), frame, minimized: false, panel: true });
         let mut out = Outcome::default();
         out.damage.add(frame);
         let placed: Vec<(WindowId, Rect)> = self.windows.iter().map(|w| (w.id, w.frame)).collect();

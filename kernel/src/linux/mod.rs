@@ -470,9 +470,16 @@ enum RunError {
 }
 
 // `linux`'s exact environment is checked by `m8_proc`.
-const LINUX_ENVP: [&[u8]; 3] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=vt100"];
+const LINUX_ENVP: [&[u8]; 5] =
+    [b"PATH=/bin:/usr/bin", b"XDG_RUNTIME_DIR=/tmp", b"WAYLAND_DISPLAY=wayland-0", b"HOME=/", b"TERM=vt100"];
 // PTY windows run interactive shells that need the M8/M11 probes in `/usr/local/bin`.
-const PTY_ENVP: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/", b"TERM=vt100"];
+const PTY_ENVP: [&[u8]; 5] = [
+    b"PATH=/usr/local/bin:/bin:/usr/bin",
+    b"XDG_RUNTIME_DIR=/tmp",
+    b"WAYLAND_DISPLAY=wayland-0",
+    b"HOME=/",
+    b"TERM=vt100",
+];
 
 /// Resolve an executable by VFS path (`/…`) or Limine boot module name.
 /// A binary read by path runs under its file's name; a boot module under the

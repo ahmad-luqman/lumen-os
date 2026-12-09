@@ -507,7 +507,8 @@ const COUNTER_SIZE: (u32, u32) = (300, 140);
 /// `desktop counter`: open the Counter window and start its owner; its id.
 pub fn open_counter() -> Result<u32, String> {
     let (w, h) = COUNTER_SIZE;
-    let handle = desktop::open_window("Counter", w, h).map_err(|e| alloc::format!("no window: {e}"))?;
+    let handle = desktop::open_window("Counter", w, h, crate::desktop::Focus::Take)
+        .map_err(|e| alloc::format!("no window: {e}"))?;
     // (Without a font the window goes again, dropped with its handle.)
     let toolkit = Toolkit::new(Counter::new(), Rect::new(0, 0, w, h), handle.theme())?;
     let id = handle.id();
@@ -874,7 +875,7 @@ crate::ktest!(
             }
         }
         let d = desktop::Desktop::without_screen();
-        let mut h = d.open_window("probe", 120, 60).map_err(|_| "a window")?;
+        let mut h = d.open_window("probe", 120, 60, crate::desktop::Focus::Take).map_err(|_| "a window")?;
         let mut ui = Ui::new();
         let button = ui.button(None, "Go");
         let app = Probe { ui, button, cell: None, seen: None, closes: false };

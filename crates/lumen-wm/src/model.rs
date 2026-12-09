@@ -33,7 +33,7 @@ fn at(x: i32, y: i32, b: Buttons) -> Pointer {
 
 /// Opens a window whose client is `w` by `h` with its frame at (`x`, `y`).
 fn open(wm: &mut Wm, x: i32, y: i32, w: u32, h: u32) -> WindowId {
-    wm.open("w", w, h, x, y).0
+    wm.open("w", w, h, x, y, crate::Focus::Take).0
 }
 
 fn frame(wm: &Wm, id: WindowId) -> Rect {
@@ -56,15 +56,15 @@ fn clamped(w: u32, work: u32, x: i32, y: i32) -> (i32, i32) {
 fn opening_focuses_and_raises_and_ids_count_from_1_never_reused() {
     let mut wm = wm();
     assert_eq!(wm.focused(), None);
-    let (a, out) = wm.open("a", 10, 8, 2, 2);
+    let (a, out) = wm.open("a", 10, 8, 2, 2, crate::Focus::Take);
     assert_eq!(a.get(), 1);
     assert_eq!(out.deliveries, [Delivery::FocusGained(a)]);
-    let (b, out) = wm.open("b", 10, 8, 6, 6);
+    let (b, out) = wm.open("b", 10, 8, 6, 6, crate::Focus::Take);
     assert_eq!(b.get(), 2);
     assert_eq!(out.deliveries, [Delivery::FocusLost(a), Delivery::FocusGained(b)]);
     assert!(covers(&out, frame(&wm, a)) && covers(&out, frame(&wm, b)), "both frames redrawn (focus is drawn)");
     let _ = wm.close(b).expect("open");
-    let (c, _) = wm.open("c", 1, 1, 0, 0);
+    let (c, _) = wm.open("c", 1, 1, 0, 0, crate::Focus::Take);
     assert_eq!(c.get(), 3);
     assert_eq!(wm.windows().iter().map(|w| w.id()).collect::<Vec<_>>(), [a, c]);
     assert_eq!(wm.window(c).expect("open").title(), "c");
@@ -844,7 +844,7 @@ fn while_paused_focus_changes_wait_for_the_resume() {
     // deliveries; pointer events are ignored.
     let out = wm.close(a).expect("open");
     assert!(out.deliveries.is_empty() && !out.damage.is_empty());
-    let (b, out) = wm.open("b", 5, 5, 0, 0);
+    let (b, out) = wm.open("b", 5, 5, 0, 0, crate::Focus::Take);
     assert!(out.deliveries.is_empty() && !out.damage.is_empty());
     let c = wm.client(b).expect("open");
     assert_eq!(wm.pointer(at(c.x(), c.y(), L)), Outcome::default());
@@ -937,7 +937,7 @@ fn a_focus_loss_while_paused_is_held_back() {
     let b = open(&mut wm, 10, 0, 5, 5);
     assert_eq!(wm.interrupt(Interruption::Pause).deliveries, [Delivery::FocusLost(b)]);
     // Opening C moves the focus from B to C: neither is told now.
-    let (c, out) = wm.open("c", 5, 5, 20, 0);
+    let (c, out) = wm.open("c", 5, 5, 20, 0, crate::Focus::Take);
     assert_eq!(out.deliveries, []);
     assert_eq!(wm.resume(NONE).deliveries, [Delivery::FocusGained(c)]);
 }
@@ -1079,7 +1079,8 @@ fn repainting_only_the_damage_matches_repainting_everything() {
             match rng.range(0, 19) {
                 0 | 1 if ids_now.len() < 6 => {
                     let (x, y) = (rng.range(-10, W as i32 + 5), rng.range(-10, H as i32 + 5));
-                    let (id, out) = wm.open("w", rng.range(0, 20) as u32, rng.range(0, 14) as u32, x, y);
+                    let (id, out) =
+                        wm.open("w", rng.range(0, 20) as u32, rng.range(0, 14) as u32, x, y, crate::Focus::Take);
                     ids.push(id);
                     outs.push(out);
                 }
@@ -1287,4 +1288,26 @@ fn repainting_only_the_damage_matches_repainting_everything() {
          second buttons in a grab {grab_seconds}, resumes with buttons held {held_resumes}, \
          minimized {minimized}, restored {restored}, presses on the panel {panel_presses}, resized {resized}"
     );
+}
+
+#[test]
+fn opening_with_keep_preserves_focus_and_stacks_behind_it() {
+    let mut wm = wm();
+    let (first, _) = wm.open("first", 8, 8, 0, 0, crate::Focus::Take);
+    let (panel, _) = wm.open_panel("panel", 2);
+    let (behind, out) = wm.open("behind", 8, 8, 2, 2, crate::Focus::Keep);
+    assert_eq!(wm.focused(), Some(first));
+    assert!(out.deliveries.is_empty());
+    assert_eq!(wm.windows().iter().map(|w| w.id()).collect::<Vec<_>>(), [behind, first, panel]);
+    assert!(covers(&out, frame(&wm, behind)));
+    let _ = wm.close(first);
+    assert_eq!(wm.focused(), Some(behind));
+    let (old, out) = wm.set_title(behind, alloc::sync::Arc::from("changed")).unwrap();
+    assert_eq!(&*old, "behind");
+    assert_eq!(wm.window(behind).unwrap().title(), "changed");
+    assert!(covers(&out, frame(&wm, behind)));
+    let mut empty = Wm::new(W, H, M);
+    let (_, out) = empty.open("quiet", 4, 4, 0, 0, crate::Focus::Keep);
+    assert_eq!(empty.focused(), None);
+    assert!(out.deliveries.is_empty());
 }

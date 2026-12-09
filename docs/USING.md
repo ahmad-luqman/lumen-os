@@ -441,14 +441,38 @@ TCP/UDP, DHCP) is used by the test scenarios, so `net` and `curl` have no
 network to reach under `make run`.
 
 **The GUI image** (M12, #695) adds `weston-simple-shm` (filtered from
-`weston-clients`) and the static `wl_probe` client. The Wayland server
-(`wayland start`) arrives with #696; until then the image only mounts (once
-#696 lands, launch `linux /usr/bin/weston-simple-shm` from a PTY window):
+`weston-clients`) and the static `wl_probe` client. The in-kernel Wayland
+server (#696) displays shared-memory toplevels on the desktop:
 
 ```bash
 make deps-gui rootfs-gui
 make run DESKTOP=1 GUI=1
 ```
+
+At the Lumen shell:
+
+```text
+wayland start
+terminal linux /usr/bin/weston-simple-shm
+wayland status
+wayland stop
+```
+
+`wayland start` needs the desktop (run `desktop` first if it was not started
+at boot). It listens on `/tmp/wayland-0`; Linux processes and PTY terminals
+receive `XDG_RUNTIME_DIR=/tmp` and `WAYLAND_DISPLAY=wayland-0`. `status`
+shows each client's pid, uid, object/window counts, commits and frame
+callbacks. `stop` joins the server threads, closes every client window and
+removes the socket, so another `start` works. An existing socket path is
+refused with its owner's uid. Sandboxed apps have a separate `/tmp` and
+cannot connect.
+
+This first bridge supports `wl_shm` toplevels, copied damage, frame callbacks,
+window titles, minimize and close. Keyboard/pointer input, subsurfaces and
+clipboard support belong to later M12 lanes. `ui tree` exposes a `surface`
+child with its pid, size, commits and frames; its `focus` action focuses the
+window. `terminal linux /usr/local/bin/wl_probe paint` displays the test
+pattern, and `linux /usr/local/bin/wl_probe frames 3` checks three presents.
 
 ## Looking inside the kernel
 

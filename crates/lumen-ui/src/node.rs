@@ -60,6 +60,8 @@ pub enum Role {
     Terminal,
     /// A read-only table of rows and tab-separated cells (M11, X).
     Table,
+    /// A Wayland toplevel owned by its server thread (M12, W2).
+    Surface,
 }
 
 /// The kind of value a role's node has.
@@ -72,7 +74,7 @@ pub enum ValueKind {
 
 impl Role {
     /// Every role.
-    pub const ALL: [Role; 12] = [
+    pub const ALL: [Role; 13] = [
         Role::Window,
         Role::Group,
         Role::Label,
@@ -85,6 +87,7 @@ impl Role {
         Role::MenuItem,
         Role::Terminal,
         Role::Table,
+        Role::Surface,
     ];
 
     /// Its place in [`Role::ALL`] (checked at compile time).
@@ -107,6 +110,7 @@ impl Role {
             Role::MenuItem => "menuitem",
             Role::Terminal => "terminal",
             Role::Table => "table",
+            Role::Surface => "surface",
         }
     }
 
@@ -123,14 +127,14 @@ impl Role {
             Role::Menu => &[A::Press, A::Focus],
             Role::MenuItem => &[A::Press],
             Role::Terminal => &[A::Type, A::Key, A::Resize, A::Focus],
-            Role::Table => &[A::Focus],
+            Role::Table | Role::Surface => &[A::Focus],
         }
     }
 
     /// The kind of value its nodes have (`None`: no value).
     pub fn value_kind(self) -> Option<ValueKind> {
         match self {
-            Role::Label | Role::TextField | Role::Terminal | Role::Table => Some(ValueKind::Text),
+            Role::Label | Role::TextField | Role::Terminal | Role::Table | Role::Surface => Some(ValueKind::Text),
             Role::Checkbox => Some(ValueKind::Checked),
             Role::List => Some(ValueKind::Selected),
             _ => None,
@@ -144,7 +148,7 @@ impl Role {
         // window's root never is.
         let h = StateFlags::HIDDEN;
         match self {
-            Role::Window | Role::Terminal => f,
+            Role::Window | Role::Terminal | Role::Surface => f,
             Role::Table => f.with(h),
             Role::Group | Role::Label | Role::MenuItem => d.with(h),
             Role::Button | Role::Checkbox | Role::TextField | Role::List => f.with(d).with(h),
@@ -577,6 +581,12 @@ impl AutomationNode {
         AutomationNode::new(id, Role::Terminal, name, Some(Value::Text(String::from(text))), state, bounds, Vec::new())
     }
 
+    /// A Wayland surface's progress and focus, with no input actions in W2.
+    pub fn surface(id: NodeId, name: &str, text: &str, bounds: Rect, focused: bool) -> AutomationNode {
+        let state = StateFlags::NONE.with_if(StateFlags::FOCUSED, focused);
+        AutomationNode::new(id, Role::Surface, name, Some(Value::Text(String::from(text))), state, bounds, Vec::new())
+    }
+
     /// A read-only table node (M11, X): role `table`, value rows joined by
     /// `\n` and cells by `\t`.
     pub fn table(id: NodeId, name: &str, text: &str, bounds: Rect, focused: bool) -> AutomationNode {
@@ -653,6 +663,7 @@ mod tests {
             AutomationNode::menu_item(id(), "mi", r(), true),
             AutomationNode::terminal(id(), "text", "lumen>", r(), true),
             AutomationNode::table(id(), "tbl", "a\tb\n1\t2", r(), true),
+            AutomationNode::surface(id(), "app", "pid=1 size=2x2 commits=3 frames=2", r(), true),
         ];
         nodes.into_iter().map(|n| n.hidden_if(true)).collect()
     }
@@ -672,7 +683,7 @@ mod tests {
         use ValueKind as V;
         let (f, d, s, e) = (StateFlags::FOCUSED, StateFlags::DISABLED, StateFlags::SELECTED, StateFlags::EXPANDED);
         let h = StateFlags::HIDDEN;
-        let table: [(Role, Option<V>, &[A], StateFlags); 12] = [
+        let table: [(Role, Option<V>, &[A], StateFlags); 13] = [
             (Role::Window, None, &[A::Focus, A::Close, A::Minimize, A::Restore], f),
             (Role::Group, None, &[], d.with(h)),
             (Role::Label, Some(V::Text), &[], d.with(h)),
@@ -685,6 +696,7 @@ mod tests {
             (Role::MenuItem, None, &[A::Press], d.with(h)),
             (Role::Terminal, Some(V::Text), &[A::Type, A::Key, A::Resize, A::Focus], f),
             (Role::Table, Some(V::Text), &[A::Focus], f.with(h)),
+            (Role::Surface, Some(V::Text), &[A::Focus], f),
         ];
         assert_eq!(table.map(|row| row.0), Role::ALL);
         assert_eq!(Role::Table.name(), "table");

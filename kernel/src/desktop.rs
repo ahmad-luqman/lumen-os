@@ -65,6 +65,7 @@ use lumen_input::{Button, Buttons, KeyAction, KeyEvent, PointerEvent, Read, Read
 use lumen_png::encode::Rows;
 use lumen_trace::ThreadName;
 use lumen_ui::AutomationNode;
+pub use lumen_wm::Focus;
 use lumen_wm::{
     Entry, EventQueue, Interruption, Metrics, Next, Outcome, Pointer, PointerEntry, Pushed, QueueCounts, Theme,
     ThemeId, WindowId, Wm,
@@ -261,8 +262,9 @@ pub struct Window {
     id: WindowId,
     /// Its root in the automation tree (role `window`: the compositor's).
     root: lumen_ui::NodeId,
-    title: String,
     inner: SpinLock<WindowInner>,
+    wait_set: Option<Arc<WaitSignal>>,
+    wants_present: AtomicBool,
     /// What its owner has to read (see [`pending::Pending`]).
     pending: pending::Pending,
     /// Set while the owner waits in [`WindowHandle::wait_event`] or in a
@@ -344,9 +346,18 @@ mod pending {
 }
 
 impl Window {
+    /// Wake the owner and its shared wait set without marking the window poked.
+    fn notify(&self) {
+        self.events.wake_all();
+        if let Some(set) = &self.wait_set {
+            set.fire();
+        }
+    }
+
     /// Wait until the owner has an event ([`pending::Pending::has_event`],
     /// always), `also` holds, or the deadline (`now_ns`) passes; whether it
-    /// woke before the deadline. The one way an owner blocks.
+    /// woke before the deadline. Ordinary owners block here; shared owners
+    /// block through their `WaitSet`.
     fn wait(&self, deadline: Option<u64>, mut also: impl FnMut() -> bool) -> bool {
         let mut ready = || self.pending.has_event() || also();
         match deadline {
@@ -361,6 +372,9 @@ impl Window {
 
 /// What a window's lock guards.
 struct WindowInner {
+    title: Arc<str>,
+    sequence: u64,
+    presented: u64,
     /// The surface the compositor reads.
     committed: Surface,
     queue: Queue,
@@ -590,6 +604,7 @@ struct Stats {
     pixels: u64,
     present_ns: u64,
     no_focus_keys: u64,
+    key_generation: u64,
     /// Deliveries and `ui invoke` requests for a window no longer on the
     /// list (closed).
     dead_pushes: u64,
@@ -768,7 +783,7 @@ struct After {
 impl After {
     fn finish(self) {
         for w in &self.wake {
-            w.events.wake_all();
+            w.notify();
         }
         if let Some(t) = &self.taskbar {
             // (Poked already, under the desktop's lock: `list_changed`.)
@@ -818,13 +833,14 @@ pub struct Desktop {
 )]
 impl Desktop {
     /// The live desktop.
-    const LIVE: Desktop = Desktop { home: Home::Live };
+    pub const LIVE: Desktop = Desktop { home: Home::Live };
 
     /// A 1280x800 desktop with no compositor and no screen, started:
     /// windows open and close, nothing is drawn.
     pub fn without_screen() -> Desktop {
         let mut state = State::new(1280, 800);
         state.started = true;
+        state.shown = true;
         Desktop { home: Home::Own(Arc::new(SpinLock::new(Some(state)))) }
     }
 
@@ -848,10 +864,10 @@ impl Desktop {
     }
 
     /// Open a window of `width` x `height` client pixels titled `title`,
-    /// in front and focused, its frame's corner placed by how many are
-    /// open. `NoDesktop` until the desktop's start completed.
-    pub fn open_window(&self, title: &str, width: u32, height: u32) -> Result<WindowHandle, OpenError> {
-        self.open(title, width, height, Place::Auto, false, Requests::Many)
+    /// with the requested focus policy, its frame's corner placed by how many
+    /// are open. `NoDesktop` until the desktop's start completed.
+    pub fn open_window(&self, title: &str, width: u32, height: u32, focus: Focus) -> Result<WindowHandle, OpenError> {
+        self.open(title, width, height, Place::Auto, false, Requests::Many, focus, None, None)
     }
 
     /// Whether window `id` is open on this desktop (for the ktests: a
@@ -869,8 +885,9 @@ impl Desktop {
         width: u32,
         height: u32,
         requests: Requests,
+        focus: Focus,
     ) -> Result<WindowHandle, OpenError> {
-        self.open(title, width, height, Place::Auto, false, requests)
+        self.open(title, width, height, Place::Auto, false, requests, focus, None, None)
     }
 
     /// Open a panel (#157, the taskbar) docked along the bottom, `rows`
@@ -880,13 +897,14 @@ impl Desktop {
     /// whenever a window opens or closes.
     pub fn open_panel(&self, title: &str, rows: u32) -> Result<WindowHandle, OpenError> {
         let width = self.home.lock().as_ref().map_or(0, |s| s.width);
-        let h = self.open(title, width, rows, Place::Panel, false, Requests::Many)?;
+        let h = self.open(title, width, rows, Place::Panel, false, Requests::Many, Focus::Take, None, None)?;
         if let Some(s) = self.home.lock().as_mut() {
             s.taskbar = Some(h.waker());
         }
         Ok(h)
     }
 
+    #[allow(clippy::too_many_arguments, reason = "private common path for the window-opening variants")]
     fn open(
         &self,
         title: &str,
@@ -895,6 +913,9 @@ impl Desktop {
         at: Place,
         spin: bool,
         requests: Requests,
+        focus: Focus,
+        wait_set: Option<Arc<WaitSignal>>,
+        expected_keys: Option<u64>,
     ) -> Result<WindowHandle, OpenError> {
         let (sw, sh) = {
             let g = self.home.lock();
@@ -924,12 +945,16 @@ impl Desktop {
             if s.windows.len() >= MAX_WINDOWS {
                 return Err(OpenError::TooMany);
             }
+            // Check after allocation, in the same hold that changes focus: a key
+            // arriving while a Wayland window was being prepared must win.
+            let focus =
+                if expected_keys.is_some_and(|keys| keys != s.stats.key_generation) { Focus::Keep } else { focus };
             // Placed by how many windows (not panels) are open.
             let n = s.ordinary_windows().count() as i32;
             let (id, out) = match at {
                 Place::Panel => s.wm.open_panel(title, height),
-                Place::At(x, y) => s.wm.open(title, width, height, x, y),
-                Place::Auto => s.wm.open(title, width, height, 96 + 32 * (n % 8), 80 + 32 * (n % 8)),
+                Place::At(x, y) => s.wm.open(title, width, height, x, y, focus),
+                Place::Auto => s.wm.open(title, width, height, 96 + 32 * (n % 8), 80 + 32 * (n % 8), focus),
             };
             // The theme and its count, read together under the live
             // desktop's lock (every switch holds it); a test desktop's isn't
@@ -939,8 +964,12 @@ impl Desktop {
             let win = Arc::new(Window {
                 id,
                 root: lumen_ui::NodeId::fresh(),
-                title: String::from(title),
+                wait_set,
+                wants_present: AtomicBool::new(false),
                 inner: SpinLock::new(WindowInner {
+                    title: Arc::from(title),
+                    sequence: 0,
+                    presented: 0,
                     committed,
                     queue: Queue::new(),
                     owner,
@@ -972,21 +1001,34 @@ impl Desktop {
 
 /// Open a window on the live desktop (see [`Desktop::open_window`]).
 #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "its first callers are #155-#157's windows"))]
-pub fn open_window(title: &str, width: u32, height: u32) -> Result<WindowHandle, OpenError> {
-    Desktop::LIVE.open_window(title, width, height)
+pub fn open_window(title: &str, width: u32, height: u32, focus: Focus) -> Result<WindowHandle, OpenError> {
+    Desktop::LIVE.open_window(title, width, height, focus)
 }
 
 /// Open a window on the live desktop taking requests as `requests` says
 /// (see [`Desktop::open_window_with`]).
-pub fn open_window_with(title: &str, width: u32, height: u32, requests: Requests) -> Result<WindowHandle, OpenError> {
-    Desktop::LIVE.open_window_with(title, width, height, requests)
+pub fn open_window_with(
+    title: &str,
+    width: u32,
+    height: u32,
+    requests: Requests,
+    focus: Focus,
+) -> Result<WindowHandle, OpenError> {
+    Desktop::LIVE.open_window_with(title, width, height, requests, focus)
 }
 
 /// [`open_window`] with its frame's corner at (`x`, `y`) (clamped like a
 /// move, so a strip of its title bar stays on the screen): terminal windows
 /// (#155) side by side.
-pub fn open_window_at(title: &str, width: u32, height: u32, x: i32, y: i32) -> Result<WindowHandle, OpenError> {
-    Desktop::LIVE.open(title, width, height, Place::At(x, y), false, Requests::Many)
+pub fn open_window_at(
+    title: &str,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    focus: Focus,
+) -> Result<WindowHandle, OpenError> {
+    Desktop::LIVE.open(title, width, height, Place::At(x, y), false, Requests::Many, focus, None, None)
 }
 
 /// Where [`Desktop::open`] puts a window.
@@ -1016,7 +1058,7 @@ impl Waker {
     pub fn wake(&self) {
         if let Some(w) = self.0.upgrade() {
             w.poked.store(true, Ordering::Release);
-            w.events.wake_all();
+            w.notify();
         }
     }
 
@@ -1030,7 +1072,7 @@ impl Waker {
     /// under the desktop's lock).
     fn wake_only(&self) {
         if let Some(w) = self.0.upgrade() {
-            w.events.wake_all();
+            w.notify();
         }
     }
 
@@ -1178,7 +1220,7 @@ impl WindowHandle {
     /// rectangle halfway through its copy; the damage, queued after the
     /// last rows, makes the next pass draw it whole. Never waits for a
     /// present.
-    pub fn commit(&mut self, rects: &[Rect]) {
+    pub fn commit(&mut self, rects: &[Rect]) -> u64 {
         let bounds = self.surface.bounds();
         if let Some(s) = self.home.lock().as_mut() {
             s.commits += 1;
@@ -1186,7 +1228,12 @@ impl WindowHandle {
         for band in rects.iter().filter_map(|r| r.intersect(&bounds)).flat_map(bands) {
             self.win.inner.lock().committed.blit(&self.surface, band, band.x(), band.y());
         }
+        let mut sequence = 0;
         if let Some(s) = self.home.lock().as_mut() {
+            let mut inner = self.win.inner.lock();
+            inner.sequence = inner.sequence.wrapping_add(1);
+            sequence = inner.sequence;
+            drop(inner);
             s.commits -= 1;
             s.committed += 1;
             // A minimized window isn't on the screen: nothing to redraw
@@ -1199,6 +1246,7 @@ impl WindowHandle {
             }
         }
         self.home.wake();
+        sequence
     }
 
     /// The next event, if one is waiting (never blocks): the theme to draw
@@ -1267,8 +1315,8 @@ impl WindowHandle {
     /// The window's title, as the title bar and `windows` show it (for
     /// the tests).
     #[cfg(feature = "ktest")]
-    pub fn title(&self) -> &str {
-        &self.win.title
+    pub fn title(&self) -> Arc<str> {
+        self.win.inner.lock().title.clone()
     }
 
     /// Whether a [`Waker`] marks the window busy (for the tests).
@@ -1369,6 +1417,7 @@ const CROSS: [u8; 256] = {
 
 /// One window in a snapshot of the stacking order.
 struct Snap {
+    title: Arc<str>,
     win: Arc<Window>,
     frame: Rect,
     focused: bool,
@@ -1471,7 +1520,7 @@ fn paint_frame(target: &mut Surface, snap: &Snap, clip: Rect, theme: &Theme, tit
     let area = Rect::new(bar.x(), bar.y(), (text_right - bar.x()).max(0) as u32, bar.h());
     if let (Some(a), Some(t)) = (area.intersect(&clip), titles) {
         let y = bar.y() + (METRICS.title_h as i32 - t.line as i32) / 2;
-        t.text.draw(target, bar.x() + 8, y, &snap.win.title, TITLE_PX, title_fg, a);
+        t.text.draw(target, bar.x() + 8, y, &snap.title, TITLE_PX, title_fg, a);
     }
 }
 
@@ -1489,6 +1538,7 @@ struct Compositor {
     /// Pointer frames and key events read but not acted on yet.
     pointer_queue: VecDeque<Read<PointerEvent>>,
     key_queue: VecDeque<Read<KeyEvent>>,
+    presents: Vec<(Arc<Window>, u64)>,
     /// The cut's generation acted on, and whether it is shown then.
     generation: u64,
     shown: bool,
@@ -1557,6 +1607,7 @@ impl Compositor {
             keys: Reader::from_now(&KEYS),
             pointer_queue: VecDeque::new(),
             key_queue: VecDeque::new(),
+            presents: Vec::with_capacity(MAX_WINDOWS),
             generation: 0,
             shown: false,
             pointer: None,
@@ -1623,6 +1674,7 @@ impl Compositor {
                 self.publish(None);
                 return;
             }
+            collect_presents(s, &mut self.presents);
             let mut damage = s.damage.take();
             if full {
                 damage.clear();
@@ -1659,6 +1711,13 @@ impl Compositor {
             self.timed = true;
             let (c, p) = (lumen_time::Millis(composed_ns), lumen_time::Millis(ns));
             log::info!(target: "desktop", "first frame: composed in {c}, presented in {p}");
+        }
+        if self.screen.as_ref().is_some_and(ScreenCanvas::is_live) {
+            publish_presents(&mut self.presents);
+        } else {
+            for (w, _) in self.presents.drain(..) {
+                w.wants_present.store(true, Ordering::Release);
+            }
         }
         self.publish(Some(Presented { rects: damage.rects().len() as u64, pixels, ns, frame }));
         self.run_queued_job();
@@ -1744,6 +1803,7 @@ impl Compositor {
             }
             let r = *r;
             self.key_queue.pop_front();
+            s.stats.key_generation = s.stats.key_generation.wrapping_add(1);
             if r.gap() {
                 let out = s.wm.interrupt(Interruption::KeyGap);
                 s.apply(out, after);
@@ -1902,7 +1962,13 @@ fn snapshot(s: &State) -> Scene {
             .filter(|w| !w.is_minimized())
             .filter_map(|w| {
                 let win = s.window(w.id())?.clone();
-                Some(Snap { win, frame: w.frame(), focused: focused == Some(w.id()), panel: w.is_panel() })
+                Some(Snap {
+                    title: win.inner.lock().title.clone(),
+                    win: win.clone(),
+                    frame: w.frame(),
+                    focused: focused == Some(w.id()),
+                    panel: w.is_panel(),
+                })
             })
             .collect();
     Scene { windows, theme: theme(), wallpaper: s.wallpaper.as_ref().ok().cloned() }
@@ -2184,7 +2250,7 @@ fn switch_theme(home: &Home, id: ThemeId) -> bool {
         full(s, &mut windows);
     }
     for w in &windows {
-        w.events.wake_all();
+        w.notify();
     }
     wake();
     true
@@ -2598,7 +2664,17 @@ fn open_demo_windows() {
         (Demo::Colours, "Colours", 400, 210, (440, 300), "desktop-colours"),
     ];
     for (demo, title, w, h, at, thread) in demos {
-        let handle = match Desktop::LIVE.open(title, w, h, Place::At(at.0, at.1), false, Requests::Many) {
+        let handle = match Desktop::LIVE.open(
+            title,
+            w,
+            h,
+            Place::At(at.0, at.1),
+            false,
+            Requests::Many,
+            Focus::Take,
+            None,
+            None,
+        ) {
             Ok(h) => h,
             Err(e) => {
                 log::warn!(target: "desktop", "no {title} window: {e}");
@@ -2759,7 +2835,7 @@ fn spin() -> Result<u32, String> {
     let stop = ui.button(None, "Stop");
     let area = Rect::new(0, SPIN_STRIP as i32, w, h - SPIN_STRIP);
     let handle = Desktop::LIVE
-        .open("spin", w, h, Place::Auto, true, Requests::Many)
+        .open("spin", w, h, Place::Auto, true, Requests::Many, Focus::Take, None, None)
         .map_err(|e| alloc::format!("no window: {e}"))?;
     let tk = crate::ui::Toolkit::new(Spin { ui, stop, x: 0 }, area, handle.theme())?;
     let id = handle.id();
@@ -3191,19 +3267,19 @@ crate::ktest!(
         let d = Desktop::without_screen();
         let mut open = Vec::new();
         for _ in 0..MAX_WINDOWS {
-            open.push(d.open_window("w", 16, 16).map_err(|_| "a window under the limit")?);
+            open.push(d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "a window under the limit")?);
         }
-        kassert_eq!(d.open_window("w", 16, 16).err(), Some(OpenError::TooMany));
+        kassert_eq!(d.open_window("w", 16, 16, crate::desktop::Focus::Take).err(), Some(OpenError::TooMany));
         let last = open.pop().ok_or("no window")?.id();
-        let again = d.open_window("w", 16, 16).map_err(|_| "room after a close")?;
+        let again = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "room after a close")?;
         kassert!(again.id() > last);
-        kassert_eq!(d.open_window("w", 16, 16).err(), Some(OpenError::TooMany));
+        kassert_eq!(d.open_window("w", 16, 16, crate::desktop::Focus::Take).err(), Some(OpenError::TooMany));
         drop(open);
-        kassert_eq!(d.open_window("w", 0, 16).err(), Some(OpenError::TooBig));
-        kassert_eq!(d.open_window("w", 1281, 16).err(), Some(OpenError::TooBig));
-        kassert_eq!(d.open_window("w", 16, 801).err(), Some(OpenError::TooBig));
-        kassert!(d.open_window("w", 1280, 800).is_ok());
-        kassert_eq!(open_window("w", 16, 16).err(), Some(OpenError::NoDesktop));
+        kassert_eq!(d.open_window("w", 0, 16, crate::desktop::Focus::Take).err(), Some(OpenError::TooBig));
+        kassert_eq!(d.open_window("w", 1281, 16, crate::desktop::Focus::Take).err(), Some(OpenError::TooBig));
+        kassert_eq!(d.open_window("w", 16, 801, crate::desktop::Focus::Take).err(), Some(OpenError::TooBig));
+        kassert!(d.open_window("w", 1280, 800, crate::desktop::Focus::Take).is_ok());
+        kassert_eq!(open_window("w", 16, 16, crate::desktop::Focus::Take).err(), Some(OpenError::NoDesktop));
         Ok(())
     }
 );
@@ -3216,11 +3292,11 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let home = Home::Own(Arc::new(SpinLock::new(Some(State::new(1280, 800)))));
         let d = Desktop { home };
-        kassert_eq!(d.open_window("w", 16, 16).err(), Some(OpenError::NoDesktop));
+        kassert_eq!(d.open_window("w", 16, 16, crate::desktop::Focus::Take).err(), Some(OpenError::NoDesktop));
         if let Some(s) = d.home.lock().as_mut() {
             s.started = true;
         }
-        kassert!(d.open_window("w", 16, 16).is_ok_and(|w| w.id() == 1));
+        kassert!(d.open_window("w", 16, 16, crate::desktop::Focus::Take).is_ok_and(|w| w.id() == 1));
         Ok(())
     }
 );
@@ -3314,7 +3390,7 @@ crate::ktest!(
         // are kept in the totals (its rationed key press, here).
         use crate::kassert_eq;
         let d = Desktop::without_screen();
-        let w = d.open_window("w", 16, 16).map_err(|_| "a window")?;
+        let w = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "a window")?;
         let id = {
             let mut g = d.home.lock();
             let s = g.as_mut().ok_or("the state")?;
@@ -3407,7 +3483,7 @@ crate::ktest!(
         // button is up, a press on the title bar drags as usual.
         use crate::{kassert, kassert_eq};
         let mut s = State::new(1280, 800);
-        let (id, _) = s.wm.open("w", 200, 100, 100, 100);
+        let (id, _) = s.wm.open("w", 200, 100, 100, 100, Focus::Take);
         let frame = s.wm.window(id).ok_or("no window")?.frame();
         let _ = s.wm.resume(Buttons::LEFT);
         let bar = (frame.x() + 50, frame.y() + 10);
@@ -3531,7 +3607,7 @@ crate::ktest!(
         // wait (`sched::deadline_wakes_in`).
         use crate::kassert;
         let d = Desktop::without_screen();
-        let mut h = d.open_window("w", 16, 16).map_err(|_| "a window")?;
+        let mut h = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "a window")?;
         while h.next_event().is_some() {}
         // Waits until 5 s from now: what it returned, and whether the timer
         // ended it.
@@ -3598,7 +3674,7 @@ crate::ktest!(
         use crate::kassert;
         use lumen_ui::Phase;
         let d = Desktop::without_screen();
-        let w = d.open_window("w", 16, 16).map_err(|_| "a window")?;
+        let w = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "a window")?;
         let (req, cell) = crate::ui::Request::new(1, lumen_ui::Action::Press);
         kassert!(d.push_request(w.id(), req).is_ok());
         kassert!(cell.phase() == Phase::Pending);
@@ -3615,7 +3691,7 @@ crate::ktest!(
         // terminal window's shell running a command, its output not drawn).
         use crate::kassert;
         let d = Desktop::without_screen();
-        let mut h = d.open_window("w", 16, 16).map_err(|_| "a window")?;
+        let mut h = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "a window")?;
         while h.next_event().is_some() {}
         let waker = h.waker();
         h.win.idle.store(true, Ordering::Release);
@@ -3640,7 +3716,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_ui::Phase;
         let d = Desktop::without_screen();
-        let w = d.open_window("w", 16, 16).map_err(|_| "a window")?;
+        let w = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "a window")?;
         let id = w.id();
         drop(w);
         let (req, cell) = crate::ui::Request::new(1, lumen_ui::Action::Press);
@@ -3771,7 +3847,7 @@ crate::ktest!(
         // second only hits the cache (and draws the same pixels).
         use crate::{kassert, kassert_eq};
         let d = Desktop::without_screen();
-        let _w = d.open_window("Rasterized once", 200, 80).map_err(|_| "no window")?;
+        let _w = d.open_window("Rasterized once", 200, 80, crate::desktop::Focus::Take).map_err(|_| "no window")?;
         let mut titles = Some(Titles::new().ok_or("no UI font")?);
         let scene = d.home.lock().as_ref().map(snapshot).ok_or("no state")?;
         let frame = scene.windows.first().ok_or("no window in the scene")?.frame;
@@ -3819,11 +3895,11 @@ crate::ktest!(
         use crate::kassert;
         then_light(|| {
             let d = Desktop::without_screen();
-            let mut light = d.open_window("light", 16, 16).map_err(|_| "no window")?;
+            let mut light = d.open_window("light", 16, 16, crate::desktop::Focus::Take).map_err(|_| "no window")?;
             kassert!(matches!(light.next_event(), Some(WindowEvent::Theme(t)) if t.id == ThemeId::Light));
             kassert!(light.next_event().is_none());
             kassert!(switch_theme(&d.home, ThemeId::Dark));
-            let mut dark = d.open_window("dark", 16, 16).map_err(|_| "no window")?;
+            let mut dark = d.open_window("dark", 16, 16, crate::desktop::Focus::Take).map_err(|_| "no window")?;
             kassert!(matches!(dark.next_event(), Some(WindowEvent::Theme(t)) if t.id == ThemeId::Dark));
             kassert!(dark.next_event().is_none());
             kassert!(matches!(light.next_event(), Some(WindowEvent::Theme(t)) if t.id == ThemeId::Dark));
@@ -3841,7 +3917,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         then_light(|| {
             let d = Desktop::without_screen();
-            let mut w = d.open_window("w", 16, 16).map_err(|_| "no window")?;
+            let mut w = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "no window")?;
             while w.next_event().is_some() {}
             if let Some(s) = d.home.lock().as_mut() {
                 let _ = s.damage.take();
@@ -3872,7 +3948,7 @@ crate::ktest!(
         use crate::kassert;
         then_light(|| {
             let d = Desktop::without_screen();
-            let mut w = d.open_window("w", 16, 16).map_err(|_| "no window")?;
+            let mut w = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "no window")?;
             while w.next_event().is_some() {}
             kassert!(switch_theme(&d.home, ThemeId::Dark));
             kassert!(switch_theme(&d.home, ThemeId::Light));
@@ -3894,7 +3970,7 @@ crate::ktest!(
         use crate::kassert;
         then_light(|| {
             let d = Desktop::without_screen();
-            let mut w = d.open_window("w", 16, 16).map_err(|_| "no window")?;
+            let mut w = d.open_window("w", 16, 16, crate::desktop::Focus::Take).map_err(|_| "no window")?;
             while w.next_event().is_some() {}
             w.win.idle.store(true, Ordering::Release);
             let quiet = || d.home.lock().as_ref().map(windows_quiet).ok_or("no state");
@@ -3969,7 +4045,7 @@ crate::ktest!(
         use core::sync::atomic::AtomicU8;
         then_light(|| {
             let d = Desktop::without_screen();
-            let mut w = d.open_window("blocked", 16, 16).map_err(|_| "no window")?;
+            let mut w = d.open_window("blocked", 16, 16, crate::desktop::Focus::Take).map_err(|_| "no window")?;
             while w.next_event().is_some() {}
             let win = w.win.clone();
             let got = Arc::new(AtomicU8::new(u8::MAX));
@@ -4000,7 +4076,7 @@ crate::ktest!(
         // without mutating the existing surface.
         use crate::{kassert, kassert_eq};
         let d = Desktop::without_screen();
-        let mut h = d.open_window("resize-test", 100, 80).map_err(|_| "open window")?;
+        let mut h = d.open_window("resize-test", 100, 80, crate::desktop::Focus::Take).map_err(|_| "open window")?;
         kassert_eq!((h.surface_mut().width(), h.surface_mut().height()), (100, 80));
         kassert!(h.resize(240, 160).is_ok());
         kassert_eq!((h.surface_mut().width(), h.surface_mut().height()), (240, 160));
@@ -4009,6 +4085,323 @@ crate::ktest!(
         kassert_eq!(h.resize(0, 100), Err(OpenError::TooBig));
         kassert_eq!(h.resize(9999, 100), Err(OpenError::TooBig));
         kassert_eq!((h.surface_mut().width(), h.surface_mut().height()), (240, 160));
+        Ok(())
+    }
+);
+
+/// Shared notification state; a poll callback takes only its leaf wait queue.
+struct WaitSignal {
+    fired: AtomicBool,
+    queue: WaitQueue,
+    interest: core::sync::atomic::AtomicU16,
+}
+
+impl WaitSignal {
+    fn fire(&self) {
+        self.fired.store(true, Ordering::SeqCst);
+        self.queue.wake_all();
+    }
+}
+
+impl lumen_vfs::PollWaker for WaitSignal {
+    fn wake(&self, ready: lumen_vfs::PollMask, _: &mut lumen_vfs::PollDefer) {
+        if ready.bits() & self.interest.load(Ordering::Acquire) != 0 {
+            self.fire();
+        }
+    }
+}
+
+/// One owner's windows and socket share a retained notification and wait queue.
+/// Subscription precedes the final readiness check; notifications never set a
+/// window's `poked` flag, and only the covered owners count as idle while asleep.
+pub struct WaitSet {
+    signal: Arc<WaitSignal>,
+}
+
+impl WaitSet {
+    pub fn new() -> Self {
+        Self {
+            signal: Arc::new(WaitSignal {
+                fired: AtomicBool::new(false),
+                queue: WaitQueue::new(),
+                interest: core::sync::atomic::AtomicU16::new(u16::MAX),
+            }),
+        }
+    }
+
+    #[cfg(feature = "ktest")]
+    pub fn fire(&self) {
+        self.signal.fire();
+    }
+
+    pub fn wait(&self, socket: &dyn lumen_vfs::Pollable, output: bool, windows: &[&WindowHandle], stop: &AtomicBool) {
+        self.wait_with(socket, output, windows, stop, || {});
+    }
+
+    fn wait_with(
+        &self,
+        socket: &dyn lumen_vfs::Pollable,
+        output: bool,
+        windows: &[&WindowHandle],
+        stop: &AtomicBool,
+        hook: impl FnOnce(),
+    ) {
+        use lumen_vfs::{AccessMode, PollMask, PollWaker};
+        let interest =
+            PollMask::IN | PollMask::HUP | PollMask::ERR | if output { PollMask::OUT } else { PollMask::EMPTY };
+        self.signal.interest.store(interest.bits(), Ordering::Release);
+        let waker: Arc<dyn PollWaker> = self.signal.clone();
+        let (_, guard) = socket.poll(AccessMode::ReadWrite, Some(&waker));
+        hook();
+        let (ready, _) = socket.poll(AccessMode::ReadWrite, None);
+        let mut poked = false;
+        for h in windows {
+            poked |= h.win.poked.swap(false, Ordering::AcqRel);
+            h.win.idle.store(true, Ordering::Release);
+        }
+        if ready.bits() & interest.bits() == 0 && !poked {
+            self.signal.queue.wait_until(|| {
+                self.signal.fired.swap(false, Ordering::SeqCst)
+                    || stop.load(Ordering::Acquire)
+                    || windows.iter().any(|h| h.win.pending.has_event() || h.win.poked.load(Ordering::Acquire))
+            });
+        }
+        for h in windows {
+            h.win.idle.store(false, Ordering::Release);
+        }
+        drop(guard);
+    }
+}
+
+impl Desktop {
+    /// Open into a client's shared wait set with an explicit focus policy.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "unconditional open for kernel owners and tests"))]
+    pub fn open_window_in(
+        &self,
+        set: &WaitSet,
+        title: &str,
+        width: u32,
+        height: u32,
+        focus: Focus,
+    ) -> Result<WindowHandle, OpenError> {
+        self.open(title, width, height, Place::Auto, false, Requests::Many, focus, Some(set.signal.clone()), None)
+    }
+
+    /// Open a connection's first window only taking focus if its key snapshot
+    /// still matches at insertion. Later windows pass `Keep`.
+    pub fn open_window_in_since(
+        &self,
+        set: &WaitSet,
+        title: &str,
+        size: (u32, u32),
+        focus: Focus,
+        keys: u64,
+    ) -> Result<WindowHandle, OpenError> {
+        self.open(
+            title,
+            size.0,
+            size.1,
+            Place::Auto,
+            false,
+            Requests::Many,
+            focus,
+            Some(set.signal.clone()),
+            Some(keys),
+        )
+    }
+
+    pub fn screen_size(&self) -> Option<(u32, u32)> {
+        self.home.lock().as_ref().filter(|s| s.started).map(|s| (s.width, s.height))
+    }
+
+    /// Counts desktop key events, including ones arriving with no focused window.
+    pub fn key_generation(&self) -> u64 {
+        self.home.lock().as_ref().map_or(0, |s| s.stats.key_generation)
+    }
+
+    pub fn focus(&self, window: u32) -> bool {
+        self.change_window(window, |wm, id| wm.focus(id))
+    }
+
+    pub fn minimize(&self, window: u32) -> bool {
+        self.change_window(window, |wm, id| wm.minimize(id))
+    }
+
+    fn change_window(&self, window: u32, change: impl FnOnce(&mut Wm, WindowId) -> Option<Outcome>) -> bool {
+        let mut after = After::default();
+        let changed = {
+            let mut g = self.home.lock();
+            let Some(s) = g.as_mut() else { return false };
+            let Some(id) = s.wm.id(window) else { return false };
+            if let Some(out) = change(&mut s.wm, id) {
+                s.apply(out, &mut after);
+                true
+            } else {
+                false
+            }
+        };
+        after.finish();
+        self.home.wake();
+        changed
+    }
+
+    /// Swap both title references in one desktop hold; dispose old titles outside it.
+    pub fn set_title(&self, window: u32, title: &str) {
+        let title: Arc<str> = Arc::from(title);
+        let mut after = After::default();
+        let old = {
+            let mut g = self.home.lock();
+            let Some(s) = g.as_mut() else { return };
+            let Some(id) = s.wm.id(window) else { return };
+            let Some((old_wm, out)) = s.wm.set_title(id, title.clone()) else { return };
+            let old = s.window(id).map(|w| core::mem::replace(&mut w.inner.lock().title, title));
+            s.apply(out, &mut after);
+            s.list_changed(&mut after);
+            (old_wm, old)
+        };
+        drop(old);
+        after.finish();
+        self.home.wake();
+    }
+
+    /// Publish the same marked sequences as a presenting compositor pass.
+    #[cfg(feature = "ktest")]
+    pub fn present_for_test(&self) {
+        let mut presents = Vec::with_capacity(MAX_WINDOWS);
+        if let Some(s) = self.home.lock().as_mut() {
+            collect_presents(s, &mut presents);
+        }
+        publish_presents(&mut presents);
+    }
+}
+
+impl WindowHandle {
+    /// Arrange a wake after a pass presents at least this handle's latest commit.
+    pub fn request_present(&self) {
+        {
+            let _g = self.home.lock();
+            self.win.wants_present.store(true, Ordering::Release);
+        }
+        self.home.wake();
+    }
+
+    pub fn presented(&self) -> u64 {
+        self.win.inner.lock().presented
+    }
+}
+
+fn collect_presents(s: &State, out: &mut Vec<(Arc<Window>, u64)>) {
+    // `out` has MAX_WINDOWS slots before COMPOSITOR is taken.
+    if !s.shown {
+        return;
+    }
+    for w in s.wm.windows().iter().filter(|w| !w.is_minimized()) {
+        if let Some(win) = s.window(w.id()) {
+            let sequence = win.inner.lock().sequence;
+            if win.wants_present.swap(false, Ordering::AcqRel) {
+                out.push((win.clone(), sequence));
+            }
+        }
+    }
+}
+
+fn publish_presents(out: &mut Vec<(Arc<Window>, u64)>) {
+    for (win, sequence) in out.drain(..) {
+        win.inner.lock().presented = sequence;
+        if let Some(set) = &win.wait_set {
+            set.fire();
+        }
+    }
+}
+
+crate::ktest!(
+    fn desktop_wait_set_loses_no_wakeup() {
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::{AccessMode, PollMask, PollWaker, Pollable};
+        struct Source(crate::vfs::KernelPollHead);
+        impl Pollable for Source {
+            fn poll(&self, _: AccessMode, w: Option<&Arc<dyn PollWaker>>) -> (PollMask, Option<lumen_vfs::PollGuard>) {
+                (PollMask::EMPTY, w.map(|w| self.0.subscribe(w.clone())))
+            }
+        }
+        let source = Source(crate::vfs::KernelPollHead::new());
+        let set = WaitSet::new();
+        let desktop = Desktop::without_screen();
+        let mut a = desktop.open_window_in(&set, "a", 8, 8, Focus::Take).map_err(|_| "window")?;
+        let mut b = desktop.open_window_in(&set, "b", 8, 8, Focus::Keep).map_err(|_| "window")?;
+        while a.next_event().is_some() {}
+        while b.next_event().is_some() {}
+        let stop = AtomicBool::new(false);
+        set.signal.fired.store(false, Ordering::SeqCst);
+        // No readiness remains: only the notification between subscribe and check
+        // can prevent a lost wake and permanent sleep.
+        set.wait_with(&source, false, &[&a, &b], &stop, || source.0.notify(PollMask::IN));
+        kassert!(!a.win.poked.load(Ordering::Acquire));
+        kassert!(!a.win.idle.load(Ordering::Acquire));
+        kassert!(!b.win.idle.load(Ordering::Acquire));
+        // Writable output is also a source, including a client with no windows.
+        set.wait_with(&source, true, &[], &stop, || source.0.notify(PollMask::OUT));
+        a.waker().wake();
+        set.wait(&source, false, &[&a, &b], &stop);
+        kassert!(!a.win.poked.load(Ordering::Acquire));
+        kassert_eq!(source.0.subscriber_count(), 0);
+        set.signal.fired.store(false, Ordering::SeqCst);
+        set.fire();
+        set.wait(&source, false, &[], &stop);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn desktop_wait_set_present_preserves_a_later_commit() {
+        use crate::{kassert, kassert_eq};
+        let d = Desktop::without_screen();
+        let set = WaitSet::new();
+        let mut h = d.open_window_in(&set, "sequence", 8, 8, Focus::Take).map_err(|_| "window")?;
+        let first = h.commit(&[]);
+        h.request_present();
+        let mut captured = Vec::with_capacity(MAX_WINDOWS);
+        {
+            let g = d.home.lock();
+            collect_presents(g.as_ref().ok_or("state")?, &mut captured);
+        }
+        let second = h.commit(&[]);
+        h.request_present();
+        publish_presents(&mut captured);
+        kassert_eq!(h.presented(), first);
+        kassert!(h.win.wants_present.load(Ordering::Acquire));
+        d.home.lock().as_mut().ok_or("state")?.shown = false;
+        d.present_for_test();
+        kassert_eq!(h.presented(), first);
+        kassert!(h.win.wants_present.load(Ordering::Acquire));
+        d.home.lock().as_mut().ok_or("state")?.shown = true;
+        d.present_for_test();
+        kassert_eq!(h.presented(), second);
+        kassert!(!h.win.poked.load(Ordering::Acquire));
+        d.set_title(h.id(), "updated");
+        kassert_eq!(&*h.title(), "updated");
+        let scene = d.home.lock().as_ref().map(snapshot).ok_or("scene")?;
+        kassert_eq!(&*scene.windows[0].title, "updated");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn desktop_wait_set_focus_checks_keys_at_insertion() {
+        use crate::kassert_eq;
+        let d = Desktop::without_screen();
+        let set = WaitSet::new();
+        let original = d.open_window("original", 8, 8, Focus::Take).map_err(|_| "original")?;
+        let accepted = d.key_generation();
+        d.home.lock().as_mut().ok_or("state")?.stats.key_generation += 1;
+        let behind = d.open_window_in_since(&set, "behind", (8, 8), Focus::Take, accepted).map_err(|_| "behind")?;
+        kassert_eq!(d.home.lock().as_ref().ok_or("state")?.wm.focused().map(WindowId::get), Some(original.id()));
+        let focused =
+            d.open_window_in_since(&set, "focused", (8, 8), Focus::Take, d.key_generation()).map_err(|_| "focused")?;
+        kassert_eq!(d.home.lock().as_ref().ok_or("state")?.wm.focused().map(WindowId::get), Some(focused.id()));
+        let kept = d.open_window_in_since(&set, "kept", (8, 8), Focus::Keep, d.key_generation()).map_err(|_| "kept")?;
+        kassert_eq!(d.home.lock().as_ref().ok_or("state")?.wm.focused().map(WindowId::get), Some(focused.id()));
+        drop((original, behind, focused, kept));
         Ok(())
     }
 );

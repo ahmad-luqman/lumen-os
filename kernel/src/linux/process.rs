@@ -3345,8 +3345,11 @@ pub fn set_current_cwd(cwd: Cwd) {
     crate::vfs::inotify::recheck_after_drop(&inode);
 }
 
-/// The current process's file mode creation mask.
+/// The process creation mask, or zero for a bare kernel thread.
 pub fn current_umask() -> u16 {
+    if try_current_thread().is_none() {
+        return 0;
+    }
     with_current_fs(|fs| fs.umask())
 }
 

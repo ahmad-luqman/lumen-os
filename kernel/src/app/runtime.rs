@@ -152,9 +152,9 @@ impl AppCtx {
         use crate::desktop::Requests::OneAtATime;
         #[cfg(feature = "ktest")]
         if let Some(d) = &self.desktop {
-            return d.open_window_with(title, w, h, OneAtATime);
+            return d.open_window_with(title, w, h, OneAtATime, crate::desktop::Focus::Take);
         }
-        crate::desktop::open_window_with(title, w, h, OneAtATime)
+        crate::desktop::open_window_with(title, w, h, OneAtATime, crate::desktop::Focus::Take)
     }
 
     /// Whether the app holds a window (it may hold `WINDOWS`, one: the
