@@ -6,7 +6,7 @@ import threading
 
 SCRIPT = (
     ("write_file", {"path": "hello.txt", "content": "hello from Claude\n"}),
-    ("run", {"command": "wget http://10.0.2.100:80/"}),
+    ("run", {"command": "id -g; wget http://10.0.2.100:80/"}),
     ("request_grant", {"peer": "10.0.2.100:80"}),
 )
 

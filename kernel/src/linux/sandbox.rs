@@ -72,7 +72,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         return ctx.fail("sandbox: not in a pipeline");
     }
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut uid = 100000u32.saturating_add(number);
+    let mut uid = SANDBOX_UID_BASE.saturating_add(number);
     let mut gid = None;
     let mut grant = 0;
     let mut root_dir = None;
@@ -149,8 +149,9 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     if args.get(i).is_none_or(|s| s != "--") || i + 1 == args.len() {
         return ctx.fail("sandbox: expected -- cmd args...");
     }
-    let Ok(creds) = Creds::sandbox(uid, gid.unwrap_or(uid), grant) else {
-        return ctx.fail("sandbox: invalid ids or grant");
+    let creds = match sandbox_creds(uid, gid, grant) {
+        Ok(creds) => creds,
+        Err(error) => return ctx.fail(format_args!("sandbox: {error}")),
     };
     let io = match ctx.out.place() {
         Place::Anywhere => ConsoleIo::Serial,
@@ -508,6 +509,54 @@ crate::ktest!(
 
 const LAUNCH_WAIT_SLEEP_NS: u64 = 1_000_000;
 const LAUNCH_WARN_ROUNDS: u32 = 30_000;
+/// Default sandbox and agent uids are this plus the sandbox number, which starts at 1.
+const SANDBOX_UID_BASE: u32 = 100_000;
+/// Shared primary group for every agent session so later sessions can edit,
+/// rename and remove files earlier sessions created in `/srv/agent`. Chosen
+/// above Alpine's `/etc/group` and 16-bit special IDs (`0..=65535`) and below
+/// the default sandbox ids.
+const AGENT_GID: u32 = 99_000;
+const AGENT_WORKSPACE_MODE: u16 = 0o2775;
+const _: () = assert!(AGENT_GID > 65_535 && AGENT_GID < SANDBOX_UID_BASE);
+
+/// Build a plain `sandbox` process's credentials, reserving [`AGENT_GID`] for
+/// agent sessions.
+fn sandbox_creds(uid: u32, gid: Option<u32>, grant: u64) -> Result<Creds, String> {
+    let gid = gid.unwrap_or(uid);
+    if gid == AGENT_GID {
+        return Err(format!("gid {AGENT_GID} is reserved for agent sessions"));
+    }
+    Creds::sandbox(uid, gid, grant).map_err(|_| String::from("invalid ids or grant"))
+}
+
+crate::ktest!(
+    fn sandbox_creds_reserves_agent_gid() {
+        use crate::kassert_eq;
+        let reserved = format!("gid {AGENT_GID} is reserved for agent sessions");
+        kassert_eq!(sandbox_creds(SANDBOX_UID_BASE + 1, Some(AGENT_GID), 0), Err(reserved.clone()));
+        kassert_eq!(sandbox_creds(AGENT_GID, None, 0), Err(reserved));
+        let ok = sandbox_creds(AGENT_GID, Some(5000), 0).map_err(|_| "explicit non-agent gid")?;
+        kassert_eq!((ok.uids().effective, ok.gids().effective), (AGENT_GID, 5000));
+        kassert_eq!(sandbox_creds(0, None, 0), Err(String::from("invalid ids or grant")));
+        kassert_eq!(sandbox_creds(SANDBOX_UID_BASE + 1, Some(5), 0), Err(String::from("invalid ids or grant")));
+        Ok(())
+    }
+);
+
+/// Build an agent session's initial credentials: its own UID, the shared
+/// [`AGENT_GID`], and no capabilities.
+fn agent_creds(uid: u32) -> Result<Creds, &'static str> {
+    Creds::sandbox(uid, AGENT_GID, 0).map_err(|_| "sandbox credentials")
+}
+
+/// Own `/srv/agent` as `uid:AGENT_GID` with mode `02775` (setgid and
+/// group-writable) so new children inherit [`AGENT_GID`] and subdirectories
+/// inherit SGID. Existing children are not walked or re-chowned. If `set_mode`
+/// fails after `set_owner`, the next launch retries both and repairs the mode.
+fn prepare_agent_workspace(inode: &dyn lumen_vfs::VfsInode, uid: u32) -> Result<(), String> {
+    inode.set_owner(Some(uid), Some(AGENT_GID)).map_err(|e| format!("workspace owner: {e}"))?;
+    inode.set_mode(AGENT_WORKSPACE_MODE).map_err(|e| format!("workspace mode: {e}"))
+}
 
 fn check_env_metadata(uid: u32, mode: u16) -> Result<(), &'static str> {
     if uid != 0 || mode & 0o077 != 0 {
@@ -535,7 +584,7 @@ pub(crate) fn agent_identity() -> Result<(u32, u32), String> {
     let number = NEXT
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map_err(|_| "sandbox ids exhausted")?;
-    let uid = 100000u32.checked_add(number).ok_or("sandbox uids exhausted")?;
+    let uid = SANDBOX_UID_BASE.checked_add(number).ok_or("sandbox uids exhausted")?;
     Ok((number, uid))
 }
 
@@ -582,7 +631,7 @@ pub(crate) fn launch_agent(
         }
         drop(config);
     }
-    let creds = Creds::sandbox(uid, uid, 0).map_err(|_| "sandbox credentials")?;
+    let creds = agent_creds(uid)?;
     let budget = Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), pages));
     let space = crate::mm::user_vm::AddressSpace::new_with_budget(Some(budget)).map_err(|_| "agent address space")?;
     let (reader, writer) = super::pipe::new_pipe(false).map_err(|_| "agent pipe")?;
@@ -633,7 +682,8 @@ pub(crate) fn launch_agent(
                 // The persistent workspace is trusted only as a no-symlink directory.
                 let (root, _) = process::current_fs_paths();
                 let workspace = mountpoint(&root, "/srv/agent", false).map_err(|e| format!("workspace: {e}"))?;
-                workspace.inode().set_owner(Some(uid), Some(uid)).map_err(|e| format!("workspace owner: {e}"))?;
+                prepare_agent_workspace(workspace.inode().as_ref(), uid)?;
+                // Mountpoint stubs `setup_mounts` creates on a fresh workspace inherit AGENT_GID (root-owned, not group-writable).
                 setup_mounts(number, Some("/srv/agent"), &binds).map_err(|e| format!("agent mounts: {e}"))?;
                 p.no_new_privs.store(true, Ordering::Release);
                 p.update_creds(|_| Ok((creds.clone(), ()))).map_err(|_| String::from("agent credentials"))?;
@@ -774,5 +824,161 @@ crate::ktest!(
             }
         }
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn sandbox_agent_workspace_shared_group_allows_later_session_writes() {
+        use crate::{kassert, kassert_eq, vfs::ext4};
+        use lumen_vfs::{OpenFlags, RenameFlags, VfsError, VfsInode, ops};
+
+        const UID_A: u32 = SANDBOX_UID_BASE + 1;
+        const UID_B: u32 = SANDBOX_UID_BASE + 2;
+        const UID_OTHER: u32 = SANDBOX_UID_BASE + 3;
+        const AGENT_UMASK: u16 = 0o002;
+
+        process::in_test_process(|_| {
+            let ext = ext4::ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(256), 676)?;
+            let p = process::current_process();
+            let create = |path: &[u8]| {
+                ops::open_inode(
+                    &ext.tables,
+                    None,
+                    path,
+                    OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_WRONLY),
+                    0o666,
+                    AGENT_UMASK,
+                )
+                .map(|(inode, _)| inode)
+            };
+            let append = |path: &[u8]| {
+                ops::open_inode(
+                    &ext.tables,
+                    None,
+                    path,
+                    OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND),
+                    0,
+                    AGENT_UMASK,
+                )
+                .map(|(inode, _)| inode)
+            };
+            let gone = |path: &[u8]| {
+                ops::open_inode(&ext.tables, None, path, OpenFlags(OpenFlags::O_RDONLY), 0, 0).err()
+                    == Some(VfsError::NoEnt)
+            };
+            let owner_mode =
+                |inode: &dyn VfsInode| inode.stat().map(|m| (m.uid, m.gid, m.mode & 0o7777)).map_err(|_| "stat");
+
+            // `/agent` starts root:root 0755, as the image stages it.
+            let workspace = ops::mkdir_at(&ext.tables, None, b"/agent", 0o755, 0).map_err(|_| "mkdir workspace")?;
+            kassert_eq!(owner_mode(workspace.as_ref())?, (0, 0, 0o755));
+            // Pre-existing legacy file owned uid_a:uid_a 0644 must not be walked or re-chowned at launch.
+            let legacy = create(b"/agent/legacy.txt").map_err(|_| "create legacy")?;
+            legacy.set_owner(Some(UID_A), Some(UID_A)).map_err(|_| "legacy owner")?;
+            legacy.set_mode(0o644).map_err(|_| "legacy mode")?;
+
+            // Session 1: launch setup as root, then drop to session 1's agent credentials.
+            kassert_eq!(prepare_agent_workspace(workspace.as_ref(), UID_A), Ok(()));
+            kassert_eq!(owner_mode(workspace.as_ref())?, (UID_A, AGENT_GID, 0o2775));
+
+            // Prove SGID inheritance by behaviour: root's own gid is 0, yet a file created here gets AGENT_GID.
+            let root_probe = create(b"/agent/root-probe.txt").map_err(|_| "root probe")?;
+            kassert_eq!(owner_mode(root_probe.as_ref())?, (0, AGENT_GID, 0o664));
+            ops::unlink_at(&ext.tables, None, b"/agent/root-probe.txt", false).map_err(|_| "unlink probe")?;
+
+            let creds_a = agent_creds(UID_A)?;
+            kassert_eq!((creds_a.uids().effective, creds_a.gids().effective), (UID_A, AGENT_GID));
+            p.update_creds(|_| Ok((creds_a.clone(), ()))).map_err(|_| "creds session 1")?;
+
+            let note = create(b"/agent/note.txt").map_err(|_| "session 1 create note")?;
+            kassert_eq!(note.write_at(0, b"first\n"), Ok(6));
+            kassert_eq!(owner_mode(note.as_ref())?, (UID_A, AGENT_GID, 0o664));
+
+            let sub = ops::mkdir_at(&ext.tables, None, b"/agent/sub", 0o777, AGENT_UMASK)
+                .map_err(|_| "session 1 mkdir sub")?;
+            kassert_eq!(owner_mode(sub.as_ref())?, (UID_A, AGENT_GID, 0o2775));
+
+            let nested = create(b"/agent/sub/nested.txt").map_err(|_| "session 1 create nested")?;
+            kassert_eq!(nested.write_at(0, b"nested\n"), Ok(7));
+            kassert_eq!(owner_mode(nested.as_ref())?, (UID_A, AGENT_GID, 0o664));
+
+            // Session 2: launch setup as root, then drop to session 2's agent credentials.
+            p.update_creds(|_| Ok((Creds::root(), ()))).map_err(|_| "restore root")?;
+            kassert_eq!(prepare_agent_workspace(workspace.as_ref(), UID_B), Ok(()));
+            kassert_eq!(owner_mode(workspace.as_ref())?, (UID_B, AGENT_GID, 0o2775));
+
+            let creds_b = agent_creds(UID_B)?;
+            p.update_creds(|_| Ok((creds_b.clone(), ()))).map_err(|_| "creds session 2")?;
+
+            // Legacy file kept uid_a:uid_a 0644: in-place write is refused, unlink in the group-writable root succeeds.
+            kassert_eq!(owner_mode(legacy.as_ref())?, (UID_A, UID_A, 0o644));
+            kassert_eq!(append(b"/agent/legacy.txt").err(), Some(VfsError::Acces));
+            ops::unlink_at(&ext.tables, None, b"/agent/legacy.txt", false).map_err(|_| "unlink legacy")?;
+            kassert!(gone(b"/agent/legacy.txt"));
+
+            // Session 2 appends to and renames session 1's file.
+            let appended = append(b"/agent/note.txt").map_err(|_| "session 2 append open")?;
+            let len = appended.stat().map_err(|_| "stat before append")?.size;
+            kassert_eq!(appended.write_at(len, b"second\n"), Ok(7));
+            ops::rename_at2(&ext.tables, None, b"/agent/note.txt", None, b"/agent/renamed.txt", RenameFlags::default())
+                .map_err(|_| "session 2 rename")?;
+            let renamed =
+                ops::open_inode(&ext.tables, None, b"/agent/renamed.txt", OpenFlags(OpenFlags::O_RDONLY), 0, 0)
+                    .map_err(|_| "open renamed")?
+                    .0;
+            kassert_eq!(owner_mode(renamed.as_ref())?, (UID_A, AGENT_GID, 0o664));
+            let mut content = [0u8; 16];
+            let read = renamed.read_at(0, &mut content).map_err(|_| "read renamed")?;
+            kassert_eq!(&content[..read], b"first\nsecond\n");
+
+            // Session 2 overwrites session 1's file with O_WRONLY|O_CREAT|O_TRUNC (what write_file does).
+            let overwritten = ops::open_inode(
+                &ext.tables,
+                None,
+                b"/agent/renamed.txt",
+                OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_CREAT | OpenFlags::O_TRUNC),
+                0o666,
+                AGENT_UMASK,
+            )
+            .map_err(|_| "session 2 overwrite")?
+            .0;
+            kassert_eq!(overwritten.write_at(0, b"new"), Ok(3));
+            kassert_eq!(overwritten.stat().map_err(|_| "stat overwritten")?.size, 3);
+            let read = overwritten.read_at(0, &mut content).map_err(|_| "read overwritten")?;
+            kassert_eq!(&content[..read], b"new");
+
+            // Session 2 creates a file in and deletes session 1's file from session 1's subdirectory.
+            let from_two = create(b"/agent/sub/from-two.txt").map_err(|_| "session 2 create in sub")?;
+            kassert_eq!(from_two.write_at(0, b"two\n"), Ok(4));
+            kassert_eq!(owner_mode(from_two.as_ref())?, (UID_B, AGENT_GID, 0o664));
+            ops::unlink_at(&ext.tables, None, b"/agent/sub/nested.txt", false)
+                .map_err(|_| "session 2 delete nested")?;
+            kassert!(gone(b"/agent/sub/nested.txt"));
+
+            // A third identity without AGENT_GID gets EACCES on writes, creates, renames and deletes.
+            let outsider = Creds::sandbox(UID_OTHER, UID_OTHER, 0).map_err(|_| "outsider creds")?;
+            p.update_creds(|_| Ok((outsider.clone(), ()))).map_err(|_| "creds outsider")?;
+            kassert_eq!(append(b"/agent/renamed.txt").err(), Some(VfsError::Acces));
+            kassert_eq!(create(b"/agent/sub/outsider.txt").err(), Some(VfsError::Acces));
+            kassert_eq!(
+                ops::rename_at2(
+                    &ext.tables,
+                    None,
+                    b"/agent/renamed.txt",
+                    None,
+                    b"/agent/stolen.txt",
+                    RenameFlags::default(),
+                )
+                .err(),
+                Some(VfsError::Acces)
+            );
+            kassert_eq!(ops::unlink_at(&ext.tables, None, b"/agent/renamed.txt", false).err(), Some(VfsError::Acces));
+
+            // Session 2 can also delete session 1's renamed file in the workspace root.
+            p.update_creds(|_| Ok((creds_b.clone(), ()))).map_err(|_| "restore session 2")?;
+            ops::unlink_at(&ext.tables, None, b"/agent/renamed.txt", false).map_err(|_| "session 2 delete renamed")?;
+            kassert!(gone(b"/agent/renamed.txt"));
+            Ok(())
+        })?
     }
 );

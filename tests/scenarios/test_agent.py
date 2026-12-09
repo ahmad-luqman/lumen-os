@@ -132,8 +132,8 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
 
     # Shard 4: see the budget method and measured baseline above require_heavy_shard
     # in lumen_harness/__init__.py. This gate is included in that baseline.
-    # Its ~20.3-minute worst-case watchdog sum is boot 120 + dhcp 60 + start 120 +
-    # request 480 + done 120 + undo 120 + verify 120 + 6 commands at 10 + quit 15 = 1215 s.
+    # Its ~20.4-minute worst-case watchdog sum is boot 120 + dhcp 60 + start 120 +
+    # request 480 + done 120 + undo 120 + verify 120 + 7 commands at 10 + quit 15 = 1225 s.
     require_heavy_shard("agent-heavy", 4)
     source = require_image(BUILD_DIR / "alpine-agent.ext4", "make deps-agent rootfs-agent")
     mock = MockClaude()
@@ -191,7 +191,10 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
                 f"Answer: agent allow {request['request']} 10.0.2.100:80"
                 f" | agent deny {request['request']}" in m.output[start:]
             ), m.output[start:]
-            assert "NoEnt" not in agent_run("vfstest stat /srv/agent/hello.txt")
+            workspace_stat = agent_run("vfstest stat /srv/agent")
+            assert "mode=2775" in workspace_stat, workspace_stat
+            hello_stat = agent_run("vfstest stat /srv/agent/hello.txt")
+            assert "NoEnt" not in hello_stat and "mode=0664" in hello_stat, hello_stat
             assert "hello from Claude" in agent_run("vfstest cat /srv/agent/hello.txt")
             assert "peer does not match" in agent_run(
                 f"agent allow {request['request']} 10.0.2.100:81"
@@ -230,7 +233,13 @@ def test_userspace_agent_undo_and_capability_denial(boot, tmp_path):
             ], listing
             steps = list(re.finditer(AGENT_STEP, m.output[start:], re.MULTILINE))
             assert [match["tool"] for match in steps] == ["write_file", "run", "request_grant"]
-            assert f'[agent {n}] run: {{"code":1' in m.output[start:]
+            run_line = re.search(rf"\[agent {n}\] run: \{{[^\n]*", m.output[start:])
+            assert (
+                run_line
+                and '"code":1' in run_line[0]
+                # The line is JSON, and the console escapes its backslash: a JSON newline escape arrives as \x5cn.
+                and re.search(r'(?:"|\\x5cn)99000\\x5cn', run_line[0])
+            ), m.output[start:]
             assert len(mock.requests) == 4 and net.accepted("http") == 0
         finally:
             m.qmp().command("quit")
