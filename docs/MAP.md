@@ -2776,7 +2776,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the stale cwd/dirfd. `test_sandbox.py` drives the credential, escape, net,
   and mem probes, and `test_fs.py` drives `m11_undo`.
 - `tools/linux-m12/wl_probe.c` (#695): static musl C Wayland wire-protocol
-  probe built with `zig cc` (`build/linux/wl_probe`) and staged at
+  probe built with `zig cc` (`build/gui/wl_probe`, outside `build/linux` so the other images don't pick it up) and staged at
   `/usr/local/bin/wl_probe` in `build/alpine-gui.ext4`. Speaks the Wayland core
   and xdg-shell wire protocols directly (no libwayland) over
   `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, with `paint` (64x48 XRGB8888 four-quadrant

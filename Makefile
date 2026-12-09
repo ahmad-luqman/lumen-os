@@ -151,8 +151,10 @@ $(BUILD)/linux/m11_xray: tools/linux-m11/m11_xray.c
 	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -pthread -Wall -Wextra -Werror $< -o $@
 
 # M12 (#695): static Wayland wire-protocol probe, staged in alpine-gui.ext4.
-$(BUILD)/linux/wl_probe: tools/linux-m12/wl_probe.c
-	@mkdir -p $(BUILD)/linux
+# Not under build/linux: mkrootfs.sh and mkrootfs-dev.sh copy all of
+# build/linux/*, so a probe built there would change those images.
+$(BUILD)/gui/wl_probe: tools/linux-m12/wl_probe.c
+	@mkdir -p $(BUILD)/gui
 	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
 
 LINUX_TEST_BINS := $(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_xray $(BUILD)/linux/m11_undo $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7_vfs $(BUILD)/linux/libm7.so $(M8_LINUX_OUT) $(BUILD)/linux/m8_post_m10 $(M9_LINUX_OUT) $(M11_LINUX_OUT) $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem
@@ -433,7 +435,7 @@ deps-gui: ## Download the Alpine GUI image's pinned packages (tools/alpine-gui.l
 	@mkdir -p $(BUILD)/deps/alpine-gui
 	@cmp -s tools/alpine-gui.lock $(BUILD)/deps/alpine-gui/.lock || cp tools/alpine-gui.lock $(BUILD)/deps/alpine-gui/.lock
 
-$(BUILD)/alpine-gui.ext4: tools/mkrootfs-gui.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-gui/.lock $(BUILD)/deps/alpine-minirootfs/.version $(BUILD)/linux/wl_probe
+$(BUILD)/alpine-gui.ext4: tools/mkrootfs-gui.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-gui/.lock $(BUILD)/deps/alpine-minirootfs/.version $(BUILD)/gui/wl_probe
 	tools/mkrootfs-gui.sh $@
 
 rootfs-gui: $(BUILD)/alpine-gui.ext4 ## Build the deterministic Alpine GUI image (weston-simple-shm, wl_probe) for M12

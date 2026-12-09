@@ -5,7 +5,7 @@
 #
 # The minirootfs (build/deps/alpine-minirootfs/, `make deps`) plus the packages
 # in tools/alpine-gui.lock (build/deps/alpine-gui/, `make deps-gui`: filtered
-# weston-simple-shm and its library closure), plus build/linux/wl_probe staged
+# weston-simple-shm and its library closure), plus build/gui/wl_probe staged
 # at /usr/local/bin/wl_probe.
 set -euo pipefail
 
@@ -14,7 +14,7 @@ OUT=${1:-$ROOT/build/alpine-gui.ext4}
 MINIROOTFS="$ROOT/build/deps/alpine-minirootfs"
 APK_DIR="$ROOT/build/deps/alpine-gui"
 LOCK="$ROOT/tools/alpine-gui.lock"
-WL_PROBE="$ROOT/build/linux/wl_probe"
+WL_PROBE="$ROOT/build/gui/wl_probe"
 
 # mkrootfs-dev.sh's UUID with "12" (3132) for "M8" (4d38).
 FIXED_UUID=4c756d65-6e2d-3132-8000-000000000001

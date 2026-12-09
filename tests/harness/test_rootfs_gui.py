@@ -702,7 +702,7 @@ def test_make_gui_targets_and_run_gui_switch():
     assert (
         "tools/fetch-alpine-packages.sh tools/alpine-gui.lock build/deps/alpine-gui" in dry.stdout
     )
-    assert "tools/linux-m12/wl_probe.c -o build/linux/wl_probe" in dry.stdout
+    assert "tools/linux-m12/wl_probe.c -o build/gui/wl_probe" in dry.stdout
     assert "tools/mkrootfs-gui.sh build/alpine-gui.ext4" in dry.stdout
 
     run_gui = subprocess.run(
