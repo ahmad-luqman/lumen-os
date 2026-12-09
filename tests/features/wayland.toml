@@ -1,0 +1,11 @@
+# M12 W1 (#694). Later bridge lanes append their own feature rows.
+
+[[feature]]
+name = "Bounded Wayland wire codec: framing, descriptors, frame-bound fd batches, object versions/deprecations and atomic reuse, protocol errors, shm/transform/damage helpers and seeded allocation/fd-conservation fuzzing"
+milestone = "M12"
+tests = ["cargo:lumen-wayland"]
+
+[[feature]]
+name = "Pinned Wayland and xdg-shell protocol tables regenerate deterministically without build dependencies"
+milestone = "M12"
+tests = ["harness:test_wayland_tables::test_wayland_tables_regenerate"]

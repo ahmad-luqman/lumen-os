@@ -777,6 +777,10 @@ name = "lumen-vm"
 version = "0.0.1"
 
 [[package]]
+name = "lumen-wayland"
+version = "0.0.1"
+
+[[package]]
 name = "lumen-wm"
 version = "0.0.1"
 dependencies = [
