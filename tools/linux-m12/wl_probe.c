@@ -1064,9 +1064,12 @@ typedef bool (*pump_pred_fn)(const struct wl_client *c);
 
 static bool pump_until(struct wl_client *c, pump_pred_fn done) {
     drain_buffered_events(c);
+    /* A toplevel close also ends the wait: paint's callback and release waits
+     * must not outlive a closed window (it exits 0, as documented). */
     while (!done(c)
            && !c->got_error
            && !c->malformed
+           && !c->toplevel_closed
            && (!c->closed || c->rx_drain_on_close)) {
         if (pump_once(c, &g_wait_mask) <= 0) {
             break;
