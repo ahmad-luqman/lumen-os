@@ -307,7 +307,7 @@ fn open_window_slot() -> Result<(WindowHandle, u32), String> {
     let title = format!("Terminal-{n}");
     let (w, h) = client_size();
     let (x, y) = corner(n);
-    match desktop::open_window_at(&title, w, h, x, y) {
+    match desktop::open_window_at(&title, w, h, x, y, crate::desktop::Focus::Take) {
         Ok(handle) => Ok((handle, n)),
         Err(e) => {
             rollback_opened(n);
@@ -1328,7 +1328,7 @@ impl Drop for CloseAfter {
 /// focus gain (from the opening) and theme read, for the ktests.
 #[cfg(feature = "ktest")]
 fn test_shared(d: &desktop::Desktop) -> Result<(Arc<Shared>, WindowHandle), &'static str> {
-    let mut h = d.open_window("t", 64, 64).map_err(|_| "a window")?;
+    let mut h = d.open_window("t", 64, 64, crate::desktop::Focus::Take).map_err(|_| "a window")?;
     while h.next_event().is_some() {}
     let shared = Shared::new(h.id(), h.waker());
     Ok((shared, h))
@@ -1381,7 +1381,7 @@ fn start_pty_test(
     spawn_child: impl FnOnce(Arc<Tty>, Waker) -> Result<SpawnedElf, &'static str>,
 ) -> Result<StartedPty, &'static str> {
     let (w, h_px) = client_size();
-    let h = d.open_window(name, w, h_px).map_err(|_| "open window")?;
+    let h = d.open_window(name, w, h_px, crate::desktop::Focus::Take).map_err(|_| "open window")?;
     let id = h.id();
     let shared = Shared::new_pty(id, h.waker());
     let (tty, master) = test_pty()?;
@@ -2299,7 +2299,7 @@ crate::ktest!(
         use crate::kassert_eq;
         let d = desktop::Desktop::without_screen();
         let (w, h_px) = client_size();
-        let h = d.open_window("pty-dsr", w, h_px).map_err(|_| "open window")?;
+        let h = d.open_window("pty-dsr", w, h_px, crate::desktop::Focus::Take).map_err(|_| "open window")?;
         let shared = Shared::new_pty(h.id(), h.waker());
         let (tty, mut master) = test_pty()?;
         tty.unlock_slave();
@@ -2347,7 +2347,7 @@ crate::ktest!(
         let StartedPty { id, shared, tty, owner: owner_thread, .. } = start_pty_test(&d, "pty-unfoc", |tty, waker| {
             // Open a second window before starting the owner so `pty-unfoc`
             // immediately loses focus.
-            other = Some(d.open_window("other", 64, 64).map_err(|_| "open other window")?);
+            other = Some(d.open_window("other", 64, 64, crate::desktop::Focus::Take).map_err(|_| "open other window")?);
             // Child: sleeps 150 ms so the unfocused owner parks with `deadline = None`,
             // writes "late\n" (wakes owner solely via `subscribe_poll`), closes all
             // three slave fds so no tty event occurs at exit, sleeps another 150 ms

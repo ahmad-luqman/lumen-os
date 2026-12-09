@@ -429,7 +429,7 @@ fn every_role_and_action_kind_is_listed_once() {
     // compile time), up to the last variant; every action any role lists
     // parses by its name (an `ActionKind` left out of `ALL` wouldn't), and
     // `NoSuchAction` names them all.
-    assert_eq!(Role::ALL.len(), Role::Table.index() + 1);
+    assert_eq!(Role::ALL.len(), Role::Surface.index() + 1);
     assert_eq!(ActionKind::ALL.len(), ActionKind::Resize.index() + 1);
     for role in Role::ALL {
         for &kind in role.actions() {

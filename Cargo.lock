@@ -605,6 +605,7 @@ dependencies = [
  "lumen-unix",
  "lumen-vfs",
  "lumen-vm",
+ "lumen-wayland",
  "lumen-wm",
  "noto-sans-mono-bitmap",
  "pc-keyboard",

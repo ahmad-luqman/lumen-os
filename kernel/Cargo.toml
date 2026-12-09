@@ -59,6 +59,7 @@ lumen-ui.workspace = true
 lumen-unix.workspace = true
 lumen-vfs.workspace = true
 lumen-vm.workspace = true
+lumen-wayland.workspace = true
 lumen-wm.workspace = true
 noto-sans-mono-bitmap.workspace = true
 pc-keyboard.workspace = true

@@ -116,7 +116,7 @@ impl AppWindow {
 
     /// Its title, as the desktop shows it (for the ktests).
     #[cfg(feature = "ktest")]
-    pub(super) fn title(&self) -> &str {
+    pub(super) fn title(&self) -> alloc::sync::Arc<str> {
         self.handle.title()
     }
 
@@ -647,7 +647,9 @@ fn probe_window(d: &desktop::Desktop) -> Result<(AppWindow, NodeId, NodeId), &'s
         Node::List { common: common(3, "Files"), focused: false, selected: None, items },
     ])
     .map_err(|_| "a valid tree")?;
-    let handle = d.open_window_with("probe", 8, 8, desktop::Requests::OneAtATime).map_err(|_| "a window")?;
+    let handle = d
+        .open_window_with("probe", 8, 8, desktop::Requests::OneAtATime, crate::desktop::Focus::Take)
+        .map_err(|_| "a window")?;
     let mut win = AppWindow::new(handle, 8, 8, Surface::new(8, 8));
     let (top, rows) = win.ids.remap(&tree, NodeId::fresh);
     win.handle.publish(top, rows);

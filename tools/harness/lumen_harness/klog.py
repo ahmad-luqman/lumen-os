@@ -383,3 +383,25 @@ AGENT_STEP = r"INFO  agent: agent (?P<number>\d+) step (?P<step>\d+): (?P<tool>[
 AGENT_REQUEST = r"INFO  agent: agent (?P<number>\d+) asks to connect to (?P<peer>[0-9.]+:\d+) \(request (?P<request>\d+\.\d+)\)$"
 AGENT_DECISION = r"INFO  agent: agent (?P<number>\d+): request (?P<request>\d+\.\d+) (?P<decision>allowed|denied) by the user$"
 AGENT_DONE = r"INFO  agent: agent (?P<number>\d+) done: (?P<status>[a-z_]+)$"
+
+# M12 W2 (#696): Wayland lifecycle and bounded-client failures.
+WAYLAND_LISTENING_INFO = r"INFO  wayland: listening on /tmp/wayland-0$"
+WAYLAND_CONNECTED_INFO = r"INFO  wayland: client pid (?P<pid>\d+) \((?P<comm>[^\n]*)\) connected$"
+WAYLAND_WINDOW_INFO = (
+    r"INFO  wayland: client pid (?P<pid>\d+): window (?P<window>\d+) opened \((?P<title>[^\n]*)\)$"
+)
+WAYLAND_DISCONNECTED_INFO = (
+    r"INFO  wayland: client pid (?P<pid>\d+) disconnected: (?P<reason>[^\n]*)$"
+)
+WAYLAND_BOUND_DEBUG = (
+    r"DEBUG wayland: client pid (?P<pid>\d+) bound (?P<interface>\w+) v(?P<version>\d+)$"
+)
+WAYLAND_REFUSED_WARN = r"WARN  wayland: refusing client pid (?P<pid>\d+): (?P<reason>[^\n]*)$"
+WAYLAND_BACKLOG_WARN = r"WARN  wayland: client pid (?P<pid>\d+) is not reading: dropped$"
+WAYLAND_STOPPED_INFO = r"INFO  wayland: stopped$"
+
+WAYLAND_ACCEPT_WARN = r"WARN  wayland: accept: errno (?P<errno>\d+)$"
+WAYLAND_ENCODER_ERROR = r"ERROR wayland: client pid (?P<pid>\d+): encoder bug: (?P<error>[^\n]*)$"
+WAYLAND_ERROR_EVENT_WARN = (
+    r"WARN  wayland: client pid (?P<pid>\d+): error event: (?P<error>[^\n]*)$"
+)

@@ -310,6 +310,21 @@ impl InFlightFile {
         Self(ManuallyDrop::new(Arc::new(file)), None)
     }
 
+    /// Own a fresh kernel file as a queueable right charged to uid zero.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        allow(dead_code, reason = "kernel-created rights, ktests only until W3's keymaps (#697)")
+    )]
+    pub fn from_kernel(file: KernelFile) -> Self {
+        Self(ManuallyDrop::new(Arc::new(file)), Some(super::unix_gc::user_counter(0)))
+    }
+
+    /// Duplicate a counted reference, including the unix collector's barrier.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "ktests only until W3 keymaps (#697)"))]
+    pub fn kernel_clone(&self) -> Result<Self, u32> {
+        super::unix_gc::peek_clone(core::slice::from_ref(self))?.pop().ok_or(errno::ENOMEM)
+    }
+
     /// Borrow the underlying open file description.
     #[allow(dead_code)] // used by C2 (`unix_gc`) and ktests
     pub fn file(&self) -> &KernelFile {
@@ -379,8 +394,8 @@ pub struct SendIo<'a> {
     pub nonblock: bool,
 }
 
-#[cfg(feature = "ktest")]
 impl<'a> SendIo<'a> {
+    /// Defaults to MSG_NOSIGNAL, protecting kernel senders from SIGPIPE.
     pub fn kernel(buf: &'a [u8], nonblock: bool) -> Self {
         Self {
             under_pipe_lock: false,
@@ -389,7 +404,7 @@ impl<'a> SendIo<'a> {
             named: false,
             rights: Vec::new(),
             creds: None,
-            flags: 0,
+            flags: crate::linux::net::MSG_NOSIGNAL,
             nonblock,
         }
     }

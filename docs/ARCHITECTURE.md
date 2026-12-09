@@ -16763,7 +16763,8 @@ from what they compare.
 | a resize reply's lock (`ResizeReply`, #652) | the `Option<Result<(), String>>` reply slot and its `WaitQueue` | storing/taking the reply (a leaf: never held across `wake_all`; the waiter's predicate takes it under the wait queue's lock) |
 | `desktop::BOOT_WALLPAPER` | the embedded wallpaper's decode, once done (#154) | a read or a write of two `Arc`s (a leaf: nothing allocated or freed under it) |
 | `desktop::DONE`'s wait-queue lock | the threads waiting for an answer, for the compositor to catch up, or for a window `ui invoke <root> close` closes (`close_window`) | a wake, or a wait's predicate, which takes `COMPOSITOR` (so this lock comes before it, and no wake is made holding `COMPOSITOR`) |
-| `wayland::SERVER` (M12, #693) | the listener, the client slots and their counters, the Wayland window and memory totals | a slot reserved or freed, a counter read for `wayland status` (a leaf: no socket or file I/O, nothing else taken under it) |
+| `wayland::SERVER` (M12, #693) | the server's state (`Stopped`, `Running`, `Stopping`) and its running `Hub` | `wayland start`/`stop`/`status` change or read it (a leaf: dropped before any join, socket call or `Hub::clients`) |
+| `Hub::clients` (M12, #703) | the client slots, their counters and wake handles, the Wayland window and memory totals | a slot reserved or freed, a window or surface charged (`Hub::charge`), a counter read for `wayland status` (a leaf: no socket or file I/O, nothing else taken under it; sockets and fds are dropped after it) |
 | a Wayland client's `WaitSet` queue (M12, #693) | the threads waiting on the set (its fired flag is atomic) | a wait or a wake (a leaf: fired after the desktop, window and socket locks are released, except the socket's poll waker, which takes only this lock under its `PollHead` subscriber lock) |
 | `term`'s screen lock | the terminals; and each row the compositor presents | one row of a present: at most 800 holds for a full present |
 
@@ -17899,19 +17900,27 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
     `cfg(feature = "ktest")`.
   - `InFlightFile::from_kernel(file)` (W2) makes a descriptor the kernel
     created queueable, charged to uid 0: `from_fresh` carries no charge,
-    and the stream queue `expect`s one (`sock.rs:289-311`).
+    and the stream queue `expect`s one (`sock.rs:289-311`). Unread rights
+    the kernel sent (W3's keymaps) therefore count toward root's in-flight
+    cap; the fd budget bounds them.
+  - `SendIo::kernel` sets `MSG_NOSIGNAL`, and `epipe` sends no `SIGPIPE`
+    to a thread with no Linux thread, so a kernel thread never takes one.
     `kernel_clone()` makes another counted reference for each send.
 - **Accepting:** the `wayland-accept` kernel thread blocks in `accept`. It
   reads the peer's `SO_PEERCRED` and starts one `wayland-<pid>` thread per
   client.
   - At most 8 clients, and at most 4 per uid. A connection past either cap
     is closed at once with `WARN  wayland: refusing client pid P: <why>`.
-  - A slot is reserved under `SERVER`, only while the stop flag is clear,
+  - A slot is reserved under `Hub::clients`, only while the stop flag is clear,
     before the thread starts. A failed thread spawn frees it and closes the
     connection. A slot is freed once its thread has finished
     (`JoinHandle::is_finished`). Each client's counters are atomics, so
-    `wayland status` copies them under `SERVER` and prints after releasing
-    it.
+    `wayland status` copies them under `Hub::clients` and prints after
+    releasing it.
+  - An `accept` error other than the shut-down listener's `EINVAL` is
+    logged (`WARN  wayland: accept: errno N`, rate-limited) and the loop
+    goes on. A failed `SO_PEERCRED` or thread spawn is a refusal with its
+    reason.
   - The accept loop checks the stop flag after every `accept` return,
     because a shut-down listener still returns a connection already queued.
     A client thread checks it before its first wait.
@@ -17943,7 +17952,8 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
     that each of its windows holds by `Arc`. So a wake reaches the set even
     while the client thread is busy.
   - Each of the client's windows is opened into it
-    (`Desktop::open_window_in(&WaitSet, …)`). A new `Window::notify()` sits
+    (`Desktop::open_window_in_since(&WaitSet, title, size, focus, keys)`;
+    the key check is made at insertion). A new `Window::notify()` sits
     beside each of the four sites that wake a window's owner today
     (`events.wake_all()`, including `switch_theme`'s), and fires the set.
     It never sets `poked`. A present for a window that wants one fires it
@@ -17954,7 +17964,10 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
     writable while output is queued. Without the writable case, bytes left
     in the outgoing buffer after a full socket would never be sent, and both
     sides would wait forever.
-  - The server's stop flag fires it too.
+  - The server's stop flag fires it too: each slot keeps its set's wake
+    handle, and `wayland stop` fires it in step 3 of "Stopping" (after the
+    accept thread is joined, so the slots are stable), before shutting that
+    client's socket down.
   - The socket's poll waker sets the fired flag lock-free, as `SockPollWait`
     does, and wakes the set's queue. It runs under a `PollHead`
     subscriber lock, so it takes nothing else.
@@ -17979,12 +17992,13 @@ stop) runs the same steps on the client thread, with no lock held:
 4. drop every window handle and every `InFlightFile`.
 
 **Stopping.** `wayland stop` runs in this order:
-1. under `SERVER`, set the state to `Stopping` and the stop flag (its
-   atomic mirror is what waits read);
+1. under `SERVER`, set the state to `Stopping`; after releasing it, store
+   the hub's atomic stop flag (what waits read);
 2. `shutdown` the listener, so `accept` returns `EINVAL` once its queue is
    empty, and join `wayland-accept`;
-3. `shutdown` every client socket, which fires each client's set;
-4. join every client thread, with `SERVER` not held. A client thread that
+3. for every client, copied out of `Hub::clients`: fire its set, then
+   `shutdown` its socket;
+4. join every client thread, with neither lock held. A client thread that
    exits with the stop flag set logs the reason `stopped`, whatever woke
    it;
 5. `release()` the listener;
@@ -17995,11 +18009,13 @@ stop) runs the same steps on the client thread, with no lock held:
 checks in libwayland's order, posting each error on the registry
 (`wayland-server.c:991-1026`): an unknown name is `invalid_object`
 "invalid global iface (N)", an interface that doesn't match the name's is
-`invalid_object` "invalid interface for global N: have A, wanted B",
+`invalid_object` "invalid interface for global N: have A, wanted B"
+(A the interface the client named, B the global's),
 version 0 is `invalid_object` "invalid version for global iface (N): 0 is
 not a valid version", and a version above the global's is
 `invalid_object` "invalid version for global iface (N): have H, wanted
-W".
+W" (H the global's version, W the one asked for; libwayland's argument
+order, `wayland-server.c:1018-1022`).
 
 | Global | Version | Notes |
 |---|---|---|
@@ -18047,6 +18063,18 @@ Each bind logs `DEBUG wayland: client pid P bound <iface> vN`.
   - It then sends `wl_buffer.release` at once. The pixels are copied, so
     the client may reuse the buffer, as Weston's shm path does after its
     upload.
+  - **Pixels are copied only from the buffer the commit attaches.** A
+    commit without a new attach copies nothing: the window keeps its
+    pixels, presents, and answers its callbacks. A geometry change without
+    a new buffer keeps the old pixels; newly exposed parts are black.
+  - The window remembers what its pixels were copied from: the effective
+    geometry, buffer scale, buffer transform and buffer size. An attach
+    copies the whole window unless all four match the last full copy; a
+    resize without an attach forgets them, so the next attach refills.
+  - Damage whose rectangles cover more than the window's area is copied as
+    their bounding box. Each source row span is one `read_at`, for every
+    scale and transform. The client thread checks the stop flag after each
+    message and each copied row.
 - **A short read, or a read error,** means the client shrank the file under
   a live buffer. The server sends `wl_display.error(buffer, invalid_fd,
   "error accessing SHM buffer")`, libwayland's text (`wayland-shm.c:693`),
@@ -18065,8 +18093,10 @@ Each bind logs `DEBUG wayland: client pid P bound <iface> vN`.
   that size.
   - A scale above 1 is sampled nearest-pixel. The output has scale 1, so
     clients don't ask for one.
-  - Attach offsets, damage rectangles and window geometry are clipped to
-    the surface with saturating arithmetic before any copy.
+  - Damage rectangles and window geometry are clipped to the surface with
+    saturating arithmetic before any copy.
+  - **Attach offsets are ignored** for toplevels (Lumen departs: Weston
+    would move the window; a Lumen window doesn't move by its client).
 
 **Windows.**
 - `xdg_wm_base.get_xdg_surface` then `get_toplevel` makes a toplevel, but
@@ -18091,7 +18121,7 @@ Each bind logs `DEBUG wayland: client pid P bound <iface> vN`.
   newest state and sends it after the next ack. A slow or stopped client
   is never killed for the server's own configures.
 - **The first commit with a buffer** opens the window with
-  `WaitSet::open_window(title, w, h, focus)`.
+  `Desktop::open_window_in_since` (above).
   - The title is the toplevel's title, else its app id, else `wayland`.
   - A window takes the focus (`Focus::Take`) only if it is its
     connection's first window ever, and no key event has reached the
@@ -18107,20 +18137,37 @@ Each bind logs `DEBUG wayland: client pid P bound <iface> vN`.
     opens per connection (**Lumen departs:** weston has none of these
     caps).
 - A commit with a new buffer size calls `WindowHandle::resize`.
-- **A commit with a null buffer unmaps.** The handle is dropped, and the
-  window closes.
+- **A commit with a null buffer unmaps a mapped window.** The handle is
+  dropped, and the window closes. On a surface not yet mapped, a null
+  commit acts as a bufferless commit (the initial configure is sent if it
+  wasn't yet).
+- **Unmapping** (a null commit on a mapped window, or `xdg_toplevel.destroy`)
+  is one step: the window is dropped; the frame callbacks waiting for its
+  present are kept and answered at the next present or surface destroy;
+  `focused`, `configured` and `acked` are reset; the map epoch advances.
   The toplevel returns to its just-created state, so the next commit with
   no buffer gets a fresh configure sequence. The next buffer opens a new
   window, with a new id (ids are never reused in a boot).
+  - Serials sent before an unmap stay valid: acking one is accepted, but
+    doesn't count as the ack for the new map. When the cap of 16 is hit,
+    the oldest serial from before the unmap is dropped to make room, so a
+    remap's configure is never held back by them.
+- **A commit on an xdg_surface with no role object** is
+  `xdg_surface.error not_constructed` (1).
+- **A buffer committed to a role-less surface or a popup** is released at
+  once, and its frame callbacks are answered (with the current time); it is
+  never shown.
 - `set_title` updates the window's title, through the new setter.
 - `set_window_geometry` sets the part of the surface the window shows. A
   width or height ≤ 0 is `xdg_surface.error invalid_size`
   (`xdg-shell.xml:548-550`). W2 applies it; GTK's shadow margins need it in
   W4.
 - `set_minimized` minimizes the window (`lumen-wm`'s minimize).
-- `set_maximized`, `set_fullscreen`, `move`, `resize`, `set_parent` and
-  the size hints are accepted and ignored. A configure follows, as the
-  protocol asks.
+- `set_maximized`, `unset_maximized`, `set_fullscreen` and
+  `unset_fullscreen` are ignored, and a configure follows, as the protocol
+  asks. `move`, `resize`, `set_parent`, `show_window_menu` and the size
+  hints are accepted with no event (a configure after a size hint would
+  loop with a toolkit that re-sends its hints on configure).
 - **Focus:** on `FocusGained` and `FocusLost`, the server sends a configure
   with and without `activated`.
 - **Close:** the close box or `ui invoke <root> close` sends
@@ -18179,11 +18226,11 @@ read outside its pool, or block another client or the compositor.
 | Outstanding configures | 16 per client | configure send | coalesced, never an error |
 | Region and damage | 32 rects, then their bounding box | `damage::Region` | merged, never an error |
 | Title and app id | 256 bytes, UTF-8, no control characters, bidi controls (U+061C, U+200E-200F, U+202A-202E, U+2066-2069), zero-width or invisible characters (U+200B-200D, U+2060-2064, U+FEFF) or line/paragraph separators (U+2028-2029) | `set_title`, `set_app_id` | cut, or replaced with U+FFFD; bad UTF-8 is `invalid_method` |
-| Windows | 4 per client, 8 per uid, 16 in all; 1024 opens per connection | `Desktop::open_window_in` | `no_memory` |
-| Surface memory | 32 MiB per uid, 64 MiB in all (both surfaces of each window, and W4's per-surface copies); one window no bigger than the screen | `Desktop::open_window_in` and `resize` (`try_reserve`) | `no_memory` |
+| Windows | 4 per client, 8 per uid, 16 in all; 1024 opens per connection | `Hub::charge`, before `Desktop::open_window_in_since` (the 1024-open count in `commit`) | `no_memory` |
+| Surface memory | 32 MiB per uid, 64 MiB in all (both surfaces of each window, and W4's per-surface copies); one window no bigger than the screen | `Hub::charge` at open and resize (a refused growth keeps the old size and charge); the screen-size check in `commit` | `no_memory` |
 | Keyboards, pointers | 4 each per client (W3) | `get_keyboard`, `get_pointer` | `no_memory` |
 | Subsurfaces | 16 per tree, depth 4, counted over the whole tree (W4) | `get_subsurface` and `set_parent`-like changes | `no_memory` |
-| Log lines | the refusal and backlog `WARN`s at most once per second; client text in a log line cut to 256 bytes with control characters escaped, and `comm` printed as a `ThreadName` | their log sites | dropped |
+| Log lines | each rate-limited `WARN` kind (refusal, backlog, accept, error event) at most once per second, with its own limiter; client text in a log line cut to 256 bytes with control characters escaped, and `comm` printed as a `ThreadName` | their log sites | dropped |
 
 **Automation.**
 - A Wayland window's root is role `window`, as every window's is. Its
@@ -18198,14 +18245,16 @@ read outside its pool, or block another client or the compositor.
   larger `commits` prove it is drawing.
 
 **Locks.**
-- `wayland::SERVER`, a `SleepMutex<Server>` holding the state
-  (`Stopped`, `Running`, `Stopping`), the stop flag, the listener, the
-  client slots (pid, uid, thread, an `Arc` of the client's atomic counters)
-  and the window and memory totals. It is a leaf: nothing else is taken
-  under it, and no socket or file I/O happens under it. Anything taken out
-  of it (a socket, a slot) is dropped after it is released, since a drop
-  can run the unix GC. It joins section 11's "Locks (#153)" table.
-- The stop flag has an atomic mirror, read without a lock, because a wait
+- `wayland::SERVER`, a `SleepMutex` holding the state (`Stopped`,
+  `Running` with its `Hub`, `Stopping`). It is a leaf, dropped before any
+  join, socket call or `Hub::clients`.
+- `Hub::clients`, a leaf lock holding the client slots (pid, uid, socket,
+  thread, the WaitSet's wake handle, an `Arc` of the client's atomic
+  counters) and the window and memory totals. No socket or file I/O
+  happens under it. Anything taken out of it (a socket, a slot) is dropped
+  after it is released, since a drop can run the unix GC. Both join
+  section 9's lock table.
+- The stop flag is the hub's atomic, read without a lock, because a wait
   predicate runs under a `SpinLock`.
 - Per-client state has no lock: its thread owns it.
 - A `WaitSet`'s queue lock is a leaf, taken only to wait or wake. Its
@@ -18226,13 +18275,25 @@ read outside its pool, or block another client or the compositor.
 - `INFO  wayland: client pid P (comm) connected`
 - `INFO  wayland: client pid P: window N opened (title)`
 - `INFO  wayland: client pid P disconnected: <reason>`. The reason is
-  `hangup`, `stopped`, `not reading`, `oversized message`, `too many
-  descriptors`, or `protocol error on <iface>#<id>: <code> <message>`.
+  `hangup` (EPIPE or ECONNRESET), `errno N` (any other socket error),
+  `stopped`, `not reading`, `oversized message`, `too many descriptors`,
+  `encoder bug`, or `protocol error on <iface>#<id>: <code> <message>`.
 - `DEBUG wayland: client pid P bound <iface> vN` (W4 runs gtk3-demo with
   `lumen.log=wayland=debug` to see them)
 - `WARN  wayland: refusing client pid P: <why>`
 - `WARN  wayland: client pid P is not reading: dropped`
+- `WARN  wayland: accept: errno N` (rate-limited; the loop goes on)
+- `WARN  wayland: client pid P: error event: <error>` (the error event
+  couldn't be encoded; the client is closed)
+- `ERROR wayland: client pid P: encoder bug: <error>` (a server bug: an
+  event the server built was refused by the encoder)
 - `INFO  wayland: stopped`
+
+`wl_display.error`'s message is cut to 127 bytes on a character boundary,
+as libwayland formats it into a 128-byte buffer. An error about a buffer
+that is no longer live (destroyed, or its id reused) is posted as
+`wl_display#1 implementation` (3) with the same text (**Lumen departs:**
+libwayland would post on the dead object, which the encoder refuses).
 
 #### Input: `wl_seat` (W3)
 

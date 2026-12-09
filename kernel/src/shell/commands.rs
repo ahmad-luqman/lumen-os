@@ -166,6 +166,13 @@ pub static COMMANDS: Table<Run> = Table(&[
         run: crate::desktop::command,
     },
     Command {
+        name: "wayland",
+        args: &[&["start", "stop", "status"]],
+        usage: "start|stop|status",
+        about: "the in-kernel Wayland server",
+        run: crate::wayland::command,
+    },
+    Command {
         name: "theme",
         args: &[&["light", "dark"]],
         usage: "[light|dark]",

@@ -43,3 +43,85 @@ tests = [
     "harness:test_rootfs_gui::test_gui_image_builds_the_same_twice",
     "harness:test_ci_config::test_ci_mirrors_caches_and_builds_gui_rootfs",
 ]
+
+
+[[feature]]
+name = "M12 W2 in-kernel Wayland server: bounded clients/windows/memory, configure coalescing, descriptor lifetime, backlog shutdown, presents and stop (#696)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::wayland::client::tests::wayland_refuses_fifth_client_of_a_uid",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_refuses_ninth_client",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_window_caps_per_uid_and_in_all",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_surface_memory_counts_both_surfaces",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_configures_coalesce_at_sixteen",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_stop_logs_stopped_for_every_client",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_window_closes_on_disconnect",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_frame_done_only_after_present",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_short_pool_read_is_invalid_fd",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_backlog_drops_a_client_that_does_not_read",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_received_fds_are_released_on_disconnect",
+]
+
+[[feature]]
+name = "Kernel-thread Unix sockets and SCM_RIGHTS, desktop WaitSet and present sequencing, focus policy and surface automation role (#696)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::net::unix::unix_socket_from_a_kernel_thread",
+    "ktest:lumen_kernel::desktop::desktop_wait_set_loses_no_wakeup",
+    "ktest:lumen_kernel::desktop::desktop_wait_set_present_preserves_a_later_commit",
+    "cargo:lumen-wm", "cargo:lumen-ui", "cargo:lumen-app-api",
+]
+
+[[feature]]
+name = "weston-simple-shm renders; wl_probe exact pixels, partial damage, frames, protocol-error cases and wayland stop/restart (#696)"
+milestone = "M12"
+tests = [
+    "scenario:test_wayland::test_weston_simple_shm_renders",
+    "scenario:test_wayland::test_probe_pixels_and_protocol_errors",
+]
+
+[[feature]]
+name = "Wayland pixel copying applies all eight transforms, scale, geometry and bounded damage; stored regions and escaped log fields (#696)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::wayland::client::tests::wayland_pixels_apply_geometry_scale_transform_and_damage",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_regions_and_log_fields_are_bounded",
+]
+
+[[feature]]
+name = "A Wayland focus request checks intervening desktop keys atomically with window insertion (#696)"
+milestone = "M12"
+tests = ["ktest:lumen_kernel::desktop::desktop_wait_set_focus_checks_keys_at_insertion"]
+
+[[feature]]
+name = "An attached buffer retains its descriptor after destroy without releasing a reused protocol id (#696)"
+milestone = "M12"
+tests = ["ktest:lumen_kernel::wayland::client::tests::wayland_destroyed_buffer_id_can_be_reused_before_commit"]
+
+[[feature]]
+name = "Wayland protocol lifetimes, copy ownership, bounded work, exact errors, accept and wait wakes (#696)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::wayland::client::tests::wayland_toplevel_remap_completes_waiting_callback",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_null_commits_before_mapping_keep_configure",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_old_configures_do_not_starve_remap",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_failed_resize_refunds_reservation",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_copy_fault_preserves_non_buffer_errors",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_disconnect_uses_codec_and_socket_reasons",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_initial_configure_and_size_hints",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_released_pixels_offsets_and_surface_damage",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_geometry_origin_change_recopies_on_attach",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_ack_retirement_and_unmap_epoch",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_resize_keeps_accounting",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_overlapping_damage_reads_once_and_stop_interrupts_batch",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_error_events_survive_long_names_and_dead_buffers",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_title_focus_and_per_client_window_cap",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_protocol_errors_table",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_pool_acceptance_and_descriptor_batch_limit",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_unmapped_callbacks_and_role_lifetimes",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_accept_refuses_fifth_same_uid",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_reading_client_registry_batch",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_output_versions_formats_and_surface_callback_destroy",
+    "ktest:lumen_kernel::desktop::desktop_wait_set_focus_theme_and_idle",
+    "harness:test_klog::test_wayland_log_patterns_match_kernel_strings[*]",
+]

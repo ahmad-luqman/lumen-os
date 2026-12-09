@@ -399,7 +399,7 @@ impl Tree {
                     };
                     Node::Table { common, focused, text: t }
                 }
-                Role::Window | Role::ListItem | Role::MenuItem | Role::Terminal => {
+                Role::Window | Role::ListItem | Role::MenuItem | Role::Terminal | Role::Surface => {
                     return Err(TreeError::Shape { row: i });
                 }
             };
@@ -1061,6 +1061,12 @@ mod tests {
             wrong[item_row] = (wrong[item_row].0, row);
             assert_eq!(Tree::from_automation(&wrong), Err(TreeError::Shape { row: list_row }), "{what}");
         }
+    }
+
+    #[test]
+    fn surface_nodes_cannot_be_published_by_apps() {
+        let node = AutomationNode::surface(NodeId::fresh(), "client", "pid=1", lumen_gfx::Rect::new(0, 0, 1, 1), true);
+        assert_eq!(Tree::from_automation(&[(0, node)]), Err(TreeError::Shape { row: 0 }));
     }
 
     #[test]

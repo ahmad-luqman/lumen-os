@@ -447,7 +447,8 @@ fn draw_bands(bands: Vec<lumen_gfx::BandMut<'_>>, view: View, others: &[usize]) 
 /// more, `lumen_trace::ThreadName`); its id.
 pub fn open_mandelbrot_window() -> Result<u32, String> {
     let (w, h) = MANDEL_WINDOW;
-    let handle = crate::desktop::open_window("Mandelbrot", w, h).map_err(|e| format!("no window: {e}"))?;
+    let handle = crate::desktop::open_window("Mandelbrot", w, h, crate::desktop::Focus::Take)
+        .map_err(|e| format!("no window: {e}"))?;
     let id = handle.id();
     let _detached =
         sched::spawn("desk-mandelbrot", move || mandelbrot_owner(handle)).map_err(|e| format!("no thread: {e}"))?;
@@ -600,7 +601,7 @@ crate::ktest!(
         kassert!(cpus.len() > 1);
         let (w, ht) = (96u32, (cpus.len() + 1) as u32 * BAND.get() as u32 + 3);
         let desktop = crate::desktop::Desktop::without_screen();
-        let mut h = desktop.open_window("Mandelbrot", w, ht).map_err(|_| "no window")?;
+        let mut h = desktop.open_window("Mandelbrot", w, ht, crate::desktop::Focus::Take).map_err(|_| "no window")?;
         let view = View::fit(w as usize, ht as usize, MAX_ITER);
         let mut alone = lumen_gfx::Surface::new(w, ht);
         let one = draw_bands(alone.bands_mut(BAND.get() as u32), view, &[]).map_err(|_| "can't block")?;
@@ -639,7 +640,7 @@ crate::ktest!(
         others.push(missing);
         let (w, ht) = (64u32, (others.len() + 1) as u32 * BAND.get() as u32 + 5);
         let desktop = crate::desktop::Desktop::without_screen();
-        let mut h = desktop.open_window("Mandelbrot", w, ht).map_err(|_| "no window")?;
+        let mut h = desktop.open_window("Mandelbrot", w, ht, crate::desktop::Focus::Take).map_err(|_| "no window")?;
         let view = View::fit(w as usize, ht as usize, MAX_ITER);
         let mut alone = lumen_gfx::Surface::new(w, ht);
         draw_bands(alone.bands_mut(BAND.get() as u32), view, &[]).map_err(|_| "can't block")?;
