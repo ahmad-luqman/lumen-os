@@ -390,6 +390,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   using `Process::rlimit_as_soft` / `current_stack_growth` for `#PF` and
   `StackGrowth::Deny` for `fault_in_writable` and `MADV_POPULATE_*` (#611);
   `StackRole::Moved` stack pages charged in full and never grown (#613);
+  demand stack growth charging only `StackRole::Reservation` pieces in `[page_va, stack_committed)` via `VmaMap::stack_growth_bytes` (#648);
   `mremap` performing `MREMAP_FIXED` destination and shrinking-tail unmaps
   before `vma_to_resize` checks (#631); ktests
   `linux::process::rlimit_as_stack_growth_is_per_clone_vm_process`,
@@ -397,6 +398,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `madvise_preserves_elf_image_bytes_and_execution` (FIXED destination image trim),
   `stack_growth_denied_for_gup_paths`,
   `mremap_moved_stack_preserves_accounting_and_stops_growth`,
+  `stack_growth_past_a_moved_page_charges_only_the_reservation`,
   `mremap_fixed_unmap_order_and_dontunmap_rejection`),
   `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
   `mprotect_with_limits`/`brk_with_limits`, and `mremap` growth checks (#598);
@@ -1496,7 +1498,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
   `map_stack` (`Vma::stack: StackRole { None, Reservation, Moved }`, #613), `unmap`, `protect`/`protect_with_limits`, coalescing,
   `VmLimits`, `StackBounds::uncommitted`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
-  `check_expand`, `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`,
+  `stack_growth_bytes` (#648), `check_expand`, `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`,
   `with_limit_and_data`, #598), and `maps`
   (`write_maps`: `/proc/<pid>/maps` lines, the heap split at the break's
   edges, `[heap]`/`[stack]`, a file's device, inode and path (its bytes,
