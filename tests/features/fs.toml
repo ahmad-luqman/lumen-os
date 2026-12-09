@@ -754,10 +754,11 @@ tests = [
 ]
 
 [[feature]]
-name = "Final inode ownership before the first write (#667): NewInode creation arguments, pure credential hook, no post-create fixup or rollback, SGID inheritance on ext4/tmpfs and memfd constructor ownership"
+name = "Final inode ownership in the first inode write (#667): NewInode creation arguments, side-effect free credential hook, no post-create fixup or rollback, SGID inheritance on ext4/tmpfs and memfd constructor ownership"
 milestone = "post-M11"
 tests = [
     "cargo:lumen-vfs",
+    "cargo:lumen-cred",
     "ktest:lumen_kernel::vfs::ext4::created_inodes_carry_their_final_owner_on_ext4_and_tmpfs",
     "ktest:lumen_kernel::vfs::cred::credentials_create_sgid_parent_search_and_memfd_owner",
 ]

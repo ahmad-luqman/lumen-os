@@ -65,7 +65,10 @@ pub trait FileSystem: Send + Sync {
     }
 }
 
-/// Final identity of a new inode, stored before the inode becomes visible.
+/// Final identity that the filesystem must store in the inode's first write,
+/// before publication. `mode` contains permission and set-ID bits only; the
+/// filesystem adds the type bits and masks these bits with `& 0o7777`.
+/// Symlinks use `uid` and `gid` but ignore `mode`, retaining 0777.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NewInode {
     pub uid: u32,
@@ -237,7 +240,9 @@ pub trait VfsInode: Send + Sync {
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError>;
     /// Store the supplied identity in the first inode write, before publication.
     fn create(&self, name: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError>;
+    /// Store the final identity in the first inode write, before publication.
     fn mkdir(&self, name: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError>;
+    /// Store the final identity in the first inode write, before publication.
     fn mknod(
         &self,
         name: &[u8],

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::cache::{DentryCache, DentryTarget, InodeCache, Released};
 use crate::error::VfsError;
 use crate::fd::{LockFamily, VfsLock};
-use crate::fs::{FileSystem, VfsInode};
+use crate::fs::{FileSystem, NewInode, VfsInode};
 use crate::fsnotify::{FsEvent, FsNotifyHooks};
 use crate::types::{DevId, Ino, InodeType};
 
@@ -557,14 +557,14 @@ impl MountTable {
 /// which a non-cacheable inode never is; `link_at` is safe only because no
 /// writable filesystem has non-cacheable inodes.)
 /// Credential checks run without cache-table locks. The paired new_inode hook
-/// computes the final identity under the rename lock before filesystem creation.
+/// computes ownership under the rename lock before the umask and filesystem creation.
 #[derive(Clone, Copy)]
 pub enum Permission<'a> {
     Access(u8),
     AccessReal(u8),
     Delete(&'a dyn VfsInode),
 }
-type NewInodeHook = fn(&dyn VfsInode, u16, bool) -> Result<crate::NewInode, VfsError>;
+type NewInodeHook = fn(parent: &dyn VfsInode, mode: u16, directory: bool) -> Result<NewInode, VfsError>;
 type PermissionHook = for<'a> fn(&dyn VfsInode, Permission<'a>) -> Result<(), VfsError>;
 
 pub trait VfsCacheOps {
@@ -590,11 +590,9 @@ pub trait VfsCacheOps {
         Ok(None)
     }
 
-    /// Compute final identity before creation; errors must leave the namespace untouched.
-    /// The default is root ownership for standalone host fixtures.
-    fn new_inode(&self, _parent: &dyn VfsInode, mode: u16, _directory: bool) -> Result<crate::NewInode, VfsError> {
-        Ok(crate::NewInode::root(mode))
-    }
+    /// Compute identity from the requested mode before the umask is applied.
+    /// An error returns before the filesystem is called, so no entry is made.
+    fn new_inode(&self, parent: &dyn VfsInode, mode: u16, directory: bool) -> Result<NewInode, VfsError>;
 
     fn mount_policy(&self, _dev: DevId) -> Option<Arc<MountPolicy>> {
         None
@@ -1037,7 +1035,7 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         self.backend.get().inode_path(inode)
     }
 
-    fn new_inode(&self, parent: &dyn VfsInode, mode: u16, directory: bool) -> Result<crate::NewInode, VfsError> {
+    fn new_inode(&self, parent: &dyn VfsInode, mode: u16, directory: bool) -> Result<NewInode, VfsError> {
         (self.new_inode)(parent, mode, directory)
     }
 

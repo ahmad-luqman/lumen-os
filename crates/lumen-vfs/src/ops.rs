@@ -566,9 +566,9 @@ fn open_once<'s>(
                                 return Err(VfsError::NotDir);
                             }
                             creation_writer = parent_writer(env, &target)?;
-                            let eff_mode = (mode & 0o7777) & !umask;
+
                             let (dentry_gen, inode_gen) = env.cache_gens();
-                            match create_owned(env, target.parent(), eff_mode, false, |owner| {
+                            match create_owned(env, target.parent(), mode, umask, false, |owner| {
                                 target.parent().create(name, owner)
                             }) {
                                 Ok(created) => {
@@ -801,12 +801,12 @@ pub fn mkdir_at<'s>(
         Final::Name(name) => name,
     };
     let _writer = parent_writer(env, &target)?;
-    let eff_mode = (mode & 0o1777) & !umask;
+
     let fs_opt = parent_fs(env, &target);
     let mut created_dir: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let dir = create_owned(env, target.parent(), eff_mode, true, |owner| target.parent().mkdir(name, owner))?;
+        let dir = create_owned(env, target.parent(), mode, umask, true, |owner| target.parent().mkdir(name, owner))?;
         created_dir = Some(publish_created_inode(env, target.parent(), name, dir, dentry_gen, inode_gen));
         Ok(())
     };
@@ -847,12 +847,12 @@ pub fn mknod_at<'s>(
         };
     }
     let _writer = parent_writer(env, &target)?;
-    let eff_mode = (mode & 0o7777) & !umask;
+
     let fs_opt = parent_fs(env, &target);
     let mut created_node: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let node = create_owned(env, target.parent(), eff_mode, false, |owner| {
+        let node = create_owned(env, target.parent(), mode, umask, false, |owner| {
             target.parent().mknod(name, inode_type, owner, rdev)
         })?;
         created_node = Some(publish_created_inode(env, target.parent(), name, node, dentry_gen, inode_gen));
@@ -1155,7 +1155,7 @@ pub fn symlink_at<'s>(
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
         let sym =
-            create_owned(env, parent.parent(), 0o777, false, |owner| parent.parent().symlink(name, target, owner))?;
+            create_owned(env, parent.parent(), 0o777, 0, false, |owner| parent.parent().symlink(name, target, owner))?;
         created_sym = Some(publish_created_inode(env, parent.parent(), name, sym, dentry_gen, inode_gen));
         Ok(())
     };
@@ -1579,11 +1579,16 @@ fn create_owned(
     env: &dyn VfsCacheOps,
     parent: &Arc<dyn VfsInode>,
     mode: u16,
+    umask: u16,
     directory: bool,
     create: impl FnOnce(crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError>,
 ) -> Result<Arc<dyn VfsInode>, VfsError> {
     env.permission(&**parent, Permission::Access(3))?;
-    let owner = env.new_inode(&**parent, mode, directory)?;
+    // Linux vfs_prepare_mode strips SGID before masking group execute away.
+    // mkdir discards requested set-ID bits; the hook inherits directory SGID.
+    let mode = mode & if directory { 0o1777 } else { 0o7777 };
+    let mut owner = env.new_inode(&**parent, mode, directory)?;
+    owner.mode &= !(umask & 0o777);
     create(owner)
 }
 

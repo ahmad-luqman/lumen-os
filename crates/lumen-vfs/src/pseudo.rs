@@ -49,7 +49,7 @@ macro_rules! fixed_namespace_ops {
         fn create(
             &self,
             _name: &[u8],
-            _mode: $crate::NewInode,
+            _owner: $crate::NewInode,
         ) -> Result<$crate::pseudo::__Arc<dyn $crate::VfsInode>, $crate::VfsError> {
             Err($crate::VfsError::RoFs)
         }
@@ -57,7 +57,7 @@ macro_rules! fixed_namespace_ops {
         fn mkdir(
             &self,
             _name: &[u8],
-            _mode: $crate::NewInode,
+            _owner: $crate::NewInode,
         ) -> Result<$crate::pseudo::__Arc<dyn $crate::VfsInode>, $crate::VfsError> {
             Err($crate::VfsError::RoFs)
         }
@@ -66,7 +66,7 @@ macro_rules! fixed_namespace_ops {
             &self,
             _name: &[u8],
             _inode_type: $crate::InodeType,
-            _mode: $crate::NewInode,
+            _owner: $crate::NewInode,
             _rdev: $crate::DevId,
         ) -> Result<$crate::pseudo::__Arc<dyn $crate::VfsInode>, $crate::VfsError> {
             Err($crate::VfsError::RoFs)

@@ -14,6 +14,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use lumen_vfs::NewInode;
 use lumen_vfs::{
     AdvisoryLocks, DevId, DirEntry, Escaped, FileSystem, Ino, InodeType, Metadata, RenameFlags, SetTime, Timespec,
     VfsError, VfsInode, next_detached_ino, next_lock_id,
@@ -1009,7 +1010,7 @@ impl TmpfsInode {
     fn new_child(
         shared: &Arc<TmpfsShared>,
         node: Node,
-        owner: lumen_vfs::NewInode,
+        owner: NewInode,
         nlink: u32,
         detached: bool,
         memfd_name: Option<Arc<[u8]>>,
@@ -1247,7 +1248,7 @@ impl VfsInode for TmpfsInode {
         meta.dir()?.children.get(name).map(|c| Arc::clone(c) as Arc<dyn VfsInode>).ok_or(VfsError::NoEnt)
     }
 
-    fn create(&self, name: &[u8], owner: lumen_vfs::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn create(&self, name: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         self.mknod(name, InodeType::File, owner, DevId::default())
     }
 
@@ -1255,7 +1256,7 @@ impl VfsInode for TmpfsInode {
         &self,
         name: &[u8],
         inode_type: InodeType,
-        owner: lumen_vfs::NewInode,
+        owner: NewInode,
         _rdev: DevId,
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
         let node = match inode_type {
@@ -1286,7 +1287,7 @@ impl VfsInode for TmpfsInode {
         Ok(child as Arc<dyn VfsInode>)
     }
 
-    fn mkdir(&self, name: &[u8], owner: lumen_vfs::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn mkdir(&self, name: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -1446,7 +1447,7 @@ impl VfsInode for TmpfsInode {
         Ok(())
     }
 
-    fn symlink(&self, name: &[u8], target: &[u8], owner: lumen_vfs::NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
+    fn symlink(&self, name: &[u8], target: &[u8], owner: NewInode) -> Result<Arc<dyn VfsInode>, VfsError> {
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -1469,7 +1470,7 @@ impl VfsInode for TmpfsInode {
         let child = Self::new_child(
             &self.shared,
             Node::Symlink(Box::from(target)),
-            lumen_vfs::NewInode { mode: 0o777, ..owner },
+            NewInode { mode: 0o777, ..owner },
             1,
             false,
             None,
@@ -1857,7 +1858,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let fs = Tmpfs::new(DevId::makedev(0, 125), 4 * PAGE_SIZE + KTEST_METADATA_ROOM);
         let root = fs.root_inode();
-        let f = root.create(b"map.bin", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
+        let f = root.create(b"map.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         let data_pages = || (fs.used_bytes() - INODE_COST - entry_cost(7)) / PAGE_SIZE;
         let data: Vec<u8> = (0..PAGE_SIZE + 100).map(|i| (i % 251) as u8 | 1).collect();
         kassert_eq!(f.write_at(0, &data).map_err(|_| "write")?, data.len());
@@ -1903,7 +1904,7 @@ crate::ktest!(
         kassert_eq!(mmap_page(&f, 1 << 52).err(), Some(VfsError::Range));
         kassert_eq!(mmap_page(&f, u64::MAX).err(), Some(VfsError::Range));
         kassert_eq!(mmap_page(&root, 0).err(), Some(VfsError::NoDev));
-        let link = root.symlink(b"link", b"map.bin", lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink")?;
+        let link = root.symlink(b"link", b"map.bin", NewInode::root(0o777)).map_err(|_| "symlink")?;
         kassert_eq!(mmap_page(&link, 0).err(), Some(VfsError::NoDev));
         Ok(())
     }
@@ -1931,7 +1932,7 @@ crate::ktest!(
         tables.mount_root(Arc::clone(&fs) as Arc<dyn FileSystem>).map_err(why("mount_root"))?;
         let data: Vec<u8> = (0..2 * PAGE_SIZE + 100).map(|i| (i as u8).wrapping_mul(31) | 1).collect();
         for name in ["kept", "freed"] {
-            let f = fs.root_inode().create(name.as_bytes(), lumen_vfs::NewInode::root(0o644)).map_err(why("create"))?;
+            let f = fs.root_inode().create(name.as_bytes(), NewInode::root(0o644)).map_err(why("create"))?;
             kassert_eq!(f.write_at(0, &data).map_err(why("write"))?, data.len());
         }
         let rd = OpenFlags::from_bits_truncate(OpenFlags::O_RDONLY);
@@ -1978,21 +1979,21 @@ crate::ktest!(
         let name = |i: usize| format!("f{i:07}").into_bytes();
         let mut held = Vec::new();
         for i in 0..N {
-            held.push(root.create(&name(i), lumen_vfs::NewInode::root(0o644)).map_err(|_| "create within the quota")?);
+            held.push(root.create(&name(i), NewInode::root(0o644)).map_err(|_| "create within the quota")?);
         }
         kassert_eq!(fs.used_bytes(), N * file_cost);
         let root_nlink = root.stat().map_err(|_| "stat root")?.nlink;
-        kassert_eq!(root.create(b"one_more", lumen_vfs::NewInode::root(0o644)).err(), Some(VfsError::NoSpc));
-        kassert_eq!(root.mkdir(b"one_more", lumen_vfs::NewInode::root(0o755)).err(), Some(VfsError::NoSpc));
-        kassert_eq!(root.symlink(b"one_more", b"t", lumen_vfs::NewInode::root(0o777)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(root.create(b"one_more", NewInode::root(0o644)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(root.mkdir(b"one_more", NewInode::root(0o755)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(root.symlink(b"one_more", b"t", NewInode::root(0o777)).err(), Some(VfsError::NoSpc));
         kassert_eq!(root.link(b"one_more", &held[1]).err(), Some(VfsError::NoSpc));
         kassert_eq!(root.lookup(b"one_more").err(), Some(VfsError::NoEnt));
         kassert_eq!(fs.used_bytes(), N * file_cost);
         kassert_eq!(held[1].stat().map_err(|_| "stat")?.nlink, 1);
         // An existing name is `Exist`, full or not.
-        kassert_eq!(root.create(&name(1), lumen_vfs::NewInode::root(0o644)).err(), Some(VfsError::Exist));
-        kassert_eq!(root.mkdir(&name(1), lumen_vfs::NewInode::root(0o755)).err(), Some(VfsError::Exist));
-        kassert_eq!(root.symlink(&name(1), b"t", lumen_vfs::NewInode::root(0o777)).err(), Some(VfsError::Exist));
+        kassert_eq!(root.create(&name(1), NewInode::root(0o644)).err(), Some(VfsError::Exist));
+        kassert_eq!(root.mkdir(&name(1), NewInode::root(0o755)).err(), Some(VfsError::Exist));
+        kassert_eq!(root.symlink(&name(1), b"t", NewInode::root(0o777)).err(), Some(VfsError::Exist));
         kassert_eq!(root.link(&name(1), &held[2]).err(), Some(VfsError::Exist));
         // Exchanging two names keeps both, and their charges.
         let exchange = RenameFlags(RenameFlags::EXCHANGE);
@@ -2005,14 +2006,11 @@ crate::ktest!(
         drop(held.remove(0));
         kassert_eq!(fs.used_bytes(), (N - 1) * file_cost);
         // A directory costs a file's room and its maps' (`DIR_COST`) too.
-        kassert_eq!(root.mkdir(b"d0000000", lumen_vfs::NewInode::root(0o755)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(root.mkdir(b"d0000000", NewInode::root(0o755)).err(), Some(VfsError::NoSpc));
         kassert_eq!(root.lookup(b"d0000000").err(), Some(VfsError::NoEnt));
         kassert_eq!(fs.used_bytes(), (N - 1) * file_cost);
         kassert_eq!(root.stat().map_err(|_| "stat root")?.nlink, root_nlink); // no `..` counted
-        held.insert(
-            0,
-            root.create(&name(0), lumen_vfs::NewInode::root(0o644)).map_err(|_| "create in the room freed")?,
-        );
+        held.insert(0, root.create(&name(0), NewInode::root(0o644)).map_err(|_| "create in the room freed")?);
         kassert_eq!(fs.used_bytes(), N * file_cost);
         // A rename over a file frees the old name and the replaced inode.
         held.clear();
@@ -2032,15 +2030,15 @@ crate::ktest!(
         let dir_cost = INODE_COST + DIR_COST + entry_cost(1);
         {
             let fs = Tmpfs::new(DevId::makedev(0, 139), dir_cost - 1);
-            kassert_eq!(fs.root_inode().mkdir(b"d", lumen_vfs::NewInode::root(0o755)).err(), Some(VfsError::NoSpc));
+            kassert_eq!(fs.root_inode().mkdir(b"d", NewInode::root(0o755)).err(), Some(VfsError::NoSpc));
             kassert_eq!(fs.used_bytes(), 0);
         }
         let fs = Tmpfs::new(DevId::makedev(0, 139), dir_cost);
         let root = fs.root_inode();
-        let d = root.mkdir(b"d", lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir within the quota")?;
+        let d = root.mkdir(b"d", NewInode::root(0o755)).map_err(|_| "mkdir within the quota")?;
         kassert_eq!(fs.used_bytes(), dir_cost);
-        kassert_eq!(d.create(b"x", lumen_vfs::NewInode::root(0o644)).err(), Some(VfsError::NoSpc));
-        kassert_eq!(d.symlink(b"x", b"y", lumen_vfs::NewInode::root(0o777)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(d.create(b"x", NewInode::root(0o644)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(d.symlink(b"x", b"y", NewInode::root(0o777)).err(), Some(VfsError::NoSpc));
         root.rmdir(b"d").map_err(|_| "rmdir")?;
         kassert_eq!(fs.used_bytes(), INODE_COST + DIR_COST); // `d` itself, still held
         drop(d);
@@ -2060,7 +2058,7 @@ crate::ktest!(
         let long = |c: u8| [c; 255];
         let fs = Tmpfs::new(DevId::makedev(0, 136), INODE_COST + entry_cost(1) + K * entry_cost(255));
         let root = fs.root_inode();
-        let t = root.create(b"t", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create t")?;
+        let t = root.create(b"t", NewInode::root(0o644)).map_err(|_| "create t")?;
         for c in 0..K as u8 {
             root.link(&long(b'a' + c), &t).map_err(|_| "link within the quota")?;
         }
@@ -2116,18 +2114,17 @@ crate::ktest!(
         let fs = Tmpfs::new(DevId::makedev(0, 137), INODE_COST + entry_cost(1) + T);
         let root = fs.root_inode();
         let target = [b'p'; T];
-        let s =
-            root.symlink(b"s", &target, lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink within the quota")?;
+        let s = root.symlink(b"s", &target, NewInode::root(0o777)).map_err(|_| "symlink within the quota")?;
         kassert_eq!(fs.used_bytes(), INODE_COST + entry_cost(1) + T);
         kassert!(s.readlink().map_err(|_| "readlink")? == target);
-        kassert_eq!(root.symlink(b"r", b"x", lumen_vfs::NewInode::root(0o777)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(root.symlink(b"r", b"x", NewInode::root(0o777)).err(), Some(VfsError::NoSpc));
         root.unlink(b"s").map_err(|_| "unlink s")?;
         drop(s);
         kassert_eq!(fs.used_bytes(), 0);
-        kassert_eq!(root.symlink(b"s", &[b'p'; T + 1], lumen_vfs::NewInode::root(0o777)).err(), Some(VfsError::NoSpc));
+        kassert_eq!(root.symlink(b"s", &[b'p'; T + 1], NewInode::root(0o777)).err(), Some(VfsError::NoSpc));
         kassert_eq!(root.lookup(b"s").err(), Some(VfsError::NoEnt));
         kassert_eq!(fs.used_bytes(), 0);
-        root.symlink(b"s", &target, lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink again")?;
+        root.symlink(b"s", &target, NewInode::root(0o777)).map_err(|_| "symlink again")?;
         Ok(())
     }
 );
@@ -2146,10 +2143,10 @@ crate::ktest!(
         let fs = Tmpfs::new(DevId::makedev(0, 138), 64 * PAGE_SIZE);
         let quota = Arc::clone(&fs.shared.quota);
         let root = fs.root_inode();
-        let sub = root.mkdir(b"sub", lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir sub")?;
-        let f = sub.create(b"file", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create sub/file")?;
+        let sub = root.mkdir(b"sub", NewInode::root(0o755)).map_err(|_| "mkdir sub")?;
+        let f = sub.create(b"file", NewInode::root(0o644)).map_err(|_| "create sub/file")?;
         kassert_eq!(f.write_at(0, &[1u8; 100]).map_err(|_| "write")?, 100);
-        sub.symlink(b"link", b"file", lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink sub/link")?;
+        sub.symlink(b"link", b"file", NewInode::root(0o777)).map_err(|_| "symlink sub/link")?;
         let inodes = 3 * INODE_COST + DIR_COST;
         let target_block = heap_block(b"file".len());
         let at_first = inodes + target_block + entry_cost(3) + 2 * entry_cost(4) + PAGE_SIZE;
@@ -2222,7 +2219,7 @@ crate::ktest!(
         const MIN_FILL: usize = 700;
         let fs = Tmpfs::new(DevId::makedev(0, 141), 1024 * PAGE_SIZE);
         let root = fs.root_inode();
-        root.create(b"a", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create a")?;
+        root.create(b"a", NewInode::root(0o644)).map_err(|_| "create a")?;
         // Zero-padded numbers, so a directory's names sort in the order
         // they are added: both maps then have the same shape.
         let numbered = |i: usize, len: usize| {
@@ -2243,14 +2240,14 @@ crate::ktest!(
         let mut dirs = Vec::with_capacity(DIRS);
 
         let (heap0, quota0) = (heap::stats().used, fs.used_bytes());
-        let big = root.mkdir(b"big", lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir big")?;
+        let big = root.mkdir(b"big", NewInode::root(0o755)).map_err(|_| "mkdir big")?;
         for name in &names[..FILES] {
-            files.push(big.create(name, lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?);
+            files.push(big.create(name, NewInode::root(0o644)).map_err(|_| "create")?);
         }
         for (i, name) in names[FILES..].iter().enumerate() {
             big.link(name, &files[i]).map_err(|_| "link")?;
         }
-        big.symlink(b"s", &target, lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink")?;
+        big.symlink(b"s", &target, NewInode::root(0o777)).map_err(|_| "symlink")?;
         covered("one directory", heap0, quota0, &fs)?;
         for name in names.iter().step_by(2) {
             big.unlink(name).map_err(|_| "unlink")?;
@@ -2259,8 +2256,8 @@ crate::ktest!(
 
         let (heap0, quota0) = (heap::stats().used, fs.used_bytes());
         for name in &dir_names {
-            let d = root.mkdir(name, lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir")?;
-            d.create(b"f", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create f")?;
+            let d = root.mkdir(name, NewInode::root(0o755)).map_err(|_| "mkdir")?;
+            d.create(b"f", NewInode::root(0o644)).map_err(|_| "create f")?;
             dirs.push(d);
         }
         covered("one entry per directory", heap0, quota0, &fs)?;
@@ -2273,8 +2270,8 @@ crate::ktest!(
         // heap falls by exactly those names' blocks, no node freed (were
         // std's split to change, that fails first).
         let (heap0, quota0) = (heap::stats().used, fs.used_bytes());
-        let min = root.mkdir(b"min", lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir min")?;
-        let held = min.create(&min_names[0], lumen_vfs::NewInode::root(0o644)).map_err(|_| "create in min")?;
+        let min = root.mkdir(b"min", NewInode::root(0o755)).map_err(|_| "mkdir min")?;
+        let held = min.create(&min_names[0], NewInode::root(0o644)).map_err(|_| "create in min")?;
         for name in &min_names[1..] {
             min.link(name, &held).map_err(|_| "link in min")?;
         }
@@ -2336,7 +2333,7 @@ crate::ktest!(
         let at = |used_bytes| Some(QuotaUse { used_bytes, limit_bytes: LIMIT });
         kassert_eq!(quota_use(&*dyn_fs), at(0));
         let root = fs.root_inode();
-        let f = root.create(b"q.bin", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create")?;
+        let f = root.create(b"q.bin", NewInode::root(0o644)).map_err(|_| "create")?;
         let file = INODE_COST + entry_cost(5);
         kassert_eq!(quota_use(&*dyn_fs), at(file));
         kassert_eq!(f.write_at(0, &[7u8; PAGE_SIZE + 1]).map_err(|_| "write")?, PAGE_SIZE + 1);
@@ -2373,14 +2370,13 @@ crate::ktest!(
         // inodes (dir, symlink, fifo, socket) reject get/add with Inval.
         let fs = Tmpfs::new(DevId::makedev(0, 148), 16 * PAGE_SIZE);
         let root = fs.root_inode();
-        let reg = root.create(b"reg", lumen_vfs::NewInode::root(0o644)).map_err(|_| "create reg")?;
-        let dir = root.mkdir(b"dir", lumen_vfs::NewInode::root(0o755)).map_err(|_| "mkdir dir")?;
-        let link = root.symlink(b"link", b"reg", lumen_vfs::NewInode::root(0o777)).map_err(|_| "symlink")?;
-        let fifo = root
-            .mknod(b"fifo", InodeType::Fifo, lumen_vfs::NewInode::root(0o644), DevId::default())
-            .map_err(|_| "mknod fifo")?;
+        let reg = root.create(b"reg", NewInode::root(0o644)).map_err(|_| "create reg")?;
+        let dir = root.mkdir(b"dir", NewInode::root(0o755)).map_err(|_| "mkdir dir")?;
+        let link = root.symlink(b"link", b"reg", NewInode::root(0o777)).map_err(|_| "symlink")?;
+        let fifo =
+            root.mknod(b"fifo", InodeType::Fifo, NewInode::root(0o644), DevId::default()).map_err(|_| "mknod fifo")?;
         let sock = root
-            .mknod(b"sock", InodeType::Socket, lumen_vfs::NewInode::root(0o644), DevId::default())
+            .mknod(b"sock", InodeType::Socket, NewInode::root(0o644), DevId::default())
             .map_err(|_| "mknod sock")?;
         kassert_eq!(get_seals(&*reg), Ok(Seals::SEAL));
         kassert_eq!(add_seals(&*reg, Seals::SHRINK), Err(VfsError::Perm));
@@ -2535,7 +2531,7 @@ crate::ktest!(
         use crate::linux::errno;
         use crate::{kassert, kassert_eq};
         let volume = crate::vfs::page_cache::ktest_files::TmpfsVolume::new(606, 16384);
-        let file = volume.root.create(b"rollback", lumen_vfs::NewInode::root(0o600)).map_err(|_| "create")?;
+        let file = volume.root.create(b"rollback", NewInode::root(0o600)).map_err(|_| "create")?;
         let inode = file.as_any().and_then(|a| a.downcast_ref::<TmpfsInode>()).ok_or("tmpfs")?;
         kassert_eq!(file.write_at(8192, b"kept"), Ok(4));
         let size = file.stat().map_err(|_| "stat")?.size;

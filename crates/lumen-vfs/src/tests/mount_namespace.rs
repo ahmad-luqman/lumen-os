@@ -44,7 +44,7 @@ fn walk(root: &Path, start: &Path, name: &[u8]) -> Path {
     .unwrap()
 }
 fn dir(parent: &Path, name: &[u8]) -> Path {
-    parent.inode().mkdir(name, crate::NewInode::root(0o755)).unwrap();
+    parent.inode().mkdir(name, NewInode::root(0o755)).unwrap();
     walk(parent, parent, name)
 }
 
@@ -107,10 +107,10 @@ fn absolute_symlinks_restart_at_moved_root() {
     let (_, _, root) = setup();
     let jail = dir(&root, b"jail");
     let inner = dir(&jail, b"inner");
-    let marker = jail.inode().create(b"marker", crate::NewInode::root(0o644)).unwrap();
-    root.inode().create(b"marker", crate::NewInode::root(0o644)).unwrap();
-    inner.inode().symlink(b"absolute", b"/marker", crate::NewInode::root(0o777)).unwrap();
-    inner.inode().symlink(b"relative", b"../../marker", crate::NewInode::root(0o777)).unwrap();
+    let marker = jail.inode().create(b"marker", NewInode::root(0o644)).unwrap();
+    root.inode().create(b"marker", NewInode::root(0o644)).unwrap();
+    inner.inode().symlink(b"absolute", b"/marker", NewInode::root(0o777)).unwrap();
+    inner.inode().symlink(b"relative", b"../../marker", NewInode::root(0o777)).unwrap();
     assert_eq!(walk(&jail, &inner, b"absolute").inode().ino(), marker.ino());
     assert_eq!(walk(&jail, &inner, b"relative").inode().ino(), marker.ino());
     assert_eq!(walk(&jail, &root, b"/marker").inode().ino(), marker.ino());
@@ -161,7 +161,7 @@ fn recursive_bind_copies_only_submounts_under_source_and_is_finite_on_self() {
     let mp = dir(&source, b"mp");
     let fs = MemFs::new(DevId::TMPFS, "tmp", false);
     let nested = ns.mount(&mp, fs, MountPolicy::NOEXEC).unwrap();
-    nested.inode().create(b"marker", crate::NewInode::root(0o644)).unwrap();
+    nested.inode().create(b"marker", NewInode::root(0o644)).unwrap();
     ns.mount(&other, MemFs::new(DevId::PROCFS, "proc", false), 0).unwrap();
     let plain = ns.bind(&source, &target, false, &Lookup).unwrap();
     assert_eq!(walk(&root, &plain, b"mp").mount().id(), plain.mount().id());
@@ -227,7 +227,7 @@ fn lazy_umount_keeps_paths_alive_but_removes_parent_and_children() {
     let (ns, _, root) = setup();
     let target = dir(&root, b"target");
     let mounted = ns.mount(&target, MemFs::new(DevId::TMPFS, "tmp", false), 0).unwrap();
-    let marker = mounted.inode().create(b"marker", crate::NewInode::root(0o644)).unwrap();
+    let marker = mounted.inode().create(b"marker", NewInode::root(0o644)).unwrap();
     marker.write_at(0, b"alive").unwrap();
     let sub = dir(&mounted, b"sub");
     let child = ns.mount(&sub, MemFs::new(DevId::DEVFS, "dev", false), 0).unwrap();
@@ -314,7 +314,7 @@ fn magic_paths_keep_foreign_mount_identity_and_search_is_enforced() {
     }
     let (ns, _, root) = setup();
     let (other, _, foreign) = setup();
-    root.inode().symlink(b"magic", b"/wrong", crate::NewInode::root(0o777)).unwrap();
+    root.inode().symlink(b"magic", b"/wrong", NewInode::root(0o777)).unwrap();
     let target = dir(&foreign, b"target");
     let mounted = other.mount(&target, MemFs::new(DevId::TMPFS, "tmp", false), 0).unwrap();
     let resolver = Magic { target: target.clone(), denied: u64::MAX };
@@ -342,9 +342,9 @@ fn magic_paths_keep_foreign_mount_identity_and_search_is_enforced() {
 fn namespace_walk_keeps_physical_components_and_symlink_limits() {
     let (_, _, root) = setup();
     let sub = dir(&root, b"sub");
-    root.inode().create(b"file", crate::NewInode::root(0o644)).unwrap();
-    root.inode().symlink(b"link", b"sub", crate::NewInode::root(0o777)).unwrap();
-    root.inode().symlink(b"loop", b"loop", crate::NewInode::root(0o777)).unwrap();
+    root.inode().create(b"file", NewInode::root(0o644)).unwrap();
+    root.inode().symlink(b"link", b"sub", NewInode::root(0o777)).unwrap();
+    root.inode().symlink(b"loop", b"loop", NewInode::root(0o777)).unwrap();
     let resolve = |path: &[u8], flags| crate::namespace::resolve::resolve_path(&Lookup, &root, &root, path, flags);
     assert_eq!(resolve(b"link/..", ResolveFlags::default()).unwrap(), root);
     assert_eq!(resolve(b"link/", ResolveFlags::default()).unwrap(), sub);
@@ -360,7 +360,7 @@ fn namespace_walk_keeps_physical_components_and_symlink_limits() {
     assert_eq!(resolve(&vec![b'/'; PATH_MAX], ResolveFlags::default()), Err(VfsError::NameTooLong));
     for i in 1..=41 {
         let target = if i == 1 { String::from("sub") } else { format!("s{}", i - 1) };
-        root.inode().symlink(format!("s{i}").as_bytes(), target.as_bytes(), crate::NewInode::root(0o777)).unwrap();
+        root.inode().symlink(format!("s{i}").as_bytes(), target.as_bytes(), NewInode::root(0o777)).unwrap();
     }
     assert_eq!(resolve(b"s40/", ResolveFlags::default()).unwrap(), sub);
     assert_eq!(resolve(b"s41/", ResolveFlags::default()), Err(VfsError::Loop));
@@ -464,7 +464,7 @@ fn open_guard_keeps_mount_identity_policy_and_detached_lifetime() {
     let (ns, fs, root) = setup();
     let tables = mounted_tables(fs);
     let source = dir(&root, b"source");
-    source.inode().create(b"file", crate::NewInode::root(0o600)).unwrap();
+    source.inode().create(b"file", NewInode::root(0o600)).unwrap();
     let target = dir(&root, b"target");
     let bound = ns.bind(&source, &target, false, &Lookup).unwrap();
     let path = walk(&root, &bound, b"file");
@@ -495,7 +495,7 @@ fn cached_namespace_walk_unifies_inodes_without_conflating_bind_paths() {
     let ns = Namespace::new(fs, 0).unwrap();
     let root = ns.root().unwrap();
     let source = dir(&root, b"source");
-    source.inode().create(b"file", crate::NewInode::root(0o600)).unwrap();
+    source.inode().create(b"file", NewInode::root(0o600)).unwrap();
     let target = dir(&root, b"target");
     ns.bind(&source, &target, false, &Lookup).unwrap();
     let lookup = CachedLookup { caches: tables.as_ref(), real_access: false };
@@ -511,8 +511,8 @@ fn namespace_resolution_keeps_parent_and_shared_symlink_budget() {
     use crate::namespace::resolve::resolve_with_depth;
     let (ns, _, root) = setup();
     let source = dir(&root, b"source");
-    source.inode().create(b"file", crate::NewInode::root(0o600)).unwrap();
-    root.inode().symlink(b"link", b"source/file", crate::NewInode::root(0o777)).unwrap();
+    source.inode().create(b"file", NewInode::root(0o600)).unwrap();
+    root.inode().symlink(b"link", b"source/file", NewInode::root(0o777)).unwrap();
     let target = dir(&root, b"target");
     ns.bind(&source, &target, false, &Lookup).unwrap();
     let how = ResolveFlags { follow_final: true, ..ResolveFlags::default() };
@@ -553,7 +553,7 @@ fn namespace_getcwd_names_bind_mounts_and_rejects_outside_or_deleted_paths() {
 fn cached_namespace_magic_links_never_guess_a_missing_mount() {
     use crate::namespace::resolve::{CachedLookup, resolve_path};
     let (ns, fs, root) = setup();
-    let file = root.inode().create(b"file", crate::NewInode::root(0o600)).unwrap();
+    let file = root.inode().create(b"file", NewInode::root(0o600)).unwrap();
     fs.add_magic_link(&fs.root, b"magic", b"/file", file);
     let tables = mounted_tables(fs);
     let lookup = CachedLookup { caches: tables.as_ref(), real_access: false };
@@ -659,7 +659,7 @@ fn path_create_symlinks_and_parent_operations_use_callers_root() {
     let tables = mounted_tables(fs);
     let jail = dir(&root, b"jail");
     dir(&jail, b"child");
-    jail.inode().symlink(b"absolute", b"/child/new", crate::NewInode::root(0o777)).unwrap();
+    jail.inode().symlink(b"absolute", b"/child/new", NewInode::root(0o777)).unwrap();
     let start = LookupStart::Path { root: &jail, start: &jail };
     let file = open_inode_guarded(
         tables.as_ref(),
@@ -676,7 +676,7 @@ fn path_create_symlinks_and_parent_operations_use_callers_root() {
     mkdir_at(tables.as_ref(), start, b"/../made", 0o755, 0).unwrap();
     assert!(jail.inode().lookup(b"made").is_ok());
     assert!(root.inode().lookup(b"made").is_err());
-    jail.inode().symlink(b"loop", b"loop", crate::NewInode::root(0o777)).unwrap();
+    jail.inode().symlink(b"loop", b"loop", NewInode::root(0o777)).unwrap();
     assert_eq!(
         open_inode_guarded(tables.as_ref(), start, b"loop", OpenFlags(OpenFlags::O_CREAT), 0o600, 0).err(),
         Some(VfsError::Loop)
@@ -689,8 +689,8 @@ fn file_bind_pins_unlinked_source_and_reports_mountpoint_name() {
     use crate::resolve::LookupStart;
     let (ns, fs, root) = setup();
     let tables = mounted_tables(fs);
-    root.inode().create(b"source-file", crate::NewInode::root(0o644)).unwrap();
-    root.inode().create(b"target-file", crate::NewInode::root(0o644)).unwrap();
+    root.inode().create(b"source-file", NewInode::root(0o644)).unwrap();
+    root.inode().create(b"target-file", NewInode::root(0o644)).unwrap();
     let source = walk(&root, &root, b"source-file");
     source.inode().write_at(0, b"retained").unwrap();
     let target = walk(&root, &root, b"target-file");
@@ -713,7 +713,7 @@ fn named_magic_path_recovers_renamed_file_without_following_reused_name() {
     use crate::resolve::{LookupStart, resolve_named_path};
     let (_ns, fs, root) = setup();
     let tables = mounted_tables(fs.clone());
-    let file = root.inode().create(b"before", crate::NewInode::root(0o755)).unwrap();
+    let file = root.inode().create(b"before", NewInode::root(0o755)).unwrap();
     let path = root.mount().filesystem_path(file.clone()).unwrap();
     let magic = fs.add_magic_link(&fs.root, b"fd", b"/before", file);
     *magic.magic_path.lock().unwrap() = Some(path.clone());
@@ -744,8 +744,8 @@ fn pivot_dot_keeps_absolute_root_and_detaches_only_old_tree() {
     let (ns, _, root) = setup();
     let target = dir(&root, b"new");
     let new = ns.mount(&target, MemFs::new(DevId::TMPFS, "new", false), 0).unwrap();
-    let marker = new.inode().create(b"marker", crate::NewInode::root(0o644)).unwrap();
-    new.inode().symlink(b"absolute", b"/marker", crate::NewInode::root(0o777)).unwrap();
+    let marker = new.inode().create(b"marker", NewInode::root(0o644)).unwrap();
+    new.inode().symlink(b"absolute", b"/marker", NewInode::root(0o777)).unwrap();
     ns.pivot_root(&root, &new, &new, &Lookup).unwrap();
     assert_eq!(walk(&new, &new, b"/"), new);
     assert_eq!(walk(&new, &new, b"/absolute").inode().ino(), marker.ino());
@@ -760,7 +760,7 @@ fn pivot_dot_keeps_absolute_root_and_detaches_only_old_tree() {
 #[test]
 fn readonly_filesystem_refuses_all_mount_write_gates() {
     let fs = MemFs::new(DevId::ROOT, "readonly", true);
-    let file = fs.root_inode().create(b"file", crate::NewInode::root(0o600)).unwrap();
+    let file = fs.root_inode().create(b"file", NewInode::root(0o600)).unwrap();
     let ns = Namespace::new(fs, 0).unwrap();
     let root = ns.root().unwrap();
     let path = walk(&root, &root, b"file");
@@ -768,7 +768,7 @@ fn readonly_filesystem_refuses_all_mount_write_gates() {
     assert!(matches!(path.want_write(false), Err(VfsError::RoFs)));
     assert!(matches!(root.mount().writer(), Err(VfsError::RoFs)));
     let mut guard = OpenGuard::try_from_path(&path).unwrap();
-    let tables = VfsTables::<TestLocks>::new(|_, _| Ok(()), |_, mode, _| Ok(crate::NewInode::root(mode)));
+    let tables = VfsTables::<TestLocks>::new(|_, _| Ok(()), root_owner);
     assert_eq!(guard.hold_mount_writer(&tables), Err(VfsError::RoFs));
     assert_eq!(guard.inode().ino(), file.ino());
 }
@@ -974,7 +974,7 @@ fn deleted_path_uses_last_name_and_live_parent_in_its_bind() {
     let parent = dir(&root, b"parent");
     let target = dir(&root, b"view");
     ns.bind(&root, &target, false, &Lookup).unwrap();
-    parent.inode().create(b"before", crate::NewInode::root(0o700)).unwrap();
+    parent.inode().create(b"before", NewInode::root(0o700)).unwrap();
     let location = walk(&root, &root, b"view/parent/before");
     let held = crate::OpenGuard::try_from_path(&location).unwrap();
     let start = LookupStart::Path { root: &root, start: &root };
@@ -982,8 +982,8 @@ fn deleted_path_uses_last_name_and_live_parent_in_its_bind() {
         .unwrap();
     crate::unlink_at(tables.as_ref(), start, b"parent/after", false).unwrap();
     // Reuse both old file names: identity must be the held inode, not a new lookup.
-    parent.inode().create(b"before", crate::NewInode::root(0o700)).unwrap();
-    parent.inode().create(b"after", crate::NewInode::root(0o700)).unwrap();
+    parent.inode().create(b"before", NewInode::root(0o700)).unwrap();
+    parent.inode().create(b"after", NewInode::root(0o700)).unwrap();
     crate::rename_at2(tables.as_ref(), start, b"parent", start, b"moved", RenameFlags::default()).unwrap();
     let lookup = CachedLookup { caches: tables.as_ref(), real_access: false };
     assert_eq!(compute_path_name(&lookup, &root, &location).unwrap(), b"/view/moved/after (deleted)");
@@ -996,8 +996,8 @@ fn overwritten_open_path_retains_its_deleted_name() {
     use crate::resolve::LookupStart;
     let (_ns, fs, root) = setup();
     let tables = mounted_tables(fs);
-    root.inode().create(b"victim", crate::NewInode::root(0o700)).unwrap();
-    root.inode().create(b"replacement", crate::NewInode::root(0o700)).unwrap();
+    root.inode().create(b"victim", NewInode::root(0o700)).unwrap();
+    root.inode().create(b"replacement", NewInode::root(0o700)).unwrap();
     let location = walk(&root, &root, b"victim");
     let _held = crate::OpenGuard::try_from_path(&location).unwrap();
     let start = LookupStart::Path { root: &root, start: &root };
@@ -1092,7 +1092,7 @@ fn mountinfo_distinguishes_readonly_bind_from_writable_filesystem() {
 fn bind_rejects_directory_file_type_mismatches() {
     let (ns, _, root) = setup();
     let directory = dir(&root, b"directory");
-    root.inode().create(b"file", crate::NewInode::root(0o644)).unwrap();
+    root.inode().create(b"file", NewInode::root(0o644)).unwrap();
     let file = walk(&root, &root, b"file");
     assert!(matches!(ns.bind(&directory, &file, false, &Lookup), Err(VfsError::NotDir)));
     assert!(matches!(ns.bind(&file, &directory, false, &Lookup), Err(VfsError::NotDir)));
@@ -1104,7 +1104,7 @@ fn path_name_stops_at_plain_directory_root_before_mount_root() {
     let (_ns, _, root) = setup();
     let jail = dir(&root, b"jail");
     let bin = dir(&jail, b"bin");
-    bin.inode().create(b"app", crate::NewInode::root(0o755)).unwrap();
+    bin.inode().create(b"app", NewInode::root(0o755)).unwrap();
     let app = walk(&root, &root, b"/jail/bin/app");
     let outside = dir(&root, b"outside");
     assert!(!jail.is_mount_root());
@@ -1128,7 +1128,7 @@ fn path_name_crosses_submounts_to_bind_root_by_mount_and_inode() {
     let point = dir(&jail, b"sub");
     let sub = ns.mount(&point, MemFs::new(DevId::TMPFS, "sub", false), 0).unwrap();
     let bin = dir(&sub, b"bin");
-    bin.inode().create(b"app", crate::NewInode::root(0o755)).unwrap();
+    bin.inode().create(b"app", NewInode::root(0o755)).unwrap();
     let app = walk(&root, &root, b"/jail/sub/bin/app");
     assert_eq!(compute_path_name(&Lookup, &jail, &app).unwrap(), b"/sub/bin/app");
     assert_eq!(compute_path_name(&Lookup, &root, &app).unwrap(), b"/jail/sub/bin/app");

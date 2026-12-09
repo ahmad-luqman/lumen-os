@@ -8579,7 +8579,7 @@ call sites below.
 | `chown`/`lchown`/`fchown` | uid change: never without the cap; gid change: owner and member of the new gid; non-directory SUID and executable SGID cleared; non-executable SGID also cleared for non-members without FSETID (`Creds::mode_after_chown`) | `CAP_CHOWN` |
 | `write`, `pwrite`, `writev`, `truncate`/`ftruncate`, `fallocate`, `copy_file_range`/`sendfile` into a file, and the first write fault on a shared writable mapping | `file_remove_privs` / `setattr_should_drop_suidgid` (`fs/attr.c`): clear SUID, and SGID when group-execute is set or the writer is outside the file's group; after type/EROFS/EFBIG validation and before data changes | `CAP_FSETID` keeps them |
 | `utimensat` | explicit times: owner; `NULL` or `UTIME_NOW`: owner or write permission | `CAP_FOWNER` (explicit), `CAP_DAC_OVERRIDE` (now) |
-| new file, directory, node, symlink | `new_inode`: compute fsuid, fsgid or the SGID parent's gid before creation; inherit directory SGID, strip executable non-directory SGID for a non-member without FSETID; mkdir masks argument SUID/SGID before parent inheritance. The filesystem receives `NewInode { uid, gid, mode }` and stores it in its first inode write; symlinks always use 0777. Memfds compute ownership without a parent | `CAP_FSETID` |
+| new file, directory, node, symlink | `new_inode`: compute fsuid, fsgid or the SGID parent's gid before creation; inherit directory SGID, strip executable non-directory SGID for a non-member without FSETID before applying the umask (`vfs_prepare_mode`); mkdir masks argument SUID/SGID before parent inheritance. The filesystem receives `NewInode { uid, gid, mode }` and stores it in its first inode write; symlinks always use 0777. Memfds compute ownership without a parent | `CAP_FSETID` |
 | a devpts slave at allocation | owner = the opener's fsuid, group `tty` (5), mode 0620, as Linux's devpts mounted `gid=5,mode=620` (`devpts_pty_new`) | none |
 | `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` | same thread group, or the caller's uid or euid equals the target's uid or suid (`kill_ok_by_cred`, `kernel/signal.c:814`); `SIGCONT` within the session always (`:849`). Signal 0 runs the same check; tty and orphaned-group kernel delivery use a privileged sender | `CAP_KILL` |
 | `setpriority`, `sched_setaffinity`, `sched_setscheduler`, `sched_setparam` on another process; lowering nice | the caller's euid equals the target's uid or euid; lowering past `RLIMIT_NICE` → `EACCES` (`can_nice`) | `CAP_SYS_NICE` |
@@ -8611,17 +8611,23 @@ call sites below.
    namespaces own nothing.
 
 **Creation and write ownership.** VFS tables require the permission and
-pure `new_inode(parent, mode, directory)` hooks together. `create_owned`
-holds the rename lock, checks parent write+search access, computes the final
-`NewInode { uid: u32, gid: u32, mode: u16 }` through `Creds::init_owner`,
-and calls the filesystem once. `VfsInode::create(name, owner)`,
+side-effect free `new_inode(parent, mode, directory)` hooks together.
+`create_owned` runs under the rename lock, checks parent write+search access,
+and computes `NewInode { uid: u32, gid: u32, mode: u16 }` through
+`Creds::init_owner` before applying the umask. This strips unauthorized SGID
+before the umask, as Linux v6.12 `vfs_prepare_mode` (`fs/namei.c`) does.
+Directory requests first retain only `S_IRWXUGO | S_ISVTX`; `init_owner`
+then inherits the parent's SGID. `VfsInode::create(name, owner)`,
 `mkdir(name, owner)`, `mknod(name, inode_type, owner, rdev)` and
-`symlink(name, target, owner)` receive that value. Every filesystem stores
-uid, gid and mode before publishing the inode and in its first inode write;
-symlinks ignore the supplied mode and stay 0777. A failed ownership
-computation creates no entry; there is no ownership fixup or rollback.
-Memfd construction computes the same identity without a parent. Kernel
-creates outside a Linux process use initial root credentials.
+`symlink(name, target, owner)` receive the final identity, and the filesystem
+is called once. ext4 and tmpfs store uid, gid and mode in the inode's first
+write, before publication; every other filesystem refuses all four calls
+with EROFS. Symlinks ignore the supplied mode and stay 0777. A failed
+ownership computation creates no entry; there is no ownership fixup or
+rollback. Memfd construction computes the same identity without a parent.
+Kernel code that calls a filesystem directly passes `NewInode::root(mode)`;
+a create through the VFS outside a Linux process uses the initial root
+credentials.
 Writable filesystems own set-ID removal in write/truncate/fallocate; the
 shared write-fault path retains remove_privs because it bypasses filesystem writes.
 Anonymous pipe and socket inodes take the creator's fsuid/fsgid directly in
@@ -8779,8 +8785,8 @@ goes away.
   `tests/features/sandbox.toml`. Additional host cases in `tests/r2.rs`
   distinguish every real/effective/fs id component, root without caps,
   invalid SCM ids, interpreter readability, secure stack limits and
-  namespace identity. VFS host cases cover creation rollback, mkdir mode
-  masking, directory write/search for create/link/rename and both exchange
+  namespace identity. VFS host cases cover a failed creation hook leaving no
+  entry (#667), mkdir mode masking, directory write/search for create/link/rename and both exchange
   directory write checks. Kernel cases cover sender uid translation,
   non-dumpable self fd access, dead proc links and setgroups text,
   nproc uid migration, secure stack clamping, unshare/clone errno order,

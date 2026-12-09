@@ -545,13 +545,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sound.rs`: the virtio-sound driver (its `sound` thread owns the device,
   playing `lumen-synth` sources paced by the device), `beep`, `play`,
   `volume` and `sound`.
-  #667: `cred::{new_inode,owner}` computes final identities before creation;
-  ext4 `new_inode` and tmpfs `new_child` store uid/gid/mode from their first
-  write/construction, including `new_memfd`; the combined ownership ktest
-  also reads ext4's first constructor write and fresh lookup metadata.
   `vfs/` (M7, #253; M11 N1, #655; M11 N2, #658; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
   tables (`KernelVfsTables`: lumen-vfs's `VfsTables` on `SleepMutex`;
-  `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (recognises snapshot stores by
+  `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374).
+  #667: `vfs/cred.rs::{new_inode, owner}` computes identities before creation;
+  ext4 `new_inode` and tmpfs `new_child` store final uid/gid/mode on their
+  first write/construction, including `new_memfd`.
+  `created_inodes_carry_their_final_owner_on_ext4_and_tmpfs` checks 32-bit
+  owners, SGID/umask ordering, real ext4 creates' first writes and fresh lookups.
+  `init` (recognises snapshot stores by
   `lumen-snap` magic without formatting, pairs and runs boot recovery via `SnapDevice::open_and_recover`
   before mounting the first ext4 virtio-blk volume at `/`, mounts a marked base with no matching store
   read-only, clears `clean` on rw mount, exposes `root_ext4()`, else falls back to tmpfs root; `/tmp`, `/dev`,
@@ -1560,12 +1562,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mm/user_vm.rs`, and `prepare_stale_detach`/`detach_stale_mounts_with` in
   `vfs/namespace.rs`).
 - `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9):
-  #667: `fs::NewInode` carries final uid/gid/mode into create/mkdir/mknod/symlink.
-  `VfsCacheOps::new_inode` computes identity before `ops::create_owned` calls
-  the filesystem once; no ownership fixup or rollback. The host regression
-  records all four creation arguments, refuses metadata setters and proves
-  hook errors cannot reach the filesystem. The
-  M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
+  The M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
   `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
   bind/recursive-bind, namespace copy, remount, detach and pivot topology
   (#658: `VfsError::Stale`/`ESTALE`, `VfsInode::is_stale`, zero-alloc
@@ -1675,6 +1672,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   failing part-way, #321); `InodeType::Anon` (#471, zero mode and dirent-type
   bits) and `SetTime::resolve` (#302) in `types` (host-tested; `tests/ext4plus_htree_hash.rs`: the vendored
   ext4plus's htree hash against e2fsprogs', #313).
+  #667: `fs::NewInode` carries final uid/gid/mode into create/mkdir/mknod/symlink.
+  The required `VfsCacheOps::new_inode` hook computes identity before
+  `ops::create_owned` applies the umask and calls the filesystem once.
+  `create_passes_the_final_owner_and_never_fixes_it_up` records hook inputs,
+  creation arguments and metadata setter calls; `creation_hook_failure_leaves_no_entry`
+  proves hook failures never call the filesystem or create an entry.
 - `crates/lumen-futex`: futex wait queues as logic (M8, #338; ARCHITECTURE
   section 8): `FutexTable<K, W>` (an opaque key, FIFO per key: `enqueue`,
   `wake` with a bitset and Linux's count rule, `requeue`, `requeue_into`
