@@ -812,9 +812,11 @@ static void dispatch_event(
         }
         if (opcode == WL_DISPLAY_EVENT_DELETE_ID) {
             uint32_t dead = 0;
-            if (dec_u32(payload, payload_len, &off, &dead)
-                && dead >= 2U
-                && dead < MAX_OBJECTS) {
+            if (!dec_u32(payload, payload_len, &off, &dead)) {
+                mark_malformed(c, "undecodable wl_display.delete_id", obj_id, opcode, full_size);
+                return;
+            }
+            if (dead >= 2U && dead < MAX_OBJECTS) {
                 c->iface_by_id[dead] = NULL;
                 if (c->free_count < MAX_OBJECTS) {
                     c->free_ids[c->free_count++] = dead;
@@ -849,9 +851,11 @@ static void dispatch_event(
     uint32_t wm_base_id = c->globals[GLOBAL_XDG_WM_BASE].id;
     if (wm_base_id != 0 && obj_id == wm_base_id && opcode == XDG_WM_BASE_EVENT_PING) {
         uint32_t serial = 0;
-        if (dec_u32(payload, payload_len, &off, &serial)) {
-            req_xdg_pong(c, serial);
+        if (!dec_u32(payload, payload_len, &off, &serial)) {
+            mark_malformed(c, "undecodable xdg_wm_base.ping", obj_id, opcode, full_size);
+            return;
         }
+        req_xdg_pong(c, serial);
         return;
     }
 
@@ -861,10 +865,14 @@ static void dispatch_event(
         int32_t w = 0;
         int32_t h = 0;
         int32_t refresh = 0;
-        if (dec_u32(payload, payload_len, &off, &flags)
-            && dec_i32(payload, payload_len, &off, &w)
-            && dec_i32(payload, payload_len, &off, &h)
-            && dec_i32(payload, payload_len, &off, &refresh)) {
+        if (!dec_u32(payload, payload_len, &off, &flags)
+            || !dec_i32(payload, payload_len, &off, &w)
+            || !dec_i32(payload, payload_len, &off, &h)
+            || !dec_i32(payload, payload_len, &off, &refresh)) {
+            mark_malformed(c, "undecodable wl_output.mode", obj_id, opcode, full_size);
+            return;
+        }
+        {
             (void)flags;
             (void)refresh;
             if (w > 0 && h > 0) {
@@ -880,7 +888,11 @@ static void dispatch_event(
         && obj_id == c->watch_xdg_surface_id
         && opcode == XDG_SURFACE_EVENT_CONFIGURE) {
         uint32_t serial = 0;
-        if (dec_u32(payload, payload_len, &off, &serial)) {
+        if (!dec_u32(payload, payload_len, &off, &serial)) {
+            mark_malformed(c, "undecodable xdg_surface.configure", obj_id, opcode, full_size);
+            return;
+        }
+        {
             c->last_configure_serial = serial;
             c->configure_count++;
             if (c->auto_ack_configure) {
@@ -903,6 +915,12 @@ static void dispatch_event(
     }
 
     if (c->watch_cb_id != 0 && obj_id == c->watch_cb_id && opcode == WL_CALLBACK_EVENT_DONE) {
+        uint32_t callback_data = 0;
+        if (!dec_u32(payload, payload_len, &off, &callback_data)) {
+            mark_malformed(c, "undecodable wl_callback.done", obj_id, opcode, full_size);
+            return;
+        }
+        (void)callback_data;
         c->watch_cb_done = true;
         return;
     }
