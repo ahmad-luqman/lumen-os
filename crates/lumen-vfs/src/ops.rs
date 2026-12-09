@@ -41,7 +41,7 @@ use alloc::vec::Vec;
 
 use crate::cache::DentryTarget;
 use crate::error::VfsError;
-use crate::fs::{OpenGuard, Refused, VfsInode};
+use crate::fs::{NewInode, OpenGuard, Refused, VfsInode};
 use crate::fsnotify::{self, FsEvent, ResolvedParent, WatchParent};
 use crate::mount::VfsCacheOps;
 use crate::resolve::{
@@ -566,7 +566,6 @@ fn open_once<'s>(
                                 return Err(VfsError::NotDir);
                             }
                             creation_writer = parent_writer(env, &target)?;
-
                             let (dentry_gen, inode_gen) = env.cache_gens();
                             match create_owned(env, target.parent(), mode, umask, false, |owner| {
                                 target.parent().create(name, owner)
@@ -782,10 +781,9 @@ fn open_once<'s>(
     Ok(Some((guard, path_str, watch_parent)))
 }
 
-/// `mkdirat(2)`: create a directory with `(mode & 0o7777) & !umask`. The
-/// kernel's `mkdirat` hands it `Mode::dir_perm` (`mode & 0o1777`: no setuid
-/// or setgid, as Linux's `vfs_mkdir`), so only sticky survives of the
-/// special bits there.
+/// `mkdirat(2)`: create a directory from `mode & 0o1777`. The ownership hook
+/// inherits SGID from an SGID parent, then `create_owned` applies
+/// `& !(umask & 0o777)`. Requested setuid and setgid bits are discarded.
 pub fn mkdir_at<'s>(
     env: &dyn VfsCacheOps,
     start_dir: impl Into<LookupStart<'s>>,
@@ -801,7 +799,6 @@ pub fn mkdir_at<'s>(
         Final::Name(name) => name,
     };
     let _writer = parent_writer(env, &target)?;
-
     let fs_opt = parent_fs(env, &target);
     let mut created_dir: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
@@ -818,7 +815,9 @@ pub fn mkdir_at<'s>(
     Ok(created_dir.expect("mkdir run returns Ok only after setting created_dir"))
 }
 
-/// `mknodat(2)`: create a special or regular node with `(mode & 0o1777) & !umask`.
+/// `mknodat(2)`: create a special or regular node from `mode & 0o7777`.
+/// The ownership hook strips unauthorized SGID, then `create_owned` applies
+/// `& !(umask & 0o777)`.
 ///
 /// Serializes under Lock 3 (`FileSystem::with_rename_lock`) and publishes the
 /// new inode into `InodeCache`/`DentryCache`. A trailing slash returns `EEXIST`
@@ -847,7 +846,6 @@ pub fn mknod_at<'s>(
         };
     }
     let _writer = parent_writer(env, &target)?;
-
     let fs_opt = parent_fs(env, &target);
     let mut created_node: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
@@ -1581,7 +1579,7 @@ fn create_owned(
     mode: u16,
     umask: u16,
     directory: bool,
-    create: impl FnOnce(crate::NewInode) -> Result<Arc<dyn VfsInode>, VfsError>,
+    create: impl FnOnce(NewInode) -> Result<Arc<dyn VfsInode>, VfsError>,
 ) -> Result<Arc<dyn VfsInode>, VfsError> {
     env.permission(&**parent, Permission::Access(3))?;
     // Linux vfs_prepare_mode strips SGID before masking group execute away.

@@ -547,13 +547,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `volume` and `sound`.
   `vfs/` (M7, #253; M11 N1, #655; M11 N2, #658; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
   tables (`KernelVfsTables`: lumen-vfs's `VfsTables` on `SleepMutex`;
-  `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374).
-  #667: `vfs/cred.rs::{new_inode, owner}` computes identities before creation;
-  ext4 `new_inode` and tmpfs `new_child` store final uid/gid/mode on their
-  first write/construction, including `new_memfd`.
-  `created_inodes_carry_their_final_owner_on_ext4_and_tmpfs` checks 32-bit
-  owners, SGID/umask ordering, real ext4 creates' first writes and fresh lookups.
-  `init` (recognises snapshot stores by
+  `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (recognises snapshot stores by
   `lumen-snap` magic without formatting, pairs and runs boot recovery via `SnapDevice::open_and_recover`
   before mounting the first ext4 virtio-blk volume at `/`, mounts a marked base with no matching store
   read-only, clears `clean` on rw mount, exposes `root_ext4()`, else falls back to tmpfs root; `/tmp`, `/dev`,
@@ -798,6 +792,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   updated on `execve`, #381; the node
   kinds, inode numbers, liveness predicates, fds and numeric names
   `lumen_vfs::procfs`'s).
+  #667: `vfs/cred.rs::{new_inode, owner}` computes identities before creation;
+  ext4 `new_inode` and tmpfs `new_child` store final uid/gid/mode on their
+  first write/construction, including `new_memfd`.
+  `created_inodes_carry_their_final_owner_on_ext4_and_tmpfs` checks 32-bit
+  owners, SGID/umask ordering, real ext4 creates' first writes and fresh lookups.
   `linux/` (M6–M10; ARCHITECTURE section 8): `linux/mod.rs` the
   `linux-raw-sys` re-exports (incl. `net` declared in `kernel/Cargo.toml`, #471),
   `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (36 new M9
@@ -1562,7 +1561,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mm/user_vm.rs`, and `prepare_stale_detach`/`detach_stale_mounts_with` in
   `vfs/namespace.rs`).
 - `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9):
-  The M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
+  the M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
   `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
   bind/recursive-bind, namespace copy, remount, detach and pivot topology
   (#658: `VfsError::Stale`/`ESTALE`, `VfsInode::is_stale`, zero-alloc

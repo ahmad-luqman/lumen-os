@@ -919,9 +919,7 @@ mod times {
         }
     }
 
-    /// `create_inode` stores final uid, gid and mode in its own first write
-    /// (#667). Only the times below wait for the caller's next write, before
-    /// the inode is linked. A new inode has atime, mtime,
+    /// A new inode from `ext4plus`'s `create_inode`, with atime, mtime,
     /// ctime and crtime `now` as it holds them. `create_inode` sets those
     /// times before `i_extra_isize`, so it writes only the low 32 bits of the
     /// first three (no epoch: a time past 2038 would read as 1901 to 1970; no
@@ -929,7 +927,7 @@ mod times {
     /// 0x90, by `128 + i_extra_isize`, still 0 then, so it stayed 0, read as
     /// 1970 by Linux's `statx`; #303). They are set again here; the caller's next write of the inode
     /// stores them, before the inode is linked. Lumen itself reports no
-    /// btime.
+    /// btime. The uid, gid and mode are already final in `create_inode`'s own write (#667).
     pub(super) fn new_inode(
         ext4: &Ext4,
         file_type: FileType,
@@ -14016,7 +14014,7 @@ crate::ktest!(
             tmp.root_inode().mkdir(b"parent", parent_owner).map_err(|_| "tmpfs parent")?;
             let p = process::current_process();
             p.update_creds(|_| Ok((Creds::sandbox(70000, 70000, 0).unwrap(), ()))).map_err(|_| "credentials")?;
-            // One literal oracle for both live metadata and uncached disk reads.
+            // One literal oracle for live metadata and a rebuilt inode (VFS cache dropped).
             let expected = [
                 (b"file".as_slice(), InodeType::File, 0o755),
                 (b"dir", InodeType::Dir, 0o2755),

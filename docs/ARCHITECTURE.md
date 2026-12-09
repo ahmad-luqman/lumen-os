@@ -13445,7 +13445,7 @@ instead at the next writable mount (the allocation check, below).
       fields by `128 + i_extra_isize`, which is still 0 then).
       `times::new_inode`, the adapter's one way to make an inode (`create`,
       `mkdir`, `symlink`), sets all four again before the inode is written
-      and linked, `i_crtime_extra` too when the inode reaches it (#303), so
+      again and linked, `i_crtime_extra` too when the inode reaches it (#303), so
       the inode stores its creation time where Linux's `statx` reads it (a
       ktest checks the bytes; nothing reads them with Linux's tools). With
       `i_crtime` but no `i_crtime_extra`, the time is clamped to 32 bits as

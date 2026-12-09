@@ -754,7 +754,7 @@ tests = [
 ]
 
 [[feature]]
-name = "Final inode ownership in the first inode write (#667): NewInode creation arguments, side-effect free credential hook, no post-create fixup or rollback, SGID inheritance on ext4/tmpfs and memfd constructor ownership"
+name = "Final inode ownership in the first inode write (#667): NewInode creation arguments, side-effect free credential hook, no post-create fixup or rollback, SGID inheritance on ext4/tmpfs, an unauthorized SGID is stripped before the umask, and memfd constructor ownership"
 milestone = "post-M11"
 tests = [
     "cargo:lumen-vfs",

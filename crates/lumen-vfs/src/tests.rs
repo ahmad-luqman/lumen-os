@@ -87,8 +87,8 @@ struct MemInode {
 }
 
 impl MemInode {
-    fn stamp_new(child: &Self, owner: NewInode) {
-        let mut child = child.inner.lock().unwrap();
+    fn stamp_new(&self, owner: NewInode) {
+        let mut child = self.inner.lock().unwrap();
         child.uid = owner.uid;
         child.gid = owner.gid;
         child.probe.created_with = Some(owner);
@@ -477,7 +477,7 @@ impl VfsInode for MemInode {
             Arc::clone(&self.registry),
             Arc::clone(&self.next_ino),
         );
-        Self::stamp_new(&file, owner);
+        file.stamp_new(owner);
         g.children.insert(name.to_vec(), Arc::clone(&file));
         Ok(file)
     }
@@ -502,7 +502,7 @@ impl VfsInode for MemInode {
             Arc::clone(&self.registry),
             Arc::clone(&self.next_ino),
         );
-        Self::stamp_new(&dir, owner);
+        dir.stamp_new(owner);
         g.children.insert(name.to_vec(), Arc::clone(&dir));
         g.nlink += 1;
         Ok(dir)
@@ -547,7 +547,7 @@ impl VfsInode for MemInode {
                 Arc::clone(&self.next_ino),
             ),
         };
-        Self::stamp_new(&node, owner);
+        node.stamp_new(owner);
         g.children.insert(name.to_vec(), Arc::clone(&node));
         Ok(node)
     }
@@ -649,7 +649,7 @@ impl VfsInode for MemInode {
             Arc::clone(&self.registry),
             Arc::clone(&self.next_ino),
         );
-        Self::stamp_new(&sym, owner);
+        sym.stamp_new(owner);
         g.children.insert(name.to_vec(), Arc::clone(&sym));
         Ok(sym)
     }
@@ -11447,19 +11447,21 @@ fn create_passes_the_final_owner_and_never_fixes_it_up() {
     let file = open_inode(&env, None, b"/file", OpenFlags(OpenFlags::O_CREAT), 0o2755, 0).unwrap().0;
     let masked = open_inode(&env, None, b"/masked", OpenFlags(OpenFlags::O_CREAT), 0o2775, 0o010).unwrap().0;
     let dir = mkdir_at(&env, None, b"/dir", 0o2755, 0).unwrap();
-    let node = mknod_at(&env, None, b"/node", InodeType::Fifo, 0o2775, 0o010, DevId::default()).unwrap();
+    let masked_dir = mkdir_at(&env, None, b"/masked-dir", 0o2775, 0o010).unwrap();
+    let node = mknod_at(&env, None, b"/node", InodeType::Fifo, 0o7775, 0o7010, DevId::default()).unwrap();
     let link = symlink_at(&env, b"target", None, b"/link").unwrap();
     REQUESTS.with(|requests| {
         assert_eq!(
             *requests.borrow(),
-            [(0o2755, false), (0o2775, false), (0o755, true), (0o2775, false), (0o777, false)]
+            [(0o2755, false), (0o2775, false), (0o755, true), (0o775, true), (0o7775, false), (0o777, false)]
         );
     });
     for (name, inode, mode, kind) in [
         (b"file".as_slice(), file, 0o755, InodeType::File),
         (b"masked", masked, 0o765, InodeType::File),
         (b"dir", dir, 0o2755, InodeType::Dir),
-        (b"node", node, 0o765, InodeType::Fifo),
+        (b"masked-dir", masked_dir, 0o2765, InodeType::Dir),
+        (b"node", node, 0o5765, InodeType::Fifo),
         (b"link", link, 0o777, InodeType::Symlink),
     ] {
         let expected = NewInode { uid: 1000, gid: 42, mode };
@@ -11474,5 +11476,5 @@ fn create_passes_the_final_owner_and_never_fixes_it_up() {
         assert_eq!((found.uid, found.gid, found.mode), (expected.uid, expected.gid, expected.mode));
         assert_eq!(found.ino, inode.ino());
     }
-    assert_eq!(fs.root.inner.lock().unwrap().children.len(), 5);
+    assert_eq!(fs.root.inner.lock().unwrap().children.len(), 6);
 }
