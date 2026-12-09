@@ -299,6 +299,8 @@ fn owner(mut h: WindowHandle, mut tk: Toolkit<Taskbar>) {
     let mut next_poll = crate::time::now_ns().saturating_add(POLL_NS);
     loop {
         match h.wait_event_until(Some(next_poll), Animating::No) {
+            // Ungrabbed hover belongs to Wayland clients only; skip before toolkit/clock work.
+            Wait::Event(e) if e.is_hover() => continue,
             // A panel has no close box, and its root takes no `close`.
             Wait::Event(WindowEvent::Close) => {}
             Wait::Event(e) => {

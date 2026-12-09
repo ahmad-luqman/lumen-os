@@ -16,6 +16,7 @@ extern crate alloc;
 
 pub mod damage;
 pub mod error;
+pub mod keymap;
 pub mod object;
 pub mod protocol;
 pub mod shm;
@@ -23,6 +24,8 @@ pub mod shm;
 pub mod tables;
 pub mod transform;
 mod wire;
+#[rustfmt::skip]
+mod char_tables;
 
 pub use error::{EncodeError, ProtocolError, WireError};
 pub use object::{MapError, Object, ObjectMap, SLOT_TABLE_BYTES};

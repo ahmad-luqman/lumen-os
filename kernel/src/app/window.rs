@@ -332,11 +332,18 @@ fn copy_back(mem: &mut [u8], canvas: &CheckedCanvas, clip: &Clipped, surface: &S
     }
 }
 
-/// A desktop event as the app gets it, or the request it is.
-fn wire_event(e: WindowEvent) -> Result<Event, Request> {
-    Ok(match e {
+/// A desktop event as the app gets it, a request to run, or an event apps ignore.
+enum WireEvent {
+    Send(Event),
+    Request(Request),
+    Skip,
+}
+
+fn wire_event(e: WindowEvent) -> WireEvent {
+    WireEvent::Send(match e {
         WindowEvent::Theme(t) => Event::theme(t.id, &crate::ui::palette(t)),
         WindowEvent::Key(k) => Event::key(&k),
+        e if e.is_hover() => return WireEvent::Skip,
         WindowEvent::PointerDown { x, y, button, buttons } => {
             Event::PointerDown { x, y, button: button.into(), buttons: buttons.into() }
         }
@@ -344,11 +351,13 @@ fn wire_event(e: WindowEvent) -> Result<Event, Request> {
             Event::PointerUp { x, y, button: button.into(), buttons: buttons.into() }
         }
         WindowEvent::PointerMove { x, y, buttons } => Event::PointerMove { x, y, buttons: buttons.into() },
-        WindowEvent::FocusGained => Event::FocusGained,
+        WindowEvent::FocusGained { .. } => Event::FocusGained,
         WindowEvent::FocusLost => Event::FocusLost,
         WindowEvent::Lost => Event::Lost,
         WindowEvent::Close => Event::Close,
-        WindowEvent::Request(r) => return Err(r),
+        WindowEvent::Request(r) => return WireEvent::Request(r),
+        // The guard above covers both; guards do not contribute to exhaustiveness.
+        _ => unreachable!("hover guard"),
     })
 }
 
@@ -388,7 +397,7 @@ fn next_event(c: &mut C<'_>, h: i32, buf: i32, len: i32) -> Result<i32, Error> {
         let ctx = c.data_mut();
         let win = ctx.window_mut(h)?;
         let next = match win.in_hand.take() {
-            Some(Held::Wire(e)) => Ok(e),
+            Some(Held::Wire(e)) => WireEvent::Send(e),
             Some(Held::Desktop(e)) => wire_event(e),
             None => match win.handle.next_event() {
                 Some(e) => wire_event(e),
@@ -396,11 +405,12 @@ fn next_event(c: &mut C<'_>, h: i32, buf: i32, len: i32) -> Result<i32, Error> {
             },
         };
         let wire = match next {
-            Ok(wire) => wire,
-            Err(request) => match take_request(win, request) {
+            WireEvent::Send(wire) => wire,
+            WireEvent::Request(request) => match take_request(win, request) {
                 Some(event) => event,
                 None => continue,
             },
+            WireEvent::Skip => continue,
         };
         // Encoded first, into a buffer as big as any event (lumen-app-api
         // tests the largest; `SetValue` holds every request's text to its
@@ -540,34 +550,41 @@ fn window_wait(c: &mut C<'_>, h: i32, deadline: i64, animating: i32) -> Res<i32>
     });
     blocking(c, "window_wait", |ctx, state| {
         let Ok(win) = ctx.window_mut(h) else { return 0 };
-        loop {
-            if state.kill_asked() {
-                return 0;
-            }
-            // A deadline already reached: a look, then the CPU given up.
-            let next = match until {
-                Some(d) if d <= time::now_ns() => match win.handle.next_event() {
-                    Some(e) => Wait::Event(e),
-                    None => {
-                        sched::yield_now();
-                        return 0;
-                    }
-                },
-                _ => win.handle.wait_event_until(until, animating),
-            };
-            match next {
-                // A request is kept as it came (started only when
-                // `window_next_event` takes it): if it is then skipped or
-                // answered without the app, that call returns 0.
-                Wait::Event(e) => {
-                    win.in_hand = Some(Held::Desktop(e));
-                    return 1;
-                }
-                Wait::Woken => {}
-                Wait::Deadline => return 0,
-            }
-        }
+        wait_for_app_event(win, state, until, animating)
     })
+}
+
+/// Wait for the next non-hover event on `win` until `until`, skipping ungrabbed
+/// hover events before reporting ready so `window_wait` gets no spurious wake-up.
+fn wait_for_app_event(win: &mut AppWindow, state: &runtime::AppState, until: Option<u64>, animating: Animating) -> i32 {
+    loop {
+        if state.kill_asked() {
+            return 0;
+        }
+        // A deadline already reached: a look, then the CPU given up.
+        let next = match until {
+            Some(d) if d <= time::now_ns() => match win.handle.next_event() {
+                Some(e) => Wait::Event(e),
+                None => {
+                    sched::yield_now();
+                    return 0;
+                }
+            },
+            _ => win.handle.wait_event_until(until, animating),
+        };
+        match next {
+            Wait::Event(e) if e.is_hover() => continue,
+            // A request is kept as it came (started only when
+            // `window_next_event` takes it): if it is then skipped or
+            // answered without the app, that call returns 0.
+            Wait::Event(e) => {
+                win.in_hand = Some(Held::Desktop(e));
+                return 1;
+            }
+            Wait::Woken => {}
+            Wait::Deadline => return 0,
+        }
+    }
 }
 
 fn line_height(c: &mut C<'_>, h: i32, px: i32) -> Result<i32, Error> {
@@ -809,6 +826,40 @@ crate::ktest!(
         kassert!(cell.probed() == Some(true));
         kassert!(matches!(cell.take(), Some(Answer::Ran(Served::ClosedItsWindow))));
         kassert!(matches!(ctx.window_mut(h), Err(Error::BadHandle)));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn hover_events_do_not_wake_or_reach_app_windows() {
+        // Hover Enter, ungrabbed Move and Leave on a WASM app window are
+        // skipped in both `wait_for_app_event` (no spurious wake-up) and
+        // `wire_event`, while grabbed Moves still reach the app.
+        use crate::{kassert, kassert_eq};
+        use lumen_input::Buttons;
+        use lumen_wm::Pointer;
+        let d = desktop::Desktop::without_screen();
+        d.resume_for_test();
+        let state = runtime::AppState::new(0, "probe");
+        let (mut win, _, _) = probe_window(&d)?;
+        // Drain initial Theme / FocusGained.
+        while win.handle.next_event().is_some() {}
+        let rect = d.client_rect_for_test(win.handle.id()).ok_or("rect")?;
+        d.pointer_for_test(Pointer::at(rect.x() + 1, rect.y() + 1, Buttons::NONE));
+        d.pointer_for_test(Pointer::at(rect.x() + 2, rect.y() + 1, Buttons::NONE));
+        d.pointer_for_test(Pointer::at(0, 0, Buttons::NONE));
+        kassert_eq!(wait_for_app_event(&mut win, &state, Some(0), Animating::No), 0);
+        kassert!(win.in_hand.is_none());
+        kassert!(matches!(wire_event(WindowEvent::PointerEnter { x: 1, y: 1 }), WireEvent::Skip));
+        kassert!(matches!(
+            wire_event(WindowEvent::PointerMove { x: 2, y: 1, buttons: Buttons::NONE }),
+            WireEvent::Skip
+        ));
+        kassert!(matches!(wire_event(WindowEvent::PointerLeave), WireEvent::Skip));
+        kassert!(matches!(
+            wire_event(WindowEvent::PointerMove { x: 2, y: 1, buttons: Buttons::LEFT }),
+            WireEvent::Send(Event::PointerMove { x: 2, y: 1, .. })
+        ));
         Ok(())
     }
 );

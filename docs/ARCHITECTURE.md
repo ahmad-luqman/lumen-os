@@ -12143,8 +12143,9 @@ host-tested):
   refusal's log names the decoder, the input's length and the bytes left
   over.
 
-**`Event`** (host to app; each `WindowEvent` becomes one, section 11's
-queue rules unchanged):
+**`Event`** (host to app; each `WindowEvent` becomes one; M12 W3's hover
+never reaches an app window, since only Wayland windows get it, and the
+host skips it anyway; section 11's queue rules unchanged):
 
 | Event | Fields |
 |---|---|
@@ -16399,7 +16400,7 @@ until a crash.
   | `stray_forgotten`, `stray_unpressed` | button releases ignored: their press was forgotten (`FocusLost`, `Lost`) or dropped (expected), or the button was never pressed (never expected) |
   | `key_releases_unpaired` | key releases ignored because their press didn't reach that window (expected: keys go to the window focused when they arrive) |
   | `ignored_presses` | presses not taken as presses on a window: made in an `after_overrun` event, or while buttons held across a pause or gap or at a resume (the first start included) were down |
-  | `rationed`, `overflowed` | presses and moves dropped past a queue's 48 entries, and releases that didn't fit its 64 (each set `Lost`): their sum is `windows`' `lost`, totalled over every window, closed ones too |
+  | `rationed`, `overflowed` | presses, moves and hover enters dropped past a queue's 48 entries, and releases and hover leaves that didn't fit its 64 (each set `Lost`): their sum is `windows`' `lost`, totalled over every window, closed ones too |
   | `grab_ends` | grabs ended before their last button came up (their window closed or lost the focus, or input was interrupted) |
   | `dead_pushes` | events and flags for a window that had closed: its queue's own count after it was killed, plus deliveries and `ui invoke` requests whose window is no longer on the list (a delivery: 0 by construction, the list and `lumen-wm` change in one hold; a request: one asked for as its window closed) |
   | `glyph_misses` | glyphs the compositor rasterized for the titles (its own glyph cache's misses, not the windows'): flat once every title's glyphs are cached; `-` with no UI font (#154) |
@@ -16516,7 +16517,11 @@ meaning only "look at your own state again"; `Deadline` once `deadline`,
 `settled` rule above. `wait_event` takes a `Waker`'s pokes and ignores
 them, so an owner that waits there hands none out) return
 `WindowEvent`s: `Key(KeyEvent)`, `PointerDown`, `PointerMove`,
-`PointerUp` (client coordinates and the buttons held), `FocusGained`,
+`PointerUp` (client coordinates and the buttons held), `PointerEnter`
+and `PointerLeave` (M12 W3's hover: the desktop pushes them, and moves
+with no button held, only to Wayland windows; every M4 owner also skips
+them before drawing),
+`FocusGained`,
 `FocusLost`, `Lost` (events for this window were dropped), `Close` (the
 close box, or `ui invoke <root> close`), `Request` (a `ui invoke`
 request, `crate::ui::Request`, #156: the node, the action and its reply
@@ -16581,7 +16586,13 @@ client area with, a window's first event and again after each switch).
   entries. A `PointerMove` replaces a `PointerMove` at the tail. Presses,
   moves, key presses and requests are queued only while fewer than 48
   entries are; past that a press or move is dropped (`rationed`) and a
-  request refused (`ui invoke` says "window <id> busy"). A release is
+  request refused (`ui invoke` says "window <id> busy"). M12 W3 (Wayland
+  windows only): a hover `PointerEnter` is rationed like a press; a
+  `PointerLeave` is always queued, in any free slot, or sets `Lost` if
+  none is free, so a client never keeps a pointer that left. A Wayland
+  window's queue also takes a key release whose press it never saw (any
+  free slot, `Lost` if none), so a modifier released after a focus change
+  still reaches the client. A release is
   queued (in any free slot) only if the queue took that key's or
   button's press; any other release is ignored and counted: a key's as
   `key_releases_unpaired` (expected: keys go to the window focused when
@@ -16644,7 +16655,9 @@ window (other buttons meanwhile are ignored); the owner decides, and
 `Wm::close` removes it. A press on the desktop or a border (or with
 another button on a title bar or close box) does nothing until every
 button is up (a press on a border first focuses and raises the window).
-Moves with no button held aren't delivered (no hover in M4). A left
+Moves with no button held weren't delivered in M4; M12 W3 delivers them
+to a Wayland window under the pointer, with `PointerEnter`/`PointerLeave`
+(section 11, W3). Every other window's queue is as in M4. A left
 press on the minimize box and its left release over it minimize the
 window (#157). A panel (#157, the taskbar) is frameless, docked along the
 bottom, in front of every other window, never focused, raised or moved; a
@@ -17826,7 +17839,8 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
       error event prints `closed` and exits 0. The sync's `done` with no
       error prints `no error` and exits 1, so no case can hang.
     - `wl_probe seat` (W3): paints as `paint` does, then prints one line per
-      seat event: `kbd-enter`, `kbd-leave`, `ptr-enter`, `ptr-leave`,
+      seat event: `keymap <size> ok` (it maps the keymap fd and checks
+      the NUL and `xkb_keymap {`), `kbd-enter`, `kbd-leave`, `ptr-enter`, `ptr-leave`,
       `key <evdev> <state>`, `button <code> <state>`,
       `modifiers <depressed> <locked>`.
     - `wl_probe sub` (W4): a toplevel with two subsurfaces, one opaque and
@@ -18229,6 +18243,8 @@ read outside its pool, or block another client or the compositor.
 | Windows | 4 per client, 8 per uid, 16 in all; 1024 opens per connection | `Hub::charge`, before `Desktop::open_window_in_since` (the 1024-open count in `commit`) | `no_memory` |
 | Surface memory | 32 MiB per uid, 64 MiB in all (both surfaces of each window, and W4's per-surface copies); one window no bigger than the screen | `Hub::charge` at open and resize (a refused growth keeps the old size and charge); the screen-size check in `commit` | `no_memory` |
 | Keyboards, pointers | 4 each per client (W3) | `get_keyboard`, `get_pointer` | `no_memory` |
+| Keymaps sent | 16 per connection (each a sealed memfd's rights, charged to the sender) (W3) | `get_keyboard` | `no_memory` |
+| `type` text | 256 characters (W3) | the `surface` node's `type` | `Failed` |
 | Subsurfaces | 16 per tree, depth 4, counted over the whole tree (W4) | `get_subsurface` and `set_parent`-like changes | `no_memory` |
 | Log lines | each rate-limited `WARN` kind (refusal, backlog, accept, error event) at most once per second, with its own limiter; client text in a log line cut to 256 bytes with control characters escaped, and `comm` printed as a `ThreadName` | their log sites | dropped |
 
@@ -18339,18 +18355,22 @@ libwayland would post on the dead object, which the encoder refuses).
   - **One keymap per Lumen layout,** under `kernel/assets/xkb/`, with an
     XKB name for each:
 
-    | Lumen | `--model` | `--layout` | `--variant` |
-    |---|---|---|---|
-    | `us` | `pc105` | `us` | |
-    | `uk` | `pc105` | `gb` | |
-    | `de` | `pc105` | `de` | |
-    | `fr` | `pc105` | `fr` | |
-    | `no` | `pc105` | `no` | |
-    | `se` | `pc105` | `se` | |
-    | `jp` | `jp106` | `jp` | |
-    | `dvorak` | `pc105` | `us` | `dvorak` |
-    | `colemak` | `pc105` | `us` | `colemak` |
+    | Lumen | `--model` | `--layout` | `--variant` | `--options` |
+    |---|---|---|---|---|
+    | `us` | `pc105` | `us` | | |
+    | `uk` | `pc105` | `gb` | | |
+    | `de` | `pc105` | `de` | | |
+    | `fr` | `pc105` | `fr` | | |
+    | `no` | `pc105` | `no` | | |
+    | `se` | `pc105` | `se` | | |
+    | `jp` | `jp106` | `jp` | | |
+    | `dvorak` | `pc105` | `us` | `dvorak` | |
+    | `colemak` | `pc105` | `us` | `colemak` | `lv3:ralt_alt,caps:capslock` |
 
+  - colemak gets `lv3:ralt_alt,caps:capslock`: xkeyboard-config's
+    `us(colemak)` makes Right Alt `ISO_Level3_Shift` and Caps Lock a second
+    BackSpace, but Lumen's colemak has no AltGr layer, reports Right Alt as
+    Mod1 and toggles Caps Lock, so the keymap must agree.
   - The lead generates each keymap on Linux, before W3 starts, with
     `tools/gen-xkb-keymaps.sh` (owned by W3): `xkbcli compile-keymap
     --rules evdev` with the table's model, layout and variant, from the
@@ -18368,10 +18388,14 @@ libwayland would post on the dead object, which the encoder refuses).
   - `button` for `PointerDown`/`PointerUp` (`BTN_LEFT` 0x110, `BTN_RIGHT`
     0x111, `BTN_MIDDLE` 0x112);
   - `frame` after each, to v5 bindings.
-  - Lumen gives a window no pointer-leave event. So before an `enter` on
-    one of the client's surfaces, the server sends `leave` to any other of
-    its surfaces still entered. It also sends `leave` on `FocusLost`,
-    `Lost` and unmap.
+  - Coordinates are surface-local: the window's client coordinates plus
+    the clipped `set_window_geometry` origin (a GTK or libdecor window's
+    shadow margin), for `enter`, `motion` and the position a button
+    stores.
+  - Before an `enter` on one of the client's surfaces, the server sends
+    `leave` to any other of its surfaces still entered. It sends `leave`
+    on `PointerLeave`, `Lost` and unmap, not on `FocusLost`: the hover
+    rule below decides where the pointer is, and keyboard focus doesn't.
 
   Lumen's events have no wheel, so there is no `axis`.
 - **Hover is new in W3.** Today `Wm::pointer` (`wm.rs:686-695`) delivers
@@ -18380,12 +18404,32 @@ libwayland would post on the dead object, which the encoder refuses).
   motion is hit-tested and delivered to the window under the pointer. A
   new `PointerEnter`/`PointerLeave` pair is delivered when the window under
   the pointer changes. That changes lumen-wm's `Delivery`, the event queue's
-  entries, and `WindowEvent`. M4's existing owners ignore the new events,
-  and the hover moves follow the queue's existing ration (a move replaces a
-  move at the tail). With these, the server's `wl_pointer.enter`/`leave`
-  follow the real pointer, not the rule above.
-- **Cursors:** `set_cursor` is accepted, and its surface gets the cursor
-  role. Its commits are released without being drawn, because Lumen draws
+  entries, and `WindowEvent`. Only windows the Wayland bridge opens (seat
+  windows) get the new events and ungrabbed moves: the desktop doesn't
+  push them to any other window, so M4's queues, rations and wake-ups are
+  unchanged (its owners skip them too, as defence in depth). Hover moves
+  follow the queue's ration (a move replaces a move at the tail); an
+  enter is rationed like a press, and a leave is always queued or sets
+  `Lost` (section 11's queue). With these, the server's
+  `wl_pointer.enter`/`leave` follow the real pointer.
+- **Modifiers travel with the events.** Nothing reads the keyboard's
+  current state: it runs ahead of the keys still queued for a window.
+  - Each `KeyEvent` carries the modifiers after it. For a modifier key the
+    server sends `key`, then `modifiers` if they changed; for any other
+    key whose modifiers differ from what the client was last told, it
+    sends `modifiers` first, so the key is read at the right level.
+  - A seat window's queue keeps a key release whose press went to another
+    window (section 11's queue), and the server turns it into a
+    `modifiers`-only update.
+  - `FocusGained` carries the modifiers (and logo keys) of the last key the
+    desktop routed, to any window; `enter`'s `modifiers` use them.
+  - A drop (`Lost`, a pause, a key gap) sends `leave` and forgets the held
+    keys.
+- **Cursors:** `set_cursor` is accepted only while the pointer is on one
+  of the client's surfaces, with a serial no newer than that `enter`'s, as
+  weston does (`get_pointer` reuses the enter's serial for the new
+  object); otherwise it is ignored and assigns no role.
+  An accepted surface gets the cursor role. Its commits are released without being drawn, because Lumen draws
   its own pointer.
 - **The `surface` node gains `type <text>` and `key <name>`.**
   - Each answers `Failed: not focused` unless its window has the focus.
@@ -18395,9 +18439,22 @@ libwayland would post on the dead object, which the encoder refuses).
     test checks every entry against it): a key code plus the modifiers
     that produce the character. The modifier presses and the `modifiers`
     events go around it, and a character the layout can't type answers
-    `Failed`.
+    `Failed` before anything is sent, as does one whose key the user is
+    holding (`Failed: key held`). Dead-key characters can't be typed (`^`
+    and `` ` `` on `de`; `^`, `` ` `` and `~` on `no` and `se`). On layouts
+    without an ISO key (`us`, `dvorak`, `colemak`, `jp`) the table never
+    uses `<LSGT>`.
+  - Each stroke is exact: `modifiers` carry only the stroke's own
+    modifiers, with Caps unlocked for it, then go back to what the client
+    was told before; modifier keys the user holds aren't pressed again.
+    A stroke is sent whole or not at all: with no room for it in the
+    client's buffer the request answers `Failed: client buffer full after
+    <n> characters`. `type` takes at most 256
+    characters, and with no `wl_keyboard` it answers `Failed: no
+    keyboard`. A client that faults mid-request still answers it.
   - Named keys use the `terminal` role's key names (section 8, M11's T
-    lane), mapped to `KeyCode`s by a new table in `lumen-wayland`.
+    lane), mapped to `KeyCode`s by `lumen_input::NAMED_KEYS`, the table the
+    `terminal` role uses too.
   - Each press and its release are queued together, then flushed once. So
     a stalled host can't let a client's repeat timer fire between them.
   - Like the `terminal` role's `type`/`key`, these reach a program as
@@ -18529,17 +18586,25 @@ never a time bound. Features go in `tests/features/wayland.toml`.
     accept, send, recv and `SCM_RIGHTS` (a memfd queued with
     `InFlightFile::from_kernel`) from a bare `sched::spawn` thread.
 - **W3:** `scenario:test_wayland::test_seat_delivers_keys_and_pointer`.
-  1. `wl_probe seat` in a PTY window prints `ready wl_probe`, then
-     `kbd-enter` once its window is focused.
+  1. `wl_probe seat` in a PTY window prints `ready wl_probe` and
+     `keymap <size> ok`, then `kbd-enter` once its window is focused.
   2. QMP `send-key a` gives `key 30 1` and `key 30 0`.
   3. A QMP click in the window gives `ptr-enter`, then `button 272 1` and
      `button 272 0`.
-  4. `ui invoke <surface> type hi` gives the keys for `h` and `i`.
-  5. Focusing another window gives `kbd-leave` and `ptr-leave`.
+  4. `ui invoke <surface> type hi` gives the keys for `h` and `i`; `type H`
+     gives a `modifiers` line with Shift depressed.
+  5. Focusing the terminal gives `kbd-leave`; its frame covers the click
+     point, so raising it gives `ptr-leave` (hover, not `FocusLost`).
   6. `ui invoke <surface> type x` on the unfocused window answers
-     `Failed: not focused`.
-- **W3 ktests:** `wayland_get_keyboard_on_a_focused_window_sends_enter`,
-  `wayland_keys_only_to_the_focused_client`, and a cap of 4 keyboards.
+     `Failed: not focused`. Then the probe is focused again and `type y`
+     sent; once `key 21 0` arrives, no `key 45` came before it.
+- **W3 ktests:** the `wayland_*` seat tests in `kernel/src/wayland/tests.rs`
+  (the W3 row in `tests/features/wayland.toml` lists them): keyboard
+  enter and keys only to the focused client; modifiers in the stream
+  (before a non-modifier key, through `FocusGained`, after a release
+  elsewhere); pointer geometry, versions and `set_cursor` serials;
+  cursor callbacks; the caps; `type`/`key` (focus, held keys, Caps, room,
+  faults, 256); and the hover ktests in `ui`, `termwin` and `app::window`.
 - **W3 host tests:** `cargo:lumen-wayland`'s keymap and character-table
   tests (every layout, every code, every character against its keymap).
 - **W4, PR tier:** `scenario:test_wayland::test_subsurfaces_composite`:

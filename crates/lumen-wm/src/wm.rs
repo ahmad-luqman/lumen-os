@@ -85,6 +85,16 @@ impl Pointer {
 /// pointer outside it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
+    /// The pointer entered this window's client area at (`x`, `y`).
+    PointerEnter {
+        window: WindowId,
+        x: i32,
+        y: i32,
+    },
+    /// The pointer left this window's client area (also sent on pause, pointer
+    /// gap and minimize while the pointer stays put; never sent on close or
+    /// while a grab is held outside).
+    PointerLeave(WindowId),
     /// `button` went down; `buttons` is everything held now (with it).
     PointerDown {
         window: WindowId,
@@ -122,7 +132,9 @@ impl Delivery {
     /// The window it is for.
     pub fn window(&self) -> WindowId {
         match *self {
-            Delivery::PointerDown { window, .. }
+            Delivery::PointerEnter { window, .. }
+            | Delivery::PointerLeave(window)
+            | Delivery::PointerDown { window, .. }
             | Delivery::PointerMove { window, .. }
             | Delivery::PointerUp { window, .. }
             | Delivery::FocusGained(window)
@@ -295,6 +307,10 @@ pub struct Wm {
     windows: Vec<Window>,
     next_id: u32,
     focused: Option<WindowId>,
+    /// The window whose client area the pointer is currently over (or grabbing).
+    hovered: Option<WindowId>,
+    /// True once at least one pointer event has arrived (avoids hovering at (0, 0) before pointer input).
+    pointer_seen: bool,
     held: Buttons,
     last: (i32, i32),
     gesture: Gesture,
@@ -313,6 +329,8 @@ impl Wm {
             windows: Vec::new(),
             next_id: 1,
             focused: None,
+            hovered: None,
+            pointer_seen: false,
             held: Buttons::NONE,
             last: (0, 0),
             gesture: Gesture::None,
@@ -343,6 +361,11 @@ impl Wm {
 
     pub fn focused(&self) -> Option<WindowId> {
         self.focused
+    }
+
+    /// The window whose client area the pointer is currently over (or grabbing).
+    pub fn hovered(&self) -> Option<WindowId> {
+        self.hovered
     }
 
     pub fn counts(&self) -> WmCounts {
@@ -407,6 +430,32 @@ impl Wm {
             .unwrap_or(Hit::Desktop)
     }
 
+    /// The window whose client area is at (`x`, `y`), if any.
+    fn client_at(&self, x: i32, y: i32) -> Option<WindowId> {
+        match self.hit(x, y) {
+            Hit::Window(id, Part::Client) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Update hovered window to the client area at (`x`, `y`) when unpaused,
+    /// idle (no active gesture), and at least one pointer event has been seen.
+    fn sync_hover(&mut self, x: i32, y: i32, out: &mut Outcome) {
+        if self.paused || !self.pointer_seen || self.gesture != Gesture::None {
+            return;
+        }
+        let target = self.client_at(x, y);
+        if target != self.hovered {
+            if let Some(old) = self.hovered {
+                out.deliveries.push(Delivery::PointerLeave(old));
+            }
+            self.hovered = target;
+            if let Some(new) = target {
+                self.send(out, new, x, y, Sent::Enter);
+            }
+        }
+    }
+
     /// The rows windows keep their title bar in: down to the highest
     /// panel's top (the panels' rows reserved), the whole screen with none.
     pub fn work_height(&self) -> u32 {
@@ -461,6 +510,7 @@ impl Wm {
         if focus == Focus::Take {
             self.set_focus(Some(id), &mut out);
         }
+        self.sync_hover(self.last.0, self.last.1, &mut out);
         (id, out)
     }
 
@@ -499,6 +549,7 @@ impl Wm {
             // (`move_to` refuses the panel itself.)
             out.merge(self.move_to(w, f.x(), f.y()).unwrap_or_default());
         }
+        self.sync_hover(self.last.0, self.last.1, &mut out);
         (id, out)
     }
 
@@ -527,11 +578,15 @@ impl Wm {
         let w = self.windows.remove(at);
         out.damage.add(w.frame);
         self.end_gesture_on(id);
+        if self.hovered == Some(id) {
+            self.hovered = None;
+        }
         if self.focused == Some(id) {
             self.focused = None;
             let next = self.front();
             self.set_focus(next, &mut out);
         }
+        self.sync_hover(self.last.0, self.last.1, &mut out);
         Some(out)
     }
 
@@ -563,10 +618,15 @@ impl Wm {
         self.windows[at].minimized = true;
         out.damage.add(self.windows[at].frame);
         self.end_gesture_on(id);
+        if self.hovered == Some(id) {
+            self.hovered = None;
+            out.deliveries.push(Delivery::PointerLeave(id));
+        }
         if self.focused == Some(id) {
             let next = self.front();
             self.set_focus(next, &mut out);
         }
+        self.sync_hover(self.last.0, self.last.1, &mut out);
         Some(out)
     }
 
@@ -599,6 +659,7 @@ impl Wm {
             self.windows[at].frame = new;
             out.damage.add(old);
             out.damage.add(new);
+            self.sync_hover(self.last.0, self.last.1, &mut out);
         }
         Some(out)
     }
@@ -619,6 +680,7 @@ impl Wm {
             self.windows[at].frame = new;
             out.damage.add(old);
             out.damage.add(new);
+            self.sync_hover(self.last.0, self.last.1, &mut out);
         }
         Some(out)
     }
@@ -670,10 +732,18 @@ impl Wm {
         let grabbing = grab.is_some();
         match why {
             Interruption::Pause => {
+                if let Some(h) = self.hovered.take() {
+                    out.deliveries.push(Delivery::PointerLeave(h));
+                }
                 self.paused = true;
                 self.gesture = Gesture::Held;
             }
-            Interruption::Gap => self.ignore_held(),
+            Interruption::Gap => {
+                if let Some(h) = self.hovered.take() {
+                    out.deliveries.push(Delivery::PointerLeave(h));
+                }
+                self.ignore_held();
+            }
             Interruption::KeyGap if grabbing => self.gesture = Gesture::Ignore,
             Interruption::KeyGap => {}
         }
@@ -699,6 +769,7 @@ impl Wm {
         self.held = baseline;
         self.ignore_held();
         out.deliveries.extend(self.focused.map(Delivery::FocusGained));
+        self.sync_hover(self.last.0, self.last.1, &mut out);
         out
     }
 
@@ -718,18 +789,28 @@ impl Wm {
                 self.gesture = Gesture::Held;
             }
         }
+        self.pointer_seen = true;
         let pressed = p.buttons.without(self.held);
         let released = self.held.without(p.buttons);
-        if (p.x, p.y) != self.last {
-            match self.gesture {
-                Gesture::Drag { id, dx, dy } => {
-                    let moved = self.move_to(id, p.x.saturating_sub(dx), p.y.saturating_sub(dy));
-                    debug_assert!(moved.is_some(), "a drag of a window not open");
-                    out.merge(moved.unwrap_or_default());
-                }
-                Gesture::Grab { id } => self.send(&mut out, id, p.x, p.y, Sent::Move),
-                _ => {}
+        let moved = (p.x, p.y) != self.last;
+        match self.gesture {
+            Gesture::Drag { id, dx, dy } if moved => {
+                let moved = self.move_to(id, p.x.saturating_sub(dx), p.y.saturating_sub(dy));
+                debug_assert!(moved.is_some(), "a drag of a window not open");
+                out.merge(moved.unwrap_or_default());
             }
+            Gesture::Grab { id } if moved => self.send(&mut out, id, p.x, p.y, Sent::Move),
+            Gesture::None => {
+                let before = self.hovered;
+                self.sync_hover(p.x, p.y, &mut out);
+                if moved
+                    && self.hovered == before
+                    && let Some(id) = self.hovered
+                {
+                    self.send(&mut out, id, p.x, p.y, Sent::Move);
+                }
+            }
+            _ => {}
         }
         self.last = (p.x, p.y);
         for b in pressed.each() {
@@ -762,7 +843,11 @@ impl Wm {
             }
         }
         if self.held.is_empty() {
+            let was_gesture = self.gesture != Gesture::None;
             self.gesture = Gesture::None;
+            if was_gesture {
+                self.sync_hover(p.x, p.y, &mut out);
+            }
         }
         out
     }
@@ -813,6 +898,7 @@ impl Wm {
         let (x, y) = (x.saturating_sub(c.x()), y.saturating_sub(c.y()));
         let buttons = self.held;
         out.deliveries.push(match what {
+            Sent::Enter => Delivery::PointerEnter { window: id, x, y },
             Sent::Down(button) => {
                 debug_assert!(buttons.has(button), "{button:?} of {buttons:?}");
                 Delivery::PointerDown { window: id, x, y, button, buttons }
@@ -841,6 +927,7 @@ impl Wm {
             self.windows.insert(slot, w);
         }
         self.set_focus(Some(id), out);
+        self.sync_hover(self.last.0, self.last.1, out);
     }
 
     /// Moves the focus: both frames are damaged (a focused frame is drawn
@@ -885,6 +972,7 @@ impl Wm {
 /// What [`Wm::send`] delivers.
 #[derive(Clone, Copy)]
 enum Sent {
+    Enter,
     Down(Button),
     Move,
     Up(Button),

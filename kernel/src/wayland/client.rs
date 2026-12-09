@@ -25,9 +25,9 @@ use lumen_wayland::{
     tables as t, transform,
 };
 
-type Result<T> = core::result::Result<T, Fault>;
+pub(super) type Result<T> = core::result::Result<T, Fault>;
 #[derive(Debug)]
-enum Fault {
+pub(super) enum Fault {
     Wire(WireError),
     Protocol(ProtocolError),
     Encode(EncodeError),
@@ -55,19 +55,33 @@ impl From<ProtocolError> for Fault {
     }
 }
 
-fn error(interface: &'static str, object_id: u32, code: u32, message: impl Into<String>) -> Fault {
+pub(super) fn error(interface: &'static str, object_id: u32, code: u32, message: impl Into<String>) -> Fault {
     Fault::Protocol(ProtocolError { interface, object_id, code, message: message.into() })
 }
-fn memory(why: impl Into<String>) -> Fault {
+pub(super) fn memory(why: impl Into<String>) -> Fault {
     error("wl_display", 1, t::WlDisplayError::NoMemory as u32, why)
 }
-fn string(s: &str) -> A<()> {
+pub(super) fn string(s: &str) -> A<()> {
     A::String(Some(s.as_bytes().to_vec()))
+}
+fn no_fd_args(args: Vec<A<()>>) -> Vec<A<InFlightFile>> {
+    args.into_iter()
+        .map(|a| match a {
+            A::Int(v) => A::Int(v),
+            A::Uint(v) => A::Uint(v),
+            A::Fixed(v) => A::Fixed(v),
+            A::String(v) => A::String(v),
+            A::Object(v) => A::Object(v),
+            A::NewId(v) => A::NewId(v),
+            A::Array(v) => A::Array(v),
+            A::Fd(()) | A::TakenFd => unreachable!("use event_fd for descriptor-bearing events"),
+        })
+        .collect()
 }
 
 /// One charged descriptor, shared by pools, buffers and attachments through Rc.
 /// It stays in `held` until the last reference drops.
-struct Received {
+pub(super) struct Received {
     file: Option<InFlightFile>,
     held: Arc<AtomicUsize>,
 }
@@ -76,11 +90,11 @@ impl Drop for Received {
         self.held.fetch_sub(1, Ordering::AcqRel);
     }
 }
-struct Pool {
+pub(super) struct Pool {
     file: Rc<Received>,
     size: u64,
 }
-struct Buffer {
+pub(super) struct Buffer {
     file: Rc<Received>,
     layout: BufferLayout,
 }
@@ -96,10 +110,12 @@ struct CopyKey {
     transform: t::WlOutputTransform,
     buffer_size: (i32, i32),
 }
-struct Mapped {
-    handle: WindowHandle,
+pub(super) struct Mapped {
+    pub(super) handle: WindowHandle,
     /// Copy inputs the window's pixels are valid for; None requires a full copy on attach.
     copy_key: Option<CopyKey>,
+    /// Clipped window-geometry origin in surface-local coordinates at the latest commit.
+    geometry_origin: (i32, i32),
     bytes: usize,
     counters: Arc<Counters>,
 }
@@ -110,14 +126,15 @@ impl Drop for Mapped {
     }
 }
 
-struct Surface {
-    xdg: Option<u32>,
+pub(super) struct Surface {
+    pub(super) xdg: Option<u32>,
     top: Option<u32>,
     popup: Option<u32>,
+    pub(super) cursor: bool,
     title: String,
     app_id: String,
-    node: lumen_ui::NodeId,
-    mapped: Option<Mapped>,
+    pub(super) node: lumen_ui::NodeId,
+    pub(super) mapped: Option<Mapped>,
     /// None: no attach; Some(None): an explicit null attach since the last commit.
     pending_attach: Option<Option<Attached>>,
     /// Retained size/layout only after release; pixels are read only on a new attach.
@@ -130,10 +147,12 @@ struct Surface {
     configured: bool,
     acked: bool,
     configure_pending: bool,
-    focused: bool,
+    pub(super) focused: bool,
     callbacks: Vec<u32>,
     /// Frame callbacks paired with the commit sequence they await.
     waiting: Vec<(u32, u64)>,
+    /// Cursor-surface callbacks paired with `(callback, target_surface_id, target_window_id, commit_seq)`.
+    cursor_waiting: Vec<(u32, u32, u32, u64)>,
     /// Unmap generation: older configure serials remain ackable but cannot enable this map.
     map_epoch: u64,
     commits: u64,
@@ -145,6 +164,7 @@ impl Surface {
             xdg: None,
             top: None,
             popup: None,
+            cursor: false,
             title: String::new(),
             app_id: String::new(),
             node: lumen_ui::NodeId::fresh(),
@@ -162,6 +182,7 @@ impl Surface {
             focused: false,
             callbacks: Vec::new(),
             waiting: Vec::new(),
+            cursor_waiting: Vec::new(),
             map_epoch: 0,
             commits: 0,
             frames: 0,
@@ -187,7 +208,7 @@ impl Surface {
         }
     }
 }
-enum State {
+pub(super) enum State {
     Pool(Pool),
     Buffer(Rc<Buffer>),
     Surface(Box<Surface>),
@@ -198,10 +219,10 @@ enum State {
     Other,
 }
 
-const GLOBALS: [(&Interface, u32); 4] =
-    [(&t::WL_COMPOSITOR, 4), (&t::WL_SHM, 1), (&t::XDG_WM_BASE, 5), (&t::WL_OUTPUT, 4)];
-struct Client {
-    hub: Arc<Hub>,
+const GLOBALS: [(&Interface, u32); 5] =
+    [(&t::WL_COMPOSITOR, 4), (&t::WL_SHM, 1), (&t::XDG_WM_BASE, 5), (&t::WL_OUTPUT, 4), (&t::WL_SEAT, 5)];
+pub(super) struct Client {
+    pub(super) hub: Arc<Hub>,
     socket: Arc<dyn SockOps>,
     counters: Arc<Counters>,
     pid: i32,
@@ -210,14 +231,15 @@ struct Client {
     opens: usize,
     #[cfg(feature = "ktest")]
     stop_after_dispatch: bool,
-    decoder: Decoder<Rc<Received>>,
-    encoder: Encoder<()>,
-    states: BTreeMap<u32, State>,
+    pub(super) decoder: Decoder<Rc<Received>>,
+    pub(super) encoder: Encoder<InFlightFile>,
+    pub(super) states: BTreeMap<u32, State>,
     held: Arc<AtomicUsize>,
     set: WaitSet,
-    serial: Serial,
+    pub(super) serial: Serial,
     /// Outstanding (serial, xdg_surface id, map epoch), oldest first.
     configures: VecDeque<(u32, u32, u64)>,
+    pub(super) seat: super::seat::Seat,
 }
 impl Client {
     fn new(
@@ -249,6 +271,7 @@ impl Client {
             set,
             serial: Serial::default(),
             configures: VecDeque::with_capacity(16),
+            seat: super::seat::Seat::default(),
         }
     }
     fn bind(&mut self, id: u32, interface: &'static Interface, version: u32, state: State) -> Result<()> {
@@ -256,22 +279,37 @@ impl Client {
         self.states.insert(id, state);
         Ok(())
     }
-    fn child(&mut self, id: u32, interface: &'static Interface, parent: u32, state: State) -> Result<()> {
+    pub(super) fn child(&mut self, id: u32, interface: &'static Interface, parent: u32, state: State) -> Result<()> {
         self.decoder.objects_mut().insert_child(id, interface, parent)?;
         self.states.insert(id, state);
         Ok(())
     }
-    fn event(&mut self, id: u32, opcode: u16, args: Vec<A<()>>) -> Result<()> {
-        match self.encoder.event(self.decoder.objects(), id, opcode, args.clone()) {
+    pub(super) fn event(&mut self, id: u32, opcode: u16, args: Vec<A<()>>) -> Result<()> {
+        match self.encoder.event(self.decoder.objects(), id, opcode, no_fd_args(args.clone())) {
             Err(EncodeError::Backlog) => {
                 self.flush()?;
-                self.encoder.event(self.decoder.objects(), id, opcode, args)?;
+                self.encoder.event(self.decoder.objects(), id, opcode, no_fd_args(args))?;
             }
             result => result?,
         }
         Ok(())
     }
-    fn delete(&mut self, id: u32) -> Result<()> {
+    pub(super) fn event_fd(
+        &mut self,
+        id: u32,
+        opcode: u16,
+        mut build: impl FnMut() -> Result<Vec<A<InFlightFile>>>,
+    ) -> Result<()> {
+        match self.encoder.event(self.decoder.objects(), id, opcode, build()?) {
+            Err(EncodeError::Backlog) => {
+                self.flush()?;
+                self.encoder.event(self.decoder.objects(), id, opcode, build()?)?;
+            }
+            result => result?,
+        }
+        Ok(())
+    }
+    pub(super) fn delete(&mut self, id: u32) -> Result<()> {
         if let Err(e) = self.encoder.delete_id(self.decoder.objects_mut(), id) {
             if e != EncodeError::Backlog {
                 return Err(e.into());
@@ -324,15 +362,19 @@ impl Client {
         }
         Ok(())
     }
-    fn flush(&mut self) -> Result<()> {
+    pub(super) fn flush(&mut self) -> Result<()> {
         let (bytes, rights) = self.encoder.batch();
         if bytes.is_empty() {
             return Ok(());
         }
         let mut io = SendIo::kernel(bytes, true);
-        // W2 has no descriptor-bearing events.
-        debug_assert!(rights.is_empty());
         let count = rights.len();
+        if count > 0 {
+            io.rights.try_reserve(count).map_err(|_| memory("rights send"))?;
+            for right in rights {
+                io.rights.push(right.kernel_clone().map_err(socket_fault)?);
+            }
+        }
         match self.socket.send(&mut io) {
             Ok(n) => {
                 drop(io);
@@ -410,7 +452,7 @@ impl Client {
                 let sid = m.object(1)?.ok_or(WireError::InvalidObject(0))?;
                 let xdg = m.new_id(0)?;
                 self.with_surface(sid, |c, s| {
-                    if s.xdg.is_some() {
+                    if s.xdg.is_some() || s.cursor {
                         return Err(error(
                             "xdg_wm_base",
                             id,
@@ -452,6 +494,7 @@ impl Client {
                     subtract(region, cut);
                 }
             }
+            ("wl_seat", _) | ("wl_keyboard", _) | ("wl_pointer", _) => self.seat_request(&m)?,
             (_, "destroy" | "release") => {
                 self.delete(id)?;
             }
@@ -526,9 +569,16 @@ impl Client {
                 self.event(id, 2, vec![])?;
             }
         }
+        if interface.name == "wl_seat" {
+            self.on_bind_seat(id, version)?;
+        }
         Ok(())
     }
-    fn with_surface(&mut self, id: u32, f: impl FnOnce(&mut Self, &mut Surface) -> Result<()>) -> Result<()> {
+    pub(super) fn with_surface(
+        &mut self,
+        id: u32,
+        f: impl FnOnce(&mut Self, &mut Surface) -> Result<()>,
+    ) -> Result<()> {
         let Some(State::Surface(mut surface)) = self.states.remove(&id) else {
             return Err(WireError::InvalidObject(id).into());
         };
@@ -550,7 +600,14 @@ impl Client {
                         "surface destroyed before its role object",
                     ));
                 }
-                for callback in s.callbacks.drain(..).chain(s.waiting.drain(..).map(|(id, _)| id)) {
+                self.seat_keyboard_leave(id)?;
+                self.seat_pointer_leave(id)?;
+                for callback in s
+                    .callbacks
+                    .drain(..)
+                    .chain(s.waiting.drain(..).map(|(id, _)| id))
+                    .chain(s.cursor_waiting.drain(..).map(|(id, _, _, _)| id))
+                {
                     self.delete(callback)?;
                 }
                 self.delete(id)?;
@@ -676,7 +733,7 @@ impl Client {
             (_, "destroy") => {
                 if s.top == Some(id) {
                     s.top = None;
-                    self.unmap(s);
+                    self.unmap(sid, s)?;
                     s.current = None;
                 }
                 if s.popup == Some(id) {
@@ -706,7 +763,9 @@ impl Client {
         }
         Ok(())
     }
-    fn unmap(&mut self, s: &mut Surface) {
+    fn unmap(&mut self, sid: u32, s: &mut Surface) -> Result<()> {
+        self.seat_keyboard_leave(sid)?;
+        self.seat_pointer_leave(sid)?;
         // Reassign callbacks to the next window's first commit, whose sequence starts afresh.
         s.callbacks.extend(s.waiting.drain(..).map(|(id, _)| id));
         s.mapped = None;
@@ -714,9 +773,12 @@ impl Client {
         s.configured = false;
         s.acked = false;
         s.configure_pending = false;
+        s.title.clear();
+        s.app_id.clear();
         s.map_epoch = s.map_epoch.wrapping_add(1);
         s.damage.clear();
         s.buffer_damage.clear();
+        Ok(())
     }
     fn configure(&mut self, s: &mut Surface) -> Result<()> {
         let Some(xdg) = s.xdg else { return Ok(()) };
@@ -770,7 +832,21 @@ impl Client {
             s.current = next;
         }
         if null && s.mapped.is_some() {
-            self.unmap(s);
+            self.unmap(sid, s)?;
+            return Ok(());
+        }
+        if s.cursor {
+            if let Some(attached) = s.current.clone() {
+                let layout = attached.buffer.layout;
+                let size = (layout.width() as i32, layout.height() as i32);
+                transform::check_size(s.scale, size).map_err(|e| e.protocol_error(sid))?;
+                if attaching {
+                    self.release_buffer(&attached)?;
+                }
+            }
+            self.schedule_cursor_callbacks(sid, s)?;
+            s.damage.clear();
+            s.buffer_damage.clear();
             return Ok(());
         }
         let Some(attached) = s.current.clone() else {
@@ -787,7 +863,7 @@ impl Client {
                 self.release_buffer(&attached)?;
             }
             for callback in s.callbacks.drain(..) {
-                self.done(callback, (crate::time::now_ns() / 1_000_000) as u32)?;
+                self.done(callback, super::seat::now_ms())?;
             }
             return Ok(());
         }
@@ -837,7 +913,13 @@ impl Client {
                     }
                 };
             log::info!(target: "wayland", "client pid {}: window {} opened ({})", self.pid, handle.id(), EscapedField(s.title()));
-            s.mapped = Some(Mapped { handle, copy_key: None, bytes, counters: self.counters.clone() });
+            s.mapped = Some(Mapped {
+                handle,
+                copy_key: None,
+                geometry_origin: (geometry.x, geometry.y),
+                bytes,
+                counters: self.counters.clone(),
+            });
             self.opens += 1;
         } else if resized {
             let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
@@ -856,6 +938,7 @@ impl Client {
             mapped.bytes = bytes;
         }
         let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
+        mapped.geometry_origin = (geometry.x, geometry.y);
         let full_copy = mapped.copy_key != Some(copy_key);
         let mut damage = Region::new((w as i32, h as i32));
         if full_copy {
@@ -919,6 +1002,26 @@ impl Client {
         s.publish(self.pid);
         Ok(())
     }
+    fn schedule_cursor_callbacks(&mut self, sid: u32, s: &mut Surface) -> Result<()> {
+        if s.callbacks.is_empty() {
+            return Ok(());
+        }
+        if let Some(target) = self.seat.pointer_surface().filter(|&t| t != sid)
+            && let Some(State::Surface(target_s)) = self.states.get_mut(&target)
+            && let Some(mapped) = target_s.mapped.as_mut()
+        {
+            let target_wid = mapped.handle.id();
+            let seq = mapped.handle.commit(&[]);
+            mapped.handle.request_present();
+            s.cursor_waiting.extend(s.callbacks.drain(..).map(|cb| (cb, target, target_wid, seq)));
+            return Ok(());
+        }
+        let now = super::seat::now_ms();
+        for callback in s.callbacks.drain(..) {
+            self.done(callback, now)?;
+        }
+        Ok(())
+    }
     fn release_buffer(&mut self, attached: &Attached) -> Result<()> {
         // A destroyed id may already name another object; never release that object.
         if matches!(self.states.get(&attached.id), Some(State::Buffer(b)) if Rc::ptr_eq(b, &attached.buffer)) {
@@ -932,45 +1035,101 @@ impl Client {
         for sid in surfaces {
             self.with_surface(sid, |c, s| {
                 let mut focused_requests = Vec::new();
-                while let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
-                    match event {
-                        WindowEvent::FocusGained | WindowEvent::FocusLost => {
-                            s.focused = matches!(event, WindowEvent::FocusGained);
-                            c.configure(s)?;
-                        }
-                        WindowEvent::Close => {
-                            if let Some(top) = s.top {
-                                c.event(top, 1, vec![])?;
+                let drain_result: Result<()> = (|| {
+                    while let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
+                        let (gx, gy) = s.mapped.as_ref().map_or((0, 0), |m| m.geometry_origin);
+                        let position = |x: i32, y: i32| (x.saturating_add(gx), y.saturating_add(gy));
+                        match event {
+                            WindowEvent::FocusGained { mods, logo } => {
+                                s.focused = true;
+                                c.configure(s)?;
+                                c.seat_keyboard_enter(
+                                    sid,
+                                    lumen_wayland::keymap::xkb_modifiers(mods, logo != 0, c.hub.keymap.has_altgr),
+                                    logo,
+                                )?;
                             }
-                        }
-                        WindowEvent::Request(request) => {
-                            if let Ok(started) = request.start() {
-                                use lumen_ui::{Action, InvokeError, Role, Served};
-                                let served = if started.node() != s.node.get() {
-                                    Served::Error(InvokeError::NoNode)
-                                } else if *started.action() == Action::Focus {
-                                    if let Some(mapped) = &s.mapped {
-                                        c.hub.desktop.focus(mapped.handle.id());
+                            WindowEvent::FocusLost => {
+                                s.focused = false;
+                                c.configure(s)?;
+                                c.seat_keyboard_leave(sid)?;
+                            }
+                            WindowEvent::Lost => {
+                                c.seat_keyboard_leave(sid)?;
+                                c.seat_pointer_leave(sid)?;
+                            }
+                            WindowEvent::Key(ke) => {
+                                c.seat_key(sid, s.focused, ke)?;
+                            }
+                            WindowEvent::PointerEnter { x, y } => {
+                                let (x, y) = position(x, y);
+                                c.seat_pointer_enter(sid, x, y)?;
+                            }
+                            WindowEvent::PointerLeave => {
+                                c.seat_pointer_leave(sid)?;
+                            }
+                            WindowEvent::PointerMove { x, y, .. } => {
+                                let (x, y) = position(x, y);
+                                c.seat_pointer_motion(sid, x, y)?;
+                            }
+                            WindowEvent::PointerDown { x, y, button, .. } => {
+                                let (x, y) = position(x, y);
+                                c.seat_pointer_button(sid, x, y, button, true)?;
+                            }
+                            WindowEvent::PointerUp { x, y, button, .. } => {
+                                let (x, y) = position(x, y);
+                                c.seat_pointer_button(sid, x, y, button, false)?;
+                            }
+                            WindowEvent::Close => {
+                                if let Some(top) = s.top {
+                                    c.event(top, 1, vec![])?;
+                                }
+                            }
+                            WindowEvent::Request(request) => {
+                                if let Ok(started) = request.start() {
+                                    use lumen_ui::{Action, InvokeError, Role, Served};
+                                    let res = if started.node() != s.node.get() {
+                                        Ok(Served::Error(InvokeError::NoNode))
+                                    } else {
+                                        match started.action() {
+                                            Action::Focus => {
+                                                if let Some(mapped) = &s.mapped {
+                                                    c.hub.desktop.focus(mapped.handle.id());
+                                                }
+                                                // Answer after draining the resulting FocusGained event.
+                                                focused_requests.push(started);
+                                                continue;
+                                            }
+                                            Action::Type(text) => c.surface_type(sid, s, text),
+                                            Action::Key(name) => c.surface_key(sid, s, name),
+                                            other => {
+                                                Ok(Served::Error(InvokeError::NotAllowed(Role::Surface, other.kind())))
+                                            }
+                                        }
+                                    };
+                                    match res {
+                                        Ok(served) => started.finish(crate::ui::Answer::Ran(served)),
+                                        Err(fault) => {
+                                            started.finish(disconnected_answer());
+                                            return Err(fault);
+                                        }
                                     }
-                                    // Answer after draining the resulting FocusGained event.
-                                    focused_requests.push(started);
-                                    continue;
-                                } else {
-                                    Served::Error(InvokeError::NotAllowed(Role::Surface, started.action().kind()))
-                                };
-                                started.finish(crate::ui::Answer::Ran(served));
+                                }
                             }
+                            WindowEvent::Theme(_) => {}
                         }
-                        _ => {}
                     }
+                    Ok(())
+                })();
+                if let Err(fault) = drain_result {
+                    for request in focused_requests {
+                        request.finish(disconnected_answer());
+                    }
+                    return Err(fault);
                 }
                 s.publish(c.pid);
                 for request in focused_requests {
-                    let node = s.mapped.as_ref().and_then(|m| m.handle.published_node(s.node.get()));
-                    let served = match node {
-                        Some((depth, node)) => lumen_ui::Served::Row { depth, node },
-                        None => lumen_ui::Served::Error(lumen_ui::InvokeError::NoNode),
-                    };
+                    let served = super::seat::surface_row(s);
                     request.finish(crate::ui::Answer::Ran(served));
                 }
                 if s.configure_pending {
@@ -981,7 +1140,7 @@ impl Client {
                 while i < s.waiting.len() {
                     if s.waiting[i].1 <= presented {
                         let (callback, _) = s.waiting.remove(i);
-                        c.done(callback, (crate::time::now_ns() / 1_000_000) as u32)?;
+                        c.done(callback, super::seat::now_ms())?;
                         s.frames = s.frames.wrapping_add(1);
                         c.counters.frames.fetch_add(1, Ordering::AcqRel);
                     } else {
@@ -989,6 +1148,22 @@ impl Client {
                     }
                 }
                 s.publish(c.pid);
+                let mut ci = 0;
+                while ci < s.cursor_waiting.len() {
+                    let (cb, target_sid, target_wid, seq) = s.cursor_waiting[ci];
+                    let target_presented = match c.states.get(&target_sid) {
+                        Some(State::Surface(ts)) => {
+                            ts.mapped.as_ref().filter(|m| m.handle.id() == target_wid).map(|m| m.handle.presented())
+                        }
+                        _ => None,
+                    };
+                    if target_presented.is_none_or(|p| seq <= p) {
+                        s.cursor_waiting.remove(ci);
+                        c.done(cb, super::seat::now_ms())?;
+                    } else {
+                        ci += 1;
+                    }
+                }
                 Ok(())
             })?;
         }
@@ -1264,6 +1439,10 @@ pub(super) fn run(
     let reason = client.finish(fault);
     drop(client);
     log::info!(target: "wayland", "client pid {pid} disconnected: {}", EscapedField(&reason));
+}
+
+fn disconnected_answer() -> crate::ui::Answer {
+    crate::ui::Answer::Ran(lumen_ui::Served::Failed(String::from("client disconnected")))
 }
 
 #[cfg(feature = "ktest")]

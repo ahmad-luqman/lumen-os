@@ -815,7 +815,7 @@ impl View {
                     self.tree_dirty = true;
                 }
             }
-            WindowEvent::FocusGained => self.focus_gained(),
+            WindowEvent::FocusGained { .. } => self.focus_gained(),
             WindowEvent::FocusLost => {
                 self.focused = false;
                 self.tree_dirty = true;
@@ -827,7 +827,11 @@ impl View {
             // No key or button is held here: each press is taken whole.
             WindowEvent::Lost => {}
             // No mouse in a terminal yet.
-            WindowEvent::PointerDown { .. } | WindowEvent::PointerMove { .. } | WindowEvent::PointerUp { .. } => {}
+            WindowEvent::PointerEnter { .. }
+            | WindowEvent::PointerLeave
+            | WindowEvent::PointerDown { .. }
+            | WindowEvent::PointerMove { .. }
+            | WindowEvent::PointerUp { .. } => {}
             WindowEvent::Request(req) => self.handle_request(h, shared, input, req),
         }
         false
@@ -978,13 +982,19 @@ fn owner(mut h: WindowHandle, shared: Arc<Shared>, shell: sched::JoinHandle) {
     'events: loop {
         let (deadline, animating) =
             if view.focused { (Some(view.next_blink), Animating::Yes) } else { (None, Animating::No) };
-        if let Wait::Event(e) = h.wait_event_until(deadline, animating)
-            && view.take(&mut h, &shared, &mut input, e)
-        {
-            break;
+        if let Wait::Event(e) = h.wait_event_until(deadline, animating) {
+            if e.is_hover() {
+                continue;
+            }
+            if view.take(&mut h, &shared, &mut input, e) {
+                break;
+            }
         }
         // Everything pending, then one drawing.
         while let Some(e) = h.next_event() {
+            if e.is_hover() {
+                continue;
+            }
             if view.take(&mut h, &shared, &mut input, e) {
                 break 'events;
             }
@@ -1079,12 +1089,18 @@ fn pty_owner(mut h: WindowHandle, shared: Arc<Shared>, mut master: MasterGuard, 
         let (deadline, animating) =
             if view.focused { (Some(view.next_blink), Animating::Yes) } else { (None, Animating::No) };
         let mut input = Input::Pty { tty: master.tty(), pending: &mut pending };
-        if let Wait::Event(e) = h.wait_event_until(deadline, animating)
-            && view.take(&mut h, &shared, &mut input, e)
-        {
-            break;
+        if let Wait::Event(e) = h.wait_event_until(deadline, animating) {
+            if e.is_hover() {
+                continue;
+            }
+            if view.take(&mut h, &shared, &mut input, e) {
+                break;
+            }
         }
         while let Some(e) = h.next_event() {
+            if e.is_hover() {
+                continue;
+            }
             if view.take(&mut h, &shared, &mut input, e) {
                 break 'events;
             }
@@ -2412,5 +2428,18 @@ crate::ktest!(
 
         drop(other);
         finish_pty_test(&d, id, &tty, owner_thread, check)
+    }
+);
+
+crate::ktest!(
+    fn hover_crossing_does_not_queue_or_wake_termwin() {
+        // Mutant: remove the !seat hover filter in State::apply.
+        let d = desktop::Desktop::without_screen();
+        d.resume_for_test();
+        let (shared, mut h) = test_shared(&d)?;
+        let _close = CloseAfter(shared);
+        while h.next_event().is_some() {}
+        d.check_m4_hover_for_test(&h)?;
+        Ok(())
     }
 );

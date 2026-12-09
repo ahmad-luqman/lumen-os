@@ -216,8 +216,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   #696: commit/present sequences with marks swapped in the pass snapshot under `COMPOSITOR`,
   `WaitSet` (socket readiness, window notifications and present wakes),
   `Desktop::open_window_in`/`open_window_in_since` (key generation checked at
-  insertion), explicit `Focus::{Take, Keep}`, atomic `Arc<str>` title swaps,
-  desktop key generation and `present_for_test` sharing the real present helpers;
+  insertion; seat-window flag through the open path filters hover before M4 queues), explicit `Focus::{Take, Keep}`, atomic `Arc<str>` title swaps,
+  routed modifiers captured under the desktop lock in `FocusGained`,
+  `WindowEvent::is_hover` for owner defence, desktop key generation and `present_for_test` sharing the real present helpers;
   `next_event`/`wait_event`/`wait_event_until`, a `Waker` for another thread, `Desktop::without_screen` for the
   ktests; `publish`: a toolkit's tree), each window's root node, the two demo windows, panels
   (#157: `open_panel`, the taskbar: frameless, in front, never focused, left out of `windows`), minimized
@@ -478,7 +479,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   for the console tty input thread (#389).
   `keyboard.rs`: the PS/2 keyboard (8042 init, IRQ 1, `pc-keyboard`
   decoding through `lumen_input::KeyDecoder`, each key event into
-  `input::KEYS`, `lumen.keymap=`); `arch/x86_64/i8042.rs` its ports.
+  `input::KEYS`, `lumen.keymap=`, layouts backed by `lumen_input::LAYOUTS` and
+  lock-free `layout_name()`/`layout_has_altgr()`, #697); `arch/x86_64/i8042.rs` its ports.
   `tty.rs` (M8, #388, #389; M11, #652): terminal line disciplines (`Tty` over
   `lumen_tty::LineDiscipline`, Lock 9a `SleepMutex`, readiness through
   `KernelPollHead`, `read`/`write`/`ioctl`/`poll`, job control, `leader_exit`
@@ -1423,19 +1425,30 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   presented to a span at a time (a surface; the desktop's front buffer,
   `term::ScreenCanvas`) (host-tested, incl. randomized coverage and
   every-edge clipping).
-- `kernel/src/wayland/` (M12 W2, #696): `mod.rs` owns the
-  `wayland start|stop|status` lifecycle, `/tmp/wayland-0` listener, per-uid/global
-  admission and surface-memory accounting, nonblocking client shutdown and joins.
-  `client.rs` owns each connection's codec, descriptors, bounded protocol objects,
-  registry/output, shm pools and pixel copies, xdg toplevels, coalesced configures,
-  desktop windows, present-driven callbacks and the `surface` automation node.
-  `tests.rs` drives the same dispatcher and socket paths on isolated desktops.
-  `net/unix.rs` and `linux/process.rs` fall back to pid/uid/gid/umask zero on bare
-  kernel threads; `net/sock.rs` exposes `SendIo::kernel` and counted
-  `InFlightFile::{from_kernel, kernel_clone}` for SCM_RIGHTS. Linux and PTY envp
-  include the Wayland socket location. `test_wayland.py` exercises real
-  weston-simple-shm, exact probe pixels/damage, errors, callbacks and restart.
-- `crates/lumen-wayland`: M12 W1's bounded `no_std` Wayland codec (#694):
+- `kernel/src/wayland/` (M12 W2 #696, W3 #697, #704): `mod.rs` owns the
+  `wayland start|stop|status` lifecycle, `/tmp/wayland-0` listener, shared
+  sealed boot-layout keymap memfd, per-uid/global admission and surface-memory
+  accounting, nonblocking client shutdown and joins. `client.rs` owns each
+  connection's codec (`Encoder<InFlightFile>` for keymap rights), descriptors,
+  bounded protocol objects, registry/output, shm pools and pixel copies, xdg
+  toplevels (clearing title/app id on unmap and destroy, #704), coalesced
+  configures, desktop windows, present-driven callbacks (including cursor
+  surfaces) and the `surface` automation node (`focus`, `type`, `key`).
+  `seat.rs` (#697) owns `SharedKeymap`, `Seat`, `wl_seat` v5 (`pointer |
+  keyboard`, `seat0`), 4-keyboard and 4-pointer per-client caps, `wl_keyboard`
+  (sealed XKB keymap, repeat dropping, `repeat_info`, XKB modifiers incl. Mod4
+  and layout-dependent Mod5/AltGr), `wl_pointer` (hover `enter`/`leave`,
+  `motion`, `button`, v5 `frame`, `set_cursor` cursor role) and focused
+  `surface` `type`/`key` injection flushed per keystroke. `tests.rs` drives the
+  same dispatcher and socket paths on isolated desktops. `net/unix.rs` and
+  `linux/process.rs` fall back to pid/uid/gid/umask zero on bare kernel
+  threads; `net/sock.rs` exposes `SendIo::kernel` and counted
+  `InFlightFile::{from_kernel, kernel_clone}` for SCM_RIGHTS. Linux and PTY
+  envp include the Wayland socket location. `test_wayland.py` exercises real
+  weston-simple-shm, exact probe pixels/damage, errors, callbacks, restart, and
+  `wl_seat` keyboard/pointer/hover/typing delivery.
+- `crates/lumen-wayland`: M12 W1's bounded `no_std` Wayland codec (#694) and
+  W3's keymap/input tables (#697):
   `protocol` and generated `tables` describe core Wayland 1.23.1 and xdg-shell
   1.38 (vendored MIT XML in `protocols/`; `tools/wayland-tables.py` regenerates
   the metadata and typed enum/error values). `lumen_wayland::{Decoder, Encoder}`
@@ -1443,7 +1456,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   order, gates event versions/deprecations, and bounds messages (4096 bytes),
   queued decoder and unsent encoder rights (64 each, at most 28 per frame and
   receive/send batch; already-sent rights can accumulate at a slow reader), and
-  outgoing bytes (64 KiB). `Encoder::batch` couples frame bytes to their rights;
+  outgoing bytes (64 KiB). `Encoder::available_bytes` supports whole-stroke room checks. `Encoder::batch` couples frame bytes to their rights;
   `consume_sent` requires the full batch fd count whenever any byte was sent.
   `Encoder::delete_id` atomically queues client-ID release. `ObjectMap` stores
   bound versions, typed reserved/retired IDs and nonshrinking high-water marks in
@@ -1455,13 +1468,19 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Message` offers fallible typed accessors and moves fd tokens without cloning.
   `shm::BufferLayout`, `transform`, `damage::{Rect, Region}`, `Serial` and
   `sanitize_text` validate pool ranges, inverse transforms/scales, clipped
-  bounded damage and client strings. Host tests cover every generated message
-  and event gate, errors/lifetimes/limits, helper boundaries, 10,000 seeded
-  streams with allocator accounting, 20,000 fd-conservation streams, and seeded
-  encoder partial sends through a client decoder, including frame rebasing and
+  bounded damage and client strings. `keymap` and generated `char_tables`
+  (`keymap::tests::regenerate_char_tables`, #697) map `lumen_input::KeyCode` to
+  Linux evdev keycodes, embed the nine
+  compiled XKB keymaps in `kernel/assets/xkb/` (`tools/gen-xkb-keymaps.sh`,
+  `tools/xkb-keymaps.lock`), compute XKB modifiers, and resolve `terminal`-role
+  named keys and per-layout characters into physical keystrokes. Host tests
+  cover every generated message and event gate, errors/lifetimes/limits, helper
+  boundaries, every layout's pinned XKB header, every `evdev + 8` code and
+  every character-table entry against its XKB keymap, 10,000 seeded streams
+  with allocator accounting, 20,000 fd-conservation streams, and seeded encoder
+  partial sends through a client decoder, including frame rebasing and
   allocation-free queue compaction. `tests/harness/test_wayland_tables.py` checks
-  regeneration and rejects over-28-fd signatures and deprecated requests. Kernel
-  server state and input remain W2/W3's owners.
+  regeneration and rejects over-28-fd signatures and deprecated requests.
 - `crates/lumen-wm`: the desktop's window-manager logic (#152): frame
   geometry (`Metrics`: title bar, close and minimize boxes, client, borders; `Part`),
   minimize/restore and panels (#157: `open_panel`, frameless, kept in front, never
@@ -1471,17 +1490,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   one focuses the front one; `resize` (#652: updates a window's client bounds and damages old and new frames); hit testing; a left drag from a title bar
   clamped to keep a strip on the screen; the implicit grab of a client
   press, until its last button is up, it loses the focus or input is
-  interrupted; close-box clicks on a left release; `interrupt` (a pause,
+  interrupted; ungrabbed hover routing (#697: `Wm::hovered`, `Delivery::{PointerEnter, PointerLeave}`, ungrabbed `PointerMove` over client areas, synced across stacking/focus/minimize/close/pause/gap); close-box clicks on a left release; `interrupt` (a pause,
   a pointer gap, a key gap) and `resume(baseline)` so no window keeps a
   button or key, focus changes held back while paused; every operation
   returns its `Damage` and `Delivery`s, `#[must_use]`), a window's
   `EventQueue` of `Entry`s (key events through `KeyLike`, which
   `lumen_input::KeyEvent` implements; pointer events (`Pointer::from_read`
-  carries a ring read's gap, #151),
+  carries a ring read's gap, #151; `PointerEntry::Enter` rationed past 48
+  without merging with moves, unconditional `Leave` queued in any free slot or setting
+  `Lost` if full, #697),
   requests, a refused one handed back by `push_request` and the queued
   ones returned by `kill`; sticky `Lost`/focus/`Close` flags delivered in place and never
   pushable, presses, moves and requests rationed past 48 of 64, releases
-  only after their press, unpaired releases counted apart: keys, buttons
+  only after their press (seat queues keep unpaired key releases for modifiers),
+  M4 unpaired releases counted apart: keys, buttons
   forgotten, buttons never pressed), `deliver` (a `Delivery` onto its
   window's queue) and the light and dark `Theme`s (host-tested, incl. a
   randomized model of damage-only repainting with focus, and
@@ -1495,8 +1517,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `paint_in`); layout,
   hit testing, dispatch, painting through a `Text` trait, `FixedText` for
   tests), every widget an automation node (`NodeId` from one counter,
-  `Role` with its actions, value kind and flags (incl. `Role::Terminal` and `Action::{Type, Key, Resize}`, #652; `Role::Table`, #654; `Role::Surface`, #696: text progress, focused flag and
-  focus action, reserved for kernel Wayland windows), `Value`, `Action`,
+  `Role` with its actions, value kind and flags (incl. `Role::Terminal` and `Action::{Type, Key, Resize}`, #652; `Role::Table`, #654; `Role::Surface`, #696/#697: text progress, focused flag and
+  `type`/`key`/`focus` actions, reserved for kernel Wayland windows), `Value`, `Action`,
   `StateFlags`, `AutomationNode`), `Ui::invoke` through the click's own
   handler, `App` (`ui_mut`, `apply`, `paint_over` handed an `Over`: surface, text, palette, the rects
   repainted; `take_drawn`: the app's own damage), `serve` (a request run on an app, what to answer)
@@ -1521,12 +1543,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   missed), `PointerEvent` (with `AfterOverrun` marking frames that may
   follow a loss at the device), `KeyEvent` (with `altgr_composed` marking
   AltGr-layer compositions)/`KeyAction`/`Mods` (`is_lalt`, `is_ralt`,
-  `with_ralt`) from set 1 bytes (`KeyDecoder` over `pc-keyboard`, incl.
-  `new_with_probe`: one press per key, agreeing with
+  `with_ralt`, `with_capslock`, `from_bits`) from set 1 bytes (`KeyDecoder`
+  over `pc-keyboard`, incl. `new_with_probe`: one press per key, agreeing with
   `Presses` wherever pc-keyboard refuses no byte, one listed exception;
   `AfterDrop` marks the first event decoded from bytes queued after a
   drop, maybe late, never early; `MarksLoss`/`Read::gap` the one loss
-  check) (host-tested).
+  check), supported keyboard layout metadata (`LayoutInfo`, `LAYOUTS`,
+  `layout_by_name`, `layout_by_name_const`, #697), and the shared automation
+  key-name parser (`KeyName`, `KeyNameMods`, `NAMED_KEYS`, `parse_key_name`)
+  (host-tested).
 - `crates/lumen-mm`: frame-allocator logic (bitmap), typed addresses, the
   page-table format and mapper (host-tested, incl. a model comparison), the
   window tokens that confine `paging::map` (`Window::join`), and the
@@ -2831,7 +2856,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `build/alpine-gui.ext4`. Speaks the Wayland core and xdg-shell wire protocols
   directly (no libwayland) over `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY`, with
   `paint` (64x48 XRGB8888 four-quadrant toplevel plus `SIGUSR1` top-left
-  quadrant damage commit), `frames N` (waits for frame callback and
+  quadrant damage commit), `seat` (#697: paints and prints `wl_seat` keyboard
+  and pointer events), `frames N` (waits for frame callback and
   `wl_buffer.release`), and `bad <case>` (all 19 wave-1/W2 protocol-error and
   remap cases).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,

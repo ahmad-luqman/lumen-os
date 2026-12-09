@@ -127,7 +127,8 @@ impl Role {
             Role::Menu => &[A::Press, A::Focus],
             Role::MenuItem => &[A::Press],
             Role::Terminal => &[A::Type, A::Key, A::Resize, A::Focus],
-            Role::Table | Role::Surface => &[A::Focus],
+            Role::Table => &[A::Focus],
+            Role::Surface => &[A::Type, A::Key, A::Focus],
         }
     }
 
@@ -696,7 +697,7 @@ mod tests {
             (Role::MenuItem, None, &[A::Press], d.with(h)),
             (Role::Terminal, Some(V::Text), &[A::Type, A::Key, A::Resize, A::Focus], f),
             (Role::Table, Some(V::Text), &[A::Focus], f.with(h)),
-            (Role::Surface, Some(V::Text), &[A::Focus], f),
+            (Role::Surface, Some(V::Text), &[A::Type, A::Key, A::Focus], f),
         ];
         assert_eq!(table.map(|row| row.0), Role::ALL);
         assert_eq!(Role::Table.name(), "table");

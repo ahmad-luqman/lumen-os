@@ -320,6 +320,10 @@ impl<F> Encoder<F> {
             frames: VecDeque::with_capacity(MAX_OUTGOING / 8),
         }
     }
+    /// Free bytes remaining before the outgoing backlog cap (`MAX_OUTGOING`).
+    pub fn available_bytes(&self) -> usize {
+        MAX_OUTGOING - (self.bytes.len() - self.head)
+    }
     /// Longest prefix ending at a frame boundary with at most 28 unsent fds.
     /// A partially sent first frame contributes its remaining bytes and rights.
     pub fn batch(&self) -> (&[u8], &[F]) {

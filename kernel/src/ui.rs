@@ -339,6 +339,8 @@ pub struct Toolkit<A: App> {
     choose: fn(&Theme) -> Palette,
     /// Where the tree is laid out (client coordinates).
     area: Rect,
+    #[cfg(feature = "ktest")]
+    layouts: u64,
 }
 
 /// What a step did.
@@ -366,7 +368,15 @@ impl<A: App> Toolkit<A> {
         choose: fn(&Theme) -> Palette,
     ) -> Result<Toolkit<A>, String> {
         let text = crate::font::Text::new().map_err(|e| alloc::format!("no font: {e}"))?;
-        Ok(Toolkit { app, text, palette: choose(theme), choose, area })
+        Ok(Toolkit {
+            app,
+            text,
+            palette: choose(theme),
+            choose,
+            area,
+            #[cfg(feature = "ktest")]
+            layouts: 0,
+        })
     }
 
     pub fn app_mut(&mut self) -> &mut A {
@@ -404,6 +414,10 @@ impl<A: App> Toolkit<A> {
     /// Lay the tree out; repaint and commit only what changed
     /// (`lumen_ui::repaint`), then publish the tree if it changed.
     pub fn refresh(&mut self, h: &mut WindowHandle) {
+        #[cfg(feature = "ktest")]
+        {
+            self.layouts += 1;
+        }
         let done = lumen_ui::repaint(&mut self.app, h.surface_mut(), &mut self.text, &self.palette, self.area);
         if !done.rects.is_empty() {
             h.commit(&done.rects);
@@ -420,6 +434,10 @@ impl<A: App> Toolkit<A> {
 
     /// Lay out: whether the tree changed since the last publish.
     fn lay_out(&mut self) -> bool {
+        #[cfg(feature = "ktest")]
+        {
+            self.layouts += 1;
+        }
         self.app.ui_mut().layout(self.area, &mut self.text);
         self.app.ui_mut().take_changed()
     }
@@ -429,6 +447,9 @@ impl<A: App> Toolkit<A> {
     /// asker sees the effect in `ui tree`. A window to close is
     /// [`Step::Close`] (its request answered once it is gone).
     pub fn step(&mut self, h: &mut WindowHandle, e: WindowEvent) -> Step {
+        if e.is_hover() {
+            return Step::Carry;
+        }
         let then = match e {
             WindowEvent::Close => Then::Close,
             WindowEvent::Request(req) => return self.request(h, req),
@@ -438,7 +459,7 @@ impl<A: App> Toolkit<A> {
                 self.app.ui_mut().invalidate();
                 Then::Carry
             }
-            WindowEvent::FocusGained => {
+            WindowEvent::FocusGained { .. } => {
                 self.app.ui_mut().set_window_focused(true);
                 Then::Carry
             }
@@ -453,9 +474,11 @@ impl<A: App> Toolkit<A> {
                 Some(k) => self.input(Input::Key(k)),
                 None => Then::Carry,
             },
-            WindowEvent::PointerDown { .. } | WindowEvent::PointerUp { .. } | WindowEvent::PointerMove { .. } => {
-                Then::Carry
-            }
+            WindowEvent::PointerEnter { .. }
+            | WindowEvent::PointerLeave
+            | WindowEvent::PointerDown { .. }
+            | WindowEvent::PointerUp { .. }
+            | WindowEvent::PointerMove { .. } => Then::Carry,
         };
         if matches!(then, Then::Close) {
             return Step::Close(None);
@@ -899,6 +922,68 @@ crate::ktest!(
         kassert!(cell.phase() == Phase::Running);
         close(h, Some(started));
         kassert!(matches!(cell.take(), Some(Answer::Ran(Served::ClosedItsWindow))));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn hover_events_do_not_reach_toolkit_windows() {
+        // Hover Enter, ungrabbed Move and Leave on a toolkit window cause no
+        // state change (even mid-press), no layout, and no commit.
+        use crate::{kassert, kassert_eq};
+        use lumen_input::Buttons;
+        use lumen_wm::Pointer;
+        let d = desktop::Desktop::without_screen();
+        d.resume_for_test();
+        let (w, h_px) = COUNTER_SIZE;
+        let mut h = d.open_window("Counter", w, h_px, crate::desktop::Focus::Take).map_err(|_| "a window")?;
+        let mut tk = Toolkit::new(Counter::new(), Rect::new(0, 0, w, h_px), h.theme()).map_err(|_| "no font")?;
+        while let Some(e) = h.next_event() {
+            kassert!(matches!(tk.step(&mut h, e), Step::Carry));
+        }
+        let plus_bounds =
+            tk.app_mut().ui_mut().nodes().into_iter().find(|(_, n)| n.name() == "Add").ok_or("Add button")?.1.bounds();
+        let (px, py) = (plus_bounds.x() + 2, plus_bounds.y() + 2);
+        // Start a press on "Add" so a buggy PointerEnter->Cancel would drop it.
+        kassert!(matches!(
+            tk.step(&mut h, WindowEvent::PointerDown { x: px, y: py, button: Button::Left, buttons: Buttons::LEFT }),
+            Step::Carry
+        ));
+        // Mutant: remove the !seat hover filter in State::apply.
+        d.check_m4_hover_for_test(&h)?;
+        let layouts_before = tk.layouts;
+        let commits_before = h.commit_seq_for_test();
+        let rect = d.client_rect_for_test(h.id()).ok_or("rect")?;
+        // Push real hover Enter, ungrabbed Move and Leave through the WM queue,
+        // plus direct events so every hover variant is exercised even mid-press.
+        d.pointer_for_test(Pointer::at(rect.x() + 1, rect.y() + 1, Buttons::NONE));
+        d.pointer_for_test(Pointer::at(rect.x() + 2, rect.y() + 1, Buttons::NONE));
+        d.pointer_for_test(Pointer::at(0, 0, Buttons::NONE));
+        let mut saw_hover = 0usize;
+        while let Some(e) = h.next_event() {
+            if e.is_hover() {
+                saw_hover += 1;
+            }
+            kassert!(matches!(tk.step(&mut h, e), Step::Carry));
+        }
+        kassert_eq!(saw_hover, 0);
+        for ev in [
+            WindowEvent::PointerEnter { x: px, y: py },
+            WindowEvent::PointerMove { x: px + 1, y: py, buttons: Buttons::NONE },
+            WindowEvent::PointerLeave,
+        ] {
+            kassert!(matches!(tk.step(&mut h, ev), Step::Carry));
+        }
+        kassert_eq!(tk.layouts, layouts_before);
+        kassert_eq!(h.commit_seq_for_test(), commits_before);
+        // Completing the press still increments the counter (no cancel happened).
+        kassert!(matches!(
+            tk.step(&mut h, WindowEvent::PointerUp { x: px, y: py, button: Button::Left, buttons: Buttons::NONE }),
+            Step::Carry
+        ));
+        let label =
+            tk.app_mut().ui_mut().nodes().into_iter().find(|(_, n)| n.name() == "Count").ok_or("count label")?.1;
+        kassert_eq!(label.value(), Some(&lumen_ui::Value::Text(String::from("1"))));
         Ok(())
     }
 );

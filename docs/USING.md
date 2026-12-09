@@ -482,12 +482,23 @@ removes the socket, so another `start` works. An existing socket path is
 refused with its owner's uid. Sandboxed apps have a separate `/tmp` and
 cannot connect.
 
-This first bridge supports `wl_shm` toplevels, copied damage, frame callbacks,
-window titles, minimize and close. Keyboard/pointer input, subsurfaces and
-clipboard support belong to later M12 lanes. `ui tree` exposes a `surface`
-child with its pid, size, commits and frames; its `focus` action focuses the
-window. `terminal linux /usr/local/bin/wl_probe paint` displays the test
-pattern, and `linux /usr/local/bin/wl_probe frames 3` checks three presents.
+The bridge supports `wl_shm` toplevels, copied damage, frame callbacks, window
+titles, minimize, close, and `wl_seat` keyboard/pointer input (#697) using the
+boot keyboard layout's compiled XKB keymap (`lumen.keymap=`), ungrabbed pointer
+hover, and `wl_pointer.set_cursor`. Subsurfaces and clipboard support belong to
+later M12 lanes. `ui tree` exposes a `surface` child with its pid, size, commits
+and frames; its actions are `focus`, `type <text>`, and `key <name>` (using the
+same key names as `terminal`, e.g. `Enter`, `Escape`, `Ctrl+c`). `type` and
+`key` refuse unfocused windows (`ui invoke: not focused`), clients without a
+`wl_keyboard` (`ui invoke: no keyboard`), held character keys (`ui invoke: key held`),
+texts longer than 256 characters, and characters the boot layout cannot type (including dead keys: `^` and `` ` `` on
+`de`; `^`, `` ` `` and `~` on `no` and `se`). Note that on `jp`, `jp106`'s `<CAPS>` maps to
+`[Eisu_toggle, Caps_Lock]` while Lumen reports `Lock` on a plain press.
+Each stroke is queued whole; a full client buffer during `type` reports
+`ui invoke: client buffer full after <n> characters`.
+`terminal linux /usr/local/bin/wl_probe paint` displays
+the test pattern, `terminal linux /usr/local/bin/wl_probe seat` logs seat input
+events, and `linux /usr/local/bin/wl_probe frames 3` checks three presents.
 
 ## Looking inside the kernel
 

@@ -125,3 +125,33 @@ tests = [
     "ktest:lumen_kernel::desktop::desktop_wait_set_focus_theme_and_idle",
     "harness:test_klog::test_wayland_log_patterns_match_kernel_strings[*]",
 ]
+
+[[feature]]
+name = "M12 W3 wl_seat: shared sealed XKB keymap per layout, evdev/character/named-key tables, ungrabbed hover routing, 4-keyboard/4-pointer caps, cursor role, surface type/key automation and unmap title/app-id reset (#697, #704)"
+milestone = "M12"
+tests = [
+    "cargo:lumen-input",
+    "cargo:lumen-wayland",
+    "cargo:lumen-wm",
+    "cargo:lumen-ui",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_get_keyboard_on_a_focused_window_sends_enter",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_keys_only_to_the_focused_client",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_seat_caps_four_keyboards_and_four_pointers",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_pointer_hover_buttons_and_cursor_surface",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_surface_type_and_key_require_focus",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_unmap_clears_title_and_app_id",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_pointer_geometry_versions_surface_switch_and_set_cursor_serial",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_cursor_callbacks_key_on_window_id",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_routed_modifiers_and_loss_recovery",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_type_exact_caps_ctrl_backlog_fault_and_keymap_cap",
+    "ktest:lumen_kernel::ui::hover_events_do_not_reach_toolkit_windows",
+    "ktest:lumen_kernel::app::window::hover_events_do_not_wake_or_reach_app_windows",
+    "ktest:lumen_kernel::keyboard::scancodes_decode_per_layout",
+    "ktest:lumen_kernel::keyboard::key_opts_reflects_layout_altgr_flag",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_modifiers_precede_nonmodifier_keys",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_focus_captures_logo_and_keyboard_bind_state",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_type_held_key_shift_restore_and_256",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_type_room_terms_and_partial_count",
+    "ktest:lumen_kernel::termwin::hover_crossing_does_not_queue_or_wake_termwin",
+    "scenario:test_wayland::test_seat_delivers_keys_and_pointer",
+]

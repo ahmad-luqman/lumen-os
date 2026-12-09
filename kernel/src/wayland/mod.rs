@@ -2,6 +2,7 @@
 //! Each connection owns its protocol state and windows on one kernel thread.
 
 mod client;
+mod seat;
 
 use crate::{
     desktop::Desktop,
@@ -51,6 +52,8 @@ struct Hub {
     clients: SleepMutex<Vec<Slot>>,
     stop: AtomicBool,
     desktop: Desktop,
+    /// Shared sealed keymap memfd, created at `wayland start` before any client runs.
+    keymap: seat::SharedKeymap,
     #[cfg(feature = "ktest")]
     skip_client_shutdown: AtomicBool,
     #[cfg(feature = "ktest")]
@@ -63,16 +66,32 @@ struct Running {
 }
 
 impl Hub {
-    fn new(desktop: Desktop) -> Arc<Self> {
-        Arc::new(Self {
+    fn try_new_with_layout(desktop: Desktop, layout: &'static str) -> Result<Arc<Self>, String> {
+        let keymap = seat::SharedKeymap::for_layout(layout)?;
+        Ok(Arc::new(Self {
             clients: SleepMutex::new(Vec::with_capacity(8)),
             stop: AtomicBool::new(false),
             desktop,
+            keymap,
             #[cfg(feature = "ktest")]
             skip_client_shutdown: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
             accept_uid: None,
-        })
+        }))
+    }
+
+    fn try_new(desktop: Desktop) -> Result<Arc<Self>, String> {
+        Self::try_new_with_layout(desktop, crate::keyboard::layout_name())
+    }
+
+    #[cfg(feature = "ktest")]
+    fn new(desktop: Desktop) -> Arc<Self> {
+        Self::try_new(desktop).expect("shared Wayland keymap for boot layout")
+    }
+
+    #[cfg(feature = "ktest")]
+    fn new_with_layout(desktop: Desktop, layout: &'static str) -> Arc<Self> {
+        Self::try_new_with_layout(desktop, layout).expect("shared Wayland keymap for test layout")
     }
 
     fn reap(&self) {
@@ -253,7 +272,14 @@ fn start() -> Result<(), String> {
         unlink();
         return Err(format!("listen: errno {e}"));
     }
-    let hub = Hub::new(Desktop::LIVE);
+    let hub = match Hub::try_new(Desktop::LIVE) {
+        Ok(hub) => hub,
+        Err(e) => {
+            close(&*listener);
+            unlink();
+            return Err(e);
+        }
+    };
     let h = hub.clone();
     let s = listener.clone();
     let accept = match crate::sched::spawn("wayland-accept", move || accept_loop(h, s)) {
