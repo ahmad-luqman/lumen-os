@@ -1,0 +1,9 @@
+# Pinned inputs for tools/gen-xkb-keymaps.sh (M12 W3, #697; ARCHITECTURE
+# section 11, "Input: wl_seat (W3)"). Alpine v3.21 x86_64 packages, from
+# https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/, and the
+# upstream xkeyboard-config source for its licence text.
+# name                  version   sha256
+apk libxkbcommon        1.7.0-r1  6a0721f7cc164ce850788bdf88e5b8316a732e4dcfa118b23be57a0d3f355d5f
+apk xkbcli              1.7.0-r1  a845aa29c5719bbbe0eabb97aacd072ae8dd631ce51874889a1facde94222137
+apk xkeyboard-config    2.43-r0   cab4611f7b37fecd2fc9e160585f6fb6c8e9f0fab2da3df6c516649247406db7
+src xkeyboard-config    2.43      c810f362c82a834ee89da81e34cd1452c99789339f46f6037f4b9e227dd06c01
