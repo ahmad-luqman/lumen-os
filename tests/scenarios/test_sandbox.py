@@ -90,9 +90,14 @@ def test_sandbox_drops_capabilities_and_uid(boot, tmp_path):
     module = run(m, "sandbox -- busybox id", 90)
     assert re.search(r"uid=100\d+.*gid=100\d+", module), module
     assert "sandbox: exit=0" in module, module
-    for options in ("--uid 0", "--gid 5"):
+    for options, error in (
+        ("--uid 0", "invalid ids or grant"),
+        ("--gid 5", "invalid ids or grant"),
+        ("--gid 99000", "gid 99000 is reserved for agent sessions"),
+        ("--uid 99000", "gid 99000 is reserved for agent sessions"),
+    ):
         refused = run(m, f"sandbox {options} -- m11_cred", 90)
-        assert "invalid ids or grant" in refused, refused
+        assert error in refused, refused
 
     parked_user = run(m, f"linux {PROBE} --park-user", 90)
     assert re.search(r"ready (\d+)", parked_user), parked_user

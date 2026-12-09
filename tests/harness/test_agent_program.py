@@ -243,38 +243,57 @@ export default class Anthropic {
         assert process.returncode == 0, (stdout, stderr)
 
 
-def test_agent_program_sets_umask_002_before_first_write_and_run_children(tmp_path):
+@pytest.mark.parametrize("first_tool", ["write_file", "run"])
+def test_agent_program_sets_umask_002_before_first_write_and_run_children(tmp_path, first_tool):
     node = shutil.which("node")
     if not node:
         pytest.skip("host node unavailable; guest Node is covered by agent-heavy")
+    write_call = (
+        "{type:'tool_use', id:'w1', name:'write_file', input:{path:'first.txt',content:'hi'}}"
+    )
+    run_call = (
+        "{type:'tool_use', id:'r1', name:'run',"
+        " input:{command:'umask && mkdir sub && : > sub/child.txt'}}"
+    )
+    order = (
+        ("write_file", write_call, "run", run_call)
+        if first_tool == "write_file"
+        else ("run", run_call, "write_file", write_call)
+    )
     wrapper, script = _stage_agent(
         tmp_path,
-        """
-export default class Anthropic {
-  constructor() {
+        f"""
+export default class Anthropic {{
+  constructor() {{
     let n = 0;
-    this.messages = { create: async (request) => {
-      if (n === 0) {
+    this.messages = {{ create: async (request) => {{
+      if (n === 0) {{
         n++;
-        return { stop_reason: 'tool_use', content: [
-          {type:'tool_use', id:'w1', name:'write_file', input:{path:'first.txt',content:'hi'}}] };
-      }
-      if (n === 1) {
-        n++;
-        const r = JSON.parse(request.messages.at(-1).content[0].content);
-        if (r !== 'written') throw Error('expected written: ' + JSON.stringify(r));
-        return { stop_reason: 'tool_use', content: [
-          {type:'tool_use', id:'r1', name:'run',
-           input:{command:'umask && mkdir sub && : > sub/child.txt'}}] };
-      }
+        return {{ stop_reason: 'tool_use', content: [{order[1]}] }};
+      }}
       const r = JSON.parse(request.messages.at(-1).content[0].content);
-      if (r.code !== 0) throw Error('run failed: ' + JSON.stringify(r));
-      if (parseInt(r.output.trim(), 8) !== 0o002)
-        throw Error('expected umask 002: ' + JSON.stringify(r.output));
-      return {stop_reason:'end_turn',content:[]};
-    }};
-  }
-}
+      if (n === 1) {{
+        n++;
+        if ({json.dumps(order[0])} === 'write_file') {{
+          if (r !== 'written') throw Error('expected written: ' + JSON.stringify(r));
+        }} else {{
+          if (r.code !== 0) throw Error('run failed: ' + JSON.stringify(r));
+          if (parseInt(r.output.trim(), 8) !== 0o002)
+            throw Error('expected umask 002: ' + JSON.stringify(r.output));
+        }}
+        return {{ stop_reason: 'tool_use', content: [{order[3]}] }};
+      }}
+      if ({json.dumps(order[2])} === 'write_file') {{
+        if (r !== 'written') throw Error('expected written: ' + JSON.stringify(r));
+      }} else {{
+        if (r.code !== 0) throw Error('run failed: ' + JSON.stringify(r));
+        if (parseInt(r.output.trim(), 8) !== 0o002)
+          throw Error('expected umask 002: ' + JSON.stringify(r.output));
+      }}
+      return {{stop_reason:'end_turn',content:[]}};
+    }}}};
+  }}
+}}
 """,
     )
     # Start with a restrictive umask so passing proves agent.mjs itself sets 002.
@@ -284,13 +303,18 @@ export default class Anthropic {
         stream,
     ):
         step1 = json.loads(stream.readline())
-        assert step1["op"] == "step" and step1["tool"] == "write_file"
+        assert step1["op"] == "step" and step1["tool"] == order[0]
         parent.sendall(b'{"ok":true,"snapshot":1}\n')
         step2 = json.loads(stream.readline())
-        assert step2["op"] == "step" and step2["tool"] == "run"
-        assert (tmp_path / "first.txt").stat().st_mode & 0o777 == 0o664
+        assert step2["op"] == "step" and step2["tool"] == order[2]
+        if first_tool == "write_file":
+            assert (tmp_path / "first.txt").stat().st_mode & 0o777 == 0o664
+        else:
+            assert (tmp_path / "sub").stat().st_mode & 0o777 == 0o775
+            assert (tmp_path / "sub" / "child.txt").stat().st_mode & 0o777 == 0o664
         parent.sendall(b'{"ok":true,"snapshot":2}\n')
         assert json.loads(stream.readline()) == {"op": "done", "summary": "end_turn"}
+        assert (tmp_path / "first.txt").stat().st_mode & 0o777 == 0o664
         assert (tmp_path / "sub").stat().st_mode & 0o777 == 0o775
         assert (tmp_path / "sub" / "child.txt").stat().st_mode & 0o777 == 0o664
         parent.sendall(b'{"ok":true}\n')

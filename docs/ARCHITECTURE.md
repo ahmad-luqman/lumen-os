@@ -8716,7 +8716,7 @@ checks above. Root still needs some execute bit to run a regular file.
     so is a uid that a live process outside this sandbox holds.
   - **Gids:** gid, egid, sgid and fsgid become `--gid`, default the uid.
     `--gid` must be at least 1000, so no sandbox runs as `tty` or another
-    device group.
+    device group, and effective gid `99000` is reserved for C2 agent sessions.
   - **Groups:** cleared.
   - **Capabilities:** `--caps` accepts only an allowlist: `net_bind_service`
     and `ipc_lock`. Any other name is refused, since each other capability
@@ -10173,17 +10173,22 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     agent's UID is alive.
 - **C2 implementation bounds (#661, #676):** one agent is active at a time
   against the shared `/srv/agent` workspace. Each session gets its own uid and
-  carries the fixed primary group `AGENT_GID` (`99000`); at launch `/srv/agent`
-  is owned `uid:99000` with mode `02775` (setgid and group-writable) and
-  `agent.mjs` sets umask `002`, so new files are `0664` and directories
-  `02775` inheriting group `99000` and later sessions can edit, rename and
-  delete files earlier sessions created. Sessions therefore no longer protect
-  their files from each other inside `/srv/agent`; isolation between an agent
-  and everything outside `/srv/agent` is unchanged, and a session still cannot
-  signal or read another session's processes (different uids). Launch does not
-  walk or re-chown existing workspace entries, so files that predate #676
-  (owned `uidN:uidN`, mode `0644`) remain unwritable by later sessions until
-  the user hands them to group `99000`. `agent undo` addresses the most
+  carries the fixed primary group `AGENT_GID` (`99000`), which plain `sandbox`
+  reserves and refuses as an effective gid. At launch `/srv/agent` is owned
+  `uid:99000` with mode `02775` (setgid and group-writable) and `agent.mjs`
+  sets umask `002`, so files created with default modes are `0664` and
+  directories `02775` inheriting group `99000`, letting later sessions edit,
+  rename and delete them. An entry a tool creates or chmods without group write
+  (`mktemp`, `mkdir -m 700`, an unpacked archive) stays closed to later
+  sessions, and a later session, not being the owner, cannot chmod it. Sessions
+  therefore no longer protect group-writable files from each other inside
+  `/srv/agent`, while isolation between an agent and everything outside
+  `/srv/agent` is unchanged. Launch does not walk or re-chown existing
+  workspace entries: files created by a Lumen build without the shared agent
+  group (owned `uidN:uidN`, mode `0644`/`0755`) cannot be modified in place,
+  though a later session can rename, remove or replace one in a group-writable
+  directory (the workspace root has no sticky bit). `agent undo` addresses the
+  most
   recent session, whose step mapping is retained in memory until the next
   launch or reboot. Sandbox ids restart each boot, so the persistent audit
   log's `agent` field is unique only within a boot. The kernel shell has no
@@ -10205,9 +10210,9 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
     is unaffected.
 - **What `agent` passes to `sandbox`:**
   - a new uid and the shared primary group `AGENT_GID` (`99000`);
-  - the agent workspace `/srv/agent` (owned `uid:99000`, mode `02775`) as the
-    read-write root, with `/bin`, `/lib`, `/usr` and `/etc/ssl` bound
-    read-only, plus the new `/dev`, `/proc` and `/tmp`;
+  - the agent workspace `/srv/agent` as the read-write root, with `/bin`,
+    `/lib`, `/usr` and `/etc/ssl` bound read-only, plus the new `/dev`,
+    `/proc` and `/tmp`;
   - `--net allow=A:P`;
   - `--mem`, default 512 MiB;
   - no capabilities, and `no_new_privs`.
@@ -10283,8 +10288,8 @@ ring stays lock-free, and the per-process counters and filter word are atomics.
   `agent --api` sets `ANTHROPIC_BASE_URL` and the default allow.
 - **The mock's script:**
   1. a `tool_use` writing `hello.txt`;
-  2. a `run` of `wget http://10.0.2.100:80/` (netfix's http service), which
-     S3 refuses (`denied_connect`);
+  2. a `run` of `id -g; wget http://10.0.2.100:80/` (printing `AGENT_GID` and
+     hitting netfix's http service), which S3 refuses (`denied_connect`);
   3. a `request_grant` for `10.0.2.100:80`, which the test denies;
   4. `end_turn`.
 
