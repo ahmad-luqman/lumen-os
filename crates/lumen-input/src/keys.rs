@@ -34,6 +34,32 @@ use pc_keyboard::{DecodedKey, HandleControl, KeyState, KeyboardLayout, Modifiers
 
 use crate::PointerState;
 
+/// A keyboard layout Lumen supports (`lumen.keymap=`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LayoutInfo {
+    pub name: &'static str,
+    /// Whether Right Alt acts as AltGr (ISO Level 3 / XKB Mod5) rather than Mod1.
+    pub has_altgr: bool,
+}
+
+/// The layouts `lumen.keymap=` can name; the first (`us`) is the default.
+pub const LAYOUTS: [LayoutInfo; 9] = [
+    LayoutInfo { name: "us", has_altgr: false },
+    LayoutInfo { name: "uk", has_altgr: true },
+    LayoutInfo { name: "de", has_altgr: true },
+    LayoutInfo { name: "fr", has_altgr: true },
+    LayoutInfo { name: "no", has_altgr: true },
+    LayoutInfo { name: "se", has_altgr: true },
+    LayoutInfo { name: "jp", has_altgr: false },
+    LayoutInfo { name: "dvorak", has_altgr: false },
+    LayoutInfo { name: "colemak", has_altgr: false },
+];
+
+/// Look up a supported keyboard layout by its `lumen.keymap=` name.
+pub fn layout_by_name(name: &str) -> Option<LayoutInfo> {
+    LAYOUTS.iter().copied().find(|l| l.name == name)
+}
+
 /// A tablet frame, and whether frames may have been lost at the device
 /// before it ([`crate::AfterOverrun`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -836,5 +862,19 @@ mod tests {
         }
         // Most of the corpus decodes (the unmapped codes are refused).
         assert!(agreed > 100 && refused > 0, "{agreed} agreed, {refused} refused");
+    }
+
+    #[test]
+    fn layouts_are_unique_and_lookup_matches_altgr() {
+        assert_eq!(LAYOUTS[0], LayoutInfo { name: "us", has_altgr: false });
+        for (i, layout) in LAYOUTS.iter().enumerate() {
+            assert_eq!(layout_by_name(layout.name), Some(*layout));
+            assert!(!LAYOUTS[..i].iter().any(|prev| prev.name == layout.name));
+        }
+        assert_eq!(layout_by_name("klingon"), None);
+        assert!(layout_by_name("de").unwrap().has_altgr);
+        assert!(!layout_by_name("dvorak").unwrap().has_altgr);
+        assert!(!layout_by_name("colemak").unwrap().has_altgr);
+        assert!(!layout_by_name("jp").unwrap().has_altgr);
     }
 }

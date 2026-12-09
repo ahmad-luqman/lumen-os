@@ -39,7 +39,16 @@
  *                          local send error, or an incomplete sync wait (poll
  *                          error or signal).
  *
- * `seat` (W3) and `sub` (W4) are later lanes' modes.
+ *   wl_probe seat        paints as `paint` does, then binds `wl_seat` (v5),
+ *                        requests `wl_keyboard` and `wl_pointer`, and prints
+ *                        one line per seat event (`kbd-enter`, `kbd-leave`,
+ *                        `ptr-enter`, `ptr-leave`, `key <evdev> <state>`,
+ *                        `button <code> <state>`, `modifiers <depressed>
+ *                        <locked>`). Exits 0 on EOF/reset, toplevel close, or
+ *                        SIGHUP/SIGTERM/SIGINT; 1 on setup/protocol/I/O error;
+ *                        2 on malformed event.
+ *
+ * `sub` (W4) is a later lane's mode.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -92,6 +101,24 @@
 
 #define WL_OUTPUT_EVENT_MODE 1U
 
+#define WL_SEAT_GET_POINTER 0U
+#define WL_SEAT_GET_KEYBOARD 1U
+#define WL_SEAT_EVENT_CAPABILITIES 0U
+#define WL_SEAT_EVENT_NAME 1U
+
+#define WL_POINTER_EVENT_ENTER 0U
+#define WL_POINTER_EVENT_LEAVE 1U
+#define WL_POINTER_EVENT_MOTION 2U
+#define WL_POINTER_EVENT_BUTTON 3U
+#define WL_POINTER_EVENT_FRAME 5U
+
+#define WL_KEYBOARD_EVENT_KEYMAP 0U
+#define WL_KEYBOARD_EVENT_ENTER 1U
+#define WL_KEYBOARD_EVENT_LEAVE 2U
+#define WL_KEYBOARD_EVENT_KEY 3U
+#define WL_KEYBOARD_EVENT_MODIFIERS 4U
+#define WL_KEYBOARD_EVENT_REPEAT_INFO 5U
+
 /* xdg-shell opcodes (xdg-shell.xml 1.38). */
 #define XDG_WM_BASE_GET_XDG_SURFACE 2U
 #define XDG_WM_BASE_PONG 3U
@@ -110,6 +137,7 @@
 #define VER_WL_SHM 1U
 #define VER_XDG_WM_BASE 5U
 #define VER_WL_OUTPUT 4U
+#define VER_WL_SEAT 5U
 
 static volatile sig_atomic_t g_stop_signal = 0;
 static volatile sig_atomic_t g_usr1_signal = 0;
@@ -324,6 +352,19 @@ static bool dec_str(const uint8_t *p, size_t len, size_t *off, char *dst, size_t
     return true;
 }
 
+static bool dec_array(const uint8_t *p, size_t len, size_t *off) {
+    uint32_t alen = 0;
+    if (!dec_u32(p, len, off, &alen)) {
+        return false;
+    }
+    size_t padded = ((size_t)alen + 3U) & ~(size_t)3U;
+    if (*off + padded > len) {
+        return false;
+    }
+    *off += padded;
+    return true;
+}
+
 /* --- Client state ----------------------------------------------------------- */
 
 enum global_idx {
@@ -331,7 +372,8 @@ enum global_idx {
     GLOBAL_SHM = 1,
     GLOBAL_XDG_WM_BASE = 2,
     GLOBAL_OUTPUT = 3,
-    GLOBAL_COUNT = 4,
+    GLOBAL_SEAT = 4,
+    GLOBAL_COUNT = 5,
 };
 
 struct global {
@@ -377,6 +419,11 @@ struct wl_client {
     uint32_t watch_toplevel_id;
     bool toplevel_closed;
 
+    /* Seat mode objects (W3). */
+    uint32_t keyboard_id;
+    uint32_t pointer_id;
+    bool print_seat_events;
+
     /* Terminal conditions and recorded errors. */
     bool closed;
     bool rx_drain_on_close;
@@ -415,6 +462,11 @@ static void client_init(struct wl_client *c, int fd) {
     c->globals[GLOBAL_OUTPUT] = (struct global){
         .iface = "wl_output",
         .max_ver = VER_WL_OUTPUT,
+        .required = false,
+    };
+    c->globals[GLOBAL_SEAT] = (struct global){
+        .iface = "wl_seat",
+        .max_ver = VER_WL_SEAT,
         .required = false,
     };
 }
@@ -754,6 +806,24 @@ static void req_xdg_toplevel_set_app_id(
     send_msg(c, &b, toplevel_id, XDG_TOPLEVEL_SET_APP_ID);
 }
 
+static uint32_t req_seat_get_pointer(struct wl_client *c) {
+    uint32_t id = alloc_id(c, "wl_pointer");
+    struct msg_buf b;
+    msg_begin(&b);
+    msg_put_u32(&b, id);
+    send_msg(c, &b, c->globals[GLOBAL_SEAT].id, WL_SEAT_GET_POINTER);
+    return id;
+}
+
+static uint32_t req_seat_get_keyboard(struct wl_client *c) {
+    uint32_t id = alloc_id(c, "wl_keyboard");
+    struct msg_buf b;
+    msg_begin(&b);
+    msg_put_u32(&b, id);
+    send_msg(c, &b, c->globals[GLOBAL_SEAT].id, WL_SEAT_GET_KEYBOARD);
+    return id;
+}
+
 static uint32_t commit_buffer_rect(
     struct wl_client *c,
     uint32_t surf_id,
@@ -922,6 +992,200 @@ static void dispatch_event(
         }
         (void)callback_data;
         c->watch_cb_done = true;
+        return;
+    }
+
+    uint32_t seat_id = c->globals[GLOBAL_SEAT].id;
+    if (seat_id != 0 && obj_id == seat_id) {
+        if (opcode == WL_SEAT_EVENT_CAPABILITIES) {
+            uint32_t caps = 0;
+            if (!dec_u32(payload, payload_len, &off, &caps)) {
+                mark_malformed(c, "undecodable wl_seat.capabilities", obj_id, opcode, full_size);
+            }
+            (void)caps;
+            return;
+        }
+        if (opcode == WL_SEAT_EVENT_NAME) {
+            char name[128];
+            if (!dec_str(payload, payload_len, &off, name, sizeof(name))) {
+                mark_malformed(c, "undecodable wl_seat.name", obj_id, opcode, full_size);
+            }
+            return;
+        }
+        return;
+    }
+
+    if (c->keyboard_id != 0 && obj_id == c->keyboard_id) {
+        if (opcode == WL_KEYBOARD_EVENT_KEYMAP) {
+            uint32_t format = 0;
+            uint32_t size = 0;
+            if (!dec_u32(payload, payload_len, &off, &format)
+                || !dec_u32(payload, payload_len, &off, &size)) {
+                mark_malformed(c, "undecodable wl_keyboard.keymap", obj_id, opcode, full_size);
+            }
+            (void)format;
+            (void)size;
+            return;
+        }
+        if (opcode == WL_KEYBOARD_EVENT_ENTER) {
+            uint32_t serial = 0;
+            uint32_t surf = 0;
+            if (!dec_u32(payload, payload_len, &off, &serial)
+                || !dec_u32(payload, payload_len, &off, &surf)
+                || !dec_array(payload, payload_len, &off)) {
+                mark_malformed(c, "undecodable wl_keyboard.enter", obj_id, opcode, full_size);
+                return;
+            }
+            (void)serial;
+            (void)surf;
+            if (c->print_seat_events) {
+                printf("kbd-enter\n");
+            }
+            return;
+        }
+        if (opcode == WL_KEYBOARD_EVENT_LEAVE) {
+            uint32_t serial = 0;
+            uint32_t surf = 0;
+            if (!dec_u32(payload, payload_len, &off, &serial)
+                || !dec_u32(payload, payload_len, &off, &surf)) {
+                mark_malformed(c, "undecodable wl_keyboard.leave", obj_id, opcode, full_size);
+                return;
+            }
+            (void)serial;
+            (void)surf;
+            if (c->print_seat_events) {
+                printf("kbd-leave\n");
+            }
+            return;
+        }
+        if (opcode == WL_KEYBOARD_EVENT_KEY) {
+            uint32_t serial = 0;
+            uint32_t time_ms = 0;
+            uint32_t key = 0;
+            uint32_t state = 0;
+            if (!dec_u32(payload, payload_len, &off, &serial)
+                || !dec_u32(payload, payload_len, &off, &time_ms)
+                || !dec_u32(payload, payload_len, &off, &key)
+                || !dec_u32(payload, payload_len, &off, &state)) {
+                mark_malformed(c, "undecodable wl_keyboard.key", obj_id, opcode, full_size);
+                return;
+            }
+            (void)serial;
+            (void)time_ms;
+            if (c->print_seat_events) {
+                printf("key %u %u\n", key, state);
+            }
+            return;
+        }
+        if (opcode == WL_KEYBOARD_EVENT_MODIFIERS) {
+            uint32_t serial = 0;
+            uint32_t depressed = 0;
+            uint32_t latched = 0;
+            uint32_t locked = 0;
+            uint32_t group = 0;
+            if (!dec_u32(payload, payload_len, &off, &serial)
+                || !dec_u32(payload, payload_len, &off, &depressed)
+                || !dec_u32(payload, payload_len, &off, &latched)
+                || !dec_u32(payload, payload_len, &off, &locked)
+                || !dec_u32(payload, payload_len, &off, &group)) {
+                mark_malformed(c, "undecodable wl_keyboard.modifiers", obj_id, opcode, full_size);
+                return;
+            }
+            (void)serial;
+            (void)latched;
+            (void)group;
+            if (c->print_seat_events) {
+                printf("modifiers %u %u\n", depressed, locked);
+            }
+            return;
+        }
+        if (opcode == WL_KEYBOARD_EVENT_REPEAT_INFO) {
+            int32_t rate = 0;
+            int32_t delay = 0;
+            if (!dec_i32(payload, payload_len, &off, &rate)
+                || !dec_i32(payload, payload_len, &off, &delay)) {
+                mark_malformed(c, "undecodable wl_keyboard.repeat_info", obj_id, opcode, full_size);
+            }
+            (void)rate;
+            (void)delay;
+            return;
+        }
+        return;
+    }
+
+    if (c->pointer_id != 0 && obj_id == c->pointer_id) {
+        if (opcode == WL_POINTER_EVENT_ENTER) {
+            uint32_t serial = 0;
+            uint32_t surf = 0;
+            int32_t sx = 0;
+            int32_t sy = 0;
+            if (!dec_u32(payload, payload_len, &off, &serial)
+                || !dec_u32(payload, payload_len, &off, &surf)
+                || !dec_i32(payload, payload_len, &off, &sx)
+                || !dec_i32(payload, payload_len, &off, &sy)) {
+                mark_malformed(c, "undecodable wl_pointer.enter", obj_id, opcode, full_size);
+                return;
+            }
+            (void)serial;
+            (void)surf;
+            (void)sx;
+            (void)sy;
+            if (c->print_seat_events) {
+                printf("ptr-enter\n");
+            }
+            return;
+        }
+        if (opcode == WL_POINTER_EVENT_LEAVE) {
+            uint32_t serial = 0;
+            uint32_t surf = 0;
+            if (!dec_u32(payload, payload_len, &off, &serial)
+                || !dec_u32(payload, payload_len, &off, &surf)) {
+                mark_malformed(c, "undecodable wl_pointer.leave", obj_id, opcode, full_size);
+                return;
+            }
+            (void)serial;
+            (void)surf;
+            if (c->print_seat_events) {
+                printf("ptr-leave\n");
+            }
+            return;
+        }
+        if (opcode == WL_POINTER_EVENT_MOTION) {
+            uint32_t time_ms = 0;
+            int32_t sx = 0;
+            int32_t sy = 0;
+            if (!dec_u32(payload, payload_len, &off, &time_ms)
+                || !dec_i32(payload, payload_len, &off, &sx)
+                || !dec_i32(payload, payload_len, &off, &sy)) {
+                mark_malformed(c, "undecodable wl_pointer.motion", obj_id, opcode, full_size);
+            }
+            (void)time_ms;
+            (void)sx;
+            (void)sy;
+            return;
+        }
+        if (opcode == WL_POINTER_EVENT_BUTTON) {
+            uint32_t serial = 0;
+            uint32_t time_ms = 0;
+            uint32_t button = 0;
+            uint32_t state = 0;
+            if (!dec_u32(payload, payload_len, &off, &serial)
+                || !dec_u32(payload, payload_len, &off, &time_ms)
+                || !dec_u32(payload, payload_len, &off, &button)
+                || !dec_u32(payload, payload_len, &off, &state)) {
+                mark_malformed(c, "undecodable wl_pointer.button", obj_id, opcode, full_size);
+                return;
+            }
+            (void)serial;
+            (void)time_ms;
+            if (c->print_seat_events) {
+                printf("button %u %u\n", button, state);
+            }
+            return;
+        }
+        if (opcode == WL_POINTER_EVENT_FRAME) {
+            return;
+        }
         return;
     }
 }
@@ -1178,7 +1442,7 @@ static bool bind_globals(struct wl_client *c) {
         }
     }
     for (size_t i = 0; i < GLOBAL_COUNT; i++) {
-        if (c->globals[i].has) {
+        if (c->globals[i].has && i != GLOBAL_SEAT) {
             c->globals[i].id = req_registry_bind(
                 c,
                 c->globals[i].name,
@@ -1451,6 +1715,88 @@ static int run_paint(void) {
         exit_rc = 1;
     } else if (c.poll_errno != 0 || c.recv_errno != 0) {
         /* Already printed to stderr in pump_once(). */
+        exit_rc = 1;
+    } else if (is_local_send_error(&c)) {
+        fprintf(stderr, "wl_probe: sendmsg failed: errno=%d\n", c.send_errno);
+        exit_rc = 1;
+    }
+
+    destroy_shm_buffer_local(&buf);
+    close(c.fd);
+    return exit_rc;
+}
+
+/* --- Mode: seat (W3) -------------------------------------------------------- */
+
+static int run_seat(void) {
+    struct wl_client c;
+    struct toplevel_window win;
+    struct shm_buffer buf;
+    if (!open_window(&c, 64, 48, &win, &buf)) {
+        return c.malformed ? 2 : 1;
+    }
+    if (!c.globals[GLOBAL_SEAT].has) {
+        fprintf(stderr, "wl_probe: missing wl_seat global\n");
+        destroy_shm_buffer_local(&buf);
+        close(c.fd);
+        return 1;
+    }
+
+    fill_quadrants(buf.pixels, 64, 48);
+    c.auto_ack_configure = true;
+    c.watch_buf_id = buf.buf_id;
+    c.watch_buf_released = false;
+    uint32_t frame_cb = commit_buffer(&c, win.surf_id, buf.buf_id, 64, 48, true);
+
+    if (!wait_callback(&c, frame_cb)) {
+        int rc = c.malformed ? 2 : 1;
+        if (!c.malformed) {
+            if (g_stop_signal) {
+                rc = 0;
+            } else {
+                report_setup_failure(&c, "first frame callback failed");
+            }
+        }
+        destroy_shm_buffer_local(&buf);
+        close(c.fd);
+        return rc;
+    }
+
+    printf("ready wl_probe\n");
+
+    c.print_seat_events = true;
+    c.globals[GLOBAL_SEAT].id = req_registry_bind(
+        &c,
+        c.globals[GLOBAL_SEAT].name,
+        c.globals[GLOBAL_SEAT].iface,
+        min_u32(c.globals[GLOBAL_SEAT].ver, c.globals[GLOBAL_SEAT].max_ver)
+    );
+    c.keyboard_id = req_seat_get_keyboard(&c);
+    c.pointer_id = req_seat_get_pointer(&c);
+
+    while (!g_stop_signal
+           && (!c.closed || c.rx_drain_on_close)
+           && !c.got_error
+           && !c.malformed
+           && !c.toplevel_closed) {
+        int rc = pump_once(&c, &g_wait_mask);
+        if (g_stop_signal
+            || (c.closed && !c.rx_drain_on_close)
+            || c.got_error
+            || c.malformed
+            || c.toplevel_closed
+            || rc <= 0) {
+            break;
+        }
+    }
+
+    int exit_rc = 0;
+    if (c.malformed) {
+        exit_rc = 2;
+    } else if (c.got_error) {
+        print_wl_error(stderr, "wl_probe: ", &c);
+        exit_rc = 1;
+    } else if (c.poll_errno != 0 || c.recv_errno != 0) {
         exit_rc = 1;
     } else if (is_local_send_error(&c)) {
         fprintf(stderr, "wl_probe: sendmsg failed: errno=%d\n", c.send_errno);
@@ -1893,7 +2239,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc < 2) {
-        fprintf(stderr, "usage: wl_probe paint | frames <N> | bad <case>\n");
+        fprintf(stderr, "usage: wl_probe paint | seat | frames <N> | bad <case>\n");
         return 2;
     }
     if (strcmp(argv[1], "paint") == 0) {
@@ -1902,6 +2248,13 @@ int main(int argc, char **argv) {
             return 2;
         }
         return run_paint();
+    }
+    if (strcmp(argv[1], "seat") == 0) {
+        if (argc != 2) {
+            fprintf(stderr, "usage: wl_probe seat\n");
+            return 2;
+        }
+        return run_seat();
     }
     if (strcmp(argv[1], "frames") == 0) {
         if (argc != 3) {

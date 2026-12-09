@@ -198,6 +198,11 @@ type Queue = EventQueue<KeyEvent, Request>;
 #[allow(dead_code, reason = "the pointer events' fields are read by #155-#157's owners; the demos read keys only")]
 pub enum WindowEvent {
     Key(KeyEvent),
+    PointerEnter {
+        x: i32,
+        y: i32,
+    },
+    PointerLeave,
     PointerDown {
         x: i32,
         y: i32,
@@ -243,6 +248,8 @@ impl From<Next<Entry<KeyEvent, Request>>> for WindowEvent {
             Next::Focus(false) => WindowEvent::FocusLost,
             Next::Close => WindowEvent::Close,
             Next::Event(Entry::Key(k)) => WindowEvent::Key(k),
+            Next::Event(Entry::Pointer(PointerEntry::Enter { x, y })) => WindowEvent::PointerEnter { x, y },
+            Next::Event(Entry::Pointer(PointerEntry::Leave)) => WindowEvent::PointerLeave,
             Next::Event(Entry::Pointer(PointerEntry::Down { x, y, button, buttons })) => {
                 WindowEvent::PointerDown { x, y, button, buttons }
             }
@@ -4352,6 +4359,38 @@ impl Desktop {
             collect_presents(s, &mut presents);
         }
         publish_presents(&mut presents);
+    }
+
+    /// Route a key event to whichever window currently has focus, as the compositor does.
+    #[cfg(feature = "ktest")]
+    pub fn deliver_key_for_test(&self, k: KeyEvent) {
+        let mut after = After::default();
+        if let Some(s) = self.home.lock().as_mut() {
+            s.stats.key_generation = s.stats.key_generation.wrapping_add(1);
+            if !s.wm.is_paused()
+                && let Some(focused) = s.wm.focused()
+            {
+                let _ = s.push(focused, &mut after, |q| Some(q.push(Entry::Key(k))));
+            }
+        }
+        after.finish();
+    }
+
+    /// Feed one pointer frame through the isolated test WM.
+    #[cfg(feature = "ktest")]
+    pub fn pointer_for_test(&self, p: Pointer) {
+        let mut after = After::default();
+        if let Some(s) = self.home.lock().as_mut() {
+            let out = s.wm.pointer(p);
+            s.apply(out, &mut after);
+        }
+        after.finish();
+    }
+
+    /// Client rectangle of window `id` in screen coordinates (for ktests).
+    #[cfg(feature = "ktest")]
+    pub fn client_rect_for_test(&self, id: u32) -> Option<Rect> {
+        self.home.lock().as_ref().and_then(|s| s.wm.id(id).and_then(|wid| s.wm.client(wid)))
     }
 }
 

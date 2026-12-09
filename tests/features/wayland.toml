@@ -125,3 +125,20 @@ tests = [
     "ktest:lumen_kernel::desktop::desktop_wait_set_focus_theme_and_idle",
     "harness:test_klog::test_wayland_log_patterns_match_kernel_strings[*]",
 ]
+
+[[feature]]
+name = "M12 W3 wl_seat: shared sealed XKB keymap per layout, evdev/character/named-key tables, ungrabbed hover routing, 4-keyboard/4-pointer caps, cursor role, surface type/key automation and unmap title/app-id reset (#697, #704)"
+milestone = "M12"
+tests = [
+    "cargo:lumen-input",
+    "cargo:lumen-wayland",
+    "cargo:lumen-wm",
+    "cargo:lumen-ui",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_get_keyboard_on_a_focused_window_sends_enter",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_keys_only_to_the_focused_client",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_seat_caps_four_keyboards_and_four_pointers",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_pointer_hover_buttons_and_cursor_surface",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_surface_type_and_key_require_focus",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_unmap_clears_title_and_app_id",
+    "scenario:test_wayland::test_seat_delivers_keys_and_pointer",
+]

@@ -17,8 +17,9 @@
 //!   caused and what to tell windows ([`Outcome`]). A pause or a gap in
 //!   pointer input, or a gap in key input ([`Interruption`]), tells the
 //!   focused window and ends the grab, so no window is left holding a
-//!   button or key; while paused, focus changes wait for the resume. Moves with no button held aren't
-//!   delivered (no hover in M4).
+//!   button or key; while paused, focus changes wait for the resume. Moves
+//!   with no button held are hit-tested for hover (`PointerEnter`,
+//!   `PointerMove`, `PointerLeave`, #697).
 //! - **A window's event queue** ([`queue`]): [`EventQueue`] of [`Entry`]s
 //!   (key events, pointer events, requests), with `Lost`, focus and
 //!   `Close` as flags beside it that are never dropped and can't be

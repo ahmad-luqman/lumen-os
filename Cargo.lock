@@ -780,6 +780,9 @@ version = "0.0.1"
 [[package]]
 name = "lumen-wayland"
 version = "0.0.1"
+dependencies = [
+ "lumen-input",
+]
 
 [[package]]
 name = "lumen-wm"

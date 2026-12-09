@@ -1280,7 +1280,7 @@ crate::ktest!(
                 _ => return Err("registry read"),
             }
         }
-        kassert_eq!(received, 680 * 128);
+        kassert_eq!(received, 680 * 156);
         let cb = r.id();
         r.request(1, 0, &[cb])?;
         Ok(())
@@ -1482,7 +1482,7 @@ crate::ktest!(
                         r.client.decoder.objects(),
                         1,
                         0,
-                        vec![A::Object(1), A::Uint(3), string(&"x".repeat(127))],
+                        no_fd_args(vec![A::Object(1), A::Uint(3), string(&"x".repeat(127))]),
                     ) {
                         Ok(()) => {}
                         Err(EncodeError::Backlog) => break,
@@ -1496,6 +1496,474 @@ crate::ktest!(
             kassert_eq!(r.client.finish(fault), "hangup");
             kassert_eq!(super::super::ERROR_WARNING.load(Ordering::Acquire), u64::MAX);
         }
+        Ok(())
+    }
+);
+
+impl Rig {
+    fn bind_seat(&mut self, version: u32) -> Result<u32> {
+        let id = self.id();
+        let mut body = 5u32.to_le_bytes().to_vec();
+        body.extend(wire_string("wl_seat"));
+        body.extend(version.to_le_bytes());
+        body.extend(id.to_le_bytes());
+        self.raw(2, 0, body, vec![])?;
+        Ok(id)
+    }
+    fn drain_peer(&mut self) -> core::result::Result<(Vec<u8>, Vec<InFlightFile>), &'static str> {
+        let mut bytes = Vec::new();
+        let mut rights = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match self.peer.recv(&mut RecvIo {
+                iov: UserIovec::from_kernel_output(&mut chunk),
+                flags: 0,
+                nonblock: true,
+            }) {
+                Ok(done) if done.bytes > 0 => {
+                    bytes.extend_from_slice(&chunk[..done.bytes]);
+                    rights.extend(done.rights);
+                }
+                Ok(_) | Err(errno::EAGAIN) => break,
+                Err(_) => return Err("peer recv"),
+            }
+        }
+        Ok((bytes, rights))
+    }
+}
+
+fn decode_wire_events(mut bytes: &[u8]) -> Vec<(u32, u16, Vec<u32>)> {
+    let mut out = Vec::new();
+    while bytes.len() >= 8 {
+        let id = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let word = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let size = (word >> 16) as usize;
+        let words = bytes[8..size].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        out.push((id, word as u16, words));
+        bytes = &bytes[size..];
+    }
+    out
+}
+
+crate::ktest!(
+    fn wayland_get_keyboard_on_a_focused_window_sends_enter() {
+        let desktop = Desktop::without_screen();
+        desktop.resume_for_test();
+        let mut r = Rig::new(Hub::new(desktop), 1)?;
+        let (sid, _, _) = r.map().map_err(|_| "map")?;
+        r.client.service().map_err(|_| "focus")?;
+        r.clear();
+        // v5 seat: capabilities + name; get_keyboard: keymap + repeat_info + enter + modifiers.
+        let seat5 = r.bind_seat(5).map_err(|_| "bind seat v5")?;
+        kassert_eq!(r.events(), vec![(seat5, 0), (seat5, 1)]);
+        r.clear();
+        let kbd5 = r.id();
+        r.request(seat5, 1, &[kbd5])?;
+        kassert_eq!(r.events(), vec![(kbd5, 0), (kbd5, 5), (kbd5, 1), (kbd5, 4)]);
+        r.client.flush().map_err(|_| "flush keymap")?;
+        let (bytes, rights) = r.drain_peer()?;
+        kassert_eq!(rights.len(), 1);
+        let evs = decode_wire_events(&bytes);
+        kassert_eq!(evs[0].0, kbd5);
+        kassert_eq!(evs[0].1, 0); // keymap
+        kassert_eq!(evs[0].2[0], 1); // XKB_V1
+        let klen = evs[0].2[1] as usize;
+        let mut buf = vec![0u8; klen];
+        let got = rights[0].file().read_at(0, &mut buf).map_err(|_| "read keymap")?;
+        kassert_eq!(got, klen);
+        kassert_eq!(buf.last().copied(), Some(0));
+        kassert!(core::str::from_utf8(&buf[..klen - 1]).is_ok_and(|s| s.contains("xkb_keymap {")));
+        // Sealed memfd has SEAL|SHRINK|GROW|WRITE and refuses writes from clients.
+        let expected_seals = crate::vfs::tmpfs::Seals::from_bits(
+            crate::vfs::tmpfs::Seals::SEAL.bits()
+                | crate::vfs::tmpfs::Seals::SHRINK.bits()
+                | crate::vfs::tmpfs::Seals::GROW.bits()
+                | crate::vfs::tmpfs::Seals::WRITE.bits(),
+        )
+        .ok_or("seals")?;
+        kassert_eq!(crate::vfs::tmpfs::get_seals(&**rights[0].file().inode()), Ok(expected_seals));
+        kassert!(rights[0].file().inode().write_at(0, b"x").is_err());
+        kassert_eq!(evs[1].1, 5); // repeat_info
+        kassert_eq!(evs[1].2, vec![25, 600]);
+        kassert_eq!(evs[2].1, 1); // enter
+        kassert_eq!(evs[2].2[1], sid);
+        kassert_eq!(evs[2].2[2], 0); // empty keys array
+        kassert_eq!(evs[3].1, 4); // modifiers
+        // v1 seat: capabilities only (no name); get_keyboard: no repeat_info, still sends enter + modifiers.
+        let seat1 = r.bind_seat(1).map_err(|_| "bind seat v1")?;
+        kassert_eq!(r.events(), vec![(seat1, 0)]);
+        r.clear();
+        let kbd1 = r.id();
+        r.request(seat1, 1, &[kbd1])?;
+        kassert_eq!(r.events(), vec![(kbd1, 0), (kbd1, 1), (kbd1, 4)]);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_keys_only_to_the_focused_client() {
+        use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods};
+        let desktop = Desktop::without_screen();
+        desktop.resume_for_test();
+        let hub = Hub::new(desktop.clone());
+        let mut a = Rig::new(hub.clone(), 1)?;
+        let mut b = Rig::new(hub, 2)?;
+        let seat_a = a.bind_seat(5).map_err(|_| "seat a")?;
+        let kbd_a = a.id();
+        a.request(seat_a, 1, &[kbd_a])?;
+        let seat_b = b.bind_seat(5).map_err(|_| "seat b")?;
+        let kbd_b = b.id();
+        b.request(seat_b, 1, &[kbd_b])?;
+        let (sid_a, _, _) = a.map().map_err(|_| "map a")?;
+        let win_a = a.window(sid_a).id();
+        a.client.service().map_err(|_| "service a init")?;
+        kassert!(a.events().contains(&(kbd_a, 1)));
+        a.clear();
+        let (sid_b, _, _) = b.map().map_err(|_| "map b")?;
+        let win_b = b.window(sid_b).id();
+        a.client.service().map_err(|_| "service a after b")?;
+        b.client.service().map_err(|_| "service b init")?;
+        // B's first window takes focus from A.
+        kassert!(a.events().contains(&(kbd_a, 2)));
+        kassert!(b.events().contains(&(kbd_b, 1)));
+        a.clear();
+        b.clear();
+        // Focus A explicitly so A is the focused client.
+        desktop.focus(win_a);
+        a.client.service().map_err(|_| "service a focus")?;
+        b.client.service().map_err(|_| "service b unfocus")?;
+        kassert!(a.events().contains(&(kbd_a, 1)));
+        kassert!(b.events().contains(&(kbd_b, 2)));
+        a.clear();
+        b.clear();
+
+        let press = |code, mods| KeyEvent {
+            code,
+            action: KeyAction::Press { text: None },
+            mods,
+            altgr_composed: false,
+            after_drop: false,
+        };
+        let release =
+            |code, mods| KeyEvent { code, action: KeyAction::Release, mods, altgr_composed: false, after_drop: false };
+        // Press A, hardware repeat (must be dropped), then release A.
+        desktop.deliver_key_for_test(press(KeyCode::A, Mods::NONE));
+        desktop.deliver_key_for_test(press(KeyCode::A, Mods::NONE));
+        desktop.deliver_key_for_test(release(KeyCode::A, Mods::NONE));
+        a.client.service().map_err(|_| "service a keys")?;
+        b.client.service().map_err(|_| "service b keys")?;
+        let a_evs = decode_wire_events(a.client.encoder.batch().0);
+        let a_keys: Vec<_> = a_evs.iter().filter(|e| e.0 == kbd_a && e.1 == 3).map(|e| (e.2[2], e.2[3])).collect();
+        kassert_eq!(a_keys, vec![(30, 1), (30, 0)]);
+        kassert!(b.events().is_empty());
+
+        // Shift + LWin modifiers propagate and clear.
+        a.clear();
+        desktop.deliver_key_for_test(press(KeyCode::LShift, Mods::NONE.with_shift()));
+        desktop.deliver_key_for_test(press(KeyCode::LWin, Mods::NONE.with_shift()));
+        desktop.deliver_key_for_test(release(KeyCode::LWin, Mods::NONE.with_shift()));
+        desktop.deliver_key_for_test(release(KeyCode::LShift, Mods::NONE));
+        a.client.service().map_err(|_| "service a mods")?;
+        let mod_evs: Vec<_> = decode_wire_events(a.client.encoder.batch().0)
+            .into_iter()
+            .filter(|e| e.0 == kbd_a && e.1 == 4)
+            .map(|e| e.2[1])
+            .collect();
+        kassert_eq!(mod_evs, vec![1, 1 | 64, 1, 0]);
+
+        // Switch focus to B: A leaves, B enters, subsequent keys go only to B.
+        a.clear();
+        b.clear();
+        desktop.focus(win_b);
+        desktop.deliver_key_for_test(press(KeyCode::B, Mods::NONE));
+        desktop.deliver_key_for_test(release(KeyCode::B, Mods::NONE));
+        a.client.service().map_err(|_| "service a after switch")?;
+        b.client.service().map_err(|_| "service b after switch")?;
+        let a_evs = decode_wire_events(a.client.encoder.batch().0);
+        kassert!(a_evs.iter().any(|e| e.0 == kbd_a && e.1 == 2 && e.2[1] == sid_a));
+        kassert!(!a_evs.iter().any(|e| e.0 == kbd_a && e.1 == 3));
+        let b_evs = decode_wire_events(b.client.encoder.batch().0);
+        kassert!(b_evs.iter().any(|e| e.0 == kbd_b && e.1 == 1 && e.2[1] == sid_b));
+        let b_keys: Vec<_> = b_evs.iter().filter(|e| e.0 == kbd_b && e.1 == 3).map(|e| (e.2[2], e.2[3])).collect();
+        kassert_eq!(b_keys, vec![(48, 1), (48, 0)]);
+
+        // Unmap sends keyboard leave.
+        b.clear();
+        b.request(sid_b, 1, &[0, 0, 0])?;
+        b.request(sid_b, 6, &[])?;
+        let leave_evs = decode_wire_events(b.client.encoder.batch().0);
+        kassert!(leave_evs.iter().any(|e| e.0 == kbd_b && e.1 == 2 && e.2[1] == sid_b));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_seat_caps_four_keyboards_and_four_pointers() {
+        // Keyboards: 4 allowed, release frees a slot, 5th fails with no_memory.
+        let mut rk = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let seat = rk.bind_seat(5).map_err(|_| "seat")?;
+        let mut kbds = Vec::new();
+        for _ in 0..4 {
+            let k = rk.id();
+            rk.request(seat, 1, &[k])?;
+            kbds.push(k);
+        }
+        rk.request(kbds[0], 0, &[])?;
+        let repl_k = rk.id();
+        rk.request(seat, 1, &[repl_k])?;
+        let fifth_k = rk.id();
+        kassert!(matches!(
+            rk.send(seat, 1, &[fifth_k]),
+            Err(Fault::Protocol(e)) if e.interface == "wl_display" && e.code == 2 && e.message == "too many Wayland keyboards"
+        ));
+
+        // Pointers: 4 allowed, release frees a slot, 5th fails with no_memory.
+        let mut rp = Rig::new(Hub::new(Desktop::without_screen()), 2)?;
+        let seat = rp.bind_seat(5).map_err(|_| "seat p")?;
+        let mut ptrs = Vec::new();
+        for _ in 0..4 {
+            let p = rp.id();
+            rp.request(seat, 0, &[p])?;
+            ptrs.push(p);
+        }
+        rp.request(ptrs[0], 1, &[])?;
+        let repl_p = rp.id();
+        rp.request(seat, 0, &[repl_p])?;
+        let fifth_p = rp.id();
+        kassert!(matches!(
+            rp.send(seat, 0, &[fifth_p]),
+            Err(Fault::Protocol(e)) if e.interface == "wl_display" && e.code == 2 && e.message == "too many Wayland pointers"
+        ));
+
+        // Touch is unsupported: wl_seat.error.missing_capability (0).
+        let mut rt = Rig::new(Hub::new(Desktop::without_screen()), 3)?;
+        let seat = rt.bind_seat(5).map_err(|_| "seat t")?;
+        let touch = rt.id();
+        kassert!(matches!(
+            rt.send(seat, 2, &[touch]),
+            Err(Fault::Protocol(e)) if e.interface == "wl_seat" && e.code == 0
+        ));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_pointer_hover_buttons_and_cursor_surface() {
+        use lumen_input::Buttons;
+        use lumen_wm::Pointer;
+        let desktop = Desktop::without_screen();
+        desktop.resume_for_test();
+        let mut r = Rig::new(Hub::new(desktop.clone()), 1)?;
+        let seat = r.bind_seat(5).map_err(|_| "seat")?;
+        let ptr = r.id();
+        r.request(seat, 0, &[ptr])?;
+        let (sid, _, _) = r.map().map_err(|_| "map")?;
+        let wid = r.window(sid).id();
+        let rect = desktop.client_rect_for_test(wid).ok_or("rect")?;
+        r.client.service().map_err(|_| "init service")?;
+        r.clear();
+
+        // Hover enter -> motion -> click -> leave.
+        desktop.pointer_for_test(Pointer::at(rect.x() + 1, rect.y() + 1, Buttons::NONE));
+        desktop.pointer_for_test(Pointer::at(rect.x() + 2, rect.y() + 1, Buttons::NONE));
+        desktop.pointer_for_test(Pointer::at(rect.x() + 2, rect.y() + 1, Buttons::LEFT));
+        desktop.pointer_for_test(Pointer::at(rect.x() + 2, rect.y() + 1, Buttons::NONE));
+        r.client.service().map_err(|_| "pointer events")?;
+        let evs: Vec<_> = decode_wire_events(r.client.encoder.batch().0)
+            .into_iter()
+            .filter(|e| e.0 == ptr)
+            .map(|e| (e.1, e.2))
+            .collect();
+        let ops: Vec<_> = evs.iter().map(|(op, _)| *op).collect();
+        // enter+frame, motion+frame, button(down)+frame, button(up)+frame.
+        kassert_eq!(ops, vec![0, 5, 2, 5, 3, 5, 3, 5]);
+        kassert_eq!(evs[0].1[1], sid);
+        kassert_eq!((evs[0].1[2], evs[0].1[3]), (256, 256));
+        kassert_eq!((evs[4].1[2], evs[4].1[3]), (0x110, 1));
+        kassert_eq!((evs[6].1[2], evs[6].1[3]), (0x110, 0));
+
+        // Cursor surface gets cursor role; its frame callback waits for entered window's present.
+        let cursor = r.id();
+        r.request(3, 0, &[cursor])?;
+        r.request(ptr, 0, &[1, cursor, 0, 0])?;
+        let cb = r.id();
+        r.request(cursor, 3, &[cb])?;
+        r.clear();
+        r.request(cursor, 6, &[])?;
+        r.client.service().map_err(|_| "pre-present")?;
+        kassert!(!r.events().contains(&(cb, 0)));
+        desktop.present_for_test();
+        r.client.service().map_err(|_| "post-present")?;
+        kassert!(r.events().contains(&(cb, 0)));
+
+        // Move off window -> pointer leave + frame.
+        r.clear();
+        desktop.pointer_for_test(Pointer::at(0, 0, Buttons::NONE));
+        r.client.service().map_err(|_| "leave")?;
+        let ops: Vec<_> = r.events().into_iter().filter(|&(id, _)| id == ptr).map(|(_, op)| op).collect();
+        kassert_eq!(ops, vec![1, 5]);
+
+        // Role conflicts: xdg_surface on a cursor surface, and set_cursor on an xdg surface.
+        let mut r1 = Rig::new(Hub::new(Desktop::without_screen()), 2)?;
+        let s1 = r1.bind_seat(5).map_err(|_| "seat r1")?;
+        let p1 = r1.id();
+        r1.request(s1, 0, &[p1])?;
+        let c1 = r1.id();
+        r1.request(3, 0, &[c1])?;
+        r1.request(p1, 0, &[1, c1, 0, 0])?;
+        let bad_xdg = r1.id();
+        kassert!(matches!(r1.send(5, 2, &[bad_xdg, c1]), Err(Fault::Protocol(e)) if e.code == 0));
+
+        let mut r2 = Rig::new(Hub::new(Desktop::without_screen()), 3)?;
+        let s2 = r2.bind_seat(5).map_err(|_| "seat r2")?;
+        let p2 = r2.id();
+        r2.request(s2, 0, &[p2])?;
+        let (xdg_surf, _, _) = r2.surface().map_err(|_| "surf r2")?;
+        kassert!(matches!(r2.send(p2, 0, &[1, xdg_surf, 0, 0]), Err(Fault::Protocol(e)) if e.code == 0));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_surface_type_and_key_require_focus() {
+        use lumen_ui::{Action, InvokeError, Served};
+        let desktop = Desktop::without_screen();
+        desktop.resume_for_test();
+        let mut r = Rig::new(Hub::new(desktop.clone()), 1)?;
+        let seat = r.bind_seat(5).map_err(|_| "seat")?;
+        let kbd = r.id();
+        r.request(seat, 1, &[kbd])?;
+        let (sid, _, _) = r.map().map_err(|_| "map")?;
+        let (sid2, _, _) = r.map().map_err(|_| "map2")?;
+        let win2 = r.window(sid2).id();
+        r.client.service().map_err(|_| "service")?;
+        r.client.flush().map_err(|_| "flush init")?;
+        let _ = r.drain_peer()?;
+        let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+        kassert!(s.focused);
+        let node = s.node.get();
+
+        // Focused surface: type "Hi" sends LShift+H then I.
+        let (req, reply) = crate::ui::Request::new(node, Action::Type(String::from("Hi")));
+        let _ = desktop.push_request(r.window(sid).id(), req);
+        r.client.service().map_err(|_| "type Hi")?;
+        let ans = reply.take();
+        kassert!(matches!(ans, Some(crate::ui::Answer::Ran(Served::Row { .. }))));
+        let (bytes, _) = r.drain_peer()?;
+        let keys: Vec<_> = decode_wire_events(&bytes)
+            .into_iter()
+            .filter(|e| e.0 == kbd && e.1 == 3)
+            .map(|e| (e.2[2], e.2[3]))
+            .collect();
+        // LShift(42) down, H(35) down/up, LShift(42) up, I(23) down/up.
+        kassert_eq!(keys, vec![(42, 1), (35, 1), (35, 0), (42, 0), (23, 1), (23, 0)]);
+
+        // Untypable character answers Failed without sending keys.
+        let (req, reply) = crate::ui::Request::new(node, Action::Type(String::from("\u{2603}")));
+        let _ = desktop.push_request(r.window(sid).id(), req);
+        r.client.service().map_err(|_| "type snowman")?;
+        kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Failed(_)))));
+        let (bytes, _) = r.drain_peer()?;
+        kassert!(bytes.is_empty());
+
+        // Named key Enter and Ctrl+c.
+        let (req, reply) = crate::ui::Request::new(node, Action::Key(String::from("Ctrl+c")));
+        let _ = desktop.push_request(r.window(sid).id(), req);
+        r.client.service().map_err(|_| "key Ctrl+c")?;
+        kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Row { .. }))));
+        let (bytes, _) = r.drain_peer()?;
+        let keys: Vec<_> = decode_wire_events(&bytes)
+            .into_iter()
+            .filter(|e| e.0 == kbd && e.1 == 3)
+            .map(|e| (e.2[2], e.2[3]))
+            .collect();
+        kassert_eq!(keys, vec![(29, 1), (46, 1), (46, 0), (29, 0)]);
+
+        // Unknown key name answers Arguments error.
+        let (req, reply) = crate::ui::Request::new(node, Action::Key(String::from("NoSuchKey")));
+        let _ = desktop.push_request(r.window(sid).id(), req);
+        r.client.service().map_err(|_| "bad key")?;
+        kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Error(InvokeError::Arguments)))));
+
+        // Unfocused surface refuses type and key with Failed("not focused").
+        desktop.focus(win2);
+        r.client.service().map_err(|_| "lose focus")?;
+        let _ = r.drain_peer()?;
+        for action in [Action::Type(String::from("x")), Action::Key(String::from("Enter"))] {
+            let (req, reply) = crate::ui::Request::new(node, action);
+            let _ = desktop.push_request(r.window(sid).id(), req);
+            r.client.service().map_err(|_| "unfocused invoke")?;
+            kassert!(matches!(
+                reply.take(),
+                Some(crate::ui::Answer::Ran(Served::Failed(msg))) if msg == "not focused"
+            ));
+        }
+
+        // German layout (has_altgr): typing '@' presses RAltGr (100) + Q (16) and sets Mod5 (128).
+        let de_desktop = Desktop::without_screen();
+        de_desktop.resume_for_test();
+        let mut de = Rig::new(Hub::new_with_layout(de_desktop.clone(), "de"), 1)?;
+        let de_seat = de.bind_seat(5).map_err(|_| "de seat")?;
+        let de_kbd = de.id();
+        de.request(de_seat, 1, &[de_kbd])?;
+        let (de_sid, _, _) = de.map().map_err(|_| "de map")?;
+        de.client.service().map_err(|_| "de service")?;
+        de.client.flush().map_err(|_| "de flush")?;
+        let _ = de.drain_peer()?;
+        let State::Surface(ds) = &de.client.states[&de_sid] else { return Err("de surface") };
+        let de_node = ds.node.get();
+        let (req, reply) = crate::ui::Request::new(de_node, Action::Type(String::from("@")));
+        let _ = de_desktop.push_request(de.window(de_sid).id(), req);
+        de.client.service().map_err(|_| "de type @")?;
+        kassert!(matches!(reply.take(), Some(crate::ui::Answer::Ran(Served::Row { .. }))));
+        let (bytes, _) = de.drain_peer()?;
+        let evs = decode_wire_events(&bytes);
+        let keys: Vec<_> = evs.iter().filter(|e| e.0 == de_kbd && e.1 == 3).map(|e| (e.2[2], e.2[3])).collect();
+        let mods: Vec<_> = evs.iter().filter(|e| e.0 == de_kbd && e.1 == 4).map(|e| e.2[1]).collect();
+        kassert_eq!(keys, vec![(100, 1), (16, 1), (16, 0), (100, 0)]);
+        kassert_eq!(mods, vec![128, 0]);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_unmap_clears_title_and_app_id() {
+        let desktop = Desktop::without_screen();
+        let mut r = Rig::new(Hub::new(desktop), 1)?;
+        let (sid, top, _) = r.map().map_err(|_| "map")?;
+        let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+        let xdg = s.xdg.ok_or("xdg")?;
+        r.text(top, 2, "Title A").map_err(|_| "set title")?;
+        r.text(top, 3, "app-a").map_err(|_| "set app id")?;
+        kassert_eq!(&*r.window(sid).title(), "Title A");
+
+        // Null-buffer unmap clears title and app id; remap with neither shows "wayland".
+        r.request(sid, 1, &[0, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        r.request(sid, 6, &[])?;
+        let serial = r.client.configures.back().ok_or("configure")?.0;
+        r.request(xdg, 4, &[serial])?;
+        let (_, buffer, _) = r.buffer(4, 4).map_err(|_| "buffer")?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(&*r.window(sid).title(), "wayland");
+        let State::Surface(s) = &r.client.states[&sid] else { return Err("surface") };
+        let (_, node) = r.window(sid).published_node(s.node.get()).ok_or("node")?;
+        kassert_eq!(node.name(), "surface");
+
+        // xdg_toplevel.destroy also clears title and app id.
+        r.text(top, 2, "Title B").map_err(|_| "set title B")?;
+        r.text(top, 3, "app-b").map_err(|_| "set app B")?;
+        kassert_eq!(&*r.window(sid).title(), "Title B");
+        r.request(top, 0, &[])?;
+        let top2 = r.id();
+        r.request(xdg, 1, &[top2])?;
+        r.request(sid, 6, &[])?;
+        let serial = r.client.configures.back().ok_or("configure2")?.0;
+        r.request(xdg, 4, &[serial])?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(&*r.window(sid).title(), "wayland");
         Ok(())
     }
 );

@@ -827,7 +827,11 @@ impl View {
             // No key or button is held here: each press is taken whole.
             WindowEvent::Lost => {}
             // No mouse in a terminal yet.
-            WindowEvent::PointerDown { .. } | WindowEvent::PointerMove { .. } | WindowEvent::PointerUp { .. } => {}
+            WindowEvent::PointerEnter { .. }
+            | WindowEvent::PointerLeave
+            | WindowEvent::PointerDown { .. }
+            | WindowEvent::PointerMove { .. }
+            | WindowEvent::PointerUp { .. } => {}
             WindowEvent::Request(req) => self.handle_request(h, shared, input, req),
         }
         false

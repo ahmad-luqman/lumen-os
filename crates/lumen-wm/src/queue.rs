@@ -108,6 +108,7 @@ enum Class<C> {
     Press(Held<C>),
     Release(Held<C>),
     Move,
+    Hover,
     Request,
 }
 
@@ -119,6 +120,7 @@ impl<K: KeyLike, R> Entry<K, R> {
             Entry::Pointer(PointerEntry::Down { button, .. }) => Class::Press(Held::Button(*button)),
             Entry::Pointer(PointerEntry::Up { button, .. }) => Class::Release(Held::Button(*button)),
             Entry::Pointer(PointerEntry::Move { .. }) => Class::Move,
+            Entry::Pointer(PointerEntry::Enter { .. } | PointerEntry::Leave) => Class::Hover,
             Entry::Request(_) => Class::Request,
         }
     }
@@ -304,6 +306,15 @@ impl<K: KeyLike, R> EventQueue<K, R> {
                     self.counts.merged += 1;
                     Pushed::Merged
                 } else if len < RATIONED {
+                    self.entries.push_back(e);
+                    Pushed::Queued
+                } else {
+                    self.counts.rationed += 1;
+                    self.dropped()
+                }
+            }
+            Class::Hover => {
+                if len < RATIONED {
                     self.entries.push_back(e);
                     Pushed::Queued
                 } else {
@@ -882,5 +893,23 @@ mod tests {
         // through `push_request`.
         let mut q = Q::new();
         let _ = q.push(ask(1));
+    }
+
+    #[test]
+    fn hover_enter_and_leave_are_rationed_and_never_merge_with_moves() {
+        let mut q = Q::new();
+        let enter = Entry::Pointer(PointerEntry::Enter { x: 1, y: 2 });
+        let leave = Entry::Pointer(PointerEntry::Leave);
+        assert_eq!(q.push(enter), Pushed::Queued);
+        assert_eq!(q.push(mv(3)), Pushed::Queued);
+        assert_eq!(q.push(mv(4)), Pushed::Merged);
+        assert_eq!(q.push(leave), Pushed::Queued);
+        assert_eq!(q.push(mv(5)), Pushed::Queued);
+        assert_eq!(drain(&mut q), [Next::Event(enter), Next::Event(mv(4)), Next::Event(leave), Next::Event(mv(5))]);
+        // Past RATIONED, Enter and Leave are dropped and counted in rationed.
+        let mut q = rationed();
+        assert_eq!(q.push(enter), Pushed::Dropped { first_in_burst: true });
+        assert_eq!(q.push(leave), Pushed::Dropped { first_in_burst: false });
+        assert_eq!(q.counts().rationed, 2);
     }
 }

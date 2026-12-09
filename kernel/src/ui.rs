@@ -453,9 +453,11 @@ impl<A: App> Toolkit<A> {
                 Some(k) => self.input(Input::Key(k)),
                 None => Then::Carry,
             },
-            WindowEvent::PointerDown { .. } | WindowEvent::PointerUp { .. } | WindowEvent::PointerMove { .. } => {
-                Then::Carry
-            }
+            WindowEvent::PointerEnter { .. }
+            | WindowEvent::PointerLeave
+            | WindowEvent::PointerDown { .. }
+            | WindowEvent::PointerUp { .. }
+            | WindowEvent::PointerMove { .. } => Then::Carry,
         };
         if matches!(then, Then::Close) {
             return Step::Close(None);

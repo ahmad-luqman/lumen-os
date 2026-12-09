@@ -98,6 +98,7 @@ fn a_click_focuses_and_raises() {
     assert_eq!(
         out.deliveries,
         [
+            Delivery::PointerEnter { window: a, x: 2 - client.x(), y: 5 - client.y() },
             Delivery::FocusLost(b),
             Delivery::FocusGained(a),
             Delivery::PointerDown { window: a, x: 2 - client.x(), y: 5 - client.y(), button: LB, buttons: L },
@@ -197,7 +198,13 @@ fn a_panel_is_in_front_never_focused_and_a_press_on_it_grabs_without_focusing() 
     assert_eq!((wm.focus(p), wm.minimize(p), wm.restore(p)), (None, None, None));
     // A press on it is its grab; the focus stays.
     let out = wm.pointer(at(3, 27, L));
-    assert_eq!(out.deliveries, [Delivery::PointerDown { window: p, x: 3, y: 1, button: LB, buttons: L }]);
+    assert_eq!(
+        out.deliveries,
+        [
+            Delivery::PointerEnter { window: p, x: 3, y: 1 },
+            Delivery::PointerDown { window: p, x: 3, y: 1, button: LB, buttons: L },
+        ]
+    );
     assert!(out.damage.is_empty());
     assert_eq!(wm.focused(), Some(a));
     assert_eq!(wm.grabbing(), Some(p));
@@ -206,7 +213,7 @@ fn a_panel_is_in_front_never_focused_and_a_press_on_it_grabs_without_focusing() 
     // A pause or gap during its grab tells it (it isn't the focused one).
     let _ = wm.pointer(at(3, 27, L));
     let out = wm.interrupt(Interruption::Gap);
-    assert_eq!(out.deliveries, [Delivery::Lost(a), Delivery::Lost(p)]);
+    assert_eq!(out.deliveries, [Delivery::Lost(a), Delivery::Lost(p), Delivery::PointerLeave(p)]);
     assert_eq!(wm.grabbing(), None);
     let _ = (b, wm.pointer(at(3, 27, NONE)));
     // It is docked: never moved.
@@ -304,7 +311,10 @@ fn a_right_or_middle_press_on_a_client_grabs_too() {
         let c = wm.client(a).expect("open");
         assert_eq!(
             wm.pointer(at(c.x() + 2, c.y() + 1, b.into())).deliveries,
-            [Delivery::PointerDown { window: a, x: 2, y: 1, button: b, buttons: b.into() }]
+            [
+                Delivery::PointerEnter { window: a, x: 2, y: 1 },
+                Delivery::PointerDown { window: a, x: 2, y: 1, button: b, buttons: b.into() },
+            ]
         );
         assert_eq!(wm.grabbing(), Some(a));
         assert_eq!(
@@ -428,10 +438,13 @@ fn releasing_the_left_button_ends_a_drag_even_with_another_held() {
     assert_eq!(wm.pointer(at(9, 7, R)), Outcome::default());
     assert_eq!(wm.dragging(), None);
     // Moves with only the right button held move nothing, even over B's
-    // client, and its release goes nowhere.
+    // client; its release returns to idle and hovers B.
     let bc = wm.client(b).expect("open");
     assert_eq!(wm.pointer(at(bc.x() + 1, bc.y() + 1, R)), Outcome::default());
-    assert_eq!(wm.pointer(at(bc.x() + 1, bc.y() + 1, NONE)), Outcome::default());
+    assert_eq!(
+        wm.pointer(at(bc.x() + 1, bc.y() + 1, NONE)).deliveries,
+        [Delivery::PointerEnter { window: b, x: 1, y: 1 }]
+    );
     assert_eq!(frame(&wm, a), moved);
     // Then a press on B's client is B's.
     assert!(wm.pointer(at(bc.x() + 1, bc.y() + 1, L)).deliveries.contains(&Delivery::PointerDown {
@@ -479,7 +492,11 @@ fn a_grab_lasts_until_its_last_button_is_released() {
     );
     assert_eq!(
         wm.pointer(at(bc.x(), bc.y(), NONE)).deliveries,
-        [Delivery::PointerUp { window: a, x: dx, y: dy, button: RB, buttons: NONE }]
+        [
+            Delivery::PointerUp { window: a, x: dx, y: dy, button: RB, buttons: NONE },
+            Delivery::PointerLeave(a),
+            Delivery::PointerEnter { window: b, x: 0, y: 0 },
+        ]
     );
     assert_eq!(wm.grabbing(), None);
 }
@@ -531,9 +548,12 @@ fn a_press_that_starts_outside_any_window_does_nothing_until_released() {
     for p in [(12, 11), (14, 16), (16, 18)] {
         assert_eq!(wm.pointer(at(p.0, p.1, L)), Outcome::default());
     }
-    // A second button there does nothing either.
+    // A second button there does nothing either; releasing over A's client hovers A.
     assert_eq!(wm.pointer(at(14, 16, L.with(R))), Outcome::default());
-    assert_eq!(wm.pointer(at(14, 16, NONE)), Outcome::default());
+    assert_eq!(
+        wm.pointer(at(14, 16, NONE)).deliveries,
+        [Delivery::PointerEnter { window: a, x: 14 - wm.client(a).unwrap().x(), y: 16 - wm.client(a).unwrap().y() }]
+    );
     assert_eq!(frame(&wm, a), f);
     // Released: a press on the client is the window's again.
     assert!(matches!(wm.pointer(at(14, 16, L)).deliveries[..], [Delivery::PointerDown { .. }]));
@@ -567,11 +587,21 @@ fn the_grab_follows_the_pointer_out_of_the_window() {
     let out = wm.pointer(at(-7, 3, NONE));
     assert_eq!(
         out.deliveries,
-        [Delivery::PointerUp { window: a, x: -7 - c.x(), y: 3 - c.y(), button: RB, buttons: NONE }]
+        [
+            Delivery::PointerUp { window: a, x: -7 - c.x(), y: 3 - c.y(), button: RB, buttons: NONE },
+            Delivery::PointerLeave(a),
+        ]
     );
     assert_eq!(wm.grabbing(), None);
-    // Moves with nothing held aren't delivered (no hover).
-    assert_eq!(wm.pointer(at(c.x() + 2, c.y() + 2, NONE)), Outcome::default());
+    // Moves with nothing held hover the window under the pointer (W3).
+    assert_eq!(
+        wm.pointer(at(c.x() + 2, c.y() + 2, NONE)).deliveries,
+        [Delivery::PointerEnter { window: a, x: 2, y: 2 }]
+    );
+    assert_eq!(
+        wm.pointer(at(c.x() + 3, c.y() + 2, NONE)).deliveries,
+        [Delivery::PointerMove { window: a, x: 3, y: 2, buttons: NONE }]
+    );
 }
 
 #[test]
@@ -699,7 +729,11 @@ impl Owners {
                     Next::Lost | Next::Focus(false) => *held = NONE,
                     Next::Event(Entry::Pointer(PointerEntry::Down { button, .. })) => *held = held.with(button.into()),
                     Next::Event(Entry::Pointer(PointerEntry::Up { button, .. })) => *held = held.without(button.into()),
-                    Next::Focus(true) | Next::Close | Next::Event(Entry::Pointer(PointerEntry::Move { .. })) => {}
+                    Next::Focus(true)
+                    | Next::Close
+                    | Next::Event(Entry::Pointer(
+                        PointerEntry::Move { .. } | PointerEntry::Enter { .. } | PointerEntry::Leave,
+                    )) => {}
                     Next::Event(Entry::Key(_) | Entry::Request(())) => unreachable!("no keys or requests here"),
                 }
             }
@@ -738,7 +772,11 @@ fn press_interrupt_release(interrupt: impl Fn(&mut Wm, WindowId) -> Outcome, res
         assert_eq!(wm.resume(L.with(R)).deliveries, [Delivery::FocusGained(a)]);
     }
     for p in [at(c.x() + 3, c.y() + 1, L), at(c.x() + 3, c.y() + 1, NONE)] {
-        assert_eq!(wm.pointer(p), Outcome::default(), "nothing until every button is up");
+        let out = wm.pointer(p);
+        assert!(
+            out.deliveries.iter().all(|d| matches!(d, Delivery::PointerEnter { .. })),
+            "only hover enter once all buttons are up: {out:?}"
+        );
     }
     assert_eq!(wm.grabbing(), None);
     o.deliver(&wm.pointer(at(c.x() + 1, c.y() + 1, L)));
@@ -752,7 +790,7 @@ fn press_pause_resume_release_leaves_no_button_held() {
     press_interrupt_release(
         |wm, a| {
             let out = wm.interrupt(Interruption::Pause);
-            assert_eq!(out.deliveries, [Delivery::FocusLost(a)]);
+            assert_eq!(out.deliveries, [Delivery::FocusLost(a), Delivery::PointerLeave(a)]);
             out
         },
         true,
@@ -764,7 +802,7 @@ fn press_gap_release_leaves_no_button_held() {
     press_interrupt_release(
         |wm, a| {
             let out = wm.interrupt(Interruption::Gap);
-            assert_eq!(out.deliveries, [Delivery::Lost(a)]);
+            assert_eq!(out.deliveries, [Delivery::Lost(a), Delivery::PointerLeave(a)]);
             out
         },
         false,
@@ -780,7 +818,7 @@ fn press_then_an_event_after_an_overrun_leaves_no_button_held() {
         |wm, a| {
             let c = wm.client(a).expect("open");
             let out = wm.pointer(Pointer { after_overrun: true, ..at(c.x() + 1, c.y() + 1, L.with(R)) });
-            assert_eq!(out.deliveries, [Delivery::Lost(a)]);
+            assert_eq!(out.deliveries, [Delivery::Lost(a), Delivery::PointerLeave(a)]);
             assert_eq!(wm.grabbing(), None);
             out
         },
@@ -803,7 +841,10 @@ fn the_first_click_after_a_resume_or_a_gap_is_a_click() {
         // A press with no move first, as the harness's click sends it.
         assert_eq!(
             wm.pointer(at(c.x() + 1, c.y() + 1, L)).deliveries,
-            [Delivery::PointerDown { window: a, x: 1, y: 1, button: LB, buttons: L }],
+            [
+                Delivery::PointerEnter { window: a, x: 1, y: 1 },
+                Delivery::PointerDown { window: a, x: 1, y: 1, button: LB, buttons: L },
+            ],
             "gap {gap}"
         );
         assert_eq!(wm.counts().ignored_presses, 0);
@@ -825,9 +866,11 @@ fn a_button_held_at_the_resume_is_ignored_until_every_button_is_up() {
         assert_eq!(wm.pointer(at(x + 4, y + 2, L.with(R))), Outcome::default());
         assert_eq!(wm.counts().ignored_presses, 1);
         assert_eq!(wm.pointer(at(x + 4, y + 2, R)), Outcome::default());
-        assert_eq!(wm.pointer(at(x + 4, y + 2, NONE)), Outcome::default());
+        let rel = wm.pointer(at(x + 4, y + 2, NONE));
+        assert!(rel.deliveries.iter().all(|d| matches!(d, Delivery::PointerEnter { .. })));
         assert_eq!(frame(&wm, a), f);
-        assert!(matches!(wm.pointer(at(15, 18, L)).deliveries[..], [Delivery::PointerDown { .. }]));
+        let click = wm.pointer(at(15, 18, L));
+        assert!(click.deliveries.iter().any(|d| matches!(d, Delivery::PointerDown { window, .. } if *window == a)));
     }
 }
 
@@ -868,7 +911,10 @@ fn a_key_gap_ends_a_grab_and_leaves_a_drag() {
     assert_eq!(wm.pointer(at(c.x() + 2, c.y(), L.with(R))), Outcome::default());
     assert_eq!(wm.pointer(at(c.x() + 2, c.y(), NONE)), Outcome::default());
     assert_eq!(wm.counts().ignored_presses, 0);
-    assert!(matches!(wm.pointer(at(c.x(), c.y(), L)).deliveries[..], [Delivery::PointerDown { .. }]));
+    assert!(matches!(
+        wm.pointer(at(c.x(), c.y(), L)).deliveries[..],
+        [Delivery::PointerMove { .. }, Delivery::PointerDown { .. }]
+    ));
     // A drag: told too, and the drag goes on.
     let mut wm = Wm::new(W, H, M);
     let a = open(&mut wm, 5, 5, 10, 8);
@@ -906,7 +952,7 @@ fn a_press_in_an_event_after_an_overrun_isnt_a_press() {
     let out = wm.pointer(Pointer { after_overrun: true, ..at(c.x(), c.y(), L) });
     assert_eq!(out.deliveries, [Delivery::Lost(a)]);
     assert_eq!((wm.grabbing(), wm.counts().ignored_presses), (None, 1));
-    assert_eq!(wm.pointer(at(c.x(), c.y(), NONE)), Outcome::default());
+    assert_eq!(wm.pointer(at(c.x(), c.y(), NONE)).deliveries, [Delivery::PointerEnter { window: a, x: 0, y: 0 }]);
     assert!(matches!(wm.pointer(at(c.x(), c.y(), L)).deliveries[..], [Delivery::PointerDown { .. }]));
 }
 
@@ -1314,4 +1360,73 @@ fn opening_with_keep_preserves_focus_and_stacks_behind_it() {
     let (front, _) = empty.open("front", 4, 4, 0, 0, crate::Focus::Keep);
     assert_eq!(empty.focused(), None);
     assert_eq!(empty.windows().iter().map(|w| w.id()).collect::<Vec<_>>(), [quiet, front, panel]);
+}
+
+#[test]
+fn ungrabbed_hover_tracks_enter_move_leave_and_stacking() {
+    let mut wm = wm();
+    let a = open(&mut wm, 0, 0, 12, 10);
+    let b = open(&mut wm, 6, 6, 12, 10);
+    let ca = wm.client(a).unwrap();
+    let cb = wm.client(b).unwrap();
+    assert_eq!(wm.hovered(), None);
+
+    // Move onto desktop: no hover.
+    assert_eq!(wm.pointer(at(35, 25, NONE)), Outcome::default());
+    assert_eq!(wm.hovered(), None);
+
+    // Move onto B's title bar: not client area, still no hover.
+    let tb = M.title_bar(&frame(&wm, b));
+    assert_eq!(wm.pointer(at(tb.x() + 1, tb.y() + 1, NONE)), Outcome::default());
+    assert_eq!(wm.hovered(), None);
+
+    // Enter B's client area, then move inside it.
+    let out = wm.pointer(at(cb.x() + 1, cb.y() + 2, NONE));
+    assert_eq!(out.deliveries, [Delivery::PointerEnter { window: b, x: 1, y: 2 }]);
+    assert_eq!(wm.hovered(), Some(b));
+    let out = wm.pointer(at(cb.x() + 3, cb.y() + 2, NONE));
+    assert_eq!(out.deliveries, [Delivery::PointerMove { window: b, x: 3, y: 2, buttons: NONE }]);
+
+    // Move directly into A's exposed client area: Leave(B), then Enter(A).
+    let out = wm.pointer(at(ca.x() + 1, ca.y() + 1, NONE));
+    assert_eq!(out.deliveries, [Delivery::PointerLeave(b), Delivery::PointerEnter { window: a, x: 1, y: 1 }]);
+    assert_eq!(wm.hovered(), Some(a));
+
+    // Move into overlap where B is in front: Leave(A), Enter(B).
+    let ox = cb.x();
+    let oy = cb.y();
+    assert_eq!(wm.hit(ox, oy), Hit::Window(b, Part::Client));
+    let out = wm.pointer(at(ox, oy, NONE));
+    assert_eq!(out.deliveries, [Delivery::PointerLeave(a), Delivery::PointerEnter { window: b, x: 0, y: 0 }]);
+
+    // Raising A over the pointer leaves B and enters A.
+    let out = wm.focus(a).unwrap();
+    assert_eq!(
+        out.deliveries,
+        [
+            Delivery::FocusLost(b),
+            Delivery::FocusGained(a),
+            Delivery::PointerLeave(b),
+            Delivery::PointerEnter { window: a, x: ox - ca.x(), y: oy - ca.y() },
+        ]
+    );
+    assert_eq!(wm.hovered(), Some(a));
+
+    // Minimizing A leaves A and enters B underneath.
+    let out = wm.minimize(a).unwrap();
+    assert_eq!(
+        out.deliveries,
+        [
+            Delivery::PointerLeave(a),
+            Delivery::FocusLost(a),
+            Delivery::FocusGained(b),
+            Delivery::PointerEnter { window: b, x: 0, y: 0 },
+        ]
+    );
+    assert_eq!(wm.hovered(), Some(b));
+
+    // Closing B while hovered enters nothing (A is minimized).
+    let out = wm.close(b).unwrap();
+    assert!(out.deliveries.is_empty());
+    assert_eq!(wm.hovered(), None);
 }

@@ -39,7 +39,10 @@ pub mod scancode;
 pub mod tablet;
 
 pub use cursor::{Cursor, Surface};
-pub use keys::{AfterDrop, InputEvent, KeyAction, KeyCode, KeyDecoder, KeyEvent, MarksLoss, Mods, PointerEvent};
+pub use keys::{
+    AfterDrop, InputEvent, KeyAction, KeyCode, KeyDecoder, KeyEvent, LAYOUTS, LayoutInfo, MarksLoss, Mods,
+    PointerEvent, layout_by_name,
+};
 pub use ring::{InputDevice, Read, Reader, Ring, Seq};
 pub use scancode::Presses;
 pub use tablet::{

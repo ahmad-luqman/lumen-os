@@ -506,6 +506,8 @@ fn mandelbrot_owner(mut h: crate::desktop::WindowHandle) {
             WindowEvent::Request(r) => crate::ui::refuse(r),
             WindowEvent::Theme(_)
             | WindowEvent::Key(_)
+            | WindowEvent::PointerEnter { .. }
+            | WindowEvent::PointerLeave
             | WindowEvent::PointerDown { .. }
             | WindowEvent::PointerMove { .. }
             | WindowEvent::PointerUp { .. }

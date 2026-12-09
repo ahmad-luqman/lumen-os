@@ -332,11 +332,18 @@ fn copy_back(mem: &mut [u8], canvas: &CheckedCanvas, clip: &Clipped, surface: &S
     }
 }
 
-/// A desktop event as the app gets it, or the request it is.
-fn wire_event(e: WindowEvent) -> Result<Event, Request> {
-    Ok(match e {
+/// A desktop event as the app gets it, a request to run, or an event apps ignore.
+enum WireEvent {
+    Send(Event),
+    Request(Request),
+    Skip,
+}
+
+fn wire_event(e: WindowEvent) -> WireEvent {
+    WireEvent::Send(match e {
         WindowEvent::Theme(t) => Event::theme(t.id, &crate::ui::palette(t)),
         WindowEvent::Key(k) => Event::key(&k),
+        WindowEvent::PointerEnter { .. } | WindowEvent::PointerLeave => return WireEvent::Skip,
         WindowEvent::PointerDown { x, y, button, buttons } => {
             Event::PointerDown { x, y, button: button.into(), buttons: buttons.into() }
         }
@@ -348,7 +355,7 @@ fn wire_event(e: WindowEvent) -> Result<Event, Request> {
         WindowEvent::FocusLost => Event::FocusLost,
         WindowEvent::Lost => Event::Lost,
         WindowEvent::Close => Event::Close,
-        WindowEvent::Request(r) => return Err(r),
+        WindowEvent::Request(r) => return WireEvent::Request(r),
     })
 }
 
@@ -388,7 +395,7 @@ fn next_event(c: &mut C<'_>, h: i32, buf: i32, len: i32) -> Result<i32, Error> {
         let ctx = c.data_mut();
         let win = ctx.window_mut(h)?;
         let next = match win.in_hand.take() {
-            Some(Held::Wire(e)) => Ok(e),
+            Some(Held::Wire(e)) => WireEvent::Send(e),
             Some(Held::Desktop(e)) => wire_event(e),
             None => match win.handle.next_event() {
                 Some(e) => wire_event(e),
@@ -396,11 +403,12 @@ fn next_event(c: &mut C<'_>, h: i32, buf: i32, len: i32) -> Result<i32, Error> {
             },
         };
         let wire = match next {
-            Ok(wire) => wire,
-            Err(request) => match take_request(win, request) {
+            WireEvent::Send(wire) => wire,
+            WireEvent::Request(request) => match take_request(win, request) {
                 Some(event) => event,
                 None => continue,
             },
+            WireEvent::Skip => continue,
         };
         // Encoded first, into a buffer as big as any event (lumen-app-api
         // tests the largest; `SetValue` holds every request's text to its

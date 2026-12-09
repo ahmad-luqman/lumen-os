@@ -18,9 +18,9 @@ PROBE = "/usr/local/bin/wl_probe"
 PROGRESS = re.compile(r"pid=(\d+) size=(\d+)x(\d+) commits=(\d+) frames=(\d+)")
 
 
-def start(boot, tmp_path):
+def start(boot, tmp_path, *, tablet: bool = False):
     disk = copy_gui_rootfs(tmp_path, src=require_gui_rootfs())
-    m = boot("qemutest", devices=Devices(blk_image=disk))
+    m = boot("qemutest", devices=Devices(blk_image=disk, tablet=tablet))
     m.expect(PROMPT, 120)
     gui.start_desktop(m)
     run(m, "wayland start")
@@ -200,3 +200,93 @@ def test_probe_pixels_and_protocol_errors(boot, tmp_path):
             assert f"protocol error on {iface}: {code} {message}" in reasons
     run(m, "wayland stop")
     assert run(m, "echo wayland-alive") == "wayland-alive\n"
+
+
+def _lines_in_order(text: str, wanted: list[str]) -> bool:
+    """Whether `term text`'s rows (each printed after a `|`) hold `wanted` in order."""
+    lines = [line.removeprefix("|").strip() for line in text.splitlines()]
+    pos = 0
+    for want in wanted:
+        try:
+            pos = lines.index(want, pos) + 1
+        except ValueError:
+            return False
+    return True
+
+
+def test_seat_delivers_keys_and_pointer(boot, tmp_path):
+    """M12 W3 (#697): wl_seat keyboard, pointer, hover and surface type/key."""
+    m = start(boot, tmp_path, tablet=True)
+    wid = terminal(m, f"{PROBE} seat")
+    gui.wait_for(
+        m,
+        "seat probe ready",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: "ready wl_probe" in text,
+        60,
+    )
+    row = gui.wait_for(m, "seat probe surface", lambda: surfaces(m), bool, 60)[0]
+    terminal_root = next(
+        r for r in gui.ui_tree(m) if r["role"] == "window" and str(r["window"]) == wid
+    )
+    if "focused" not in row["state"]:
+        reply = gui.invoke(m, row["id"], "focus", animating=True)
+        assert reply.row is not None and "focused" in reply.row["state"], reply
+    # Step 1: ready wl_probe, then kbd-enter once focused.
+    gui.wait_for(
+        m,
+        "ready then kbd-enter",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: _lines_in_order(text, ["ready wl_probe", "kbd-enter"]),
+        60,
+    )
+    # Step 2: QMP send-key a gives key 30 1 and key 30 0.
+    gui.confirmed_keys(m, ["a"])
+    gui.wait_for(
+        m,
+        "hardware key a delivered",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: _lines_in_order(text, ["kbd-enter", "key 30 1", "key 30 0"]),
+        60,
+    )
+    # Step 3: QMP click in the window gives ptr-enter, button 272 1, button 272 0.
+    x, y, w, h = gui.bounds(row)
+    gui.click(m, x + w // 2, y + h // 2)
+    gui.wait_for(
+        m,
+        "pointer enter and click delivered",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: _lines_in_order(text, ["ptr-enter", "button 272 1", "button 272 0"]),
+        60,
+    )
+    # Step 4: ui invoke <surface> type hi gives keys for h (35) and i (23).
+    reply = gui.invoke(m, row["id"], "type", "hi", animating=True)
+    assert reply.row is not None and reply.message is None, reply
+    gui.wait_for(
+        m,
+        "typed hi delivered",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: _lines_in_order(text, ["key 35 1", "key 35 0", "key 23 1", "key 23 0"]),
+        60,
+    )
+    # Step 5: focusing another window gives kbd-leave and ptr-leave.
+    gui.invoke(m, terminal_root["id"], "focus", animating=True)
+    gui.wait_for(
+        m,
+        "kbd-leave and ptr-leave delivered",
+        lambda: run(m, f"term text {wid}"),
+        lambda text: "kbd-leave" in text and "ptr-leave" in text,
+        60,
+    )
+    gui.wait_for(
+        m,
+        "surface loses focus",
+        lambda: surfaces(m),
+        lambda rows: bool(rows) and "focused" not in rows[0]["state"],
+        60,
+    )
+    # Step 6: ui invoke <surface> type x on the unfocused window answers Failed: not focused.
+    reply = gui.invoke(m, row["id"], "type", "x", animating=True)
+    assert reply.row is None and reply.message == "ui invoke: not focused", reply
+    run(m, "wayland stop", 60)
+    wait_gone(m)
