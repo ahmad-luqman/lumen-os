@@ -89,10 +89,17 @@ struct Attached {
     id: u32,
     buffer: Rc<Buffer>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CopyKey {
+    geometry: Rect,
+    scale: i32,
+    transform: t::WlOutputTransform,
+    buffer_size: (i32, i32),
+}
 struct Mapped {
     handle: WindowHandle,
-    /// Effective rectangle last copied from an attached buffer, not a geometry-only commit.
-    copied_geometry: Rect,
+    /// Copy inputs the window's pixels are valid for; None requires a full copy on attach.
+    copy_key: Option<CopyKey>,
     bytes: usize,
     counters: Arc<Counters>,
 }
@@ -809,7 +816,7 @@ impl Client {
             .and_then(|n| n.checked_mul(8))
             .ok_or_else(|| memory("surface size overflow"))?;
         let first = s.mapped.is_none();
-        let geometry_changed = s.mapped.as_ref().is_some_and(|m| m.copied_geometry != geometry);
+        let copy_key = CopyKey { geometry, scale: s.scale, transform: s.transform, buffer_size: size };
         let resized = s.mapped.as_mut().is_some_and(|m| {
             let surface = m.handle.surface_mut();
             (surface.width(), surface.height()) != (w, h)
@@ -830,7 +837,7 @@ impl Client {
                     }
                 };
             log::info!(target: "wayland", "client pid {}: window {} opened ({})", self.pid, handle.id(), EscapedField(s.title()));
-            s.mapped = Some(Mapped { handle, copied_geometry: geometry, bytes, counters: self.counters.clone() });
+            s.mapped = Some(Mapped { handle, copy_key: None, bytes, counters: self.counters.clone() });
             self.opens += 1;
         } else if resized {
             let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
@@ -843,11 +850,15 @@ impl Client {
                 self.counters.memory.fetch_sub(reserved - mapped.bytes, Ordering::AcqRel);
                 return Err(memory(e.to_string()));
             }
+            // Even a preserving resize discards pixels or adds black; a later attach must refill them.
+            mapped.copy_key = None;
             self.counters.memory.fetch_sub(reserved - bytes, Ordering::AcqRel);
             mapped.bytes = bytes;
         }
+        let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
+        let full_copy = mapped.copy_key != Some(copy_key);
         let mut damage = Region::new((w as i32, h as i32));
-        if first || resized || geometry_changed {
+        if full_copy {
             damage.add(Rect::new(0, 0, w as i32, h as i32));
         } else {
             for r in s.damage.rectangles() {
@@ -868,7 +879,6 @@ impl Client {
                 ));
             }
         }
-        let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
         bound_damage(&mut damage, w, h);
         if attaching {
             let live =
@@ -883,7 +893,9 @@ impl Client {
                 &self.hub.stop,
             )
             .map_err(|e| buffer_copy_fault(e, live))?;
-            mapped.copied_geometry = geometry;
+            if full_copy {
+                mapped.copy_key = Some(copy_key);
+            }
         } else if !resized {
             damage.clear();
         }

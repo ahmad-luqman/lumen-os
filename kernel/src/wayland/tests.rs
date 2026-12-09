@@ -669,6 +669,83 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn wayland_transform_and_scale_change_recopies_on_attach() {
+        for state_only_commit in [false, true] {
+            for (size, transform, scale, expected) in [
+                (2, t::WlOutputTransform::Value180, 1, [4, 3, 2, 1]),
+                (4, t::WlOutputTransform::Normal, 2, [1, 3, 9, 11]),
+            ] {
+                let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+                let (sid, xdg, _) = r.surface().map_err(|_| "surface")?;
+                let (_, buffer, inode) = r.buffer(size, size).map_err(|_| "buffer")?;
+                inode
+                    .write_at(0, &(1..=size * size).flat_map(u32::to_le_bytes).collect::<Vec<_>>())
+                    .map_err(|_| "write")?;
+                r.request(xdg, 3, &[0, 0, 2, 2])?;
+                r.request(sid, 1, &[buffer, 0, 0])?;
+                r.request(sid, 6, &[])?;
+                kassert_eq!(r.pixel(sid, 0, 0), Some(1));
+                kassert_eq!(r.pixel(sid, 1, 1), Some(size + 2));
+                r.clear();
+                r.request(sid, 7, &[transform as u32])?;
+                r.request(sid, 8, &[scale])?;
+                if state_only_commit {
+                    COPY_READS.store(0, Ordering::Relaxed);
+                    r.request(sid, 6, &[])?;
+                    kassert_eq!(COPY_READS.load(Ordering::Relaxed), 0);
+                    kassert_eq!(r.pixel(sid, 0, 0), Some(1));
+                    kassert_eq!(r.pixel(sid, 1, 1), Some(size + 2));
+                    kassert!(!r.events().contains(&(buffer, 0)));
+                }
+                // Kills the geometry-only comparison mutant: geometry stays 2x2, but sampling changes.
+                r.request(sid, 1, &[buffer, 0, 0])?;
+                r.request(sid, 6, &[])?;
+                kassert_eq!(
+                    [r.pixel(sid, 0, 0), r.pixel(sid, 1, 0), r.pixel(sid, 0, 1), r.pixel(sid, 1, 1)],
+                    expected.map(Some)
+                );
+                kassert_eq!(r.pixel(sid, 2, 0), None);
+                kassert_eq!(r.pixel(sid, 0, 2), None);
+                kassert!(r.events().contains(&(buffer, 0)));
+            }
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn wayland_geometry_shrink_regrow_recopies_on_attach() {
+        let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
+        let (sid, xdg, _) = r.surface().map_err(|_| "surface")?;
+        let (_, buffer, inode) = r.buffer(4, 4).map_err(|_| "buffer")?;
+        inode.write_at(0, &(1..=16u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>()).map_err(|_| "write")?;
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        kassert_eq!(r.pixel(sid, 3, 3), Some(16));
+        r.clear();
+        COPY_READS.store(0, Ordering::Relaxed);
+        for size in [2, 4] {
+            r.request(xdg, 3, &[0, 0, size, size])?;
+            r.request(sid, 6, &[])?;
+            kassert_eq!(COPY_READS.load(Ordering::Relaxed), 0);
+            kassert_eq!(r.pixel(sid, 1, 1), Some(6));
+            kassert!(!r.events().contains(&(buffer, 0)));
+        }
+        kassert_eq!(r.pixel(sid, 3, 3), Some(0));
+        // Kills the no-invalidation-after-resize_preserving mutant: the original copy key matches again.
+        r.request(sid, 1, &[buffer, 0, 0])?;
+        r.request(sid, 6, &[])?;
+        for y in 0..4 {
+            for x in 0..4 {
+                kassert_eq!(r.pixel(sid, x, y), Some((y * 4 + x + 1) as u32));
+            }
+        }
+        kassert!(r.events().contains(&(buffer, 0)));
+        Ok(())
+    }
+);
+
+crate::ktest!(
     fn wayland_ack_retirement_and_unmap_epoch() {
         let mut r = Rig::new(Hub::new(Desktop::without_screen()), 1)?;
         let (sid, top, _) = r.map().map_err(|_| "map")?;

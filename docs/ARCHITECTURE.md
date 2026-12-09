@@ -18067,6 +18067,10 @@ Each bind logs `DEBUG wayland: client pid P bound <iface> vN`.
     commit without a new attach copies nothing: the window keeps its
     pixels, presents, and answers its callbacks. A geometry change without
     a new buffer keeps the old pixels; newly exposed parts are black.
+  - The window remembers what its pixels were copied from: the effective
+    geometry, buffer scale, buffer transform and buffer size. An attach
+    copies the whole window unless all four match the last full copy; a
+    resize without an attach forgets them, so the next attach refills.
   - Damage whose rectangles cover more than the window's area is copied as
     their bounding box. Each source row span is one `read_at`, for every
     scale and transform. The client thread checks the stop flag after each
