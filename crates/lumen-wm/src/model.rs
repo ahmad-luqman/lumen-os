@@ -703,6 +703,7 @@ impl KeyLike for NoKey {
 struct Owners {
     queues: BTreeMap<WindowId, EventQueue<NoKey, ()>>,
     held: BTreeMap<WindowId, Buttons>,
+    hovered: BTreeMap<WindowId, bool>,
 }
 
 impl Owners {
@@ -718,22 +719,33 @@ impl Owners {
     fn keep(&mut self, wm: &Wm) {
         self.queues.retain(|w, _| wm.window(*w).is_some());
         self.held.retain(|w, _| wm.window(*w).is_some());
+        self.hovered.retain(|w, _| wm.window(*w).is_some());
     }
 
     /// Each owner reads its whole queue.
     fn read(&mut self) {
         for (w, q) in &mut self.queues {
             let held = self.held.entry(*w).or_default();
+            let hovered = self.hovered.entry(*w).or_default();
             while let Some(n) = q.next_event() {
                 match n {
                     Next::Lost | Next::Focus(false) => *held = NONE,
                     Next::Event(Entry::Pointer(PointerEntry::Down { button, .. })) => *held = held.with(button.into()),
                     Next::Event(Entry::Pointer(PointerEntry::Up { button, .. })) => *held = held.without(button.into()),
-                    Next::Focus(true)
-                    | Next::Close
-                    | Next::Event(Entry::Pointer(
-                        PointerEntry::Move { .. } | PointerEntry::Enter { .. } | PointerEntry::Leave,
-                    )) => {}
+                    Next::Event(Entry::Pointer(PointerEntry::Enter { .. })) => {
+                        assert!(!*hovered, "double PointerEnter for {w:?}");
+                        *hovered = true;
+                    }
+                    Next::Event(Entry::Pointer(PointerEntry::Leave)) => {
+                        assert!(*hovered, "unpaired PointerLeave for {w:?}");
+                        *hovered = false;
+                    }
+                    Next::Event(Entry::Pointer(PointerEntry::Move { buttons, .. })) => {
+                        if buttons.is_empty() {
+                            assert!(*hovered, "ungrabbed PointerMove outside hover for {w:?}");
+                        }
+                    }
+                    Next::Focus(true) | Next::Close => {}
                     Next::Event(Entry::Key(_) | Entry::Request(())) => unreachable!("no keys or requests here"),
                 }
             }
@@ -771,13 +783,12 @@ fn press_interrupt_release(interrupt: impl Fn(&mut Wm, WindowId) -> Outcome, res
     if resume {
         assert_eq!(wm.resume(L.with(R)).deliveries, [Delivery::FocusGained(a)]);
     }
-    for p in [at(c.x() + 3, c.y() + 1, L), at(c.x() + 3, c.y() + 1, NONE)] {
-        let out = wm.pointer(p);
-        assert!(
-            out.deliveries.iter().all(|d| matches!(d, Delivery::PointerEnter { .. })),
-            "only hover enter once all buttons are up: {out:?}"
-        );
-    }
+    let out = wm.pointer(at(c.x() + 3, c.y() + 1, L));
+    assert_eq!(out.deliveries, []);
+    o.deliver(&out);
+    let out = wm.pointer(at(c.x() + 3, c.y() + 1, NONE));
+    assert_eq!(out.deliveries, [Delivery::PointerEnter { window: a, x: 3, y: 1 }]);
+    o.deliver(&out);
     assert_eq!(wm.grabbing(), None);
     o.deliver(&wm.pointer(at(c.x() + 1, c.y() + 1, L)));
     o.read();
@@ -1116,6 +1127,8 @@ fn repainting_only_the_damage_matches_repainting_everything() {
         let mut ids: Vec<WindowId> = Vec::new();
         // A drag's offset from the frame's corner, as it started.
         let mut drag: Option<(WindowId, i32, i32)> = None;
+        let mut pointer_seen = false;
+        let mut last = (0, 0);
         for step in 0..4000 {
             // The windows (not the panel), on the screen or minimized.
             let ids_now: Vec<WindowId> = wm.windows().iter().filter(|w| !w.is_panel()).map(|w| w.id()).collect();
@@ -1156,11 +1169,17 @@ fn repainting_only_the_damage_matches_repainting_everything() {
                     rng.pick(&ids_now)
                         .and_then(|id| wm.move_to(id, rng.range(-50, W as i32 + 50), rng.range(-50, H as i32 + 50))),
                 ),
-                5 => outs.push(wm.interrupt(match rng.range(0, 3) {
-                    0 => Interruption::Pause,
-                    1 => Interruption::Gap,
-                    _ => Interruption::KeyGap,
-                })),
+                5 => {
+                    let why = match rng.range(0, 3) {
+                        0 => Interruption::Pause,
+                        1 => Interruption::Gap,
+                        _ => Interruption::KeyGap,
+                    };
+                    if why == Interruption::Gap && !wm.is_paused() {
+                        pointer_seen = false;
+                    }
+                    outs.push(wm.interrupt(why));
+                }
                 6 => {
                     if wm.is_paused() && !held.is_empty() {
                         held_resumes += 1;
@@ -1182,7 +1201,12 @@ fn repainting_only_the_damage_matches_repainting_everything() {
                     };
                     let (x, y) = rng.point_in(aim);
                     for b in [L, NONE] {
+                        let was_paused = wm.is_paused();
                         let out = wm.pointer(at(x, y, b));
+                        if !was_paused {
+                            pointer_seen = true;
+                            last = (x, y);
+                        }
                         let n = answer_closes(&mut wm, &mut rng, &out, &mut outs);
                         if kind == 0 {
                             clicks += n;
@@ -1227,7 +1251,12 @@ fn repainting_only_the_damage_matches_repainting_everything() {
                             Hit::Window(id, Part::Client) => Some((id, b)),
                             _ => None,
                         });
+                    let was_paused = wm.is_paused();
                     let out = wm.pointer(p);
+                    if !was_paused {
+                        pointer_seen = true;
+                        last = (x, y);
+                    }
                     if first.is_some_and(|(id, _)| Some(id) == panel) {
                         panel_presses += 1;
                     }
@@ -1301,6 +1330,16 @@ fn repainting_only_the_damage_matches_repainting_everything() {
                     Px::Window { id, part, .. } => Hit::Window(id, part),
                 };
                 assert_eq!(wm.hit(x, y), want, "seed {seed:#x} step {step} ({x}, {y})");
+            }
+            // Hover invariant: unpaused, with no gesture and pointer_seen, hovered() == client_at(last).
+            if wm.is_paused() {
+                assert_eq!(wm.hovered(), None, "seed {seed:#x} step {step}: hovered while paused");
+            } else if wm.is_idle() && pointer_seen {
+                let want_hover = match wm.hit(last.0, last.1) {
+                    Hit::Window(id, Part::Client) => Some(id),
+                    _ => None,
+                };
+                assert_eq!(wm.hovered(), want_hover, "seed {seed:#x} step {step}: hover out of sync at {last:?}");
             }
             // The owners agree with the window manager: only the grabbing
             // window thinks buttons are held, and only buttons held; and
@@ -1429,4 +1468,85 @@ fn ungrabbed_hover_tracks_enter_move_leave_and_stacking() {
     let out = wm.close(b).unwrap();
     assert!(out.deliveries.is_empty());
     assert_eq!(wm.hovered(), None);
+}
+
+#[test]
+fn hover_syncs_on_layout_changes_under_a_still_pointer() {
+    // Opening a window covering (0, 0) before any pointer event emits no Enter (kills dropping `!pointer_seen`).
+    let mut initial = wm();
+    let (panel0, out0) = initial.open_panel("panel", H);
+    assert!(out0.deliveries.is_empty());
+    assert_eq!(initial.hovered(), None);
+    let _ = initial.close(panel0);
+
+    // Move pointer to (12, 12) on empty desktop, then open window A under it -> Enter(A).
+    let mut wm = wm();
+    assert_eq!(wm.pointer(at(12, 12, NONE)), Outcome::default());
+    let (a, out) = wm.open("a", 12, 10, 6, 4, crate::Focus::Take);
+    let ca = wm.client(a).unwrap();
+    assert!(ca.contains(12, 12));
+    assert_eq!(
+        out.deliveries,
+        [Delivery::FocusGained(a), Delivery::PointerEnter { window: a, x: 12 - ca.x(), y: 12 - ca.y() }]
+    );
+    assert_eq!(wm.hovered(), Some(a));
+
+    // Open window B covering the still pointer -> Leave(A), Enter(B).
+    let (b, out) = wm.open("b", 12, 10, 6, 4, crate::Focus::Take);
+    let cb = wm.client(b).unwrap();
+    assert_eq!(
+        out.deliveries,
+        [
+            Delivery::FocusLost(a),
+            Delivery::FocusGained(b),
+            Delivery::PointerLeave(a),
+            Delivery::PointerEnter { window: b, x: 12 - cb.x(), y: 12 - cb.y() },
+        ]
+    );
+    assert_eq!(wm.hovered(), Some(b));
+
+    // Close front window B with A beneath it under the still pointer -> Enter(A).
+    let out = wm.close(b).unwrap();
+    assert_eq!(
+        out.deliveries,
+        [Delivery::FocusGained(a), Delivery::PointerEnter { window: a, x: 12 - ca.x(), y: 12 - ca.y() }]
+    );
+    assert_eq!(wm.hovered(), Some(a));
+
+    // move_to moves A away from the still pointer -> Leave(A); moving it back -> Enter(A).
+    let out = wm.move_to(a, 24, 4).unwrap();
+    assert_eq!(out.deliveries, [Delivery::PointerLeave(a)]);
+    assert_eq!(wm.hovered(), None);
+    let out = wm.move_to(a, 6, 4).unwrap();
+    let ca = wm.client(a).unwrap();
+    assert_eq!(out.deliveries, [Delivery::PointerEnter { window: a, x: 12 - ca.x(), y: 12 - ca.y() }]);
+    assert_eq!(wm.hovered(), Some(a));
+
+    // resize shrinks A off the still pointer -> Leave(A); growing it back -> Enter(A).
+    let out = wm.resize(a, 3, 3).unwrap();
+    assert_eq!(out.deliveries, [Delivery::PointerLeave(a)]);
+    assert_eq!(wm.hovered(), None);
+    let out = wm.resize(a, 12, 10).unwrap();
+    let ca = wm.client(a).unwrap();
+    assert_eq!(out.deliveries, [Delivery::PointerEnter { window: a, x: 12 - ca.x(), y: 12 - ca.y() }]);
+    assert_eq!(wm.hovered(), Some(a));
+
+    // Pause leaves A; resume under the still pointer re-enters A.
+    let out = wm.interrupt(Interruption::Pause);
+    assert_eq!(out.deliveries, [Delivery::FocusLost(a), Delivery::PointerLeave(a)]);
+    assert_eq!(wm.hovered(), None);
+    let out = wm.resume(NONE);
+    assert_eq!(
+        out.deliveries,
+        [Delivery::FocusGained(a), Delivery::PointerEnter { window: a, x: 12 - ca.x(), y: 12 - ca.y() }]
+    );
+    assert_eq!(wm.hovered(), Some(a));
+
+    // open_panel covering the still pointer leaves A and enters the panel.
+    let (panel, out) = wm.open_panel("bar", H - 10);
+    let cp = wm.client(panel).unwrap();
+    assert!(cp.contains(12, 12));
+    assert!(out.deliveries.contains(&Delivery::PointerLeave(a)));
+    assert!(out.deliveries.contains(&Delivery::PointerEnter { window: panel, x: 12 - cp.x(), y: 12 - cp.y() }));
+    assert_eq!(wm.hovered(), Some(panel));
 }

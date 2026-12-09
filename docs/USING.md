@@ -489,8 +489,12 @@ hover, and `wl_pointer.set_cursor`. Subsurfaces and clipboard support belong to
 later M12 lanes. `ui tree` exposes a `surface` child with its pid, size, commits
 and frames; its actions are `focus`, `type <text>`, and `key <name>` (using the
 same key names as `terminal`, e.g. `Enter`, `Escape`, `Ctrl+c`). `type` and
-`key` refuse unfocused windows (`ui invoke: not focused`) and characters the
-boot layout cannot type. `terminal linux /usr/local/bin/wl_probe paint` displays
+`key` refuse unfocused windows (`ui invoke: not focused`), clients without a
+`wl_keyboard` (`ui invoke: no keyboard`), texts longer than 256 characters, and
+characters the boot layout cannot type (including dead keys such as `^`, `` ` ``
+and `~` on `de`, `no` and `se`). Note that on `jp`, `jp106`'s `<CAPS>` maps to
+`[Eisu_toggle, Caps_Lock]` while Lumen reports `Lock` on a plain press.
+`terminal linux /usr/local/bin/wl_probe paint` displays
 the test pattern, `terminal linux /usr/local/bin/wl_probe seat` logs seat input
 events, and `linux /usr/local/bin/wl_probe frames 3` checks three presents.
 

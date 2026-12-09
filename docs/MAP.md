@@ -1468,7 +1468,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `shm::BufferLayout`, `transform`, `damage::{Rect, Region}`, `Serial` and
   `sanitize_text` validate pool ranges, inverse transforms/scales, clipped
   bounded damage and client strings. `keymap` and generated `char_tables`
-  (#697) map `lumen_input::KeyCode` to Linux evdev keycodes, embed the nine
+  (`keymap::tests::regenerate_char_tables`, #697) map `lumen_input::KeyCode` to
+  Linux evdev keycodes, embed the nine
   compiled XKB keymaps in `kernel/assets/xkb/` (`tools/gen-xkb-keymaps.sh`,
   `tools/xkb-keymaps.lock`), compute XKB modifiers, and resolve `terminal`-role
   named keys and per-layout characters into physical keystrokes. Host tests
@@ -1494,7 +1495,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   returns its `Damage` and `Delivery`s, `#[must_use]`), a window's
   `EventQueue` of `Entry`s (key events through `KeyLike`, which
   `lumen_input::KeyEvent` implements; pointer events (`Pointer::from_read`
-  carries a ring read's gap, #151; `PointerEntry::{Enter, Leave}` rationed past 48 without merging with moves, #697),
+  carries a ring read's gap, #151; `PointerEntry::Enter` rationed past 48
+  without merging with moves, paired `Leave` queued in any free slot or setting
+  `Lost` if full, #697),
   requests, a refused one handed back by `push_request` and the queued
   ones returned by `kill`; sticky `Lost`/focus/`Close` flags delivered in place and never
   pushable, presses, moves and requests rationed past 48 of 64, releases
@@ -1538,13 +1541,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   missed), `PointerEvent` (with `AfterOverrun` marking frames that may
   follow a loss at the device), `KeyEvent` (with `altgr_composed` marking
   AltGr-layer compositions)/`KeyAction`/`Mods` (`is_lalt`, `is_ralt`,
-  `with_ralt`) and supported keyboard layout metadata (`LayoutInfo`, `LAYOUTS`,
-  `layout_by_name`, #697) from set 1 bytes (`KeyDecoder` over `pc-keyboard`, incl.
-  `new_with_probe`: one press per key, agreeing with
+  `with_ralt`, `with_capslock`, `from_bits`) from set 1 bytes (`KeyDecoder`
+  over `pc-keyboard`, incl. `new_with_probe`: one press per key, agreeing with
   `Presses` wherever pc-keyboard refuses no byte, one listed exception;
   `AfterDrop` marks the first event decoded from bytes queued after a
   drop, maybe late, never early; `MarksLoss`/`Read::gap` the one loss
-  check) (host-tested).
+  check), supported keyboard layout metadata (`LayoutInfo`, `LAYOUTS`,
+  `layout_by_name`, `layout_by_name_const`, #697), and the shared automation
+  key-name parser (`KeyName`, `KeyNameMods`, `NAMED_KEYS`, `parse_key_name`)
+  (host-tested).
 - `crates/lumen-mm`: frame-allocator logic (bitmap), typed addresses, the
   page-table format and mapper (host-tested, incl. a model comparison), the
   window tokens that confine `paging::map` (`Window::join`), and the

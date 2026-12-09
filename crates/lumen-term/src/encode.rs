@@ -266,106 +266,19 @@ fn encode_raw(code: KeyCode, mods: Mods, opts: EncodeOpts, out: &mut [u8; MAX_KE
     }
 }
 
-type ModApply = fn(Mods) -> Mods;
-
-const MOD_PREFIXES: &[(&str, ModApply)] = &[
-    ("ctrl+", Mods::with_ctrl),
-    ("c-", Mods::with_ctrl),
-    ("alt+", Mods::with_alt),
-    ("m-", Mods::with_alt),
-    ("shift+", Mods::with_shift),
-    ("s-", Mods::with_shift),
-];
-
-const RAW_KEY_NAMES: &[(&str, KeyCode)] = &[
-    ("escape", KeyCode::Escape),
-    ("esc", KeyCode::Escape),
-    ("tab", KeyCode::Tab),
-    ("up", KeyCode::ArrowUp),
-    ("arrowup", KeyCode::ArrowUp),
-    ("down", KeyCode::ArrowDown),
-    ("arrowdown", KeyCode::ArrowDown),
-    ("left", KeyCode::ArrowLeft),
-    ("arrowleft", KeyCode::ArrowLeft),
-    ("right", KeyCode::ArrowRight),
-    ("arrowright", KeyCode::ArrowRight),
-    ("home", KeyCode::Home),
-    ("end", KeyCode::End),
-    ("insert", KeyCode::Insert),
-    ("ins", KeyCode::Insert),
-    ("delete", KeyCode::Delete),
-    ("del", KeyCode::Delete),
-    ("pageup", KeyCode::PageUp),
-    ("pgup", KeyCode::PageUp),
-    ("pagedown", KeyCode::PageDown),
-    ("pgdn", KeyCode::PageDown),
-    ("f1", KeyCode::F1),
-    ("f2", KeyCode::F2),
-    ("f3", KeyCode::F3),
-    ("f4", KeyCode::F4),
-    ("f5", KeyCode::F5),
-    ("f6", KeyCode::F6),
-    ("f7", KeyCode::F7),
-    ("f8", KeyCode::F8),
-    ("f9", KeyCode::F9),
-    ("f10", KeyCode::F10),
-    ("f11", KeyCode::F11),
-    ("f12", KeyCode::F12),
-];
-
 /// Parse an automation `key <name>` argument (such as `Enter`, `Escape`,
 /// `Up`, `F5`, `Ctrl+c`, `Alt+x`, `Shift+Tab`) into a [`TermKey`].
 pub fn parse_key_name(name: &str) -> Option<TermKey> {
-    if name.is_empty() {
-        return None;
-    }
-    let mut rest = name;
-    let mut mods = Mods::NONE;
-    'mods: loop {
-        for &(prefix, apply) in MOD_PREFIXES {
-            if let Some(after) = strip_prefix_ci(rest, prefix) {
-                if after.is_empty() {
-                    break 'mods;
-                }
-                mods = apply(mods);
-                rest = after;
-                continue 'mods;
-            }
+    let (target, km) = lumen_input::parse_key_name(name)?;
+    let mods = km.to_mods();
+    Some(match target {
+        lumen_input::KeyName::Named(KeyCode::Return) => TermKey::Enter { mods },
+        lumen_input::KeyName::Named(KeyCode::Backspace) => TermKey::Backspace { mods },
+        lumen_input::KeyName::Named(KeyCode::Spacebar) => TermKey::Char { ch: ' ', mods },
+        lumen_input::KeyName::Named(code) => TermKey::Raw { code, mods },
+        lumen_input::KeyName::Char(ch) => {
+            let ch = if mods.is_shifted() && ch.is_ascii_lowercase() { ch.to_ascii_uppercase() } else { ch };
+            TermKey::Char { ch, mods }
         }
-        break;
-    }
-
-    if eq_ci(rest, "enter") || eq_ci(rest, "return") {
-        return Some(TermKey::Enter { mods });
-    }
-    if eq_ci(rest, "backspace") || eq_ci(rest, "bs") {
-        return Some(TermKey::Backspace { mods });
-    }
-    if eq_ci(rest, "space") || eq_ci(rest, "spc") {
-        return Some(TermKey::Char { ch: ' ', mods });
-    }
-
-    if let Some(&(_, code)) = RAW_KEY_NAMES.iter().find(|&&(key, _)| eq_ci(rest, key)) {
-        return Some(TermKey::Raw { code, mods });
-    }
-
-    let mut chars = rest.chars();
-    let ch = chars.next()?;
-    if chars.next().is_none() {
-        let ch = if mods.is_shifted() && ch.is_ascii_lowercase() { ch.to_ascii_uppercase() } else { ch };
-        return Some(TermKey::Char { ch, mods });
-    }
-    None
-}
-
-fn eq_ci(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    })
 }

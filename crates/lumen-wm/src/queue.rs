@@ -21,8 +21,8 @@
 //! **The queue:** [`CAPACITY`] entries.
 //! - A move replaces a move at the tail (unless a flag is due after the
 //!   tail).
-//! - Presses, moves and requests are queued only while fewer than
-//!   [`RATIONED`] entries are: past that a press or move is dropped
+//! - Presses, moves, hover enters and requests are queued only while fewer than
+//!   [`RATIONED`] entries are: past that a press, move or hover enter is dropped
 //!   (counted in `rationed`) and a request refused ([`Refused::Busy`],
 //!   handed back: `ui invoke` says "window <id> busy (try again)").
 //! - A release is queued, in any free slot, only if the queue took that
@@ -35,6 +35,10 @@
 //!   expected: the window manager only delivers a button's release after
 //!   its press). A release of a press taken that doesn't fit sets `Lost`
 //!   (counted in `overflowed`).
+//! - Hover `Enter` and `Leave` pair the same way: when an `Enter` is dropped,
+//!   the window is remembered as not entered and its later `Leave` is skipped
+//!   ([`Pushed::Stray`]); a `Leave` whose `Enter` was taken queues in any free
+//!   slot up to [`CAPACITY`], or sets `Lost` (counted in `overflowed`) if full.
 //!
 //! The first drop since the queue last emptied is [`Pushed::Dropped`] with
 //! `first_in_burst` set, for #153's one `WARN desktop: window <id> is
@@ -108,7 +112,8 @@ enum Class<C> {
     Press(Held<C>),
     Release(Held<C>),
     Move,
-    Hover,
+    HoverEnter,
+    HoverLeave,
     Request,
 }
 
@@ -120,7 +125,8 @@ impl<K: KeyLike, R> Entry<K, R> {
             Entry::Pointer(PointerEntry::Down { button, .. }) => Class::Press(Held::Button(*button)),
             Entry::Pointer(PointerEntry::Up { button, .. }) => Class::Release(Held::Button(*button)),
             Entry::Pointer(PointerEntry::Move { .. }) => Class::Move,
-            Entry::Pointer(PointerEntry::Enter { .. } | PointerEntry::Leave) => Class::Hover,
+            Entry::Pointer(PointerEntry::Enter { .. }) => Class::HoverEnter,
+            Entry::Pointer(PointerEntry::Leave) => Class::HoverLeave,
             Entry::Request(_) => Class::Request,
         }
     }
@@ -152,7 +158,7 @@ pub enum Pushed {
     },
     /// A request refused: too many entries queued.
     Busy,
-    /// A release whose press the queue didn't take: ignored.
+    /// A release (or hover leave) whose press (or enter) the queue didn't take: ignored.
     Stray,
     /// The queue is dead (its window destroyed).
     Dead,
@@ -172,9 +178,9 @@ pub enum Refused<R> {
 /// What the queue counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QueueCounts {
-    /// Presses and moves dropped past [`RATIONED`].
+    /// Presses, moves and hover enters dropped past [`RATIONED`].
     pub rationed: u64,
-    /// Releases that didn't fit at [`CAPACITY`] (each set `Lost`).
+    /// Releases and hover leaves that didn't fit at [`CAPACITY`] (each set `Lost`).
     pub overflowed: u64,
     /// Requests refused as busy.
     pub busy: u64,
@@ -233,6 +239,8 @@ pub struct EventQueue<K: KeyLike, R> {
     /// Buttons whose press was forgotten or dropped and whose release
     /// hasn't come (none of them in `pressed`).
     forgotten: Vec<Button>,
+    /// Whether a hover `Enter` was taken and its `Leave` hasn't come yet.
+    hovered: bool,
     /// Each flag set, with how many entries come before it.
     lost: Option<usize>,
     focus_lost: Option<usize>,
@@ -257,6 +265,7 @@ impl<K: KeyLike, R> EventQueue<K, R> {
             entries: VecDeque::with_capacity(CAPACITY),
             pressed: Vec::with_capacity(8),
             forgotten: Vec::with_capacity(5),
+            hovered: false,
             lost: None,
             focus_lost: None,
             focus_gained: None,
@@ -313,12 +322,27 @@ impl<K: KeyLike, R> EventQueue<K, R> {
                     self.dropped()
                 }
             }
-            Class::Hover => {
+            Class::HoverEnter => {
                 if len < RATIONED {
                     self.entries.push_back(e);
+                    self.hovered = true;
                     Pushed::Queued
                 } else {
                     self.counts.rationed += 1;
+                    self.dropped()
+                }
+            }
+            Class::HoverLeave => {
+                if !self.hovered {
+                    return Pushed::Stray;
+                }
+                self.hovered = false;
+                if len < CAPACITY {
+                    self.entries.push_back(e);
+                    Pushed::Queued
+                } else {
+                    self.set_lost();
+                    self.counts.overflowed += 1;
                     self.dropped()
                 }
             }
@@ -434,6 +458,7 @@ impl<K: KeyLike, R> EventQueue<K, R> {
     #[must_use = "the requests still queued must be answered (after the locks)"]
     pub fn kill(&mut self) -> Vec<R> {
         self.dead = true;
+        self.hovered = false;
         for flag in [&mut self.lost, &mut self.focus_lost, &mut self.focus_gained, &mut self.close] {
             *flag = None;
         }
@@ -896,20 +921,57 @@ mod tests {
     }
 
     #[test]
-    fn hover_enter_and_leave_are_rationed_and_never_merge_with_moves() {
+    fn hover_enter_and_leave_are_paired_and_never_merge_with_moves() {
         let mut q = Q::new();
         let enter = Entry::Pointer(PointerEntry::Enter { x: 1, y: 2 });
         let leave = Entry::Pointer(PointerEntry::Leave);
+        // Unpaired Leave (no Enter taken) is ignored as Stray.
+        assert_eq!(q.push(leave), Pushed::Stray);
+        assert_eq!(q.counts(), QueueCounts::default());
+
+        // Enter -> Move -> Move (merges) -> Leave -> Move (does not merge with Leave).
         assert_eq!(q.push(enter), Pushed::Queued);
         assert_eq!(q.push(mv(3)), Pushed::Queued);
         assert_eq!(q.push(mv(4)), Pushed::Merged);
         assert_eq!(q.push(leave), Pushed::Queued);
         assert_eq!(q.push(mv(5)), Pushed::Queued);
         assert_eq!(drain(&mut q), [Next::Event(enter), Next::Event(mv(4)), Next::Event(leave), Next::Event(mv(5))]);
-        // Past RATIONED, Enter and Leave are dropped and counted in rationed.
+
+        // Past RATIONED: Enter is dropped and remembered as not entered, so its later Leave is skipped.
         let mut q = rationed();
         assert_eq!(q.push(enter), Pushed::Dropped { first_in_burst: true });
-        assert_eq!(q.push(leave), Pushed::Dropped { first_in_burst: false });
-        assert_eq!(q.counts().rationed, 2);
+        assert_eq!(q.push(leave), Pushed::Stray);
+        assert_eq!((q.counts().rationed, q.counts().overflowed), (1, 0));
+        let got = drain(&mut q);
+        assert_eq!(got.len(), RATIONED);
+        assert!(!got.contains(&Next::Lost));
+
+        // When Enter was taken below RATIONED, Leave still fits in any free slot past RATIONED.
+        let mut q = Q::new();
+        assert_eq!(q.push(enter), Pushed::Queued);
+        for i in 1..RATIONED as u32 {
+            assert_eq!(q.push_request(i), Ok(()));
+        }
+        assert_eq!(q.len(), RATIONED);
+        assert_eq!(q.push(leave), Pushed::Queued);
+        assert_eq!(q.len(), RATIONED + 1);
+        assert_eq!(q.counts().lost(), 0);
+        assert_eq!(drain(&mut q).last(), Some(&Next::Event(leave)));
+
+        // When Enter was taken and the queue reaches CAPACITY, Leave cannot fit and sets Lost.
+        let mut q = Q::new();
+        assert_eq!(q.push(enter), Pushed::Queued);
+        for k in 0..(RATIONED - 1) as u8 {
+            assert_eq!(q.push(down(k)), Pushed::Queued);
+        }
+        for k in 0..(CAPACITY - RATIONED) as u8 {
+            assert_eq!(q.push(up(k)), Pushed::Queued);
+        }
+        assert_eq!(q.len(), CAPACITY);
+        assert_eq!(q.push(leave), Pushed::Dropped { first_in_burst: true });
+        assert_eq!((q.counts().overflowed, q.counts().rationed), (1, 0));
+        let got = drain(&mut q);
+        assert_eq!(got.len(), CAPACITY + 1);
+        assert_eq!(got.last(), Some(&Next::Lost));
     }
 }

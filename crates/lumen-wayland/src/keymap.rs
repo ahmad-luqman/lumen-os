@@ -8,13 +8,20 @@ use lumen_input::{KeyCode, Mods};
 
 use crate::char_tables;
 
-/// XKB standard modifier indices (ARCHITECTURE §11 W3).
+/// XKB standard modifier bitmasks (`1 << index`, ARCHITECTURE §11 W3).
+/// Shift (index 0).
 pub const MOD_SHIFT: u32 = 1 << 0;
+/// Caps Lock (index 1).
 pub const MOD_LOCK: u32 = 1 << 1;
+/// Control (index 2).
 pub const MOD_CTRL: u32 = 1 << 2;
+/// Mod1 / Alt (index 3).
 pub const MOD_MOD1: u32 = 1 << 3;
+/// Mod2 / Num Lock (index 4).
 pub const MOD_MOD2: u32 = 1 << 4;
+/// Mod4 / Super / Logo (index 6).
 pub const MOD_MOD4: u32 = 1 << 6;
+/// Mod5 / ISO Level 3 Shift / AltGr (index 7).
 pub const MOD_MOD5: u32 = 1 << 7;
 
 /// Modifiers held around a synthesized keystroke (`ui invoke <surface> type|key`).
@@ -30,7 +37,10 @@ impl KeyMods {
     pub const NONE: Self = Self { shift: false, ctrl: false, alt: false, altgr: false };
 
     /// Depressed XKB modifier bitmask for these modifiers.
-    pub const fn xkb_depressed(self, has_altgr: bool) -> u32 {
+    ///
+    /// `altgr` is only produced by layouts with an AltGr layer (verified by host tests),
+    /// so it always maps to Mod5 (`MOD_MOD5`).
+    pub const fn xkb_depressed(self) -> u32 {
         let mut mask = 0;
         if self.shift {
             mask |= MOD_SHIFT;
@@ -38,10 +48,10 @@ impl KeyMods {
         if self.ctrl {
             mask |= MOD_CTRL;
         }
-        if self.alt || (self.altgr && !has_altgr) {
+        if self.alt {
             mask |= MOD_MOD1;
         }
-        if self.altgr && has_altgr {
+        if self.altgr {
             mask |= MOD_MOD5;
         }
         mask
@@ -245,7 +255,9 @@ pub fn keymap_text(layout: &str) -> Option<&'static str> {
     }
 }
 
-/// Look up the keystroke that types `ch` under `layout`, from its committed XKB keymap.
+/// Look up the keystroke that types `ch` under `layout`, from `char_tables`
+/// (generated from and checked against the committed XKB keymaps).
+/// Dead keys (e.g. `^`, `` ` ``, `~` on `de`/`no`/`se`) are not typable and return `None`.
 pub fn char_stroke(layout: &str, ch: char) -> Option<KeyStroke> {
     let table = char_tables::for_layout(layout)?;
     let idx = table.binary_search_by_key(&ch, |&(c, _, _, _)| c).ok()?;
@@ -253,106 +265,34 @@ pub fn char_stroke(layout: &str, ch: char) -> Option<KeyStroke> {
     Some(KeyStroke { code, mods: KeyMods { shift, ctrl: false, alt: false, altgr } })
 }
 
-type ModApply = fn(&mut KeyMods);
-
-const MOD_PREFIXES: &[(&str, ModApply)] = &[
-    ("ctrl+", |m| m.ctrl = true),
-    ("c-", |m| m.ctrl = true),
-    ("alt+", |m| m.alt = true),
-    ("m-", |m| m.alt = true),
-    ("shift+", |m| m.shift = true),
-    ("s-", |m| m.shift = true),
-];
-
-const NAMED_KEYS: &[(&str, KeyCode)] = &[
-    ("enter", KeyCode::Return),
-    ("return", KeyCode::Return),
-    ("backspace", KeyCode::Backspace),
-    ("bs", KeyCode::Backspace),
-    ("space", KeyCode::Spacebar),
-    ("spc", KeyCode::Spacebar),
-    ("escape", KeyCode::Escape),
-    ("esc", KeyCode::Escape),
-    ("tab", KeyCode::Tab),
-    ("up", KeyCode::ArrowUp),
-    ("arrowup", KeyCode::ArrowUp),
-    ("down", KeyCode::ArrowDown),
-    ("arrowdown", KeyCode::ArrowDown),
-    ("left", KeyCode::ArrowLeft),
-    ("arrowleft", KeyCode::ArrowLeft),
-    ("right", KeyCode::ArrowRight),
-    ("arrowright", KeyCode::ArrowRight),
-    ("home", KeyCode::Home),
-    ("end", KeyCode::End),
-    ("insert", KeyCode::Insert),
-    ("ins", KeyCode::Insert),
-    ("delete", KeyCode::Delete),
-    ("del", KeyCode::Delete),
-    ("pageup", KeyCode::PageUp),
-    ("pgup", KeyCode::PageUp),
-    ("pagedown", KeyCode::PageDown),
-    ("pgdn", KeyCode::PageDown),
-    ("f1", KeyCode::F1),
-    ("f2", KeyCode::F2),
-    ("f3", KeyCode::F3),
-    ("f4", KeyCode::F4),
-    ("f5", KeyCode::F5),
-    ("f6", KeyCode::F6),
-    ("f7", KeyCode::F7),
-    ("f8", KeyCode::F8),
-    ("f9", KeyCode::F9),
-    ("f10", KeyCode::F10),
-    ("f11", KeyCode::F11),
-    ("f12", KeyCode::F12),
-];
-
 /// Parse a `terminal`-role named key (`Enter`, `Escape`, `Up`, `F5`, `Ctrl+c`, `Alt+x`,
 /// `Shift+Tab`, or a single character) into a physical keystroke under `layout`.
+///
+/// Shares the prefix and key-name table with `lumen_term::encode::parse_key_name`
+/// via `lumen_input::parse_key_name`. Uppercase ASCII letters under `Ctrl` or `Alt`
+/// without `Shift+` (e.g. `Ctrl+C`) lowercase to match the terminal role.
 pub fn named_key(layout: &str, name: &str) -> Option<KeyStroke> {
-    if name.is_empty() {
-        return None;
-    }
-    let mut rest = name;
-    let mut mods = KeyMods::NONE;
-    'mods: loop {
-        for &(prefix, apply) in MOD_PREFIXES {
-            if let Some(after) = strip_prefix_ci(rest, prefix) {
-                if after.is_empty() {
-                    break 'mods;
-                }
-                apply(&mut mods);
-                rest = after;
-                continue 'mods;
-            }
+    let (target, km) = lumen_input::parse_key_name(name)?;
+    let mods = KeyMods { shift: km.shift, ctrl: km.ctrl, alt: km.alt, altgr: false };
+    match target {
+        lumen_input::KeyName::Named(code) => Some(KeyStroke { code, mods }),
+        lumen_input::KeyName::Char(ch) => {
+            let ch = if (mods.ctrl || mods.alt) && !mods.shift && ch.is_ascii_uppercase() {
+                ch.to_ascii_lowercase()
+            } else {
+                ch
+            };
+            let stroke = char_stroke(layout, ch)?;
+            Some(KeyStroke {
+                code: stroke.code,
+                mods: KeyMods {
+                    shift: mods.shift || stroke.mods.shift,
+                    ctrl: mods.ctrl,
+                    alt: mods.alt,
+                    altgr: stroke.mods.altgr,
+                },
+            })
         }
-        break;
-    }
-    if let Some(&(_, code)) = NAMED_KEYS.iter().find(|&&(key, _)| rest.eq_ignore_ascii_case(key)) {
-        return Some(KeyStroke { code, mods });
-    }
-    let mut chars = rest.chars();
-    let ch = chars.next()?;
-    if chars.next().is_some() {
-        return None;
-    }
-    let ch = if mods.shift && ch.is_ascii_lowercase() { ch.to_ascii_uppercase() } else { ch };
-    let stroke = char_stroke(layout, ch)?;
-    Some(KeyStroke {
-        code: stroke.code,
-        mods: KeyMods {
-            shift: mods.shift || stroke.mods.shift,
-            ctrl: mods.ctrl,
-            alt: mods.alt,
-            altgr: stroke.mods.altgr,
-        },
-    })
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
     }
 }
 
@@ -369,8 +309,279 @@ mod tests {
 
     const LOCK_FILE: &str = include_str!("../../../tools/xkb-keymaps.lock");
 
-    /// Exhaustive list of every `pc_keyboard::KeyCode` variant; the match in
-    /// `assert_exhaustive` fails to compile if a variant is added or missed.
+    /// Exhaustive compile-time mapping from every `pc_keyboard::KeyCode` variant
+    /// to its expected XKB key name in `xkb_keycodes` (`None` for non-key pseudo-codes).
+    /// No wildcard arm: adding a `KeyCode` variant fails to compile here and in `assert_exhaustive`.
+    const fn expected_xkb_name(code: KeyCode) -> Option<&'static str> {
+        match code {
+            KeyCode::Escape => Some("ESC"),
+            KeyCode::Key1 => Some("AE01"),
+            KeyCode::Key2 => Some("AE02"),
+            KeyCode::Key3 => Some("AE03"),
+            KeyCode::Key4 => Some("AE04"),
+            KeyCode::Key5 => Some("AE05"),
+            KeyCode::Key6 => Some("AE06"),
+            KeyCode::Key7 => Some("AE07"),
+            KeyCode::Key8 => Some("AE08"),
+            KeyCode::Key9 => Some("AE09"),
+            KeyCode::Key0 => Some("AE10"),
+            KeyCode::OemMinus => Some("AE11"),
+            KeyCode::OemPlus => Some("AE12"),
+            KeyCode::Backspace => Some("BKSP"),
+            KeyCode::Tab => Some("TAB"),
+            KeyCode::Q => Some("AD01"),
+            KeyCode::W => Some("AD02"),
+            KeyCode::E => Some("AD03"),
+            KeyCode::R => Some("AD04"),
+            KeyCode::T => Some("AD05"),
+            KeyCode::Y => Some("AD06"),
+            KeyCode::U => Some("AD07"),
+            KeyCode::I => Some("AD08"),
+            KeyCode::O => Some("AD09"),
+            KeyCode::P => Some("AD10"),
+            KeyCode::Oem4 => Some("AD11"),
+            KeyCode::Oem6 => Some("AD12"),
+            KeyCode::Return => Some("RTRN"),
+            KeyCode::LControl => Some("LCTL"),
+            KeyCode::A => Some("AC01"),
+            KeyCode::S => Some("AC02"),
+            KeyCode::D => Some("AC03"),
+            KeyCode::F => Some("AC04"),
+            KeyCode::G => Some("AC05"),
+            KeyCode::H => Some("AC06"),
+            KeyCode::J => Some("AC07"),
+            KeyCode::K => Some("AC08"),
+            KeyCode::L => Some("AC09"),
+            KeyCode::Oem1 => Some("AC10"),
+            KeyCode::Oem3 => Some("AC11"),
+            KeyCode::Oem8 => Some("TLDE"),
+            KeyCode::LShift => Some("LFSH"),
+            KeyCode::Oem7 => Some("BKSL"),
+            KeyCode::Z => Some("AB01"),
+            KeyCode::X => Some("AB02"),
+            KeyCode::C => Some("AB03"),
+            KeyCode::V => Some("AB04"),
+            KeyCode::B => Some("AB05"),
+            KeyCode::N => Some("AB06"),
+            KeyCode::M => Some("AB07"),
+            KeyCode::OemComma => Some("AB08"),
+            KeyCode::OemPeriod => Some("AB09"),
+            KeyCode::Oem2 => Some("AB10"),
+            KeyCode::RShift => Some("RTSH"),
+            KeyCode::NumpadMultiply => Some("KPMU"),
+            KeyCode::LAlt => Some("LALT"),
+            KeyCode::Spacebar => Some("SPCE"),
+            KeyCode::CapsLock => Some("CAPS"),
+            KeyCode::F1 => Some("FK01"),
+            KeyCode::F2 => Some("FK02"),
+            KeyCode::F3 => Some("FK03"),
+            KeyCode::F4 => Some("FK04"),
+            KeyCode::F5 => Some("FK05"),
+            KeyCode::F6 => Some("FK06"),
+            KeyCode::F7 => Some("FK07"),
+            KeyCode::F8 => Some("FK08"),
+            KeyCode::F9 => Some("FK09"),
+            KeyCode::F10 => Some("FK10"),
+            KeyCode::NumpadLock => Some("NMLK"),
+            KeyCode::ScrollLock => Some("SCLK"),
+            KeyCode::Numpad7 => Some("KP7"),
+            KeyCode::Numpad8 => Some("KP8"),
+            KeyCode::Numpad9 => Some("KP9"),
+            KeyCode::NumpadSubtract => Some("KPSU"),
+            KeyCode::Numpad4 => Some("KP4"),
+            KeyCode::Numpad5 => Some("KP5"),
+            KeyCode::Numpad6 => Some("KP6"),
+            KeyCode::NumpadAdd => Some("KPAD"),
+            KeyCode::Numpad1 => Some("KP1"),
+            KeyCode::Numpad2 => Some("KP2"),
+            KeyCode::Numpad3 => Some("KP3"),
+            KeyCode::Numpad0 => Some("KP0"),
+            KeyCode::NumpadPeriod => Some("KPDL"),
+            KeyCode::Oem5 => Some("LSGT"),
+            KeyCode::F11 => Some("FK11"),
+            KeyCode::F12 => Some("FK12"),
+            KeyCode::Oem12 => Some("AB11"),
+            KeyCode::Oem10 => Some("HENK"),
+            KeyCode::Oem11 => Some("HKTG"),
+            KeyCode::Oem9 => Some("MUHE"),
+            KeyCode::NumpadEnter => Some("KPEN"),
+            KeyCode::RControl => Some("RCTL"),
+            KeyCode::NumpadDivide => Some("KPDV"),
+            KeyCode::PrintScreen | KeyCode::SysRq => Some("PRSC"),
+            KeyCode::RAltGr => Some("RALT"),
+            KeyCode::Home => Some("HOME"),
+            KeyCode::ArrowUp => Some("UP"),
+            KeyCode::PageUp => Some("PGUP"),
+            KeyCode::ArrowLeft => Some("LEFT"),
+            KeyCode::ArrowRight => Some("RGHT"),
+            KeyCode::End => Some("END"),
+            KeyCode::ArrowDown => Some("DOWN"),
+            KeyCode::PageDown => Some("PGDN"),
+            KeyCode::Insert => Some("INS"),
+            KeyCode::Delete => Some("DELE"),
+            KeyCode::Mute => Some("MUTE"),
+            KeyCode::VolumeDown => Some("VOL-"),
+            KeyCode::VolumeUp => Some("VOL+"),
+            KeyCode::PauseBreak => Some("PAUS"),
+            KeyCode::Oem13 => Some("AE13"),
+            KeyCode::LWin => Some("LWIN"),
+            KeyCode::RWin => Some("RWIN"),
+            KeyCode::Apps => Some("COMP"),
+            KeyCode::Calculator => Some("I148"),
+            KeyCode::NextTrack => Some("I171"),
+            KeyCode::Play => Some("I172"),
+            KeyCode::PrevTrack => Some("I173"),
+            KeyCode::Stop => Some("I174"),
+            KeyCode::WWWHome => Some("I180"),
+            KeyCode::PowerOnTestOk | KeyCode::TooManyKeys | KeyCode::RControl2 | KeyCode::RAlt2 | KeyCode::Unknown => {
+                None
+            }
+        }
+    }
+
+    /// Compile-time exhaustive match over `KeyCode` (no `_` arm) paired with
+    /// `ALL_KEY_CODES` index verification so `ALL_KEY_CODES` cannot go stale.
+    const fn assert_exhaustive(code: KeyCode) -> usize {
+        match code {
+            KeyCode::Escape => 0,
+            KeyCode::F1 => 1,
+            KeyCode::F2 => 2,
+            KeyCode::F3 => 3,
+            KeyCode::F4 => 4,
+            KeyCode::F5 => 5,
+            KeyCode::F6 => 6,
+            KeyCode::F7 => 7,
+            KeyCode::F8 => 8,
+            KeyCode::F9 => 9,
+            KeyCode::F10 => 10,
+            KeyCode::F11 => 11,
+            KeyCode::F12 => 12,
+            KeyCode::PrintScreen => 13,
+            KeyCode::SysRq => 14,
+            KeyCode::ScrollLock => 15,
+            KeyCode::PauseBreak => 16,
+            KeyCode::Oem8 => 17,
+            KeyCode::Key1 => 18,
+            KeyCode::Key2 => 19,
+            KeyCode::Key3 => 20,
+            KeyCode::Key4 => 21,
+            KeyCode::Key5 => 22,
+            KeyCode::Key6 => 23,
+            KeyCode::Key7 => 24,
+            KeyCode::Key8 => 25,
+            KeyCode::Key9 => 26,
+            KeyCode::Key0 => 27,
+            KeyCode::OemMinus => 28,
+            KeyCode::OemPlus => 29,
+            KeyCode::Backspace => 30,
+            KeyCode::Insert => 31,
+            KeyCode::Home => 32,
+            KeyCode::PageUp => 33,
+            KeyCode::NumpadLock => 34,
+            KeyCode::NumpadDivide => 35,
+            KeyCode::NumpadMultiply => 36,
+            KeyCode::NumpadSubtract => 37,
+            KeyCode::Tab => 38,
+            KeyCode::Q => 39,
+            KeyCode::W => 40,
+            KeyCode::E => 41,
+            KeyCode::R => 42,
+            KeyCode::T => 43,
+            KeyCode::Y => 44,
+            KeyCode::U => 45,
+            KeyCode::I => 46,
+            KeyCode::O => 47,
+            KeyCode::P => 48,
+            KeyCode::Oem4 => 49,
+            KeyCode::Oem6 => 50,
+            KeyCode::Oem5 => 51,
+            KeyCode::Oem7 => 52,
+            KeyCode::Delete => 53,
+            KeyCode::End => 54,
+            KeyCode::PageDown => 55,
+            KeyCode::Numpad7 => 56,
+            KeyCode::Numpad8 => 57,
+            KeyCode::Numpad9 => 58,
+            KeyCode::NumpadAdd => 59,
+            KeyCode::CapsLock => 60,
+            KeyCode::A => 61,
+            KeyCode::S => 62,
+            KeyCode::D => 63,
+            KeyCode::F => 64,
+            KeyCode::G => 65,
+            KeyCode::H => 66,
+            KeyCode::J => 67,
+            KeyCode::K => 68,
+            KeyCode::L => 69,
+            KeyCode::Oem1 => 70,
+            KeyCode::Oem3 => 71,
+            KeyCode::Return => 72,
+            KeyCode::Numpad4 => 73,
+            KeyCode::Numpad5 => 74,
+            KeyCode::Numpad6 => 75,
+            KeyCode::LShift => 76,
+            KeyCode::Z => 77,
+            KeyCode::X => 78,
+            KeyCode::C => 79,
+            KeyCode::V => 80,
+            KeyCode::B => 81,
+            KeyCode::N => 82,
+            KeyCode::M => 83,
+            KeyCode::OemComma => 84,
+            KeyCode::OemPeriod => 85,
+            KeyCode::Oem2 => 86,
+            KeyCode::RShift => 87,
+            KeyCode::ArrowUp => 88,
+            KeyCode::Numpad1 => 89,
+            KeyCode::Numpad2 => 90,
+            KeyCode::Numpad3 => 91,
+            KeyCode::NumpadEnter => 92,
+            KeyCode::LControl => 93,
+            KeyCode::LWin => 94,
+            KeyCode::LAlt => 95,
+            KeyCode::Spacebar => 96,
+            KeyCode::RAltGr => 97,
+            KeyCode::RWin => 98,
+            KeyCode::Apps => 99,
+            KeyCode::RControl => 100,
+            KeyCode::ArrowLeft => 101,
+            KeyCode::ArrowDown => 102,
+            KeyCode::ArrowRight => 103,
+            KeyCode::Numpad0 => 104,
+            KeyCode::NumpadPeriod => 105,
+            KeyCode::Oem9 => 106,
+            KeyCode::Oem10 => 107,
+            KeyCode::Oem11 => 108,
+            KeyCode::Oem12 => 109,
+            KeyCode::Oem13 => 110,
+            KeyCode::PrevTrack => 111,
+            KeyCode::NextTrack => 112,
+            KeyCode::Mute => 113,
+            KeyCode::Calculator => 114,
+            KeyCode::Play => 115,
+            KeyCode::Stop => 116,
+            KeyCode::VolumeDown => 117,
+            KeyCode::VolumeUp => 118,
+            KeyCode::WWWHome => 119,
+            KeyCode::PowerOnTestOk => 120,
+            KeyCode::TooManyKeys => 121,
+            KeyCode::RControl2 => 122,
+            KeyCode::RAlt2 => 123,
+            KeyCode::Unknown => 124,
+        }
+    }
+
+    const _: () = {
+        let mut i = 0;
+        while i < ALL_KEY_CODES.len() {
+            assert!(assert_exhaustive(ALL_KEY_CODES[i]) == i, "ALL_KEY_CODES out of sync with assert_exhaustive");
+            i += 1;
+        }
+        assert!(ALL_KEY_CODES.len() == 125, "ALL_KEY_CODES length mismatch");
+    };
+
+    /// Exhaustive list of every `pc_keyboard::KeyCode` variant; verified at compile
+    /// time against `assert_exhaustive`.
     const ALL_KEY_CODES: &[KeyCode] = &[
         KeyCode::Escape,
         KeyCode::F1,
@@ -549,6 +760,28 @@ mod tests {
                 out.insert(String::from(name), (key_type, syms));
             }
             rest = &after_open[close + 2..];
+        }
+        out
+    }
+
+    /// Parse `modifier_map <Mod> { <K1>, <K2>, ... };` lines in `xkb_symbols`.
+    fn parse_modifier_map(text: &str) -> BTreeMap<String, Vec<String>> {
+        let start = text.find("xkb_symbols").expect("xkb_symbols section");
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for line in text[start..].lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("modifier_map ")
+                && let Some((mod_name, after)) = rest.split_once('{')
+                && let Some((keys_str, _)) = after.split_once('}')
+            {
+                let entry = out.entry(String::from(mod_name.trim())).or_default();
+                for item in keys_str.split(',') {
+                    let k = item.trim().trim_start_matches('<').trim_end_matches('>');
+                    if !k.is_empty() {
+                        entry.push(String::from(k));
+                    }
+                }
+            }
         }
         out
     }
@@ -755,36 +988,108 @@ mod tests {
     }
 
     #[test]
-    fn every_evdev_code_plus_eight_is_in_every_keymap() {
-        assert_eq!(evdev(KeyCode::Escape), Some(1));
-        assert_eq!(evdev(KeyCode::A), Some(30));
-        assert_eq!(evdev(KeyCode::Return), Some(28));
-        assert_eq!(evdev(KeyCode::Spacebar), Some(57));
-        assert_eq!(evdev(KeyCode::LShift), Some(42));
-        assert_eq!(evdev(KeyCode::RAltGr), Some(100));
-        assert_eq!(evdev(KeyCode::LWin), Some(125));
-        assert_eq!(evdev(KeyCode::Oem5), Some(86));
-        assert_eq!(evdev(KeyCode::Oem7), Some(43));
-        assert_eq!(evdev(KeyCode::Unknown), None);
-        assert_eq!(evdev(KeyCode::RAlt2), None);
-        assert_eq!(evdev(KeyCode::RControl2), None);
-        assert_eq!(evdev(KeyCode::TooManyKeys), None);
-        assert_eq!(evdev(KeyCode::PowerOnTestOk), None);
-
-        let mapped: Vec<(KeyCode, u32)> = ALL_KEY_CODES.iter().filter_map(|&k| evdev(k).map(|e| (k, e))).collect();
+    fn every_evdev_code_plus_eight_matches_its_xkb_key_name_and_is_injective() {
+        // Verify injectivity of evdev() apart from PrintScreen/SysRq (both 99).
+        let mut seen: BTreeMap<u32, KeyCode> = BTreeMap::new();
+        let mut mapped: Vec<(KeyCode, u32, &'static str)> = Vec::new();
+        for &kc in ALL_KEY_CODES {
+            let ev = evdev(kc);
+            let name = expected_xkb_name(kc);
+            assert_eq!(ev.is_some(), name.is_some(), "evdev/expected_xkb_name mismatch for {kc:?}");
+            if let (Some(ev), Some(name)) = (ev, name) {
+                if let Some(&prev) = seen.get(&ev) {
+                    assert!(
+                        matches!(
+                            (prev, kc),
+                            (KeyCode::PrintScreen, KeyCode::SysRq) | (KeyCode::SysRq, KeyCode::PrintScreen)
+                        ),
+                        "duplicate evdev {ev} for {prev:?} and {kc:?}"
+                    );
+                } else {
+                    seen.insert(ev, kc);
+                }
+                mapped.push((kc, ev, name));
+            }
+        }
         assert!(mapped.len() >= 100);
         for layout in LAYOUTS {
             let text = keymap_text(layout.name).unwrap();
             let keycodes = parse_xkb_keycodes(text);
-            for &(kc, ev) in &mapped {
+            for &(kc, ev, want_name) in &mapped {
                 let xkb = ev + 8;
+                let names = keycodes.get(&xkb).unwrap_or_else(|| {
+                    panic!("layout {}: key {kc:?} evdev {ev} (+8 = {xkb}) missing from xkb_keycodes", layout.name)
+                });
                 assert!(
-                    keycodes.contains_key(&xkb),
-                    "layout {}: key {:?} evdev {ev} (+8 = {xkb}) missing from xkb_keycodes",
-                    layout.name,
-                    kc
+                    names.iter().any(|n| n == want_name),
+                    "layout {}: key {kc:?} evdev {ev} (+8 = {xkb}) expected <{want_name}>, got {names:?}",
+                    layout.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn every_keymap_modifier_keys_match_has_altgr_and_mods() {
+        for layout in LAYOUTS {
+            let text = keymap_text(layout.name).unwrap();
+            let symbols = parse_xkb_symbols(text);
+            let modmap = parse_modifier_map(text);
+
+            // <RALT>: ISO_Level3_Shift iff has_altgr, else Alt_R in Mod1.
+            let ralt_syms = &symbols.get("RALT").unwrap_or_else(|| panic!("{}: missing <RALT>", layout.name)).1;
+            let mod1 = modmap.get("Mod1").unwrap_or_else(|| panic!("{}: missing Mod1", layout.name));
+            if layout.has_altgr {
+                assert_eq!(
+                    ralt_syms.first().map(String::as_str),
+                    Some("ISO_Level3_Shift"),
+                    "{}: AltGr layout must map <RALT> to ISO_Level3_Shift",
+                    layout.name
+                );
+                assert!(
+                    !mod1.iter().any(|k| k == "RALT"),
+                    "{}: AltGr layout must not map <RALT> into Mod1",
+                    layout.name
+                );
+            } else {
+                assert_eq!(
+                    ralt_syms.first().map(String::as_str),
+                    Some("Alt_R"),
+                    "{}: non-AltGr layout must map <RALT> to Alt_R",
+                    layout.name
+                );
+                assert!(
+                    mod1.iter().any(|k| k == "RALT"),
+                    "{}: non-AltGr layout must map <RALT> into Mod1",
+                    layout.name
+                );
+            }
+
+            // <CAPS>: Caps_Lock in Lock (note: jp's <CAPS> is [Eisu_toggle, Caps_Lock],
+            // while Lumen reports Lock on a plain press).
+            let caps_syms = &symbols.get("CAPS").unwrap_or_else(|| panic!("{}: missing <CAPS>", layout.name)).1;
+            let lock = modmap.get("Lock").unwrap_or_else(|| panic!("{}: missing Lock", layout.name));
+            assert!(lock.iter().any(|k| k == "CAPS"), "{}: <CAPS> not in modifier_map Lock", layout.name);
+            if layout.name == "jp" {
+                assert_eq!(caps_syms, &["Eisu_toggle", "Caps_Lock"]);
+            } else {
+                assert_eq!(
+                    caps_syms.first().map(String::as_str),
+                    Some("Caps_Lock"),
+                    "{}: <CAPS> must map to Caps_Lock",
+                    layout.name
+                );
+            }
+
+            // <NMLK> in Mod2, <LWIN>/<RWIN> in Mod4.
+            let mod2 = modmap.get("Mod2").unwrap_or_else(|| panic!("{}: missing Mod2", layout.name));
+            assert!(mod2.iter().any(|k| k == "NMLK"), "{}: <NMLK> not in Mod2", layout.name);
+            let mod4 = modmap.get("Mod4").unwrap_or_else(|| panic!("{}: missing Mod4", layout.name));
+            assert!(
+                mod4.iter().any(|k| k == "LWIN") && mod4.iter().any(|k| k == "RWIN"),
+                "{}: <LWIN>/<RWIN> not in Mod4: {mod4:?}",
+                layout.name
+            );
         }
     }
 
@@ -833,7 +1138,7 @@ mod tests {
             }
 
             // Completeness: every printable char on standard typing keys in the keymap's reachable levels
-            // must be in the table.
+            // must be in the table, and any unknown non-dead/NoSymbol/ISO_* keysym fails.
             let max_lvl = if layout.has_altgr { 4 } else { 2 };
             let typing_prefixes = ["AE", "AD", "AC", "AB", "TLDE", "BKSL", "LSGT", "SPCE"];
             for (name, (key_type, syms)) in &symbols {
@@ -850,30 +1155,64 @@ mod tests {
                             "{}: keymap char {ch:?} (from <{name}> {sym}) missing from char table",
                             layout.name
                         );
+                    } else {
+                        assert!(
+                            sym.starts_with("dead_") || sym == "NoSymbol" || sym.starts_with("ISO_"),
+                            "{}: unknown keysym '{sym}' on <{name}> (add to keysym_to_char or allowlist)",
+                            layout.name
+                        );
                     }
                 }
             }
 
             assert!(char_stroke(layout.name, '\u{2603}').is_none());
         }
+        // Dead keys are not typable by `ui invoke <surface> type`.
+        assert!(char_stroke("se", '~').is_none());
+        assert!(char_stroke("de", '^').is_none());
+        assert!(char_stroke("no", '`').is_none());
         assert!(char_stroke("klingon", 'a').is_none());
     }
 
     #[test]
     fn named_keys_and_modifiers_map_terminal_names() {
-        assert_eq!(named_key("us", "Enter"), Some(KeyStroke { code: KeyCode::Return, mods: KeyMods::NONE }));
-        assert_eq!(named_key("us", "return"), Some(KeyStroke { code: KeyCode::Return, mods: KeyMods::NONE }));
-        assert_eq!(named_key("us", "BS"), Some(KeyStroke { code: KeyCode::Backspace, mods: KeyMods::NONE }));
-        assert_eq!(named_key("us", "Space"), Some(KeyStroke { code: KeyCode::Spacebar, mods: KeyMods::NONE }));
-        assert_eq!(named_key("us", "Esc"), Some(KeyStroke { code: KeyCode::Escape, mods: KeyMods::NONE }));
-        assert_eq!(named_key("us", "F12"), Some(KeyStroke { code: KeyCode::F12, mods: KeyMods::NONE }));
+        // Every row in the shared NAMED_KEYS table resolves to its exact KeyCode.
+        for &(name, code) in lumen_input::NAMED_KEYS {
+            assert_eq!(named_key("us", name), Some(KeyStroke { code, mods: KeyMods::NONE }), "named key {name}");
+        }
+        // Modifier prefixes (both long and Emacs-style).
         assert_eq!(
             named_key("us", "Shift+Tab"),
             Some(KeyStroke { code: KeyCode::Tab, mods: KeyMods { shift: true, ..KeyMods::NONE } })
         );
         assert_eq!(
+            named_key("us", "s-a"),
+            Some(KeyStroke { code: KeyCode::A, mods: KeyMods { shift: true, ..KeyMods::NONE } })
+        );
+        assert_eq!(
+            named_key("us", "Shift+a"),
+            Some(KeyStroke { code: KeyCode::A, mods: KeyMods { shift: true, ..KeyMods::NONE } })
+        );
+        assert_eq!(
             named_key("us", "Ctrl+c"),
             Some(KeyStroke { code: KeyCode::C, mods: KeyMods { ctrl: true, ..KeyMods::NONE } })
+        );
+        // Ctrl/Alt with uppercase ASCII letter without Shift+ matches terminal role (no Shift).
+        assert_eq!(
+            named_key("us", "Ctrl+C"),
+            Some(KeyStroke { code: KeyCode::C, mods: KeyMods { ctrl: true, ..KeyMods::NONE } })
+        );
+        assert_eq!(
+            named_key("us", "Alt+X"),
+            Some(KeyStroke { code: KeyCode::X, mods: KeyMods { alt: true, ..KeyMods::NONE } })
+        );
+        assert_eq!(
+            named_key("us", "Ctrl+Shift+C"),
+            Some(KeyStroke { code: KeyCode::C, mods: KeyMods { ctrl: true, shift: true, ..KeyMods::NONE } })
+        );
+        assert_eq!(
+            named_key("us", "alt+x"),
+            Some(KeyStroke { code: KeyCode::X, mods: KeyMods { alt: true, ..KeyMods::NONE } })
         );
         assert_eq!(
             named_key("us", "m-x"),
@@ -883,8 +1222,12 @@ mod tests {
             named_key("us", "c-s-up"),
             Some(KeyStroke { code: KeyCode::ArrowUp, mods: KeyMods { ctrl: true, shift: true, ..KeyMods::NONE } })
         );
-        // Layout-aware single characters: 'z' on German is physical Y; 'a' on French is physical Q.
+        // Layout-aware single characters, including AltGr ('@' on de = RAltGr + Q).
         assert_eq!(named_key("de", "z"), Some(KeyStroke { code: KeyCode::Y, mods: KeyMods::NONE }));
+        assert_eq!(
+            named_key("de", "@"),
+            Some(KeyStroke { code: KeyCode::Q, mods: KeyMods { altgr: true, ..KeyMods::NONE } })
+        );
         assert_eq!(named_key("fr", "a"), Some(KeyStroke { code: KeyCode::Q, mods: KeyMods::NONE }));
         assert_eq!(named_key("us", ""), None);
         assert_eq!(named_key("us", "Ctrl+"), None);
@@ -892,15 +1235,116 @@ mod tests {
     }
 
     #[test]
-    fn xkb_modifiers_match_keymap_indices() {
+    fn xkb_modifiers_and_depressed_match_numeric_masks() {
+        // Numeric bitmasks pinned against XKB standard modifier indices.
+        assert_eq!((MOD_SHIFT, MOD_LOCK, MOD_CTRL, MOD_MOD1, MOD_MOD2, MOD_MOD4, MOD_MOD5), (1, 2, 4, 8, 16, 64, 128));
         assert_eq!(xkb_modifiers(Mods::NONE, false, false), (0, 0));
-        assert_eq!(xkb_modifiers(Mods::NONE.with_shift(), false, false), (MOD_SHIFT, 0));
-        assert_eq!(xkb_modifiers(Mods::NONE.with_ctrl(), false, false), (MOD_CTRL, 0));
-        assert_eq!(xkb_modifiers(Mods::NONE.with_alt(), false, false), (MOD_MOD1, 0));
-        assert_eq!(xkb_modifiers(Mods::NONE, true, false), (MOD_MOD4, 0));
-        assert_eq!(xkb_modifiers(Mods::NONE.with_numlock(), false, false), (0, MOD_MOD2));
-        // Right Alt: Mod1 on non-AltGr layouts, Mod5 on AltGr layouts.
-        assert_eq!(xkb_modifiers(Mods::NONE.with_ralt(), false, false), (MOD_MOD1, 0));
-        assert_eq!(xkb_modifiers(Mods::NONE.with_ralt(), false, true), (MOD_MOD5, 0));
+        assert_eq!(xkb_modifiers(Mods::NONE.with_shift(), false, false), (1, 0));
+        assert_eq!(xkb_modifiers(Mods::NONE.with_capslock(), false, false), (0, 2));
+        assert_eq!(xkb_modifiers(Mods::NONE.with_ctrl(), false, false), (4, 0));
+        assert_eq!(xkb_modifiers(Mods::NONE.with_alt(), false, false), (8, 0));
+        assert_eq!(xkb_modifiers(Mods::NONE.with_numlock(), false, false), (0, 16));
+        assert_eq!(xkb_modifiers(Mods::NONE.with_capslock().with_numlock(), false, false), (0, 18));
+        assert_eq!(xkb_modifiers(Mods::NONE, true, false), (64, 0));
+        // Shift (1) + Ctrl (4) + LAlt (8) + Logo (64) = 77.
+        assert_eq!(xkb_modifiers(Mods::NONE.with_shift().with_ctrl().with_alt(), true, false), (77, 0));
+        // Right Alt: Mod1 (8) on non-AltGr layouts, Mod5 (128) on AltGr layouts.
+        assert_eq!(xkb_modifiers(Mods::NONE.with_ralt(), false, false), (8, 0));
+        assert_eq!(xkb_modifiers(Mods::NONE.with_ralt(), false, true), (128, 0));
+
+        // KeyMods::xkb_depressed numeric masks.
+        assert_eq!(KeyMods::NONE.xkb_depressed(), 0);
+        assert_eq!(KeyMods { shift: true, ..KeyMods::NONE }.xkb_depressed(), 1);
+        assert_eq!(KeyMods { ctrl: true, ..KeyMods::NONE }.xkb_depressed(), 4);
+        assert_eq!(KeyMods { alt: true, ..KeyMods::NONE }.xkb_depressed(), 8);
+        assert_eq!(KeyMods { altgr: true, ..KeyMods::NONE }.xkb_depressed(), 128);
+        assert_eq!(KeyMods { shift: true, ctrl: true, alt: true, altgr: true }.xkb_depressed(), 141);
+    }
+
+    /// Generate `crates/lumen-wayland/src/char_tables.rs` from the committed XKB keymaps.
+    fn render_char_tables() -> String {
+        use core::fmt::Write as _;
+        let typing_prefixes = ["AE", "AD", "AC", "AB", "TLDE", "BKSL", "LSGT", "SPCE"];
+        let mut out = String::new();
+        out.push_str(
+            "//! Per-layout character-to-key tables generated from `kernel/assets/xkb/*.xkb`.\n\
+             //!\n\
+             //! Regenerate with:\n\
+             //!   `cargo test -p lumen-wayland keymap::tests::regenerate_char_tables -- --ignored`\n\
+             //!\n\
+             //! Each table is sorted by character. Host tests in `keymap::tests` parse every\n\
+             //! committed XKB keymap and verify every entry (and completeness) against it.\n\
+             \n\
+             use lumen_input::KeyCode;\n\
+             \n\
+             /// One character entry: `(char, physical key, shift, altgr)`.\n\
+             pub(crate) type CharEntry = (char, KeyCode, bool, bool);\n",
+        );
+        for layout in LAYOUTS {
+            let text = keymap_text(layout.name).expect("committed keymap");
+            let keycodes = parse_xkb_keycodes(text);
+            let symbols = parse_xkb_symbols(text);
+            let max_lvl = if layout.has_altgr { 4 } else { 2 };
+            // Map XKB key name -> (evdev, KeyCode) for standard typing keys.
+            let mut by_name: BTreeMap<&str, (u32, KeyCode)> = BTreeMap::new();
+            for &kc in ALL_KEY_CODES {
+                if let (Some(ev), Some(want)) = (evdev(kc), expected_xkb_name(kc))
+                    && typing_prefixes.iter().any(|p| want.starts_with(p))
+                    && let Some(names) = keycodes.get(&(ev + 8))
+                    && names.iter().any(|n| n == want)
+                {
+                    by_name.entry(want).or_insert((ev, kc));
+                }
+            }
+            // Prefer lowest (altgr, shift, evdev) when multiple keys produce the same char.
+            let mut best: BTreeMap<char, (bool, bool, u32, KeyCode)> = BTreeMap::new();
+            for (&name, &(ev, kc)) in &by_name {
+                let Some((key_type, syms)) = symbols.get(name) else { continue };
+                if key_type.as_deref() == Some("PC_ALT_LEVEL2") {
+                    continue;
+                }
+                for (level, sym) in syms.iter().take(max_lvl).enumerate() {
+                    if let Some(ch) = keysym_to_char(sym) {
+                        let shift = (level & 1) != 0;
+                        let altgr = (level & 2) != 0;
+                        let cand = (altgr, shift, ev, kc);
+                        match best.get(&ch) {
+                            Some(&cur) if (cur.0, cur.1, cur.2) <= (cand.0, cand.1, cand.2) => {}
+                            _ => {
+                                best.insert(ch, cand);
+                            }
+                        }
+                    }
+                }
+            }
+            let const_name = layout.name.to_ascii_uppercase();
+            let _ = writeln!(out, "\npub(crate) const CHARS_{const_name}: &[CharEntry] = &[");
+            for (ch, (altgr, shift, _, kc)) in best {
+                let _ = writeln!(out, "    ({ch:?}, KeyCode::{kc:?}, {shift}, {altgr}),");
+            }
+            out.push_str("];\n");
+        }
+        out.push_str(
+            "\npub(crate) fn for_layout(layout: &str) -> Option<&'static [CharEntry]> {\n    match layout {\n",
+        );
+        for layout in LAYOUTS {
+            let const_name = layout.name.to_ascii_uppercase();
+            let _ = writeln!(out, "        {:?} => Some(CHARS_{const_name}),", layout.name);
+        }
+        out.push_str("        _ => None,\n    }\n}\n");
+        out
+    }
+
+    #[test]
+    #[ignore = "regenerates crates/lumen-wayland/src/char_tables.rs from kernel/assets/xkb/*.xkb"]
+    fn regenerate_char_tables() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/char_tables.rs");
+        std::fs::write(&path, render_char_tables()).expect("write char_tables.rs");
+    }
+
+    #[test]
+    fn committed_char_tables_match_generator() {
+        let committed = include_str!("char_tables.rs");
+        assert_eq!(committed, render_char_tables());
     }
 }

@@ -40,13 +40,16 @@
  *                          error or signal).
  *
  *   wl_probe seat        paints as `paint` does, then binds `wl_seat` (v5),
- *                        requests `wl_keyboard` and `wl_pointer`, and prints
- *                        one line per seat event (`kbd-enter`, `kbd-leave`,
- *                        `ptr-enter`, `ptr-leave`, `key <evdev> <state>`,
- *                        `button <code> <state>`, `modifiers <depressed>
- *                        <locked>`). Exits 0 on EOF/reset, toplevel close, or
- *                        SIGHUP/SIGTERM/SIGINT; 1 on setup/protocol/I/O error;
- *                        2 on malformed event.
+ *                        requests `wl_keyboard` and `wl_pointer`, mmaps the
+ *                        received keymap fd (`MAP_PRIVATE`, `PROT_READ`),
+ *                        checks `map[size-1] == 0` and `"xkb_keymap {"`, and
+ *                        prints `keymap <size> ok` plus one line per seat
+ *                        event (`kbd-enter`, `kbd-leave`, `ptr-enter`,
+ *                        `ptr-leave`, `key <evdev> <state>`, `button <code>
+ *                        <state>`, `modifiers <depressed> <locked>`). Exits 0
+ *                        on EOF/reset, toplevel close, or SIGHUP/SIGTERM/
+ *                        SIGINT; 1 on setup/protocol/I/O error; 2 on malformed
+ *                        event.
  *
  * `sub` (W4) is a later lane's mode.
  */
@@ -69,6 +72,7 @@
 #define MAX_OBJECTS 4096
 #define MAX_MSG_BYTES 4096
 #define RX_BUF_BYTES 16384
+#define RX_FD_CAP 32
 
 /* Wayland core opcodes (wayland.xml 1.23.1). */
 #define WL_DISPLAY_ID 1U
@@ -423,6 +427,9 @@ struct wl_client {
     uint32_t keyboard_id;
     uint32_t pointer_id;
     bool print_seat_events;
+    int rx_fds[RX_FD_CAP];
+    size_t rx_fd_head;
+    size_t rx_fd_count;
 
     /* Terminal conditions and recorded errors. */
     bool closed;
@@ -442,6 +449,9 @@ struct wl_client {
 static void client_init(struct wl_client *c, int fd) {
     memset(c, 0, sizeof(*c));
     c->fd = fd;
+    for (size_t i = 0; i < RX_FD_CAP; i++) {
+        c->rx_fds[i] = -1;
+    }
     c->iface_by_id[WL_DISPLAY_ID] = "wl_display";
     c->next_id = 2U;
     c->globals[GLOBAL_COMPOSITOR] = (struct global){
@@ -469,6 +479,36 @@ static void client_init(struct wl_client *c, int fd) {
         .max_ver = VER_WL_SEAT,
         .required = false,
     };
+}
+
+static bool push_rx_fd(struct wl_client *c, int fd) {
+    if (c->rx_fd_count >= RX_FD_CAP) {
+        return false;
+    }
+    size_t slot = (c->rx_fd_head + c->rx_fd_count) % RX_FD_CAP;
+    c->rx_fds[slot] = fd;
+    c->rx_fd_count++;
+    return true;
+}
+
+static int pop_rx_fd(struct wl_client *c) {
+    if (c->rx_fd_count == 0) {
+        return -1;
+    }
+    int fd = c->rx_fds[c->rx_fd_head];
+    c->rx_fds[c->rx_fd_head] = -1;
+    c->rx_fd_head = (c->rx_fd_head + 1U) % RX_FD_CAP;
+    c->rx_fd_count--;
+    return fd;
+}
+
+static void client_close_rx_fds(struct wl_client *c) {
+    while (c->rx_fd_count > 0) {
+        int fd = pop_rx_fd(c);
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
 }
 
 static uint32_t alloc_id(struct wl_client *c, const char *iface) {
@@ -1022,9 +1062,35 @@ static void dispatch_event(
             if (!dec_u32(payload, payload_len, &off, &format)
                 || !dec_u32(payload, payload_len, &off, &size)) {
                 mark_malformed(c, "undecodable wl_keyboard.keymap", obj_id, opcode, full_size);
+                return;
             }
-            (void)format;
-            (void)size;
+            int kfd = pop_rx_fd(c);
+            if (kfd < 0) {
+                mark_malformed(c, "wl_keyboard.keymap missing fd", obj_id, opcode, full_size);
+                return;
+            }
+            if (format != 1U || size == 0U) {
+                close(kfd);
+                mark_malformed(c, "invalid wl_keyboard.keymap format or size", obj_id, opcode, full_size);
+                return;
+            }
+            void *map = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, kfd, 0);
+            close(kfd);
+            if (map == MAP_FAILED) {
+                fprintf(stderr, "wl_probe: mmap keymap failed: errno=%d\n", errno);
+                mark_malformed(c, "keymap mmap failed", obj_id, opcode, full_size);
+                return;
+            }
+            const char *text = (const char *)map;
+            bool ok = (text[size - 1U] == '\0') && (strstr(text, "xkb_keymap {") != NULL);
+            (void)munmap(map, (size_t)size);
+            if (!ok) {
+                mark_malformed(c, "invalid keymap contents", obj_id, opcode, full_size);
+                return;
+            }
+            if (c->print_seat_events) {
+                printf("keymap %u ok\n", size);
+            }
             return;
         }
         if (opcode == WL_KEYBOARD_EVENT_ENTER) {
@@ -1300,7 +1366,17 @@ static int pump_once(struct wl_client *c, const sigset_t *wait_mask) {
                 int rfd = -1;
                 memcpy(&rfd, fdp + i * sizeof(int), sizeof(int));
                 if (rfd >= 0) {
-                    close(rfd);
+                    if (c->print_seat_events) {
+                        if (!push_rx_fd(c, rfd)) {
+                            close(rfd);
+                            if (!c->malformed) {
+                                c->malformed = true;
+                                fprintf(stderr, "wl_probe: malformed event: rx fd queue overflow\n");
+                            }
+                        }
+                    } else {
+                        close(rfd);
+                    }
                 }
             }
         }
@@ -1803,6 +1879,7 @@ static int run_seat(void) {
         exit_rc = 1;
     }
 
+    client_close_rx_fds(&c);
     destroy_shm_buffer_local(&buf);
     close(c.fd);
     return exit_rc;

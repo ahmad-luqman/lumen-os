@@ -502,6 +502,7 @@ fn mandelbrot_owner(mut h: crate::desktop::WindowHandle) {
     }
     loop {
         match h.wait_event() {
+            e if e.is_hover() => continue,
             WindowEvent::Close => return,
             WindowEvent::Request(r) => crate::ui::refuse(r),
             WindowEvent::Theme(_)

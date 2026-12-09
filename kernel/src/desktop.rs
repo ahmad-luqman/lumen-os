@@ -57,7 +57,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 use lumen_gfx::{Damage, Mask, Rect, Surface, Target};
 use lumen_input::cursor::{SPRITE_H, SPRITE_W, draw_arrow};
@@ -238,6 +238,19 @@ pub enum WindowEvent {
     /// before the owner reads give at least one, the last carrying the
     /// current theme.
     Theme(&'static Theme),
+}
+
+impl WindowEvent {
+    /// Whether this event is ungrabbed pointer hover (`PointerEnter`,
+    /// `PointerLeave`, or `PointerMove` with no buttons held), consumed only
+    /// by Wayland clients.
+    pub fn is_hover(&self) -> bool {
+        match self {
+            WindowEvent::PointerEnter { .. } | WindowEvent::PointerLeave => true,
+            WindowEvent::PointerMove { buttons, .. } => buttons.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 impl From<Next<Entry<KeyEvent, Request>>> for WindowEvent {
@@ -807,20 +820,34 @@ impl After {
     }
 }
 
+/// Isolated test desktop state plus its lock-free live-modifiers snapshot.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "made by `Desktop::without_screen`, for the ktests"))]
+struct OwnDesktop {
+    state: SpinLock<Option<State>>,
+    live_mods: AtomicU16,
+}
+
+impl OwnDesktop {
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "made by `Desktop::without_screen`, for the ktests"))]
+    fn new(state: Option<State>) -> Arc<Self> {
+        Arc::new(Self { state: SpinLock::new(state), live_mods: AtomicU16::new(0) })
+    }
+}
+
 /// Where a desktop's state lives: the live one's [`COMPOSITOR`], or a
 /// test's own ([`Desktop::without_screen`]).
 #[derive(Clone)]
 enum Home {
     Live,
     #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "made by `Desktop::without_screen`, for the ktests"))]
-    Own(Arc<SpinLock<Option<State>>>),
+    Own(Arc<OwnDesktop>),
 }
 
 impl Home {
     fn lock(&self) -> SpinLockGuard<'_, Option<State>> {
         match self {
             Home::Live => COMPOSITOR.lock(),
-            Home::Own(state) => state.lock(),
+            Home::Own(own) => own.state.lock(),
         }
     }
 
@@ -855,7 +882,15 @@ impl Desktop {
         let mut state = State::new(1280, 800);
         state.started = true;
         state.shown = true;
-        Desktop { home: Home::Own(Arc::new(SpinLock::new(Some(state)))) }
+        Desktop { home: Home::Own(OwnDesktop::new(Some(state))) }
+    }
+
+    /// Lock-free snapshot of the keyboard's live `(Mods, logo_bits)` for this desktop.
+    pub fn live_mods(&self) -> (lumen_input::Mods, u8) {
+        match &self.home {
+            Home::Live => crate::keyboard::live_mods(),
+            Home::Own(own) => crate::keyboard::unpack_live_mods(own.live_mods.load(Ordering::Relaxed)),
+        }
     }
 
     /// Decode `png` as this desktop's wallpaper, as a start decodes the
@@ -1209,6 +1244,11 @@ impl WindowHandle {
     /// Resize a Wayland window without a new attach, retaining copied pixels and black expansion.
     pub fn resize_preserving(&mut self, width: u32, height: u32) -> Result<(), OpenError> {
         self.resize_with_pixels(width, height, true)
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(crate) fn commit_seq_for_test(&self) -> u64 {
+        self.win.inner.lock().sequence
     }
 
     #[cfg(feature = "ktest")]
@@ -2751,6 +2791,7 @@ fn demo_owner(mut h: WindowHandle, demo: Demo) {
     let mut last: Option<(lumen_input::KeyCode, Option<char>)> = None;
     loop {
         match h.wait_event() {
+            e if e.is_hover() => continue,
             WindowEvent::Close => return,
             WindowEvent::Theme(_) => {
                 let theme = h.theme();
@@ -3343,7 +3384,7 @@ crate::ktest!(
         // refuses windows, so a start that fails opens none and no window
         // id is ever reused in a boot.
         use crate::{kassert, kassert_eq};
-        let home = Home::Own(Arc::new(SpinLock::new(Some(State::new(1280, 800)))));
+        let home = Home::Own(OwnDesktop::new(Some(State::new(1280, 800))));
         let d = Desktop { home };
         kassert_eq!(d.open_window("w", 16, 16, crate::desktop::Focus::Take).err(), Some(OpenError::NoDesktop));
         if let Some(s) = d.home.lock().as_mut() {
@@ -3857,7 +3898,7 @@ crate::ktest!(
         compose(&mut target, r, &scene, &mut titles);
         let same = (r.y()..r.bottom()).all(|y| target.row(y as u32)[100..164] == wp.row(y as u32)[100..164]);
         kassert!(same);
-        let unstarted = Desktop { home: Home::Own(Arc::new(SpinLock::new(None))) };
+        let unstarted = Desktop { home: Home::Own(OwnDesktop::new(None)) };
         kassert_eq!(unstarted.set_wallpaper(WALLPAPER_PNG), Err(String::from("no desktop")));
         kassert_eq!(logged(SAID)?, before + 2);
         Ok(())
@@ -4364,9 +4405,16 @@ impl Desktop {
     /// Route a key event to whichever window currently has focus, as the compositor does.
     #[cfg(feature = "ktest")]
     pub fn deliver_key_for_test(&self, k: KeyEvent) {
+        if let Home::Own(own) = &self.home {
+            crate::keyboard::update_live_mods_atomic(&own.live_mods, &k);
+        }
         let mut after = After::default();
         if let Some(s) = self.home.lock().as_mut() {
             s.stats.key_generation = s.stats.key_generation.wrapping_add(1);
+            if k.after_drop {
+                let out = s.wm.interrupt(Interruption::KeyGap);
+                s.apply(out, &mut after);
+            }
             if !s.wm.is_paused()
                 && let Some(focused) = s.wm.focused()
             {
@@ -4374,6 +4422,25 @@ impl Desktop {
             }
         }
         after.finish();
+    }
+
+    /// Trigger a WM interruption (Pause / Gap / KeyGap) on an isolated test desktop.
+    #[cfg(feature = "ktest")]
+    pub fn interrupt_for_test(&self, why: Interruption) {
+        let mut after = After::default();
+        if let Some(s) = self.home.lock().as_mut() {
+            let out = s.wm.interrupt(why);
+            s.apply(out, &mut after);
+        }
+        after.finish();
+    }
+
+    /// Directly set the isolated test desktop's live modifier snapshot (e.g., Caps toggled elsewhere).
+    #[cfg(feature = "ktest")]
+    pub fn set_live_mods_for_test(&self, mods: lumen_input::Mods, logo_bits: u8) {
+        if let Home::Own(own) = &self.home {
+            own.live_mods.store(crate::keyboard::pack_live_mods(mods, logo_bits), Ordering::Relaxed);
+        }
     }
 
     /// Feed one pointer frame through the isolated test WM.

@@ -140,5 +140,11 @@ tests = [
     "ktest:lumen_kernel::wayland::client::tests::wayland_pointer_hover_buttons_and_cursor_surface",
     "ktest:lumen_kernel::wayland::client::tests::wayland_surface_type_and_key_require_focus",
     "ktest:lumen_kernel::wayland::client::tests::wayland_unmap_clears_title_and_app_id",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_pointer_geometry_versions_surface_switch_and_set_cursor_serial",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_cursor_callbacks_key_on_window_id",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_live_modifiers_and_loss_recovery",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_type_exact_caps_ctrl_backlog_fault_and_keymap_cap",
+    "ktest:lumen_kernel::ui::hover_events_do_not_reach_toolkit_windows",
+    "ktest:lumen_kernel::app::window::hover_events_do_not_wake_or_reach_app_windows",
     "scenario:test_wayland::test_seat_delivers_keys_and_pointer",
 ]

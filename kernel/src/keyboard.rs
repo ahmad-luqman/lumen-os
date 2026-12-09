@@ -45,7 +45,7 @@
 //! The shell's `kbd` shows how it went ([`stats`]).
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use log::{debug, info, warn};
 use lumen_input::{AfterDrop, KeyDecoder, LayoutInfo, Mods, Presses};
@@ -80,33 +80,83 @@ impl NamedLayout {
 }
 
 /// The layouts `lumen.keymap=` can name; the first is the default.
+/// Each entry pairs its decoder constructor with `lumen_input::LAYOUTS` by name
+/// (checked at compile time).
 const LAYOUTS: [NamedLayout; lumen_input::LAYOUTS.len()] = [
-    NamedLayout { info: lumen_input::LAYOUTS[0], make: || AnyLayout::Us104Key(Us104Key) },
-    NamedLayout { info: lumen_input::LAYOUTS[1], make: || AnyLayout::Uk105Key(Uk105Key) },
-    NamedLayout { info: lumen_input::LAYOUTS[2], make: || AnyLayout::De105Key(De105Key) },
-    NamedLayout { info: lumen_input::LAYOUTS[3], make: || AnyLayout::Azerty(Azerty) },
-    NamedLayout { info: lumen_input::LAYOUTS[4], make: || AnyLayout::No105Key(No105Key) },
-    NamedLayout { info: lumen_input::LAYOUTS[5], make: || AnyLayout::FiSe105Key(FiSe105Key) },
-    NamedLayout { info: lumen_input::LAYOUTS[6], make: || AnyLayout::Jis109Key(Jis109Key) },
-    NamedLayout { info: lumen_input::LAYOUTS[7], make: || AnyLayout::Dvorak104Key(Dvorak104Key) },
-    NamedLayout { info: lumen_input::LAYOUTS[8], make: || AnyLayout::Colemak(Colemak) },
+    NamedLayout { info: lumen_input::layout_by_name_const("us"), make: || AnyLayout::Us104Key(Us104Key) },
+    NamedLayout { info: lumen_input::layout_by_name_const("uk"), make: || AnyLayout::Uk105Key(Uk105Key) },
+    NamedLayout { info: lumen_input::layout_by_name_const("de"), make: || AnyLayout::De105Key(De105Key) },
+    NamedLayout { info: lumen_input::layout_by_name_const("fr"), make: || AnyLayout::Azerty(Azerty) },
+    NamedLayout { info: lumen_input::layout_by_name_const("no"), make: || AnyLayout::No105Key(No105Key) },
+    NamedLayout { info: lumen_input::layout_by_name_const("se"), make: || AnyLayout::FiSe105Key(FiSe105Key) },
+    NamedLayout { info: lumen_input::layout_by_name_const("jp"), make: || AnyLayout::Jis109Key(Jis109Key) },
+    NamedLayout { info: lumen_input::layout_by_name_const("dvorak"), make: || AnyLayout::Dvorak104Key(Dvorak104Key) },
+    NamedLayout { info: lumen_input::layout_by_name_const("colemak"), make: || AnyLayout::Colemak(Colemak) },
 ];
 
-/// Active index into `lumen_input::LAYOUTS` (published once in [`init`]).
+const _: () = {
+    let mut i = 0;
+    while i < LAYOUTS.len() {
+        let a = LAYOUTS[i].info.name.as_bytes();
+        let b = lumen_input::LAYOUTS[i].name.as_bytes();
+        assert!(a.len() == b.len(), "LAYOUTS order mismatch");
+        let mut j = 0;
+        while j < a.len() {
+            assert!(a[j] == b[j], "LAYOUTS order mismatch");
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
+/// Active index into [`LAYOUTS`] (published once in [`init`]).
 static LAYOUT_INDEX: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether the active keyboard layout has an AltGr layer (published once in
-/// [`init`] for lock-free reads by terminal and Wayland key encoders).
-static LAYOUT_HAS_ALTGR: AtomicBool = AtomicBool::new(false);
+/// Lock-free snapshot of the keyboard's live modifiers plus held logo keys:
+/// low 8 bits are `Mods::bits()`, bit 8 is `LWin`, bit 9 is `RWin`.
+static LIVE_MODS: AtomicU16 = AtomicU16::new(0);
+
+const LOGO_L: u8 = 1 << 0;
+const LOGO_R: u8 = 1 << 1;
+
+pub(crate) fn pack_live_mods(mods: Mods, logo_bits: u8) -> u16 {
+    u16::from(mods.bits()) | (u16::from(logo_bits & (LOGO_L | LOGO_R)) << 8)
+}
+
+pub(crate) fn unpack_live_mods(raw: u16) -> (Mods, u8) {
+    (Mods::from_bits(raw as u8), ((raw >> 8) as u8) & (LOGO_L | LOGO_R))
+}
+
+/// Update an atomic live-modifiers slot from a decoded key event.
+pub(crate) fn update_live_mods_atomic(slot: &AtomicU16, event: &lumen_input::KeyEvent) {
+    let (_, mut logo) = unpack_live_mods(slot.load(Ordering::Relaxed));
+    if event.after_drop {
+        logo = 0;
+    }
+    let pressed = matches!(event.action, lumen_input::KeyAction::Press { .. });
+    match event.code {
+        KeyCode::LWin if pressed => logo |= LOGO_L,
+        KeyCode::LWin => logo &= !LOGO_L,
+        KeyCode::RWin if pressed => logo |= LOGO_R,
+        KeyCode::RWin => logo &= !LOGO_R,
+        _ => {}
+    }
+    slot.store(pack_live_mods(event.mods, logo), Ordering::Relaxed);
+}
+
+/// Lock-free snapshot of the keyboard's current `(Mods, logo_bits)` (bit 0 = LWin, bit 1 = RWin).
+pub fn live_mods() -> (Mods, u8) {
+    unpack_live_mods(LIVE_MODS.load(Ordering::Relaxed))
+}
 
 /// The active keyboard layout's `lumen.keymap=` name (lock-free).
 pub fn layout_name() -> &'static str {
-    lumen_input::LAYOUTS[LAYOUT_INDEX.load(Ordering::Relaxed)].name
+    LAYOUTS[LAYOUT_INDEX.load(Ordering::Relaxed)].name()
 }
 
 /// Whether the active keyboard layout uses Right Alt as AltGr.
 pub fn layout_has_altgr() -> bool {
-    LAYOUT_HAS_ALTGR.load(Ordering::Relaxed)
+    LAYOUTS[LAYOUT_INDEX.load(Ordering::Relaxed)].has_altgr()
 }
 
 /// Terminal key encoding options for `mode` and `app_cursor`, carrying the
@@ -293,14 +343,14 @@ pub fn init() {
     let asked = cmdline::value("lumen.keymap");
     let (index, layout, known) = choose_layout(asked);
     LAYOUT_INDEX.store(index, Ordering::Relaxed);
-    LAYOUT_HAS_ALTGR.store(layout.has_altgr(), Ordering::Relaxed);
     if let (false, Some(asked)) = (known, asked) {
         let names: alloc::vec::Vec<&str> = LAYOUTS.iter().map(|l| l.name()).collect();
         warn!(target: "kbd", "unknown keymap '{asked}' (known: {}); using us", names.join(" "));
     }
     let name = layout.name();
-    *KEYBOARD.lock() =
-        Some(Keyboard { decoder: new_decoder(layout), layout: name, drops: AfterDrop::new(QUEUE.dropped()) });
+    let decoder = new_decoder(layout);
+    LIVE_MODS.store(pack_live_mods(Mods::from(decoder.modifiers()), 0), Ordering::Relaxed);
+    *KEYBOARD.lock() = Some(Keyboard { decoder, layout: name, drops: AfterDrop::new(QUEUE.dropped()) });
     let status = start();
     match (status.route, status.result) {
         (Some(route), Ok(())) => info!(
@@ -608,6 +658,7 @@ pub fn read_key() -> Option<Key> {
         || QUEUE.pop(),
         drops,
         |event| {
+            update_live_mods_atomic(&LIVE_MODS, &event);
             crate::input::KEYS.push(event);
         },
     )
@@ -875,6 +926,19 @@ crate::ktest!(
         let ctrl_a_w = [0x1d, 0x1e, 0x9e, 0x11, 0x91, 0x9d, 0x1e, 0x9e];
         kassert_eq!(decode_all("us", &ctrl_a_w).as_str(), "\u{1}\u{17}a");
         kassert_eq!(decode_all("de", &[0x1d, 0x15, 0x95, 0x9d]).as_str(), "\u{1a}");
+        // Pair-check distinct layouts via set-1 0x10 0x11 0x12 (Q/W/E physical keys)
+        // and distinguishing keys for no/se/jp so layout names and decoders cannot drift.
+        let qwe = [0x10, 0x90, 0x11, 0x91, 0x12, 0x92];
+        kassert_eq!(decode_all("us", &qwe).as_str(), "qwe");
+        kassert_eq!(decode_all("uk", &qwe).as_str(), "qwe");
+        kassert_eq!(decode_all("de", &qwe).as_str(), "qwe");
+        kassert_eq!(decode_all("fr", &qwe).as_str(), "aze");
+        kassert_eq!(decode_all("dvorak", &qwe).as_str(), "',.");
+        kassert_eq!(decode_all("colemak", &qwe).as_str(), "qwf");
+        let nordic = [0x1a, 0x9a, 0x27, 0xa7, 0x28, 0xa8];
+        kassert_eq!(decode_all("no", &nordic).as_str(), "åøæ");
+        kassert_eq!(decode_all("se", &nordic).as_str(), "åöä");
+        kassert_eq!(decode_all("jp", &[0x0d, 0x8d, 0x1a, 0x9a]).as_str(), "^@");
         let before = UNDECODED.load(Ordering::Relaxed);
         kassert_eq!(decode_all("us", &[0xff, 0x15, 0x95]).as_str(), "y");
         kassert_eq!(UNDECODED.load(Ordering::Relaxed), before + 1);
@@ -939,22 +1003,27 @@ crate::ktest!(
 
 crate::ktest!(
     fn key_opts_reflects_layout_altgr_flag() {
-        // `key_opts` forwards the published layout AltGr flag into `EncodeOpts`
-        // for both `Tty` and `Console` modes (restoring the boot flag on drop).
+        // `layout_name`, `layout_has_altgr` and `key_opts` follow `LAYOUT_INDEX`
+        // for both `Tty` and `Console` modes (restoring the boot index on drop).
         use lumen_term::encode::KeyMode;
 
         use crate::kassert_eq;
 
-        struct Restore(bool);
+        struct Restore(usize);
         impl Drop for Restore {
             fn drop(&mut self) {
-                LAYOUT_HAS_ALTGR.store(self.0, Ordering::Relaxed);
+                LAYOUT_INDEX.store(self.0, Ordering::Relaxed);
             }
         }
-        let _restore = Restore(layout_has_altgr());
+        let _restore = Restore(LAYOUT_INDEX.load(Ordering::Relaxed));
 
-        for has_altgr in [false, true] {
-            LAYOUT_HAS_ALTGR.store(has_altgr, Ordering::Relaxed);
+        for (name, has_altgr) in [("us", false), ("de", true), ("colemak", false)] {
+            let (idx, _, known) = choose_layout(Some(name));
+            crate::kassert!(known);
+            LAYOUT_INDEX.store(idx, Ordering::Relaxed);
+            kassert_eq!(layout_name(), name);
+            kassert_eq!(layout_has_altgr(), has_altgr);
+
             let tty_opts = key_opts(KeyMode::Tty, true);
             kassert_eq!(tty_opts.mode, KeyMode::Tty);
             kassert_eq!(tty_opts.app_cursor, true);

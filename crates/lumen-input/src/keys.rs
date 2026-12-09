@@ -60,6 +60,164 @@ pub fn layout_by_name(name: &str) -> Option<LayoutInfo> {
     LAYOUTS.iter().copied().find(|l| l.name == name)
 }
 
+/// Compile-time lookup of a supported layout by name; panics if absent.
+pub const fn layout_by_name_const(name: &str) -> LayoutInfo {
+    let mut i = 0;
+    while i < LAYOUTS.len() {
+        if const_str_eq(LAYOUTS[i].name, name) {
+            return LAYOUTS[i];
+        }
+        i += 1;
+    }
+    panic!("unknown layout name in lumen_input::LAYOUTS")
+}
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Parsed automation `key <name>` target (shared by `lumen-term` and `lumen-wayland`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyName {
+    /// A named key (`Enter`, `Backspace`, `Space`, `Escape`, `Tab`, arrows, nav, F1–F12).
+    Named(KeyCode),
+    /// A single Unicode character.
+    Char(char),
+}
+
+/// Modifiers parsed from a key name prefix (`Ctrl+`/`C-`, `Alt+`/`M-`, `Shift+`/`S-`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyNameMods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl KeyNameMods {
+    pub const NONE: Self = Self { shift: false, ctrl: false, alt: false };
+
+    /// Convert to [`Mods`] using left modifier keys.
+    pub const fn to_mods(self) -> Mods {
+        let mut m = Mods::NONE;
+        if self.shift {
+            m = m.with_shift();
+        }
+        if self.ctrl {
+            m = m.with_ctrl();
+        }
+        if self.alt {
+            m = m.with_alt();
+        }
+        m
+    }
+}
+
+type KeyNameModApply = fn(&mut KeyNameMods);
+
+const KEY_NAME_MOD_PREFIXES: &[(&str, KeyNameModApply)] = &[
+    ("ctrl+", |m| m.ctrl = true),
+    ("c-", |m| m.ctrl = true),
+    ("alt+", |m| m.alt = true),
+    ("m-", |m| m.alt = true),
+    ("shift+", |m| m.shift = true),
+    ("s-", |m| m.shift = true),
+];
+
+/// Every named key accepted by `ui invoke <node> key <name>` (case-insensitive).
+pub const NAMED_KEYS: &[(&str, KeyCode)] = &[
+    ("enter", KeyCode::Return),
+    ("return", KeyCode::Return),
+    ("backspace", KeyCode::Backspace),
+    ("bs", KeyCode::Backspace),
+    ("space", KeyCode::Spacebar),
+    ("spc", KeyCode::Spacebar),
+    ("escape", KeyCode::Escape),
+    ("esc", KeyCode::Escape),
+    ("tab", KeyCode::Tab),
+    ("up", KeyCode::ArrowUp),
+    ("arrowup", KeyCode::ArrowUp),
+    ("down", KeyCode::ArrowDown),
+    ("arrowdown", KeyCode::ArrowDown),
+    ("left", KeyCode::ArrowLeft),
+    ("arrowleft", KeyCode::ArrowLeft),
+    ("right", KeyCode::ArrowRight),
+    ("arrowright", KeyCode::ArrowRight),
+    ("home", KeyCode::Home),
+    ("end", KeyCode::End),
+    ("insert", KeyCode::Insert),
+    ("ins", KeyCode::Insert),
+    ("delete", KeyCode::Delete),
+    ("del", KeyCode::Delete),
+    ("pageup", KeyCode::PageUp),
+    ("pgup", KeyCode::PageUp),
+    ("pagedown", KeyCode::PageDown),
+    ("pgdn", KeyCode::PageDown),
+    ("f1", KeyCode::F1),
+    ("f2", KeyCode::F2),
+    ("f3", KeyCode::F3),
+    ("f4", KeyCode::F4),
+    ("f5", KeyCode::F5),
+    ("f6", KeyCode::F6),
+    ("f7", KeyCode::F7),
+    ("f8", KeyCode::F8),
+    ("f9", KeyCode::F9),
+    ("f10", KeyCode::F10),
+    ("f11", KeyCode::F11),
+    ("f12", KeyCode::F12),
+];
+
+/// Parse an automation `key <name>` argument (`Enter`, `Escape`, `Up`, `F5`,
+/// `Ctrl+c`, `Alt+x`, `Shift+Tab`, or a single character) into its target and
+/// modifier prefixes.
+pub fn parse_key_name(name: &str) -> Option<(KeyName, KeyNameMods)> {
+    if name.is_empty() {
+        return None;
+    }
+    let mut rest = name;
+    let mut mods = KeyNameMods::NONE;
+    'mods: loop {
+        for &(prefix, apply) in KEY_NAME_MOD_PREFIXES {
+            if let Some(after) = strip_prefix_ci(rest, prefix) {
+                if after.is_empty() {
+                    break 'mods;
+                }
+                apply(&mut mods);
+                rest = after;
+                continue 'mods;
+            }
+        }
+        break;
+    }
+    if let Some(&(_, code)) = NAMED_KEYS.iter().find(|&&(key, _)| rest.eq_ignore_ascii_case(key)) {
+        return Some((KeyName::Named(code), mods));
+    }
+    let mut chars = rest.chars();
+    let ch = chars.next()?;
+    if chars.next().is_none() {
+        return Some((KeyName::Char(ch), mods));
+    }
+    None
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 /// A tablet frame, and whether frames may have been lost at the device
 /// before it ([`crate::AfterOverrun`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +337,11 @@ impl Mods {
         Mods(self.0 | Self::RALT)
     }
 
+    /// With Caps Lock on too.
+    pub const fn with_capslock(self) -> Mods {
+        Mods(self.0 | Self::CAPSLOCK)
+    }
+
     /// With Num Lock on too.
     pub const fn with_numlock(self) -> Mods {
         Mods(self.0 | Self::NUMLOCK)
@@ -189,6 +352,11 @@ impl Mods {
     /// byte (`lumen-app-api`, which pins it).
     pub const fn bits(self) -> u8 {
         self.0
+    }
+
+    /// Reconstruct from the raw [`Mods::bits`] representation.
+    pub const fn from_bits(bits: u8) -> Mods {
+        Mods(bits)
     }
 }
 
@@ -702,7 +870,9 @@ mod tests {
         assert!(
             n.with_ralt().is_alt() && !n.with_ralt().is_lalt() && n.with_ralt().is_ralt() && n.with_ralt().is_altgr()
         );
+        assert!(n.with_capslock().capslock() && !n.with_capslock().numlock());
         assert!(n.with_numlock().numlock() && !n.with_numlock().is_shifted());
+        assert_eq!(Mods::from_bits(n.with_shift().with_capslock().bits()), n.with_shift().with_capslock());
         // The same bits as pc-keyboard's left keys.
         let m = Modifiers { lshift: true, lctrl: true, numlock: true, ..Default::default() };
         assert_eq!(Mods::from(&m), n.with_shift().with_ctrl().with_numlock());
@@ -866,15 +1036,26 @@ mod tests {
 
     #[test]
     fn layouts_are_unique_and_lookup_matches_altgr() {
+        let expected = [
+            ("us", false),
+            ("uk", true),
+            ("de", true),
+            ("fr", true),
+            ("no", true),
+            ("se", true),
+            ("jp", false),
+            ("dvorak", false),
+            ("colemak", false),
+        ];
+        assert_eq!(LAYOUTS.len(), expected.len());
         assert_eq!(LAYOUTS[0], LayoutInfo { name: "us", has_altgr: false });
-        for (i, layout) in LAYOUTS.iter().enumerate() {
-            assert_eq!(layout_by_name(layout.name), Some(*layout));
-            assert!(!LAYOUTS[..i].iter().any(|prev| prev.name == layout.name));
+        for (i, &(name, has_altgr)) in expected.iter().enumerate() {
+            let want = LayoutInfo { name, has_altgr };
+            assert_eq!(LAYOUTS[i], want);
+            assert_eq!(layout_by_name(name), Some(want));
+            assert_eq!(layout_by_name_const(name), want);
+            assert!(!LAYOUTS[..i].iter().any(|prev| prev.name == name));
         }
         assert_eq!(layout_by_name("klingon"), None);
-        assert!(layout_by_name("de").unwrap().has_altgr);
-        assert!(!layout_by_name("dvorak").unwrap().has_altgr);
-        assert!(!layout_by_name("colemak").unwrap().has_altgr);
-        assert!(!layout_by_name("jp").unwrap().has_altgr);
     }
 }

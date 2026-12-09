@@ -2,13 +2,15 @@
 # Generate kernel/assets/xkb/<layout>.xkb, one XKB keymap per Lumen keyboard
 # layout (M12 W3, #697; ARCHITECTURE section 11, "Input: wl_seat (W3)").
 #
-# The lead runs this before W3, on Linux or anywhere Docker can run an
-# Alpine v3.21 x86_64 container. Inputs are pinned by sha256 in
-# tools/xkb-keymaps.lock: each keymap is `xkbcli compile-keymap --rules
-# evdev` with the layout's model, layout and variant, from the pinned
-# libxkbcommon/xkbcli and xkeyboard-config. Each file starts with a comment
-# naming the command and both versions. xkeyboard-config's COPYING goes
-# beside the files as LICENSE.
+# Runs on Linux or anywhere Docker can run an Alpine v3.21 x86_64 container.
+# The Alpine base image is pinned by @sha256 digest and libxkbcommon, xkbcli
+# and xkeyboard-config are pinned by sha256 in tools/xkb-keymaps.lock.
+# xkbcli's own runtime dependencies (libxml2, libwayland-client, libxcb,
+# libxkbcommon-x11, libxkbregistry) are fetched unpinned into a local apk cache
+# before the `--network none` compile step; they do not affect
+# `xkbcli compile-keymap`'s output. Each keymap starts with a comment naming
+# the command and both pinned versions. xkeyboard-config's COPYING goes beside
+# the files as LICENSE.
 #
 # Usage: tools/gen-xkb-keymaps.sh        (needs curl, shasum or sha256sum, docker)
 set -eu
@@ -17,6 +19,7 @@ LOCK=tools/xkb-keymaps.lock
 OUT=kernel/assets/xkb
 WORK=build/xkb-gen
 MIRROR=https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64
+IMAGE=docker.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 mkdir -p "$WORK" "$OUT"
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -29,28 +32,47 @@ fetch() { # kind name version sha
     got=$(sha256 "$f")
     [ "$got" = "$4" ] || { echo "gen-xkb-keymaps: $f: sha256 $got, want $4" >&2; exit 1; }
 }
-grep -v '^#' "$LOCK" | while read -r kind name version sha; do
-    [ -n "$kind" ] && fetch "$kind" "$name" "$version" "$sha"
-done
+while read -r kind name version sha; do
+    case "$kind" in
+        ''|\#*) continue ;;
+    esac
+    fetch "$kind" "$name" "$version" "$sha"
+done < "$LOCK"
 XKBCOMMON=$(awk '$1=="apk" && $2=="libxkbcommon" {print $3}' "$LOCK")
 XKBCONFIG=$(awk '$1=="apk" && $2=="xkeyboard-config" {print $3}' "$LOCK")
 SRCVER=$(awk '$1=="src" && $2=="xkeyboard-config" {print $3}' "$LOCK")
+APKS=$(awk '$1=="apk" {printf "%s/work/%s-%s.apk", (n++ ? " " : ""), $2, $3}' "$LOCK")
 
 tar -xJf "$WORK/xkeyboard-config-$SRCVER.tar.xz" -C "$WORK" "xkeyboard-config-$SRCVER/COPYING"
 cp "$WORK/xkeyboard-config-$SRCVER/COPYING" "$OUT/LICENSE"
 
 # lumen name, --model, --layout, --variant, --options (ARCHITECTURE's table).
 # colemak gets lv3:ralt_alt,caps:capslock: us(colemak) makes Right Alt
-# ISO_Level3_Shift and Caps Lock BackSpace, but
-# Lumen's colemak has no AltGr layer, reports Right Alt as Alt (Mod1) and
-# toggles Caps Lock.
+# ISO_Level3_Shift and Caps Lock BackSpace, but Lumen's colemak has no AltGr
+# layer, reports Right Alt as Alt (Mod1) and toggles Caps Lock.
+# Note: jp's <CAPS> is [Eisu_toggle, Caps_Lock] in jp106, while Lumen reports
+# Lock on a plain press; letters still match the terminal.
 LAYOUTS="us:pc105:us:: uk:pc105:gb:: de:pc105:de:: fr:pc105:fr:: no:pc105:no:: se:pc105:se:: jp:jp106:jp:: dvorak:pc105:us:dvorak: colemak:pc105:us:colemak:lv3:ralt_alt,caps:capslock"
 
+# Fetch xkbcli's unpinned runtime dependencies into a fresh local apk cache,
+# installing only the lock's .apk files (not any stale /work/*.apk).
+rm -rf "$WORK/cache"
+mkdir -p "$WORK/cache"
 docker run --rm --platform linux/amd64 \
+    -v "$PWD/$WORK:/work" \
+    -e APKS="$APKS" \
+    "$IMAGE" sh -euc '
+        # shellcheck disable=SC2086
+        apk add --cache-dir /work/cache --allow-untrusted $APKS >/dev/null
+    '
+
+# Compile all keymaps offline (--network none) from the locked .apk files and cache.
+docker run --rm --network none --platform linux/amd64 \
     -v "$PWD/$WORK:/work" -v "$PWD/$OUT:/out" \
-    -e LAYOUTS="$LAYOUTS" -e XKBCOMMON="$XKBCOMMON" -e XKBCONFIG="$XKBCONFIG" \
-    alpine:3.21 sh -euc '
-        apk add --no-cache --allow-untrusted /work/*.apk >/dev/null
+    -e APKS="$APKS" -e LAYOUTS="$LAYOUTS" -e XKBCOMMON="$XKBCOMMON" -e XKBCONFIG="$XKBCONFIG" \
+    "$IMAGE" sh -euc '
+        # shellcheck disable=SC2086
+        apk add --no-network --cache-dir /work/cache --allow-untrusted $APKS >/dev/null
         for spec in $LAYOUTS; do
             IFS=: read -r name model layout variant options <<SPEC
 $spec

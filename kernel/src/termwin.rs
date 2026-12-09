@@ -982,13 +982,19 @@ fn owner(mut h: WindowHandle, shared: Arc<Shared>, shell: sched::JoinHandle) {
     'events: loop {
         let (deadline, animating) =
             if view.focused { (Some(view.next_blink), Animating::Yes) } else { (None, Animating::No) };
-        if let Wait::Event(e) = h.wait_event_until(deadline, animating)
-            && view.take(&mut h, &shared, &mut input, e)
-        {
-            break;
+        if let Wait::Event(e) = h.wait_event_until(deadline, animating) {
+            if e.is_hover() {
+                continue;
+            }
+            if view.take(&mut h, &shared, &mut input, e) {
+                break;
+            }
         }
         // Everything pending, then one drawing.
         while let Some(e) = h.next_event() {
+            if e.is_hover() {
+                continue;
+            }
             if view.take(&mut h, &shared, &mut input, e) {
                 break 'events;
             }
@@ -1083,12 +1089,18 @@ fn pty_owner(mut h: WindowHandle, shared: Arc<Shared>, mut master: MasterGuard, 
         let (deadline, animating) =
             if view.focused { (Some(view.next_blink), Animating::Yes) } else { (None, Animating::No) };
         let mut input = Input::Pty { tty: master.tty(), pending: &mut pending };
-        if let Wait::Event(e) = h.wait_event_until(deadline, animating)
-            && view.take(&mut h, &shared, &mut input, e)
-        {
-            break;
+        if let Wait::Event(e) = h.wait_event_until(deadline, animating) {
+            if e.is_hover() {
+                continue;
+            }
+            if view.take(&mut h, &shared, &mut input, e) {
+                break;
+            }
         }
         while let Some(e) = h.next_event() {
+            if e.is_hover() {
+                continue;
+            }
             if view.take(&mut h, &shared, &mut input, e) {
                 break 'events;
             }

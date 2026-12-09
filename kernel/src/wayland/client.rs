@@ -114,6 +114,8 @@ pub(super) struct Mapped {
     pub(super) handle: WindowHandle,
     /// Copy inputs the window's pixels are valid for; None requires a full copy on attach.
     copy_key: Option<CopyKey>,
+    /// Clipped window-geometry origin in surface-local coordinates at the latest commit.
+    geometry_origin: (i32, i32),
     bytes: usize,
     counters: Arc<Counters>,
 }
@@ -149,8 +151,8 @@ pub(super) struct Surface {
     callbacks: Vec<u32>,
     /// Frame callbacks paired with the commit sequence they await.
     waiting: Vec<(u32, u64)>,
-    /// Cursor-surface callbacks paired with `(target_surface_id, commit_seq)`.
-    cursor_waiting: Vec<(u32, u32, u64)>,
+    /// Cursor-surface callbacks paired with `(callback, target_surface_id, target_window_id, commit_seq)`.
+    cursor_waiting: Vec<(u32, u32, u32, u64)>,
     /// Unmap generation: older configure serials remain ackable but cannot enable this map.
     map_epoch: u64,
     commits: u64,
@@ -604,7 +606,7 @@ impl Client {
                     .callbacks
                     .drain(..)
                     .chain(s.waiting.drain(..).map(|(id, _)| id))
-                    .chain(s.cursor_waiting.drain(..).map(|(id, _, _)| id))
+                    .chain(s.cursor_waiting.drain(..).map(|(id, _, _, _)| id))
                 {
                     self.delete(callback)?;
                 }
@@ -861,7 +863,7 @@ impl Client {
                 self.release_buffer(&attached)?;
             }
             for callback in s.callbacks.drain(..) {
-                self.done(callback, (crate::time::now_ns() / 1_000_000) as u32)?;
+                self.done(callback, super::seat::now_ms())?;
             }
             return Ok(());
         }
@@ -911,7 +913,13 @@ impl Client {
                     }
                 };
             log::info!(target: "wayland", "client pid {}: window {} opened ({})", self.pid, handle.id(), EscapedField(s.title()));
-            s.mapped = Some(Mapped { handle, copy_key: None, bytes, counters: self.counters.clone() });
+            s.mapped = Some(Mapped {
+                handle,
+                copy_key: None,
+                geometry_origin: (geometry.x, geometry.y),
+                bytes,
+                counters: self.counters.clone(),
+            });
             self.opens += 1;
         } else if resized {
             let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
@@ -930,6 +938,7 @@ impl Client {
             mapped.bytes = bytes;
         }
         let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
+        mapped.geometry_origin = (geometry.x, geometry.y);
         let full_copy = mapped.copy_key != Some(copy_key);
         let mut damage = Region::new((w as i32, h as i32));
         if full_copy {
@@ -1001,12 +1010,13 @@ impl Client {
             && let Some(State::Surface(target_s)) = self.states.get_mut(&target)
             && let Some(mapped) = target_s.mapped.as_mut()
         {
+            let target_wid = mapped.handle.id();
             let seq = mapped.handle.commit(&[]);
             mapped.handle.request_present();
-            s.cursor_waiting.extend(s.callbacks.drain(..).map(|cb| (cb, target, seq)));
+            s.cursor_waiting.extend(s.callbacks.drain(..).map(|cb| (cb, target, target_wid, seq)));
             return Ok(());
         }
-        let now = (crate::time::now_ns() / 1_000_000) as u32;
+        let now = super::seat::now_ms();
         for callback in s.callbacks.drain(..) {
             self.done(callback, now)?;
         }
@@ -1025,70 +1035,92 @@ impl Client {
         for sid in surfaces {
             self.with_surface(sid, |c, s| {
                 let mut focused_requests = Vec::new();
-                while let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
-                    match event {
-                        WindowEvent::FocusGained => {
-                            s.focused = true;
-                            c.configure(s)?;
-                            c.seat_keyboard_enter(sid)?;
-                        }
-                        WindowEvent::FocusLost => {
-                            s.focused = false;
-                            c.configure(s)?;
-                            c.seat_keyboard_leave(sid)?;
-                        }
-                        WindowEvent::Lost => {
-                            c.seat_keyboard_leave(sid)?;
-                            c.seat_pointer_leave(sid)?;
-                        }
-                        WindowEvent::Key(ke) => {
-                            c.seat_key(sid, s.focused, ke)?;
-                        }
-                        WindowEvent::PointerEnter { x, y } => {
-                            c.seat_pointer_enter(sid, x, y)?;
-                        }
-                        WindowEvent::PointerLeave => {
-                            c.seat_pointer_leave(sid)?;
-                        }
-                        WindowEvent::PointerMove { x, y, .. } => {
-                            c.seat_pointer_motion(sid, x, y)?;
-                        }
-                        WindowEvent::PointerDown { x, y, button, .. } => {
-                            c.seat_pointer_button(sid, x, y, button, true)?;
-                        }
-                        WindowEvent::PointerUp { x, y, button, .. } => {
-                            c.seat_pointer_button(sid, x, y, button, false)?;
-                        }
-                        WindowEvent::Close => {
-                            if let Some(top) = s.top {
-                                c.event(top, 1, vec![])?;
+                let drain_result: Result<()> = (|| {
+                    while let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
+                        let (gx, gy) = s.mapped.as_ref().map_or((0, 0), |m| m.geometry_origin);
+                        match event {
+                            WindowEvent::FocusGained => {
+                                s.focused = true;
+                                c.configure(s)?;
+                                c.seat_keyboard_enter(sid)?;
                             }
-                        }
-                        WindowEvent::Request(request) => {
-                            if let Ok(started) = request.start() {
-                                use lumen_ui::{Action, InvokeError, Role, Served};
-                                let served = if started.node() != s.node.get() {
-                                    Served::Error(InvokeError::NoNode)
-                                } else {
-                                    match started.action() {
-                                        Action::Focus => {
-                                            if let Some(mapped) = &s.mapped {
-                                                c.hub.desktop.focus(mapped.handle.id());
+                            WindowEvent::FocusLost => {
+                                s.focused = false;
+                                c.configure(s)?;
+                                c.seat_keyboard_leave(sid)?;
+                            }
+                            WindowEvent::Lost => {
+                                c.seat_keyboard_leave(sid)?;
+                                c.seat_pointer_leave(sid)?;
+                            }
+                            WindowEvent::Key(ke) => {
+                                c.seat_key(sid, s.focused, ke)?;
+                            }
+                            WindowEvent::PointerEnter { x, y } => {
+                                c.seat_pointer_enter(sid, x.saturating_add(gx), y.saturating_add(gy))?;
+                            }
+                            WindowEvent::PointerLeave => {
+                                c.seat_pointer_leave(sid)?;
+                            }
+                            WindowEvent::PointerMove { x, y, .. } => {
+                                c.seat_pointer_motion(sid, x.saturating_add(gx), y.saturating_add(gy))?;
+                            }
+                            WindowEvent::PointerDown { x, y, button, .. } => {
+                                c.seat_pointer_button(sid, x.saturating_add(gx), y.saturating_add(gy), button, true)?;
+                            }
+                            WindowEvent::PointerUp { x, y, button, .. } => {
+                                c.seat_pointer_button(sid, x.saturating_add(gx), y.saturating_add(gy), button, false)?;
+                            }
+                            WindowEvent::Close => {
+                                if let Some(top) = s.top {
+                                    c.event(top, 1, vec![])?;
+                                }
+                            }
+                            WindowEvent::Request(request) => {
+                                if let Ok(started) = request.start() {
+                                    use lumen_ui::{Action, InvokeError, Role, Served};
+                                    let res = if started.node() != s.node.get() {
+                                        Ok(Served::Error(InvokeError::NoNode))
+                                    } else {
+                                        match started.action() {
+                                            Action::Focus => {
+                                                if let Some(mapped) = &s.mapped {
+                                                    c.hub.desktop.focus(mapped.handle.id());
+                                                }
+                                                // Answer after draining the resulting FocusGained event.
+                                                focused_requests.push(started);
+                                                continue;
                                             }
-                                            // Answer after draining the resulting FocusGained event.
-                                            focused_requests.push(started);
-                                            continue;
+                                            Action::Type(text) => c.surface_type(sid, s, text),
+                                            Action::Key(name) => c.surface_key(sid, s, name),
+                                            other => {
+                                                Ok(Served::Error(InvokeError::NotAllowed(Role::Surface, other.kind())))
+                                            }
                                         }
-                                        Action::Type(text) => c.surface_type(sid, s, text)?,
-                                        Action::Key(name) => c.surface_key(sid, s, name)?,
-                                        other => Served::Error(InvokeError::NotAllowed(Role::Surface, other.kind())),
+                                    };
+                                    match res {
+                                        Ok(served) => started.finish(crate::ui::Answer::Ran(served)),
+                                        Err(fault) => {
+                                            started.finish(crate::ui::Answer::Ran(Served::Failed(String::from(
+                                                "client disconnected",
+                                            ))));
+                                            return Err(fault);
+                                        }
                                     }
-                                };
-                                started.finish(crate::ui::Answer::Ran(served));
+                                }
                             }
+                            WindowEvent::Theme(_) => {}
                         }
-                        WindowEvent::Theme(_) => {}
                     }
+                    Ok(())
+                })();
+                if let Err(fault) = drain_result {
+                    for request in focused_requests {
+                        request.finish(crate::ui::Answer::Ran(lumen_ui::Served::Failed(String::from(
+                            "client disconnected",
+                        ))));
+                    }
+                    return Err(fault);
                 }
                 s.publish(c.pid);
                 for request in focused_requests {
@@ -1107,7 +1139,7 @@ impl Client {
                 while i < s.waiting.len() {
                     if s.waiting[i].1 <= presented {
                         let (callback, _) = s.waiting.remove(i);
-                        c.done(callback, (crate::time::now_ns() / 1_000_000) as u32)?;
+                        c.done(callback, super::seat::now_ms())?;
                         s.frames = s.frames.wrapping_add(1);
                         c.counters.frames.fetch_add(1, Ordering::AcqRel);
                     } else {
@@ -1117,14 +1149,16 @@ impl Client {
                 s.publish(c.pid);
                 let mut ci = 0;
                 while ci < s.cursor_waiting.len() {
-                    let (cb, target, seq) = s.cursor_waiting[ci];
-                    let target_presented = match c.states.get(&target) {
-                        Some(State::Surface(ts)) => ts.mapped.as_ref().map(|m| m.handle.presented()),
+                    let (cb, target_sid, target_wid, seq) = s.cursor_waiting[ci];
+                    let target_presented = match c.states.get(&target_sid) {
+                        Some(State::Surface(ts)) => {
+                            ts.mapped.as_ref().filter(|m| m.handle.id() == target_wid).map(|m| m.handle.presented())
+                        }
                         _ => None,
                     };
                     if target_presented.is_none_or(|p| seq <= p) {
                         s.cursor_waiting.remove(ci);
-                        c.done(cb, (crate::time::now_ns() / 1_000_000) as u32)?;
+                        c.done(cb, super::seat::now_ms())?;
                     } else {
                         ci += 1;
                     }
@@ -1132,7 +1166,9 @@ impl Client {
                 Ok(())
             })?;
         }
-        Ok(())
+        // The queue drops a release whose press it never saw (a modifier pressed
+        // in another window), so reconcile with the live modifiers on every pass.
+        self.seat_sync_modifiers()
     }
     fn run_loop(&mut self) -> Fault {
         let mut buf = vec![0; 4096];

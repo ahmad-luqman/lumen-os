@@ -91,7 +91,9 @@ pub enum Delivery {
         x: i32,
         y: i32,
     },
-    /// The pointer left this window's client area.
+    /// The pointer left this window's client area (also sent on pause, pointer
+    /// gap and minimize while the pointer stays put; never sent on close or
+    /// while a grab is held outside).
     PointerLeave(WindowId),
     /// `button` went down; `buttons` is everything held now (with it).
     PointerDown {
@@ -618,9 +620,7 @@ impl Wm {
         self.end_gesture_on(id);
         if self.hovered == Some(id) {
             self.hovered = None;
-            if !self.paused {
-                out.deliveries.push(Delivery::PointerLeave(id));
-            }
+            out.deliveries.push(Delivery::PointerLeave(id));
         }
         if self.focused == Some(id) {
             let next = self.front();
@@ -742,6 +742,7 @@ impl Wm {
                 if let Some(h) = self.hovered.take() {
                     out.deliveries.push(Delivery::PointerLeave(h));
                 }
+                self.pointer_seen = false;
                 self.ignore_held();
             }
             Interruption::KeyGap if grabbing => self.gesture = Gesture::Ignore,
@@ -781,7 +782,6 @@ impl Wm {
         if self.paused {
             return out;
         }
-        self.pointer_seen = true;
         if p.after_overrun {
             out.merge(self.interrupt(Interruption::Gap));
             // A button down in this event went down in the frames lost:
@@ -790,6 +790,7 @@ impl Wm {
                 self.gesture = Gesture::Held;
             }
         }
+        self.pointer_seen = true;
         let pressed = p.buttons.without(self.held);
         let released = self.held.without(p.buttons);
         let moved = (p.x, p.y) != self.last;

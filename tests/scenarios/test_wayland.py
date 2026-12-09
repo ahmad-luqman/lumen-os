@@ -203,14 +203,24 @@ def test_probe_pixels_and_protocol_errors(boot, tmp_path):
 
 
 def _lines_in_order(text: str, wanted: list[str]) -> bool:
-    """Whether `term text`'s rows (each printed after a `|`) hold `wanted` in order."""
+    """Whether `term text`'s rows (each printed after a `|`) hold `wanted` in order.
+
+    An entry starting with `re:` is matched as a full-line regular expression.
+    """
     lines = [line.removeprefix("|").strip() for line in text.splitlines()]
     pos = 0
     for want in wanted:
-        try:
-            pos = lines.index(want, pos) + 1
-        except ValueError:
-            return False
+        if want.startswith("re:"):
+            pat = re.compile(want.removeprefix("re:"))
+            found = next((i for i in range(pos, len(lines)) if pat.fullmatch(lines[i])), None)
+            if found is None:
+                return False
+            pos = found + 1
+        else:
+            try:
+                pos = lines.index(want, pos) + 1
+            except ValueError:
+                return False
     return True
 
 
@@ -232,12 +242,12 @@ def test_seat_delivers_keys_and_pointer(boot, tmp_path):
     if "focused" not in row["state"]:
         reply = gui.invoke(m, row["id"], "focus", animating=True)
         assert reply.row is not None and "focused" in reply.row["state"], reply
-    # Step 1: ready wl_probe, then kbd-enter once focused.
+    # Step 1: ready wl_probe, mapped keymap check, then kbd-enter once focused.
     gui.wait_for(
         m,
-        "ready then kbd-enter",
+        "ready, keymap ok, then kbd-enter",
         lambda: run(m, f"term text {wid}"),
-        lambda text: _lines_in_order(text, ["ready wl_probe", "kbd-enter"]),
+        lambda text: _lines_in_order(text, ["ready wl_probe", r"re:keymap \d+ ok", "kbd-enter"]),
         60,
     )
     # Step 2: QMP send-key a gives key 30 1 and key 30 0.
@@ -251,7 +261,8 @@ def test_seat_delivers_keys_and_pointer(boot, tmp_path):
     )
     # Step 3: QMP click in the window gives ptr-enter, button 272 1, button 272 0.
     x, y, w, h = gui.bounds(row)
-    gui.click(m, x + w // 2, y + h // 2)
+    click_x, click_y = x + w // 2, y + h // 2
+    gui.click(m, click_x, click_y)
     gui.wait_for(
         m,
         "pointer enter and click delivered",
@@ -269,7 +280,12 @@ def test_seat_delivers_keys_and_pointer(boot, tmp_path):
         lambda text: _lines_in_order(text, ["key 35 1", "key 35 0", "key 23 1", "key 23 0"]),
         60,
     )
-    # Step 5: focusing another window gives kbd-leave and ptr-leave.
+    # Step 5: raising the terminal covers the click point, so hover emits ptr-leave
+    # (FocusLost itself only emits kbd-leave).
+    tx, ty, tw, th = gui.bounds(terminal_root)
+    assert tx <= click_x < tx + tw and ty <= click_y < ty + th, (
+        f"terminal frame {(tx, ty, tw, th)} does not cover click point {(click_x, click_y)}"
+    )
     gui.invoke(m, terminal_root["id"], "focus", animating=True)
     gui.wait_for(
         m,
@@ -285,8 +301,10 @@ def test_seat_delivers_keys_and_pointer(boot, tmp_path):
         lambda rows: bool(rows) and "focused" not in rows[0]["state"],
         60,
     )
-    # Step 6: ui invoke <surface> type x on the unfocused window answers Failed: not focused.
+    # Step 6: ui invoke <surface> type x on the unfocused window answers Failed: not focused
+    # and emits no key event for x (evdev 45).
     reply = gui.invoke(m, row["id"], "type", "x", animating=True)
     assert reply.row is None and reply.message == "ui invoke: not focused", reply
+    assert "key 45 1" not in run(m, f"term text {wid}")
     run(m, "wayland stop", 60)
     wait_gone(m)
