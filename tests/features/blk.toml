@@ -10,7 +10,7 @@ tests = [
 ]
 
 [[feature]]
-name = "`virtio-blk` MSI-X PCI driver (`kernel/src/blk/`) and `blk` shell command: bounded `MAX_BLK_DEVICES = 4` static doorbell pool (declining 5th+ device cleanly), `VERSION_1`/`RO`/`BLK_SIZE`/`FLUSH` negotiation, direct `VirtQueue` + `SleepMutex` + two-stage waits (#688: warn once at 5 s, poll every 5 s, log slow completion, retire at 120 s), `<= 4 KiB` multi-chunk transfers, `used_len` + status completion checks, sector read/write/flush persistence across QEMU reboots, and read-only enforcement"
+name = "MSI programming; `virtio-blk` MSI-X PCI driver (`kernel/src/blk/`) and `blk` shell command: bounded `MAX_BLK_DEVICES = 4` static doorbell pool (declining 5th+ device cleanly), `VERSION_1`/`RO`/`BLK_SIZE`/`FLUSH` negotiation, direct `VirtQueue` + `SleepMutex` + two-stage waits (#688: warn once at 5 s, poll every 5 s, log slow completion, retire at 120 s), `<= 4 KiB` multi-chunk transfers, `used_len` + status completion checks, sector read/write/flush persistence across QEMU reboots, and read-only enforcement"
 milestone = "M7"
 tests = [
     "ktest:lumen_kernel::blk::virtio_blk_reads_writes_flushes_and_checks_bounds",

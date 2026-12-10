@@ -36,3 +36,9 @@ def packages(tmp_path):
 def packages_readonly(tmp_path_factory):
     """Module-scoped synthetic APK fixture; callers must not mutate its files."""
     return _make_packages(tmp_path_factory.mktemp("packages"))
+
+
+@pytest.fixture(autouse=True)
+def isolated_hw_profile(monkeypatch):
+    """Harness defaults do not inherit a developer's hardware profile."""
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)

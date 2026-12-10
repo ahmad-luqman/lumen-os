@@ -1,4 +1,4 @@
-//! MSI-X for a claimed function (docs/ARCHITECTURE.md, section 7,
+//! MSI and MSI-X for a claimed function (docs/ARCHITECTURE.md, section 7,
 //! "Interrupts for devices: MSI-X"): one vector per device, to the boot
 //! CPU, fixed delivery.
 //!
@@ -6,8 +6,8 @@
 //! ([`MsiError::AlreadyAllocated`], recorded in its registry slot as soon
 //! as an IDT vector is claimed, before any write to the device), it claims
 //! an IDT vector with its handler (`idt::claim_msi_vector`), programs table
-//! entry 0 **masked**, sets MSI-X Enable (Function Mask clear) in Message
-//! Control and INTx-disable in the command register, and hands out an
+//! entry 0 **masked** after clearing and reading back leftover MSI Enable,
+//! sets MSI-X Enable (Function Mask clear) in Message Control and INTx-disable in the command register, and hands out an
 //! [`MsiVector`], through which alone the entry is unmasked. The MSI-X
 //! capability is the one enumeration found (`caps.find(id::MSIX)`), never a
 //! caller's offset, and its table is reached through the claimed BAR's
@@ -20,6 +20,11 @@
 //! bus mastering off (so it can't send the message, a memory write); one
 //! that declines after `msix` is recorded as failed instead (`pci::probed`),
 //! since MSI-X stays enabled on it.
+//!
+//! [`DeviceResources::interrupt`] prefers MSI-X. Only when MSI-X is absent
+//! does it invoke the private MSI-only helper, using the host-tested MSI
+//! register sequence. Both mechanisms share the one-vector claim and retain
+//! their kind even if programming fails; an unmasked MSI may fire immediately.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -34,16 +39,15 @@ use super::{DeviceResources, set_command, with_ecam, with_slot};
 /// The table entry each device uses: one vector per device.
 const ENTRY: u16 = 0;
 
-/// A function's MSI-X state in its registry slot.
+/// A function's MSI/MSI-X state in its registry slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MsixState {
-    /// `msix` hasn't been called (or refused before claiming a vector).
+    /// Neither interrupt mechanism has claimed a vector.
     None,
     /// An IDT vector is claimed for it, but programming the device didn't
-    /// finish (MSI-X Enable didn't stick; the error names the vector):
-    /// never again.
-    Claimed,
-    /// Its entry is programmed and MSI-X enabled.
+    /// finish; the kind survives for the failed-probe diagnosis. Never retried.
+    Claimed(InterruptKind),
+    /// Its message is programmed and the recorded mechanism enabled.
     Programmed(InterruptRecord),
 }
 
@@ -104,14 +108,11 @@ pub enum MsiError {
     NoCapability,
     /// Its MSI-X capability can't be used.
     Capability(MsixProblem),
+    /// MSI validation or programming failed, including clearing leftover MSI Enable.
     MsiCapability(lumen_pci::msi::Error),
     /// The table isn't inside a mapped memory BAR of the function: its BAR
     /// indicator, offset and length.
-    Table {
-        bir: u8,
-        offset: u32,
-        len: u64,
-    },
+    Table { bir: u8, offset: u32, len: u64 },
     /// The function has its vector already (once per function).
     AlreadyAllocated,
     /// Every MSI vector is claimed.
@@ -123,15 +124,9 @@ pub enum MsiError {
     ApicIdTooLarge(u32),
     /// MSI-X Enable didn't stick: what Message Control reads after `wrote`
     /// (`vector` stays claimed: vectors are never freed).
-    NotEnabled {
-        vector: u8,
-        wrote: u16,
-        read: u16,
-    },
+    NotEnabled { vector: u8, wrote: u16, read: u16 },
     /// The entry still reads masked after it was unmasked.
-    StillMasked {
-        vector: u8,
-    },
+    StillMasked { vector: u8 },
 }
 
 impl fmt::Display for MsiError {
@@ -183,7 +178,7 @@ impl DeviceResources {
         let vector = crate::arch::idt::claim_msi_vector(handler).map_err(|_| MsiError::NoVector)?;
         // Recorded before the device is touched: whatever happens next, the
         // function has had its one try.
-        with_slot(addr, |s| s.msix = MsixState::Claimed);
+        with_slot(addr, |s| s.msix = MsixState::Claimed(InterruptKind::Msix));
         if let Some(msi) = info.caps.find(cap::id::MSI) {
             let control = with_ecam(|e| e.read16(addr, u16::from(msi.offset) + 2));
             if write_control(addr, msi.offset, control & !1) & 1 != 0 {
@@ -209,7 +204,7 @@ impl DeviceResources {
     }
 }
 
-/// Write Message Control of the MSI-X capability at `cap` (read, modify,
+/// Write Message Control of an MSI or MSI-X capability at `cap` (read, modify,
 /// write the dword: see the module doc) and read it back.
 fn write_control(addr: PciAddr, cap: u8, control: u16) -> u16 {
     let at = u16::from(cap);
@@ -292,9 +287,10 @@ impl DeviceResources {
     pub fn interrupt(&mut self, handler: fn()) -> Result<MsiVector, MsiError> {
         if self.info.caps.find(cap::id::MSIX).is_some() { self.msix(handler) } else { self.msi(handler) }
     }
-    /// Reserve one vector before programming MSI; unmasked devices may interrupt immediately.
+    /// Program an MSI-only function, reached through `interrupt` after excluding MSI-X.
+    /// Unmasked devices may interrupt immediately.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "native driver entry point"))]
-    pub fn msi(&mut self, handler: fn()) -> Result<MsiVector, MsiError> {
+    fn msi(&mut self, handler: fn()) -> Result<MsiVector, MsiError> {
         let addr = self.info.addr;
         if with_slot(addr, |s| s.msix != MsixState::None).expect("claimed") {
             return Err(MsiError::AlreadyAllocated);
@@ -303,7 +299,7 @@ impl DeviceResources {
         let apic = crate::smp::online_lapic_id(0).ok_or(MsiError::BootCpuOffline)?;
         let apic = u8::try_from(apic).map_err(|_| MsiError::ApicIdTooLarge(apic))?;
         let vector = crate::arch::idt::claim_msi_vector(handler).map_err(|_| MsiError::NoVector)?;
-        with_slot(addr, |s| s.msix = MsixState::Claimed);
+        with_slot(addr, |s| s.msix = MsixState::Claimed(InterruptKind::Msi));
         let mask = with_ecam(|e| lumen_pci::msi::program(e, addr, found.offset, Message::fixed(apic, vector)))
             .map_err(MsiError::MsiCapability)?;
         with_slot(addr, |s| {
@@ -502,8 +498,8 @@ crate::ktest!(
         vector.unmask().map_err(|_| "edu unmask")?;
         let cmd = res.config().read16(addr, lumen_pci::reg::COMMAND);
         res.config().write_command(addr, cmd | command::BUS_MASTER);
-        let mut a = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).map_err(|_| "A")?;
-        let mut b = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).map_err(|_| "B")?;
+        let mut a = DmaRun::alloc(1, DmaLimit::Below(1 << 28), DmaOwner::Device(addr)).map_err(|_| "A")?;
+        let mut b = DmaRun::alloc(1, DmaLimit::Below(1 << 28), DmaOwner::Device(addr)).map_err(|_| "B")?;
         // Even if the harness loses dma_mask=0xffffffffffffffff, edu's
         // default 28-bit mask must not redirect DMA into unrelated memory.
         kassert!(a.phys() + a.len() as u64 <= 1 << 28);

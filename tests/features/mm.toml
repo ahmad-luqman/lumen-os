@@ -383,4 +383,5 @@ tests = [
     "ktest:lumen_kernel::pci::*interrupt_prefers_msix*",
     "ktest:lumen_kernel::shell::sysinfo::irqs_formats_msi_record",
     "ktest:lumen_kernel::pci::dma_probe_stop_wins_bound_declined_and_restore_race",
+    "ktest:lumen_kernel::pci::msi_decline_names_claimed_and_programmed_kind",
 ]

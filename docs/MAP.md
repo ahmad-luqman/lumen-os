@@ -250,7 +250,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   on errors; `desktop tick` moves it a minute ahead), its `taskbar` owner thread
   (`lumen.taskbar_wake_delay_ms=` holds back a poke's handling, for the scenarios). `klog.rs`: logger (and the ring `dmesg` reads; ktest kernels: `hold_repeats`, a sweep's repeated lines kept off serial, summarized, #347). `rtc.rs`: the CMOS RTC (`date`, `now_quiet` for pollers; `arch/x86_64/cmos.rs` its ports). `symbols.rs`: symbol lookup.
   `mm/dma.rs` (#719): `DmaRun`, `Attempt` probe accounting, completion/free/leak
-  policy, independent 256-run CpuOnly/virtio and native Device budgets.
+  policy, independent 256-run CpuOnly/virtio and native Device budgets,
+  bounded physical end addresses (`Below`), and local-table CPU budget tests.
   `frame::alloc_contiguous_below` uses lumen-mm's bounded first-fit allocation.
   `mm/frame.rs`: physical frame allocator, its reservations, `OwnedFrame`,
   (#557: `mm/stack.rs::live_frames` counts live kernel-stack frames for leak
@@ -450,7 +451,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   owned slots match before/after except newly added mappings, #517); `pci/msix.rs`: a claimed function's MSI-X
   vector (`DeviceResources::msix`, `MsixVector`); #719 adds MSI sequencing
   through `lumen-pci::msi::program`, `MsiVector`, `InterruptRecord`,
-  `interrupt_vectors`, MSI-X preference, and edu/megasas ktests. `drivers.rs`: the driver table (`DRIVERS`) and
+  `interrupt_vectors`, MSI-X preference, typed interrupt claims, and edu/megasas ktests.
+  #719 serializes claim command writes with DMA stops and retires stopped Free slots. `drivers.rs`: the driver table (`DRIVERS`) and
   `probe_all` (declines, the MSI-X vector and readiness checks). `virtio.rs`: the adapter for
   `virtio-drivers` (the `Hal`: DMA runs from the frame allocator, bounce
   buffers holding `mm::dma::DmaRun`s (#719), probe status; #473 adds allocation-free sharing/unsharing of
@@ -475,7 +477,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the bus-independent registry (`RegisteredBlock`, `BlkEntry`, monotonic ids,
   `devices`, `device`), `PartitionDevice`, GPT scanning before atomic publication,
   and each mountable entry's `BlockCache<Arc<dyn BlockDevice>>` (GPT parents
-  and scan-I/O failures have no cache and refuse raw writes;
+  and scan-I/O failures have no cache and refuse raw writes with distinct reasons;
   `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
@@ -595,10 +597,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   tables (`KernelVfsTables`: lumen-vfs's `VfsTables` on `SleepMutex`;
   `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (recognises snapshot stores by
   `lumen-snap` magic without formatting, pairs and runs boot recovery via `SnapDevice::open_and_recover`
-  before mounting the first ext4 virtio-blk volume at `/`, mounts a marked base with no matching store
+  before mounting the first ext4 entry in `BlkAddr` order (whole disks and partitions) at `/`, mounts a marked base with no matching store
   read-only, clears `clean` on rw mount, exposes `root_ext4()`, else falls back to tmpfs root; `/tmp`, `/dev`,
   `/dev/pts` (#388), `/dev/shm` (a 1777 tmpfs on `DevId::DEV_SHM`, #433),
-  `/proc` over it), `vfs/snap_gate.rs` (per-volume `SnapGate`, `GateGuard`, non-`Clone` `GateClosed`,
+  `/proc` over it). #719: `vfs::init` selects roots by exact PARTUUID when supplied,
+  pairs selected roots only with snapshot stores on the same parent disk, and
+  uses ERROR plus tmpfs for invalid or unmountable selections. `vfs/snap_gate.rs` (per-volume `SnapGate`, `GateGuard`, non-`Clone` `GateClosed`,
   closer serialization, 10 s `EBUSY` drain timeout, per-thread depth slots on `sched::Thread`,
   entered by ext4 VFS ops and `linux::exec::Image::parse` and `try_enter`ed by `user_vm`'s fault path with `FaultResult::Retry` and
   `write_protect_file_mappings` plus `ext4::reclaim_dirty_pages`; `ext4::TripCause::{Device,StoreFull,Corrupt}` with escalation from `StoreFull` and reset on live `undo`),
@@ -1600,9 +1604,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (host-tested).
 - `crates/lumen-part` (#719): bounded GPT scanning and CRC-32, mixed-endian
   GUID text, the `BlkAddr` sort key, silent unused slots and used-entry GUID
-  validation. The first-34-LBA fixture is real sgdisk 1.0.10 output.
-  `vfs::init` selects roots in `BlkAddr` order or by exact PARTUUID and pairs
-  selected roots only with snapshot stores on the same parent disk.
+  validation, primary-error preservation, tiny-disk skips and extent-boundary
+  regression coverage. The first-34-LBA fixture is real sgdisk 1.0.10 output.
 
 - `crates/lumen-mm`: frame-allocator logic (bitmap), typed addresses, the
   page-table format and mapper (host-tested, incl. a model comparison), the

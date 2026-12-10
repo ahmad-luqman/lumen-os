@@ -178,4 +178,26 @@ mod tests {
             assert!(!cs.events.last().unwrap().0);
         }
     }
+    #[test]
+    fn msi_capability_end_boundaries() {
+        let addr = PciAddr::new(0, 0, 1, 0).unwrap();
+        for (offset, header, accepted) in [
+            (0xec, 0x1000005, true),
+            (0xf0, 0x1000005, false),
+            (0xf0, 0x800005, true),
+            (0xf4, 0x800005, false),
+            (0xf4, 5, true),
+        ] {
+            let mut cs = Cs { regs: [0; 64], events: Vec::new(), sticky: None };
+            cs.regs[offset as usize / 4] = header;
+            let result = program(&mut cs, addr, offset, Message::fixed(3, 0x91));
+            if accepted {
+                assert_eq!(result, Ok((header & 0x1000000 != 0).then_some(u16::from(offset) + 12)));
+                assert_eq!(cs.regs[offset as usize / 4] & (1 << 16), 1 << 16);
+            } else {
+                assert_eq!(result, Err(Error::Bounds));
+                assert!(cs.events.iter().all(|e| !e.0));
+            }
+        }
+    }
 }

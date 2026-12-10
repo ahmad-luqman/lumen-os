@@ -34,20 +34,25 @@ fn this_thread() -> Option<u64> {
     crate::sched::running_here().map(|(id, _)| id)
 }
 
+/// Exclusive physical end-address constraint on the whole run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "native DMA API for the next driver lanes"))]
 pub enum DmaLimit {
     Any,
     Below4G,
+    Below(u64),
 }
+/// Completion policy and independent allocation budget for an owned run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "native DMA API for the next driver lanes"))]
 pub enum DmaOwner {
     Device(PciAddr),
     CpuOnly,
 }
+/// Why no DMA run was allocated; failed reservations release their table slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DmaError {
+    ZeroPages,
     NoMemory,
     NoMemoryBelowLimit,
     TableFull,
@@ -55,10 +60,12 @@ pub enum DmaError {
 
 static PROBE: SpinLock<(u64, Option<Attempt>)> = SpinLock::new((0, None));
 // Reserve independent budgets: leaked native buffers must never starve virtio.
+// Virtio is the only production CpuOnly user: its TABLE < RUNS implies room here.
 const CPU_RUNS: usize = crate::virtio::RUNS;
 const NATIVE_RUNS: usize = 256;
 static RUNS: SpinLock<[Option<Option<Attempt>>; CPU_RUNS + NATIVE_RUNS]> =
     SpinLock::new([None; CPU_RUNS + NATIVE_RUNS]);
+/// Start accounting runs made by this probing thread or its newly spawned threads.
 pub fn begin_probe(addr: PciAddr) -> Attempt {
     let mut p = PROBE.lock();
     p.0 += 1;
@@ -66,6 +73,7 @@ pub fn begin_probe(addr: PciAddr) -> Attempt {
     p.1 = Some(a);
     a
 }
+/// Stop attributing newly allocated runs to the current probe.
 pub fn end_probe() {
     PROBE.lock().1 = None;
 }
@@ -80,6 +88,20 @@ pub fn outstanding_runs_of_function(addr: PciAddr) -> usize {
     RUNS.lock().iter().flatten().filter(|owner| owner.is_some_and(|a| a.addr == addr)).count()
 }
 
+fn reserve(
+    table: &mut [Option<Option<Attempt>>],
+    owner: DmaOwner,
+    attempt: Option<Attempt>,
+) -> Result<usize, DmaError> {
+    let range = match owner {
+        DmaOwner::CpuOnly => 0..CPU_RUNS,
+        DmaOwner::Device(_) => CPU_RUNS..CPU_RUNS + NATIVE_RUNS,
+    };
+    let slot = range.into_iter().find(|&i| table[i].is_none()).ok_or(DmaError::TableFull)?;
+    table[slot] = Some(attempt);
+    Ok(slot)
+}
+
 /// A zeroed, page-aligned run; unfinished device ownership disables bus mastering before reuse.
 #[derive(Debug)]
 #[must_use = "dropping an unfinished Device run stops the device DMA"]
@@ -92,30 +114,26 @@ pub struct DmaRun {
 }
 #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "native DMA API for the next driver lanes"))]
 impl DmaRun {
+    /// Allocate exclusive, zeroed contiguous pages satisfying the limit and owner budget.
     pub fn alloc(pages: usize, limit: DmaLimit, owner: DmaOwner) -> Result<Self, DmaError> {
-        if pages == 0 || pages.checked_mul(FRAME_SIZE as usize).is_none() {
+        if pages == 0 {
+            return Err(DmaError::ZeroPages);
+        }
+        if pages.checked_mul(FRAME_SIZE as usize).is_none() {
             return Err(DmaError::NoMemory);
         }
         let attempt = PROBE.lock().1.filter(Attempt::charges_this_thread);
-        let slot = {
-            let mut table = RUNS.lock();
-            let range = match owner {
-                DmaOwner::CpuOnly => 0..CPU_RUNS,
-                DmaOwner::Device(_) => CPU_RUNS..CPU_RUNS + NATIVE_RUNS,
-            };
-            let slot = range.into_iter().find(|&i| table[i].is_none()).ok_or(DmaError::TableFull)?;
-            table[slot] = Some(attempt);
-            slot
-        };
+        let slot = reserve(&mut *RUNS.lock(), owner, attempt)?;
         let first = match limit {
             DmaLimit::Any => frame::alloc_contiguous(pages, 1),
             DmaLimit::Below4G => frame::alloc_contiguous_below(pages, 1, 1 << 32),
+            DmaLimit::Below(limit) => frame::alloc_contiguous_below(pages, 1, limit),
         };
         let Some(first) = first else {
             RUNS.lock()[slot] = None;
             return Err(match limit {
                 DmaLimit::Any => DmaError::NoMemory,
-                DmaLimit::Below4G => DmaError::NoMemoryBelowLimit,
+                DmaLimit::Below4G | DmaLimit::Below(_) => DmaError::NoMemoryBelowLimit,
             });
         };
         let run = Self { first, count: pages, slot, owner, done: owner == DmaOwner::CpuOnly };
@@ -225,7 +243,8 @@ crate::ktest!(
 );
 crate::ktest!(
     fn dma_leaked_run_is_not_reused() {
-        let run = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::CpuOnly).map_err(|_| "alloc")?;
+        let addr = PciAddr::new(0, 0x80, 31, 7).ok_or("addr")?;
+        let run = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).map_err(|_| "alloc")?;
         let phys = run.phys();
         run.leak_for_failed_device("ktest deliberate leak");
         for _ in 0..16 {
@@ -249,33 +268,40 @@ fn stop_dma(addr: PciAddr) -> bool {
 crate::ktest!(
     fn dma_each_table_half_has_an_independent_budget() {
         let addr = PciAddr::new(0, 0x80, 31, 6).ok_or("addr")?;
-        for owner in [DmaOwner::Device(addr), DmaOwner::CpuOnly] {
-            let before = outstanding_runs();
-            let range = if owner == DmaOwner::CpuOnly { 0..CPU_RUNS } else { CPU_RUNS..CPU_RUNS + NATIVE_RUNS };
-            let available = {
-                let table = RUNS.lock();
-                range.filter(|&i| table[i].is_none()).count()
-            };
-            let mut held = alloc::vec::Vec::with_capacity(available);
-            for _ in 0..available {
-                let mut run = DmaRun::alloc(1, DmaLimit::Any, owner).map_err(|_| "fill half")?;
-                run.device_done(); // Fake device never sees these addresses.
-                held.push(run);
-            }
-            crate::kassert_eq!(DmaRun::alloc(1, DmaLimit::Any, owner).unwrap_err(), DmaError::TableFull);
-            let other = if owner == DmaOwner::CpuOnly { DmaOwner::Device(addr) } else { DmaOwner::CpuOnly };
-            let mut independent = DmaRun::alloc(1, DmaLimit::Any, other).map_err(|_| "other half starved")?;
-            independent.device_done();
-            drop(independent);
-            drop(held);
-            crate::kassert_eq!(outstanding_runs(), before);
+        // Exercise the CPU budget on a local table: live virtio must retain its slots.
+        let mut local = [None; CPU_RUNS + NATIVE_RUNS];
+        for i in 0..CPU_RUNS {
+            crate::kassert_eq!(reserve(&mut local, DmaOwner::CpuOnly, None), Ok(i));
         }
+        crate::kassert_eq!(reserve(&mut local, DmaOwner::CpuOnly, None), Err(DmaError::TableFull));
+        crate::kassert_eq!(reserve(&mut local, DmaOwner::Device(addr), None), Ok(CPU_RUNS));
+        let available = RUNS.lock()[CPU_RUNS..].iter().filter(|s| s.is_none()).count();
+        let mut held = alloc::vec::Vec::with_capacity(available);
+        for _ in 0..available {
+            let mut run = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).map_err(|_| "fill native half")?;
+            run.device_done(); // Fake device never sees these addresses.
+            held.push(run);
+        }
+        crate::kassert_eq!(DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).unwrap_err(), DmaError::TableFull);
+        let independent = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::CpuOnly).map_err(|_| "virtio half starved")?;
+        drop(independent);
+        drop(held);
+        crate::kassert_eq!(RUNS.lock()[CPU_RUNS..].iter().filter(|s| s.is_none()).count(), available);
         Ok(())
     }
 );
 crate::ktest!(
     fn dma_impossible_below_4g_releases_reserved_slot() {
+        use core::sync::atomic::Ordering;
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                frame::LOW_MEM.store(self.0, Ordering::Release);
+            }
+        }
+        let _restore = Restore(frame::LOW_MEM.load(Ordering::Acquire));
         let before = outstanding_runs();
+        crate::kassert_eq!(DmaRun::alloc(0, DmaLimit::Any, DmaOwner::CpuOnly).unwrap_err(), DmaError::ZeroPages);
         crate::kassert_eq!(
             DmaRun::alloc((1usize << 32) / FRAME_SIZE as usize + 1, DmaLimit::Below4G, DmaOwner::CpuOnly).unwrap_err(),
             DmaError::NoMemoryBelowLimit

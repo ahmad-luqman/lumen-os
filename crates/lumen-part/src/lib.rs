@@ -137,15 +137,19 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 
 /// Read primary GPT, falling back to the last LBA only after a protective MBR.
 /// `scratch` must be exactly one logical sector (at least 512 bytes). The reader
-/// fills that entire sector or returns an error. No heap allocation occurs.
+/// fills that entire sector or returns an error. Disks under three sectors
+/// return no table without I/O. No heap allocation occurs.
 pub fn scan(
     sectors: u64,
     scratch: &mut [u8],
     mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
     mut warn: impl FnMut(Warning),
 ) -> Result<Option<Table>, Error> {
-    if sectors < 3 || scratch.len() < 512 || !scratch.len().is_power_of_two() {
+    if scratch.len() < 512 || !scratch.len().is_power_of_two() {
         return Err(Error::Geometry);
+    }
+    if sectors < 3 {
+        return Ok(None);
     }
     read(0, scratch)?;
     if scratch[510..512] != [0x55, 0xaa] || !(0..4).any(|i| scratch[446 + 16 * i + 4] == 0xee) {
@@ -155,7 +159,11 @@ pub fn scan(
         Ok(t) => Ok(Some(t)),
         Err(Error::Io) => Err(Error::Io),
         Err(primary) => {
-            let mut t = header(sectors, sectors - 1, scratch, &mut read, &mut warn)?;
+            let mut t = match header(sectors, sectors - 1, scratch, &mut read, &mut warn) {
+                Ok(t) => t,
+                Err(Error::Io) => return Err(Error::Io),
+                Err(_) => return Err(primary),
+            };
             t.recovered = true;
             t.primary_error = Some(primary);
             Ok(Some(t))
@@ -361,9 +369,39 @@ mod tests {
     fn backup_requires_protective_mbr() {
         let mut d = disk(512);
         d[512] = 0;
-        let t = parse(&d, 512).unwrap().unwrap();
+        // Eight backup entries avoid the unrelated partition-cap warning.
+        let array_crc = crc32(&d[223 * 512..223 * 512 + 8 * 128]);
+        let h = &mut d[255 * 512..];
+        h[80..84].copy_from_slice(&8u32.to_le_bytes());
+        h[88..92].copy_from_slice(&array_crc.to_le_bytes());
+        h[16..20].fill(0);
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        let scan_warnings = |d: &[u8], warnings: &mut Vec<Warning>| {
+            scan(
+                256,
+                &mut [0; 512],
+                |lba, out| {
+                    out.copy_from_slice(&d[lba as usize * 512..(lba as usize + 1) * 512]);
+                    Ok(())
+                },
+                |w| warnings.push(w),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mut warnings = Vec::new();
+        let t = scan_warnings(&d, &mut warnings);
+        assert!(warnings.is_empty());
         assert!(t.recovered);
         assert_eq!(t.primary_error, Some(Error::Signature));
+        let h = &mut d[255 * 512..];
+        h[32..40].copy_from_slice(&2u64.to_le_bytes());
+        h[16..20].fill(0);
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        scan_warnings(&d, &mut warnings);
+        assert_eq!(warnings, [Warning::AlternateLba]);
         d[450] = 0;
         assert!(parse(&d, 512).unwrap().is_none());
         d[466] = 0xee;
@@ -401,7 +439,8 @@ mod tests {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                let at = 1024 + (seed as usize % 128) * 128 + 32 + ((seed >> 16) as usize % 16);
+                let field = if seed & 3 == 0 { 16 } else { 32 };
+                let at = 1024 + (seed as usize % 128) * 128 + field + ((seed >> 16) as usize % 16);
                 d[at] ^= (seed >> 32) as u8;
             }
             repair(&mut d);
@@ -624,11 +663,11 @@ mod tests {
             repair(&mut d);
             assert_eq!(primary(&d, &mut Vec::new()).unwrap().len, usize::from(valid));
         }
-        for (start, count) in [(40, 1), (41, 2)] {
+        for (start, count, swapped) in [(40, 1, false), (41, 2, false), (40, 1, true), (41, 2, true)] {
             let mut d = disk(512);
             d[1024..1024 + 16384].fill(0);
-            extent(&mut d, 0, 34, 40);
-            extent(&mut d, 1, start, 45);
+            extent(&mut d, usize::from(swapped), 34, 40);
+            extent(&mut d, usize::from(!swapped), start, 45);
             repair(&mut d);
             let mut warnings = Vec::new();
             assert_eq!(primary(&d, &mut warnings).unwrap().len, count);
@@ -715,5 +754,43 @@ mod tests {
             );
             assert_eq!(result.unwrap_err(), Error::Io);
         }
+    }
+    #[test]
+    fn blk_addr_display_namespace_and_partition() {
+        for (namespace, partition, expected) in [(0, 0, "00:04.0"), (1, 0, "00:04.0 n1"), (0, 2, "00:04.0 p2")] {
+            assert_eq!(format!("{}", BlkAddr { pci: "00:04.0", namespace, partition }), expected);
+        }
+    }
+    #[test]
+    fn single_usable_sector_is_accepted() {
+        let mut d = disk(512);
+        d[1024..1024 + 16384].fill(0);
+        extent(&mut d, 0, 34, 34);
+        d[560..568].copy_from_slice(&34u64.to_le_bytes());
+        repair(&mut d);
+        let mut warnings = Vec::new();
+        assert_eq!(primary(&d, &mut warnings).unwrap().len, 1);
+        assert!(warnings.is_empty());
+    }
+    #[test]
+    fn scan_geometry_and_tiny_disks() {
+        assert_eq!(
+            scan(64, &mut [0; 520], |_, _| panic!("invalid geometry read"), |_| {}).unwrap_err(),
+            Error::Geometry
+        );
+        for sectors in [0, 1, 2] {
+            assert!(
+                scan(sectors, &mut [0; 512], |_, _| panic!("tiny disk read"), |_| panic!("tiny disk warning"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+    #[test]
+    fn rejected_backup_preserves_primary_error() {
+        let mut d = disk(512);
+        d[528..532].fill(0);
+        d[255 * 512] = 0;
+        assert_eq!(parse(&d, 512).unwrap_err(), Error::HeaderCrc);
     }
 }

@@ -576,7 +576,7 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 
 | Flag | Effect |
 |---|---|
-| `lumen.root=PARTUUID=<guid>` | select exactly one GPT partition (case-insensitive GUID); bad value, no match, duplicate, not-ext4 or unmountable selections log an error and use tmpfs. Snapshot stores must share its parent disk. GPT parents refuse raw writes. |
+| `lumen.root=PARTUUID=<guid>` | select exactly one GPT partition (case-insensitive GUID); bad value, no match, duplicate, not-ext4 or unmountable selections log an error and use tmpfs. Snapshot stores must share its parent disk. GPT parents and disks unreadable at registration refuse raw writes, with distinct protection messages. |
 | `lumen.ansi` | full line editing on the serial shell |
 | `lumen.keymap=<name>` | keyboard layout: `us` (default), `uk`, `de`, `fr`, `no`, `se`, `jp`, `dvorak`, `colemak` |
 | `lumen.theme=<light\|dark>` | the desktop's theme at boot |

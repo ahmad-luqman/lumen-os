@@ -218,8 +218,11 @@ def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
 
     m = start()
     assert "first" in run(m, "vfstest cat /marker")
+    # A clean GPT disk logs nothing from blk (no skipped entries, no
+    # rejection); other subsystems' boot WARNs (ext4's RNG seed) are not ours.
     assert "ERROR" not in m.output
-    assert "GPT entry" not in m.output
+    assert "WARN  blk:" not in m.output
+    assert ": blk3 virtio-blk," in m.output
     finish(m)
     m = start(f"PARTUUID={str(second).upper()}")
     assert "second" in run(m, "vfstest cat /marker")
@@ -323,9 +326,6 @@ def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
     assert "attached clean snapshot store" not in m.output
     assert "second" in run(m, "vfstest cat /marker")
     finish(m)
-    with disk.open("r+b") as f:
-        f.seek(parts[0].first * 512 + 1024 + 0x38)
-        f.write(b"\0\0")
     m = start(f"PARTUUID={first}")
     assert f"ERROR vfs: lumen.root=PARTUUID={first}: not ext4" in m.output
     assert "mounted / (tmpfs," in m.output

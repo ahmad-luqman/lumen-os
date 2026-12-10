@@ -2814,10 +2814,10 @@ pipelines, `pipe.rs`; the deliberate faults, `crash.rs`; `trace runq` and
     polarity, destination, masked; an input no driver routed is shown only
     as masked; `no I/O APIC` without any, not tested), then the interrupts
     taken on each vector that took any, has a routed input or is a
-    device's MSI-X vector (`idt::vector_count`: `lumen_exception_dispatch`
+    device's MSI or MSI-X vector (`idt::vector_count`: `lumen_exception_dispatch`
     counts every vector, all CPUs together), with what the vector map uses
     it for, or for a device's MSI-X vector `msix <pci address> #<table
-    entry>` (`pci::interrupt_vectors`), listed with a count of 0 before it
+    entry>`, or `msi <pci address>` for MSI (`pci::interrupt_vectors`), listed with a count of 0 before it
     fires.
   - `lspci`: the PCI functions found at boot (`pci::devices`: address,
     vendor and device ids, class and device names, and the driver that
@@ -3758,7 +3758,8 @@ groundwork" below for programming order and unmasked-MSI readiness rules.
   the entry and Message Control encodings) and reaches it through the
   claimed BAR's mapping in the registry (no new `map_mmio`; a table outside
   a mapped memory BAR is `MsiError::Table`). It claims an IDT vector with
-  the handler, programs table entry 0 **masked** (Vector Control first,
+  the handler, first clears any leftover MSI Enable and reads it back
+  (`MsiError::MsiCapability(Readback)` on failure), then programs table entry 0 **masked** (Vector Control first,
   then the message: fixed delivery, physical destination, the boot CPU's
   local APIC id in the address, edge triggered, the vector in the data),
   sets MSI-X Enable with Function Mask clear in Message Control (read,
@@ -5397,7 +5398,7 @@ in lane P, so the driver lanes don't stack on each other.
   a disk holds can use up another disk's room.
   `WRITE_PROTECTED` moves into the entries.
 - **An entry** is
-  `{ id, kind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock>, cache: Option<Arc<SleepMutex<BlockCache<..>>>> }`:
+  `{ id, kind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock>, guid: Option<Guid>, protected: bool, scan_failed: bool, cache: Option<Arc<SleepMutex<BlockCache<..>>>> }`:
   - `kind` is `Virtio`, `Nvme` or `Partition { parent, index }`, with
     `index` the 1-based GPT table index (Linux's `sdaN`). `blk` prints
     these as `virtio`, `nvme` and `part`;
@@ -5417,7 +5418,8 @@ in lane P, so the driver lanes don't stack on each other.
 - **Registering.** `register` scans the disk for a GPT *before* publishing
   anything, outside the lock. It then publishes the disk and its
   partitions under one hold of the lock, so nothing sees a disk whose
-  partitions or cache decision are still pending.
+  partitions or cache decision are still pending. A disk failing the post-probe
+  recheck stays registered; callers observe its `is_failed()` state.
 - **The `blk` command.** `blk` gains a `kind` column. Its address column
   prints the PCI address, then `n<ns>` for an NVMe namespace and `p<n>`
   for a partition (e.g. `00:04.0 p2`).
@@ -5473,7 +5475,9 @@ byte 4096). What is read:
     silently. Any read error aborts the scan (including primary I/O failure,
     without backup recovery): publish the disk with no cache, protected and
     not mountable, with a WARN naming `blk<id>`. Other rejected GPTs warn as
-    `blk<id>: GPT rejected (<why>); using whole disk` after publication.
+    `blk<id>: GPT rejected (<why>); using whole disk` after publication, preserving
+    the primary error if the backup is also invalid. A backup I/O error still
+    protects the disk.
   - **What a partition is.** Each valid entry is a `PartitionDevice` that
     wraps the parent's `RegisteredBlock`, not its cache. It offsets every
     LBA by the start, with `lba.checked_add(count) <= len` and
@@ -5487,7 +5491,9 @@ byte 4096). What is read:
     only its partitions.
   - **Writes to the parent.** `blk write` to a disk that has registered
     partitions is refused, so a protected partition (#655) can't be written
-    through its parent.
+    through its parent. A disk unreadable at registration also refuses writes,
+    with `blk<id> was unreadable at registration and is protected`; GPT parents
+    retain `blk<id> is a GPT parent and is protected` (including empty valid GPTs).
 - **Choosing the root.** The rule is today's first-ext4-in-order, plus
   `lumen.root=PARTUUID=<guid>` on the command line.
   - **Matching.** The GUID text must be exactly the 36-character
@@ -5524,8 +5530,8 @@ impl DmaRun {
     pub fn device_done(&mut self);                  // the device holds no reference: Drop frees
     pub fn leak_for_failed_device(self, why: &str); // reserved for the boot, with a WARN
 }
-pub enum DmaLimit { Any, Below4G }   // Below4G: devices that can't address 64 bits (xHCI without AC64)
-pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
+pub enum DmaLimit { Any, Below4G, Below(u64) }   // Below4G: devices that can't address 64 bits (xHCI without AC64)
+pub enum DmaError { ZeroPages, NoMemory, NoMemoryBelowLimit, TableFull }
 ```
 
 - **The owner is chosen at allocation, so safety isn't opt-in.**
@@ -5542,7 +5548,10 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
   return after its address was programmed) is a bug or a failure.
   1. A `WARN` is printed, and the owner's bus mastering is turned off (read
      back).
-  2. mm::dma records the function. Each claim resets the stopped flag;
+  2. mm::dma records the function. A stopped Free slot becomes Failed
+     (`DMA forced bus mastering off after its probe`), attributed to its prior
+     driver or `-`. Claims refuse stopped slots and serialize their command
+     write and stopped check under PCI REGISTRY; the flag is never reset;
      `pci::probed` records both `Declined` and `Bound` as `Failed` with a WARN
      if DMA stopped, rechecking and restoring commands under its final registry hold so a racing
      stop cannot restore DMA after frames are freed. It never restores the claim-time command
@@ -5552,11 +5561,13 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
   So memory a device may write is never handed to anyone else (hard
   rule 2). Drivers still declare runs after the device handle.
 - **Where a `Device` run may be dropped.** One without `device_done` is
-  never dropped under a 10f or 10i lock, or in IRQ context, because the
+  never dropped under PCI REGISTRY, ECAM, dma RUNS, a 10f or 10i lock,
+  or in IRQ context, because the
   failure path takes the PCI REGISTRY lock via `stop_dma`, then ECAM. After `device_done`, a drop only frees (an IRQ
   handler should still defer frees to its thread, as the frame
   allocator's lock is 10i).
-- **Limits.** `Below4G` uses a new
+- **Limits.** Zero pages returns `ZeroPages`. `Below(limit)` constrains the
+  exclusive end of the run (edu uses `1 << 28`). `Below4G` uses a new
   `frame::alloc_contiguous_below(count, align, limit)` (first-fit from the
   bottom, so it fails only when no low run exists).
 - **Accounting.** mm::dma keeps a fixed table of live runs, `RUNS` (256,
@@ -5579,7 +5590,8 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
   memory, so there's no flush API. There is no IOMMU either, as in M3: a
   device can still write any physical memory (see "Resources" above).
 
-**4. MSI, beside MSI-X.** `DeviceResources::msi(handler)` programs a
+**4. MSI, beside MSI-X.** The private MSI-only helper
+`DeviceResources::msi(handler)` (called through `interrupt`) programs a
 single-message MSI capability: 32- or 64-bit address, the boot CPU's APIC,
 edge, fixed delivery.
 - **Programming order.** Claim the vector and its handler. Clear MSI
@@ -15641,7 +15653,12 @@ charges with atomics and drops retired snapshots after both guards.
        worker moves expired entries out of TIMERS before it takes a
        counter), the one nesting among these (section 10); from M12 (#716):
        the block registry (entries cloned out; replaced entries and caches
-       dropped after release; no I/O under it; it allocates on push)
+       dropped after release; no I/O under it; it allocates on push).
+       PCI `REGISTRY` is also at this level, above 10i and ECAM; it may nest
+       heap, page-table/frame allocation and ECAM accesses. Never take it
+       under 10f, 10i, ECAM or dma RUNS. Never drop an unfinished `Device`
+       run under it: `stop_dma` would reacquire it. `stop_dma` takes REGISTRY
+       and ECAM sequentially, without nesting
     d. a futex bucket (a leaf, except that one other bucket may be nested
        under it in ascending index order; nothing allocates or frees
        under it: lumen-futex's rule)
@@ -19728,7 +19745,6 @@ M12 #719: harness `Devices` and `QemuOptions` expose `blk_model` (virtio/nvme),
 which devices a test requests. Default arguments retain their existing order.
 The profile plumbing is host-tested; native-driver scenario coverage belongs
 to the subsequent driver lanes.
-
 
 | Layer | Tool | Where |
 |---|---|---|

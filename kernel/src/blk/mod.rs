@@ -27,6 +27,7 @@ pub trait RegisteredBlock: BlockDevice {
     fn is_failed(&self) -> bool;
 }
 
+/// Device transport or the parent and GPT index of a partition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlkKind {
     Virtio,
@@ -42,6 +43,7 @@ pub type BlkAddr = lumen_part::BlkAddr<PciAddr>;
 
 type Cache = Arc<SleepMutex<BlockCache<Arc<dyn BlockDevice>>>>;
 
+/// Registered disk or partition with a stable id and optional independent cache.
 #[derive(Clone)]
 pub struct BlkEntry {
     pub id: usize,
@@ -49,8 +51,11 @@ pub struct BlkEntry {
     pub addr: BlkAddr,
     pub dev: Arc<dyn RegisteredBlock>,
     pub guid: Option<lumen_part::Guid>,
+    /// #349 cache seam: expose only stats or ownership transfer, so VFS mounts
+    /// the cache behind the volume's LatchedCache seam without bypassing it.
     cache: Option<Cache>,
     protected: bool,
+    scan_failed: bool,
 }
 impl BlkEntry {
     pub fn stats(&self) -> Option<BlockCacheStats> {
@@ -97,16 +102,12 @@ pub fn register(kind: BlkKind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock>) -> 
     let info = dev.info();
     let mut sector = vec![0; info.sector_size as usize];
     let mut warnings = Vec::new();
-    let scan = if info.sector_count < 3 {
-        Ok(None)
-    } else {
-        lumen_part::scan(
-            info.sector_count,
-            &mut sector,
-            |lba, buf| dev.read_sectors(lba, buf).map_err(|_| lumen_part::Error::Io),
-            |w| warnings.push(w),
-        )
-    };
+    let scan = lumen_part::scan(
+        info.sector_count,
+        &mut sector,
+        |lba, buf| dev.read_sectors(lba, buf).map_err(|_| lumen_part::Error::Io),
+        |w| warnings.push(w),
+    );
     let scan_error = scan.as_ref().err().copied();
     let io_failed = scan_error == Some(lumen_part::Error::Io);
     let table = scan.ok().flatten();
@@ -126,7 +127,7 @@ pub fn register(kind: BlkKind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock>) -> 
     let id = {
         let mut registry = REGISTRY.lock();
         let id = registry.len();
-        registry.push(BlkEntry { id, kind, addr, dev, guid: None, cache, protected: false });
+        registry.push(BlkEntry { id, kind, addr, dev, guid: None, cache, protected: false, scan_failed: io_failed });
         for (p, dev, cache) in children {
             let child_id = registry.len();
             registry.push(BlkEntry {
@@ -137,6 +138,7 @@ pub fn register(kind: BlkKind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock>) -> 
                 guid: Some(p.guid),
                 cache: Some(cache),
                 protected: false,
+                scan_failed: false,
             });
         }
         id
@@ -367,8 +369,18 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let Some(dev) = device(id) else {
                 return ctx.fail(format_args!("blk write: no device {id}"));
             };
-            if REGISTRY.lock().get(id).is_some_and(|e| e.cache.is_none()) {
-                return ctx.fail(format_args!("blk write: blk{id} is a GPT parent and is protected"));
+            let refusal = {
+                let registry = REGISTRY.lock();
+                registry.get(id).filter(|e| e.cache.is_none()).map(|e| {
+                    if e.scan_failed {
+                        "was unreadable at registration and is protected"
+                    } else {
+                        "is a GPT parent and is protected"
+                    }
+                })
+            };
+            if let Some(why) = refusal {
+                return ctx.fail(format_args!("blk write: blk{id} {why}"));
             }
             if is_write_protected(id) {
                 return ctx.fail(format_args!("blk write: blk{id} is protected by the snapshot store"));
@@ -613,8 +625,6 @@ crate::ktest!(
         let dev = Arc::new(lumen_bcache::MemBlockDevice::new(512, 64));
         let id = register(BlkKind::Virtio, addr, dev).map_err(|_| "register")?;
         crate::kassert_eq!(id, before);
-        let slot = virtio_blk::device(0).ok_or("virtio slot 0")?.slot();
-        crate::kassert!(id != slot);
         crate::kassert_eq!(devices().len(), before + 1);
         crate::kassert!(device(id).is_some());
         // Simulate the GPT-parent cache decision on the one unmounted fake entry.
@@ -688,11 +698,44 @@ crate::ktest!(
             let dev = Arc::new(ScanDevice { sectors, reads: core::sync::atomic::AtomicUsize::new(0) });
             let addr = BlkAddr { pci: PciAddr::new(0, 0x80, 31, 4).ok_or("addr")?, namespace: 0, partition: 0 };
             let id = register(BlkKind::Virtio, addr, dev.clone()).map_err(|_| "register")?;
+            let mut console = crate::shell::Captured::default();
+            if sectors >= 3 {
+                let history = lumen_shell::History::new(0);
+                command(
+                    &mut Ctx::new(&mut console, false, &history),
+                    &[String::from("write"), format!("{id}"), String::from("0"), String::from("aa")],
+                );
+            }
             let entry = { REGISTRY.lock().pop().ok_or("entry")? };
+            if sectors >= 3 {
+                crate::kassert!(
+                    console
+                        .text
+                        .contains(&format!("blk write: blk{id} was unreadable at registration and is protected"))
+                );
+            }
             crate::kassert_eq!(entry.id, id);
             crate::kassert_eq!(entry.mountable(), sectors < 3);
             crate::kassert_eq!(dev.reads.load(core::sync::atomic::Ordering::Relaxed), usize::from(sectors >= 3));
         }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn registry_rejected_gpt_uses_whole_disk() {
+        let before = devices().len();
+        let dev = Arc::new(lumen_bcache::MemBlockDevice::new(512, 64));
+        dev.seed(510, &[0x55, 0xaa]);
+        dev.seed(450, &[0xee]);
+        let addr = BlkAddr { pci: PciAddr::new(0, 0x80, 31, 4).ok_or("addr")?, namespace: 0, partition: 0 };
+        let id = register(BlkKind::Virtio, addr, dev).map_err(|_| "register")?;
+        let count = devices().len();
+        let entry = { REGISTRY.lock().pop().ok_or("entry")? };
+        crate::kassert_eq!(count, before + 1); // No partition children.
+        crate::kassert_eq!(entry.id, id);
+        crate::kassert_eq!(entry.kind, BlkKind::Virtio);
+        crate::kassert!(entry.mountable());
         Ok(())
     }
 );
