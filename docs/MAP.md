@@ -260,6 +260,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mm/window.rs`: all-or-nothing mapping of fresh frames into a window
   (heap and stacks), through `paging::map` with a `Window` token.
   `mm/heap.rs`: the `#[global_allocator]`, growing in the heap window.
+  Its ktest `refuse_from(bytes)` refuses allocations at or above the threshold
+  only on the calling thread (`usize::MAX` disarms), like the countdown
+  `refuse_after`; #702's `heap_refuse_from_is_thread_scoped` checks another
+  thread can allocate while the caller is refused, size bounds, and disarming.
   `mm/stack.rs`: kernel stacks with guard pages, a dropped one's slot
   reused (#300; a stack that couldn't wait for its range's TLB flush
   counted by `Fallback` reason, shown in `mem`); `arch/x86_64/stacks.rs`
@@ -542,7 +546,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   operation per export, a bulk `memory.fill`, a generated large body). `app/wire.rs`: ktest only,
   postcard's encoding and decoding rules over serde-derived types (the wire types themselves are
   `lumen-app-api`'s `event`, `tree`, `answer` and `wire`, host-tested). `mm/heap.rs`'s `peak`/`reset_peak`: the heap's high-water mark (and, in the ktest
-  kernel, `refuse_from`: the heap refusing big allocations, for `not enough memory`).
+  kernel, `refuse_from`: the heap refusing big allocations on the calling
+  thread only, for `not enough memory`; #702).
   `font.rs`: the desktop's anti-aliased text (`lumen-font`): `font::face`,
   the UI font parsed on first use and shared; `font::Text`, one drawing
   thread's glyph cache over it (`draw` glyph by glyph inside a clip,

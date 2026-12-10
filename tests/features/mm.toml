@@ -366,3 +366,10 @@ tests = [
     "cargo:lumen-vm",
     "ktest:lumen_kernel::mm::user_vm::stack_growth_past_a_moved_page_charges_only_the_reservation",
 ]
+
+[[feature]]
+name = "Heap size-based allocation refusal is thread-scoped (#702): the arming thread is refused at the inclusive threshold, other threads can allocate, and disarming restores allocations"
+milestone = "post-M11"
+tests = [
+    "ktest:lumen_kernel::mm::heap::heap_refuse_from_is_thread_scoped",
+]
