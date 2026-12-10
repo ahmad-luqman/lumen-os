@@ -67,6 +67,7 @@ docker run --rm --network none --platform linux/amd64 \
     echo "# tools/gui-apps-caches: written by tools/gen-gtk-caches.sh; do not edit."
     echo "# From $(sed -n 's/^# \(Alpine v3.21 x86_64\).*/\1/p' "$LOCK") apks in $LOCK (sha256 $(sha256 "$LOCK")),"
     echo "# run in $IMAGE with --network none; font directories at mtime $EPOCH."
+    echo "# generator tools/gen-gtk-caches.sh sha256 $(sha256 tools/gen-gtk-caches.sh)"
     awk '$1 !~ /^#/ && /^(fontconfig|gdk-pixbuf|glib|gtk\+3\.0|shared-mime-info|font-dejavu) / {print "# " $1 " " $2}' "$LOCK"
     (cd "$OUT" && find . -type f ! -name VERSIONS | LC_ALL=C sort | while read -r f; do
         printf '%s  %s\n' "$(sha256 "$f")" "${f#./}"
