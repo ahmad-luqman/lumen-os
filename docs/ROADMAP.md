@@ -460,8 +460,8 @@ scenarios the native profile runs.
 
 | Feature | Exit criteria (tests) |
 |---|---|
-| V: the vDSO. `clock_gettime`, `gettimeofday`, `time`, `getcpu` and `clock_getres` in user mode, through a shared `vvar` page; `AT_SYSINFO_EHDR`; `[vdso]`/`[vvar]` mappings; an image checked by `make audit` | `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall`, `ktest:lumen_kernel::linux::*vdso*`, `cargo:lumen-time`, the audit's vDSO checks and their harness test |
-| P: the groundwork. The block registry for any bus, GPT partitions and `lumen.root=PARTUUID=`, `mm::dma`, MSI, the native profile's plumbing | `cargo:lumen-part`, `ktest:lumen_kernel::blk::*registry*`, `ktest:lumen_kernel::blk::*partition*`, `ktest:lumen_kernel::mm::dma::*`, the `edu` MSI+DMA ktest, `scenario:test_blk::test_gpt_partitions_and_partuuid_root`, the native profile's harness tests |
+| V: the vDSO. `clock_gettime`, `gettimeofday`, `time`, `getcpu` and `clock_getres` in user mode, through a shared `vvar` page; `AT_SYSINFO_EHDR`; `[vdso]`/`[vvar]` mappings; an image checked by `make audit` | `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall`, `scenario:test_linux_proc::test_vdso_dynamic_date`, `ktest:lumen_kernel::linux::*vdso*`, `cargo:lumen-time`, `cargo:lumen-elf`, `audit:flags`, `harness:test_audit::test_vdso_*` |
+| P: the groundwork. The block registry for any bus, GPT partitions and `lumen.root=PARTUUID=`, `mm::dma`, MSI, the native profile's plumbing | `cargo:lumen-part`, `cargo:lumen-mm`, `cargo:lumen-pci`, `ktest:lumen_kernel::blk::*registry*`, `ktest:lumen_kernel::blk::*partition*`, `ktest:lumen_kernel::mm::dma::*`, `ktest:lumen_kernel::pci::*edu*`, `scenario:test_blk::test_gpt_partitions_and_partuuid_root`, `harness:test_qemu::test_native_profile_*` |
 | N, E, X, L, H | designed in D2 after #715. The exit is D2's native-profile scenario list on QEMU with `-device nvme`, `qemu-xhci` (`usb-kbd`, `usb-tablet`) and `e1000e`, plus each real machine's checklist in H's PR |
 
 ## M13: ARM64 port

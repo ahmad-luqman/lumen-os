@@ -3879,7 +3879,9 @@ pub trait BlockDevice: Send + Sync {
     trampolines. Probe claims a free slot before calling `virtio::transport`
     (releasing the slot on failure) and declines devices past `MAX_BLK_DEVICES`
     with `ProbeError::NotMine` before calling `virtio::transport` so no MSI-X
-    vector is leaked.
+    vector is leaked. From M12 (#716) these slots are virtio's own doorbell
+    index: the block registry (ids, kinds, partitions) moves to `blk/mod.rs`,
+    "Native devices: shared groundwork" below.
   - Matches PCI virtio device type `2` (`d.virtio_type() == Some(2)`), brings
     up its transport via `virtio::transport` (MSI-X vector required), negotiates
     `Feature::VERSION_1`, `VIRTIO_BLK_F_RO` (bit 5), `VIRTIO_BLK_F_BLK_SIZE`
@@ -5366,125 +5368,254 @@ behind the same traits.
 ### Native devices: shared groundwork (M12 hardware half, designed in #716)
 
 M12's hardware half brings the first drivers that aren't virtio: NVMe, the
-`e1000e` NIC and xHCI with USB HID (designed in the second design PR, D2,
-after the real machines' recon in #715). They need four things the virtio
-drivers got from `virtio-drivers` or never needed. They land first, in
-lane P, so the driver lanes don't stack on each other:
+`e1000e` NIC, and xHCI with USB HID. They are designed in the second design
+PR, D2, after the real machines' recon (#715). They need five things the
+virtio drivers got from `virtio-drivers` or never needed. These land first,
+in lane P, so the driver lanes don't stack on each other.
 
-**1. A block registry that isn't virtio's.** Today `blk::devices()`,
-`blk::device(id)`, `MAX_BLK_DEVICES` and `BlkEntry` live in
-`blk/virtio_blk.rs`. They move to `blk/mod.rs` unchanged in meaning: ids
-are handed out in registration order and never reused in a boot. An entry
-gains a `kind` (`Virtio`, `Nvme`, `Partition { parent, index }`) and a
-sort key, `BlkAddr { pci: PciAddr, namespace: u32, partition: u32 }`
-(a whole disk is partition 0). `vfs::init` sorts by `BlkAddr`, not by the
-virtio device's address. A driver registers an
-`Arc<dyn RegisteredBlock>`, which is `BlockDevice` plus `is_failed()` and
-`addr()`. `blk` shows the kind, and a partition as `blk<id> (part <n> of
-blk<parent>)`. `MAX_BLK_DEVICES` grows to 16, since partitions count.
+**1. A block registry that isn't virtio's.**
+- **Today.** `blk::devices()`, `blk::device(id)` and `BlkEntry` live in
+  `blk/virtio_blk.rs`, and the id *is* virtio's slot. The slot is claimed
+  before bring-up and freed again after a failed probe, and it indexes
+  `BELLS` and the four hand-written `IRQ_HANDLERS`.
+- **The split.** Virtio-blk keeps that slot pool, private and still four
+  (`MAX_BLK_DEVICES` keeps its meaning for virtio, and
+  `test_blk::test_max_blk_devices_declines_fifth` stands). Its run budget
+  (`virtio::RUNS`) assumes four disks. The registry moves to `blk/mod.rs`
+  as a `Vec` behind its own `SpinLock`.
+- **Ids.** An id is given by `blk::register` once a device is up: in
+  registration order, never reused in a boot. The registry's id isn't a
+  driver's slot. The `blk<id>` line a driver logs comes from `register`'s
+  answer.
+- **No count cap.** The registry is bounded by its sources instead: each
+  driver's own cap on disks, and at most 8 partitions per disk. So nothing
+  a disk holds can use up another disk's room.
+  `WRITE_PROTECTED` moves into the entries.
+- **An entry** is `{ id, kind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock> }`:
+  - `kind` is `Virtio`, `Nvme` or `Partition { parent, index }`;
+  - `BlkAddr { pci: PciAddr, namespace: u32, partition: u32 }`, with a
+    whole disk at partition 0, is the sort key `vfs::init` uses;
+  - `RegisteredBlock` is `BlockDevice` plus `is_failed()`.
+- **Virtio-typed lookups.** Code that needs virtio's own type (the
+  `blk_slow_request_*` ktests) uses `virtio_blk::device(slot)`.
+- **Locking.** Entries are cloned out under the lock. A replaced entry or
+  cache is dropped after the lock is released (today's `replace_cache`
+  drops under `SLOTS`, which this fixes), and no I/O happens under the lock.
+- **The `blk` command.** `blk` gains a `kind` column. A partition shows as
+  `part<n>@blk<parent>` in it.
 
-**2. GPT partitions** (host-tested crate `lumen-part`):
-- **What is read.** The protective MBR (one `0xEE` entry) and the primary
-  GPT header at LBA 1. The header's signature, revision 1.0, header CRC32,
-  `my_lba == 1`, entry size 128 (a multiple of 8 up to 512), at most 128
-  entries, and the entries' CRC32. If the primary is bad, the backup header
-  at the last LBA, checked the same way with `my_lba == last`; a disk whose
-  primary failed says so in a `WARN`, so a recovered disk is never silent.
-- **What a valid entry is.** A non-zero type GUID, `first <= last`, both
-  inside the header's usable range, no overlap with an earlier entry. An
-  invalid entry is skipped with a `WARN`, and the others still register.
+**2. GPT partitions** (host-tested crate `lumen-part`; LBAs are in the
+device's `BlockInfo::sector_size`, a parameter, so a 4Kn disk's header is at
+byte 4096). What is read:
+- **The protective MBR.** `0x55AA` and an `0xEE` entry in any slot, so a
+  hybrid MBR is accepted, as Linux accepts it.
+- **The primary header at LBA 1:**
+  - the signature, and revision major 1 (the minor is ignored);
+  - `92 <= header_size <= sector_size`, checked before the CRC. The CRC is
+    CRC-32/ISO-HDLC over `header_size` bytes with its own field zeroed;
+  - `my_lba == 1`;
+  - `first_usable <= last_usable < last LBA`;
+  - the entry array (`entries_lba` for `ceil(n * size / sector)` sectors)
+    on the disk and outside the usable range;
+  - `size_of_entry` 128, 256 or 512 (128·2^n; only an entry's first 128
+    bytes are read);
+  - at most 128 entries read (more is a `WARN`, not a reject);
+  - the array's CRC;
+  - the primary's `alternate_lba == last LBA`, else a `WARN`.
+- **The backup header at the last LBA,** checked the same way with
+  `my_lba == last` and its own array bounds, used only when the primary
+  fails. The parse returns `recovered: true` then, and the kernel prints a
+  `WARN  blk: blk<id>: GPT primary header bad (<why>); using the backup`.
+- **What makes an entry valid:**
+  - a non-zero type GUID;
+  - `first <= last`, both inside the usable range;
+  - no overlap with an earlier valid entry;
+  - a unique GUID not seen earlier in the same table. Both entries of a
+    repeated GUID are invalid.
+
+  An invalid entry is skipped with
+  `WARN  blk: blk<id>: GPT entry <n> skipped (<why>)`, and the others still
+  register. Past 8 valid entries: `WARN  blk: blk<id>: <k> partitions past
+  the first 8 ignored`.
 - **Out of scope:** MBR partition tables (a disk without a valid GPT is used
-  whole, as today), and writing a GPT. The installer (D2) writes a whole
-  prebuilt image instead.
-- **How a partition becomes a device.** Each valid entry is a
-  `PartitionDevice` registered right after its parent. It offsets every LBA
-  by the partition's start, refuses past its end (`OutOfRange`), passes
-  `flush` through, and inherits `read_only`. `vfs::init`'s snapshot-store
-  pass and root choice see partitions. A disk with a valid GPT is not itself
-  a mount candidate: only its partitions are.
+  whole, as today), and GPT writing beyond what D2's installer needs (fresh
+  GUIDs; see below).
+- **Partition devices.**
+  - **When the scan runs.** `blk::register` runs it for each whole disk,
+    after registering the disk, outside the registry lock. It is charged to
+    the probe that called `register`.
+  - **What a partition is.** Each valid entry is a `PartitionDevice` that
+    wraps the parent's `RegisteredBlock`, not its cache. It offsets every
+    LBA by the start, with `lba.checked_add(count) <= len` and
+    `start.checked_add(lba)`; overflow is `OutOfRange`. It forwards `flush`
+    and `is_failed`, and inherits `read_only`.
+  - **Caches.** A parent with a valid GPT gets no block cache of its own;
+    its partitions get one each. So no two caches cover the same sectors,
+    and no lock nests in itself (§9: 7 → 8 as today).
+  - **Mounting and stores.** A disk with a valid GPT is neither a mount
+    candidate nor a snapshot-store candidate. `vfs::init`'s two passes see
+    only its partitions.
+  - **Writes to the parent.** `blk write` to a disk that has registered
+    partitions is refused, so a protected partition (#655) can't be written
+    through its parent.
 - **Choosing the root.** The rule is today's first-ext4-in-order, plus
-  `lumen.root=PARTUUID=<guid>` on the command line. When given, exactly that
-  partition is mounted as root. If it is missing or not ext4, that's an
-  `ERROR`, and the boot carries on as today without a rootfs. It never falls
-  back to another disk, which an installed system on an external disk relies
-  on.
+  `lumen.root=PARTUUID=<guid>` on the command line.
+  - **Matching.** The GUID text is the usual mixed-endian form
+    (`blkid`/`sgdisk` print it so: the first three fields are stored
+    little-endian), matched without regard to case.
+  - **Exactly one match** is mounted as root.
+  - **No match, a match that isn't ext4 or won't mount, or more than one
+    match.** That is
+    `ERROR vfs: lumen.root=PARTUUID=<guid>: <none|not ext4|won't mount|on blk<a>, blk<b>, ...>`,
+    and the boot carries on without a rootfs. It never falls back to another
+    disk.
+  - **Pairing a snapshot store.** With `lumen.root=` given, an unmarked base
+    pairs only with a store on the same parent disk. An attached stick's
+    store never takes the root's writes.
+  - **The installer.** D2's installer writes a prebuilt image, then gives
+    the install fresh disk and partition GUIDs (both headers, both arrays,
+    their CRCs) and the matching `lumen.root=` in its boot config. So
+    installs never share GUIDs.
 
-**3. DMA memory for any bus: `mm::dma`.** virtio's `Hal::dma_alloc` (the
-run table, the probe-attempt accounting, zeroing) becomes a thin layer over:
+**3. DMA memory for any bus: `mm::dma`.**
 
 ```rust
-pub struct DmaRun { /* phys, virt (HHDM), pages; private */ }
+pub struct DmaRun { /* phys, virt (HHDM), pages, owner: Option<PciAddr>; private */ }
 impl DmaRun {
     pub fn alloc(pages: usize, limit: DmaLimit) -> Result<DmaRun, DmaError>; // zeroed, contiguous, page-aligned
     pub fn phys(&self) -> u64;
-    pub fn as_mut_ptr(&self) -> *mut u8;                // valid for pages * 4096 bytes
-    pub fn leak_for_failed_device(self, why: &str);     // frames stay reserved for the boot, with a WARN
+    pub fn as_mut_ptr(&self) -> *mut u8;            // valid for pages * 4096 bytes
+    pub fn set_owner(&mut self, addr: PciAddr);     // before its address is given to a device
+    pub fn device_quiesced(&mut self);              // after a confirmed reset: Drop may free
+    pub fn leak_for_failed_device(self, why: &str); // reserved for the boot, with a WARN
 }
 pub enum DmaLimit { Any, Below4G }   // Below4G: devices that can't address 64 bits (xHCI without AC64)
-impl Drop for DmaRun { /* frees the frames */ }
+pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
 ```
 
-- **Freeing and leaking.** Frames come from the frame allocator and go back
-  on drop. A driver whose device may still write a run (a timeout, a failed
-  reset) leaks it with `leak_for_failed_device` instead: never hand memory a
-  device may write to anyone else (hard rule 2's spirit).
-- **Accounting.** The probe-attempt accounting (`virtio::begin_probe`,
-  "outstanding runs" in `probe_with`'s warning) moves here, so a failed
-  native probe reports its runs the same way.
-- **Coherence.** x86 DMA is cache-coherent on write-back memory, so there is
-  no flush API. There is no IOMMU either, as in M3: a device can still write
-  any physical memory (see "Resources" above).
+- **Freeing is safe by default.** A run whose owner's bus mastering may
+  still be on is never just freed:
+  - after `device_quiesced`, or when the owner's bus mastering is off
+    (read back), `Drop` frees;
+  - otherwise `Drop` turns the owner's bus mastering off, reads it back,
+    and then frees. If it won't go off, `Drop` leaks with a `WARN`.
+
+  So a `?` return after a run's address is programmed can't hand memory a
+  device may write to anyone else (hard rule 2). Drivers still declare runs
+  after the device handle, as virtio's rule says.
+- **Limits.** `Below4G` uses a new
+  `frame::alloc_contiguous_below(count, align, limit)` (first-fit from the
+  bottom, so it fails only when no low run exists).
+- **Accounting.** mm::dma keeps a fixed-size table of live runs, each with
+  the probe `Attempt` that made it. `drivers::probe_with`'s "outstanding
+  runs" warning counts native runs too. `Attempt`, `begin_probe`,
+  `end_probe` and the counts move from `virtio` to `mm::dma`.
+- **What virtio keeps.** Its `TABLE` (bounce runs from `share`, frees by
+  `(paddr, pages)`), now holding `DmaRun`s, plus the status handle and the
+  vector latch in its `Probe`.
+- **Lock order (§9, at 10f).** `VirtioHal::TABLE` → the dma table → the
+  frame allocator. The dma table is fixed-size and never allocates.
+- **Coherence and isolation.** x86 DMA is cache-coherent on write-back
+  memory, so there's no flush API. There is no IOMMU either, as in M3: a
+  device can still write any physical memory (see "Resources" above).
 
 **4. MSI, beside MSI-X.** `DeviceResources::msi(handler)` programs a
 single-message MSI capability: 32- or 64-bit address, the boot CPU's APIC,
-edge, fixed delivery. Per-vector masking is used when the capability has
-it. It shares MSI-X's rules and registry slot: one vector per function,
-claimed before any write, a second call (`msi` or `msix`) is
-`AlreadyAllocated`, and declining after it records the function as failed.
-`DeviceResources::interrupt(handler)` takes MSI-X when the function has it,
-else MSI, else `MsiError::NoMsi`. Every native driver calls `interrupt`.
-- **One vector per function stays.** NVMe points every queue at vector 0
-  (the spec allows it), xHCI uses interrupter 0, and `e1000e` maps every
-  cause to one vector.
-- **No INTx.** Legacy INTx stays out, unless D2's recon finds a target
+edge, fixed delivery.
+- **Programming order.** Claim the vector and its handler. Write
+  `Multiple Message Enable = 0` (read back). Set `Command.INTX_DISABLE`.
+  Write the address and data with MSI Enable clear, then set Enable.
+- **Without per-vector masking,** setting Enable *is* the unmask. It is
+  done once and never cleared (clearing it would drop a message nothing
+  latches), and handlers must cope with a message before the driver is
+  ready.
+- **With per-vector masking,** it is programmed masked, and the vector's
+  `unmask` clears the mask bit, as MSI-X's table entry does.
+- **The vector type.** `MsiVector` becomes an enum over the two kinds, and
+  `MsixRecord` becomes `InterruptRecord { kind, vector, entry }`.
+- **Rules shared with MSI-X:** one vector per function, claimed before any
+  write; a second call (`msi` or `msix`) is `AlreadyAllocated`; declining
+  after it records the function as failed.
+- **Choosing.** `DeviceResources::interrupt(handler)` takes MSI-X when the
+  function has it, else MSI, else `MsiError::NoCapability` (the existing
+  error, whose messages stop saying only "MSI-X"). Every native driver
+  calls `interrupt`.
+- **Native drivers use one vector:** NVMe points every queue at vector 0,
+  xHCI uses interrupter 0, and `e1000e` maps every cause to one vector.
+- **No INTx.** Legacy INTx stays out unless D2's recon finds a target
   device without MSI.
-- **Interrupt writes stay private to `pci`.** `FunctionConfig` refuses
-  writes inside the MSI capability as it does for MSI-X (already so:
-  `interrupt_cap_at`).
+- **Config writes.** `FunctionConfig` already refuses writes inside the
+  MSI capability (`interrupt_cap_at`).
+- **`irqs`** shows an MSI vector as `msi`, beside `msix`.
 
-**5. A native device profile for the harness.** `Devices` gains
-`blk_model` (`virtio` or `nvme`), `net_model` (`virtio` or `e1000e`) and
-`input_model` (`virtio` or `usb`: `qemu-xhci` with `usb-kbd` and
-`usb-tablet`). `LUMEN_HW_PROFILE=native` sets all three for a run; the
-default, `virtio`, is today's command line, byte for byte (a harness test
-checks it).
-- **What P lands.** The plumbing and its host tests. Each driver lane
-  turns its own model on.
-- **Which scenarios run native.** D2 lists the scenarios that exercise a
-  disk, the network or input. That list runs under the native profile as
-  its own CI job. ROADMAP's "the scenario suite on QEMU with `-device
-  nvme`, `qemu-xhci`, `e1000e`" means that list, not every scenario.
+**5. A native device profile for the harness.** `Devices` gains:
+- `blk_model`: `virtio` or `nvme`, with a pinned `serial=`;
+- `net_model`: `virtio` or `e1000e`;
+- `input_model`: `virtio` or `usb` (`qemu-xhci` with `usb-kbd` and
+  `usb-tablet`).
 
-**How P is tested** (QEMU's `edu` device is the deterministic target: it has
-an MSI capability, no MSI-X, and a DMA engine):
-- `cargo:lumen-part`: every header and entry check above, the backup
-  fallback, and a seeded fuzz test (malformed tables never panic and always
-  end in a table or an error);
-- the ktests `blk::*registry*` (ordering by `BlkAddr`, ids never reused),
-  `blk::*partition*` (bounds, offsets, read-only inheritance) and
-  `mm::dma::*` (zeroed, contiguous, freed on drop, a leak never handed out
-  again);
-- a ktest booted with `-device edu,dma_mask=0xffffffffffffffff` (its
-  default mask is 28 bits). It claims the function, takes
-  `interrupt` (MSI, since `edu` has no MSI-X), has `edu` copy a known
-  pattern into a `DmaRun`, and waits for the MSI. It asserts the bytes, and
-  that the handler ran;
-- `scenario:test_blk::test_gpt_partitions_and_partuuid_root`: a GPT disk
-  with two partitions boots with `lumen.root=PARTUUID=` naming the second
-  one, which is mounted as root. `blk` lists both. A wrong PARTUUID gives
-  the `ERROR`, and no other disk is mounted;
-- harness tests of the native profile's arguments, and that the default
-  profile is unchanged.
+`LUMEN_HW_PROFILE=native` sets all three for a run. The default profile is
+today's command line, byte for byte: a harness test compares it against a
+list recorded from main before P. P lands the plumbing and its host tests;
+each driver lane turns its own model on. D2 lists the scenarios that
+exercise a disk, the network or input, and that list runs under the native
+profile as its own CI job. ROADMAP's "the scenario suite on QEMU with
+`-device nvme`, `qemu-xhci`, `e1000e`" means that list.
+
+**`edu`, the test device.** QEMU's `edu` (1234:11e8) has a 64-bit MSI
+capability without per-vector masking, no MSI-X, and a DMA engine. The DMA
+engine copies between RAM and the device's own 4 KiB buffer at device
+address `0x40000`; an address or count out of range aborts QEMU, so the
+driver checks both. Its driver row exists only with `feature = "ktest"`, so
+a production kernel never binds it. `boot_ktests` adds
+`-device edu,dma_mask=0xffffffffffffffff` (the default mask is 28 bits) and
+an unbound `e1000e` (it has MSI and MSI-X).
+
+**How P is tested:**
+- `cargo:lumen-part`, with each check above as its own case:
+  - the backup fallback and `recovered`;
+  - mixed-endian GUID text;
+  - duplicate GUIDs;
+  - the 8-partition cap;
+  - a committed fixture of the first 34 LBAs of a disk partitioned by real
+    `sgdisk`, against which the harness's writer is also checked;
+  - a seeded fuzz test: malformed tables never panic, and every partition
+    returned meets the validity rules (in range, no overlap, non-zero type,
+    unique GUID);
+  - the `BlkAddr` sort (a pure function);
+- `ktest:lumen_kernel::blk::*registry*`: ids after bring-up, never reused.
+  It uses one fake entry at most, never mounted;
+- `ktest:lumen_kernel::blk::*partition*`: the last LBA reads; last+1, a
+  straddling read and `lba = u64::MAX - 1` are `OutOfRange`; read-only is
+  inherited; writes through the parent are refused;
+- `ktest:lumen_kernel::mm::dma::*`:
+  - zeroing (a run is filled with `0xA5`, dropped, then reallocated until a
+    frame of it returns, which must be zero);
+  - freeing after `device_quiesced`;
+  - a dropped run whose owner still bus-masters gets bus mastering turned
+    off before its frames return;
+  - a leaked run is never handed out again;
+- `cargo:lumen-mm`: `alloc_contiguous_below` over a made-up map with RAM
+  above 4 GiB;
+- `ktest:lumen_kernel::pci::*edu*`. It fails, never skips, when no `edu`
+  function exists. It takes `interrupt` (MSI) and writes a pattern into run
+  A. Then edu DMAs A into its buffer, and its buffer into a fresh zeroed
+  run B, with the interrupt bit each time and a deadline on each wait (a
+  floor; on timeout the runs leak). It asserts B equals the pattern and
+  that the handler ran twice. A second ktest asserts `interrupt` picks
+  MSI-X on the `e1000e`;
+- `cargo:lumen-pci`: the 32-bit and per-vector-masking MSI layouts over
+  fake config spaces;
+- `scenario:test_blk::test_gpt_partitions_and_partuuid_root`. The GPT image
+  is written by `lumen_harness.gpt` (`zlib.crc32`), and each partition is
+  filled by `mke2fs -E offset=`. There are two ext4 partitions with
+  distinct marker files, and a second ext4 disk is attached.
+  - `lumen.root=PARTUUID=` naming partition 2 mounts it: the test checks
+    its marker, and that `blk` lists both partitions.
+  - A wrong PARTUUID gives the `ERROR`, with nothing mounted.
+  - A second disk carrying the same GUID gives the duplicate `ERROR`.
+- `harness:test_qemu::test_native_profile_*`: the native arguments, and the
+  default profile byte for byte.
 
 ## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647, B3 built in #649; M11 designed in #651)
 
@@ -5940,7 +6071,7 @@ number, flag, errno and struct layout below from `linux-raw-sys`. In
 | 293 | `pipe2(fds, flags)` | `O_CLOEXEC` and `O_NONBLOCK` (each end's own description); `O_DIRECT` (packet mode: a deviation) and any other flag `-EINVAL`; two slots reserved first (`-EMFILE`); a bad `fds` `-EFAULT`, both reservations dropped without installing either descriptor; section 10 | C7 |
 | 297 | `rt_tgsigqueueinfo(tgid, tid, sig, info)` | copy `info` first (`-EFAULT`); then `tgid`/`tid <= 0` gives `-EINVAL`; otherwise as `rt_sigqueueinfo`, to one thread | C5 |
 | 302 | `prlimit64(pid, res, new, old)` | M6's checks; a write to `RLIMIT_STACK` (`rlim_cur > rlim_max` `-EINVAL`) is kept and used by the next `execve` (its stack and argument budget, section 8). Since #435, `RLIMIT_NOFILE` and `RLIMIT_NPROC` writes are kept per process (inherited across `fork`, kept across `execve`) and enforced: `open`, `openat`, `pipe`, `pipe2` and `dup` return `-EMFILE` with no free fd below the soft limit; `dup2`/`dup3` to a target at or past it `-EBADF`; `fcntl(F_DUPFD*)` with `arg` at or past it `-EINVAL`; `poll`/`ppoll` with `nfds` past it `-EINVAL`; the kernel's own installs (`Stdio`, the fork and exec copies) aren't limited; and an `RLIMIT_NOFILE` hard limit above `MAX_FDS` (1024) is refused with `-EPERM`, as Linux refuses one above `nr_open`; `fork`, `vfork` and `clone` return `-EAGAIN` once tasks with the caller's real uid (including non-leader threads and retained leaders until reap) reach the soft `RLIMIT_NPROC`. S1 maintains incremental per-real-uid counts, moving charges at credential commit, and exempts real uid 0, `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN`, as Linux does. Counting is skipped for exempt callers and infinite limits. libc-test runs as root, so `pthread_atfork-errno-clobber` and its static variant are expected failures: their zero-limit fork succeeds. Since M10 B3 (#598), all 16 resources are stored per process, any live process or thread id is accepted as `pid`, and `RLIMIT_AS`, `RLIMIT_DATA` and `RLIMIT_FSIZE` are enforced (`mremap` growth and `RLIMIT_MEMLOCK` helpers wired by B1 #596; `fallocate` helper wired by C2 #602; see "Resource limits (B3)" below). The census: gcc and g++ raise the stack to 64 MiB and `cc1`/`cc1plus` read it back | C12 |
-| 309 | `getcpu(cpu, node, cache)` | the current CPU's index and node 0 (either pointer may be `NULL`); with no vDSO, musl's `sched_getcpu` makes this syscall | C12 |
+| 309 | `getcpu(cpu, node, cache)` | the current CPU's index and node 0 (either pointer may be `NULL`); from M12 (#716) the vDSO answers it in user mode where `RDPID`/`RDTSCP` work, and this syscall is its fallback | C12 |
 | 324 | `membarrier(cmd, flags, cpu_id)` | **`-ENOSYS`**: musl registers `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` when it starts a thread, ignores the result, and its barrier falls back to signalling each thread (the census: git, pthread, vim over the pty); stays `-ENOSYS` in M9, whose census saw only that registration (cmd `0x10`); Wave A implements it ("Between M10 and M11" below) | — |
 
 **Changed M6 and M7 rows.** `read`, `write`, `readv`, `writev` (0, 1, 19,
@@ -6508,7 +6639,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - `m8_proc ucontext-recovery` `x87_divide_by_zero_unmasked` (`fdivp` + `fwait`, direct, across `getpid`, and across a `nanosleep` context switch) proves Lumen delivers `SIGFPE` / `FPE_FLTDIV` with exact `si_addr` on both `FXSAVE64` and `XSAVE64` under both TCG and KVM; `mf_and_ac_exceptions_map_to_signals` covers every unmasked x87 status bit including DE (`FPE_FLTUND`).
     - `X87StatusClobber` (waiting `fstp` without `fwait`) and `SSEDivideByZeroUnmasked` (`#XM`, tested by `m8_proc ucontext-recovery` `sse_divide_by_zero_unmasked`, strict under KVM/CI and verified unmasked `MXCSR=0x1d84` under TCG) require KVM for hardware trap evidence.
   - **`test_linux_proc::test_sigsegv_ucontext_recovery`:** a PR-tier regression scenario (`m8_proc ucontext-recovery`) checking `SIGSEGV` ucontext RIP/GPR recovery, `#AC`, x87 `#MF`, SSE `#XM`, and `ITIMER_VIRTUAL`/`ITIMER_PROF` (`rcx`/`r11` preservation and blocked-`SIGVTALRM` expiry). Under `GITHUB_ACTIONS` with `LUMEN_ACCEL` unset it requires KVM so `#AC` and `#XM` cannot silently fall back.
-- **No vDSO, by decision.** The census can't see `clock_gettime`, `gettimeofday`, `time` or `getcpu` calls on Linux, where the vDSO answers them. On Lumen musl makes them as syscalls, which works.
+- **The vDSO (M12, #716).** The census can't see `clock_gettime`, `gettimeofday`, `time` or `getcpu` calls on Linux, where the vDSO answers them. Until M12 musl made them as syscalls on Lumen; from M12 Lumen's own vDSO answers them too ("The vDSO" below), and lane V updates the census's `VDSO` comment and footer to say so.
 
 **Resource limits (B3).**
 - `prlimit64` stores every resource per process: soft not above hard, raising the hard limit only as root. The census reads `STACK`, `RSS`, `NOFILE` and `AS`, and sets only `RLIMIT_STACK` (which works since M8).
@@ -10727,163 +10858,257 @@ Go and Node read the clock constantly, and today every read is a `syscall`.
 Every Linux process now gets a vDSO: a small shared object the kernel maps,
 whose functions read the clock from user mode. It covers `clock_gettime`,
 `gettimeofday`, `time`, `getcpu` and `clock_getres`. This section is x86-64's
-vDSO. M13 designs ARM64's on the same split: a shared data page, an image
-per architecture.
+vDSO. M13 designs ARM64's on the same split: a shared data page, plus an
+image per architecture.
 
-**What the libcs look for** (read from the sources: musl 1.2.5's
-`src/internal/vdso.c` and `arch/x86_64/syscall_arch.h`, Go's
-`runtime/vdso_linux*.go`):
+**What the libcs look for.** Read from the sources: musl 1.2.5's
+`src/internal/vdso.c`, `src/sched/sched_getcpu.c` and
+`arch/x86_64/syscall_arch.h`, and Go's `runtime/vdso_linux*.go`.
 - `AT_SYSINFO_EHDR` in the auxiliary vector, pointing at the image's ELF
-  header;
-- a `PT_LOAD` and a `PT_DYNAMIC`, with `DT_STRTAB`, `DT_SYMTAB` and
+  header.
+- A `PT_LOAD` and a `PT_DYNAMIC`, with `DT_STRTAB`, `DT_SYMTAB` and
   `DT_HASH`. musl takes the symbol count from `DT_HASH` and ignores
-  `DT_GNU_HASH`. Go takes either;
-- symbols versioned `LINUX_2.6` (through `DT_VERSYM`/`DT_VERDEF`), global
-  and defined:
-  - musl wants `__vdso_clock_gettime` and `__vdso_getcpu`; its
-    `gettimeofday` and `time` go through `clock_gettime`;
+  `DT_GNU_HASH`; Go takes either.
+- Symbols versioned `LINUX_2.6` (through `DT_VERSYM`/`DT_VERDEF`; Go
+  checks the verdef hash `0x03ae75f6`), global and defined.
+  - musl wants `__vdso_clock_gettime` and `__vdso_getcpu`. It calls
+    `getcpu(&cpu, 0, 0)`, so a null `node` must be fine. Its `gettimeofday`
+    and `time` go through `clock_gettime`.
   - Go wants `__vdso_clock_gettime` and `__vdso_gettimeofday`.
 - musl hands every clock id to the vDSO, so for a clock the vDSO doesn't
-  serve, the vDSO makes the syscall itself (as Linux's does).
+  serve, the vDSO makes the syscall itself, as Linux's does.
 
 The image exports `__vdso_clock_gettime`, `__vdso_gettimeofday`,
-`__vdso_time`, `__vdso_getcpu` and `__vdso_clock_getres`, each at
-`LINUX_2.6`, with unversioned weak aliases without the prefix, as Linux has.
-Its soname is `linux-vdso.so.1`.
+`__vdso_time`, `__vdso_getcpu` and `__vdso_clock_getres`, and weak aliases
+without the prefix (`clock_gettime`, ...). All of them are at `LINUX_2.6`,
+as Linux's `vdso.lds.S` lists them. Stable Rust has no `#[linkage]`, so the
+aliases are `global_asm!` `.weak clock_gettime` /
+`.set clock_gettime, __vdso_clock_gettime`, named in the version script. Its
+soname is `linux-vdso.so.1`.
 
-**How it is built** (proved by a spike on the pinned 1.99.1 toolchain):
-- **The crate.** `crates/lumen-vdso` is a `no_std` `staticlib`, built for
-  `x86_64-unknown-none` with `-C relocation-model=pie` and its own target
-  directory (`RUSTFLAGS` overrides the kernel's `code-model=kernel`,
-  `relocation-model=static` from `.cargo/config.toml`).
+**How it is built.** A spike on the pinned 1.99.1 toolchain proved the
+toolchain and the `__vvar` reach. A reviewer relinked it with the `PHDRS`
+below, which proved the one-segment shape.
+- **The crate.** `vdso/` at the repo root: a `no_std` `staticlib` with its
+  own `[workspace]` and profile (`panic = "abort"`, `opt-level = "s"`, no
+  overflow checks, no debug assertions). So the root workspace's
+  `crates/*` host tests and clippy never build it.
+- **Its target and flags.** It is built for `x86_64-unknown-none` with
+  `-C relocation-model=pie -C code-model=small`, set in the recipe (`env
+  RUSTFLAGS=... cargo build`, never a make variable, which the Makefile
+  refuses), with its own target directory. Its `clippy` runs the same way
+  inside `make lint`.
 - **The link.** The toolchain's own `rust-lld -flavor gnu -shared
-  --hash-style=both --gc-sections`, with a linker script (one `PT_LOAD`,
-  `R+X`, headers through text; `PT_DYNAMIC`; no writable segment) and a
-  version script.
-- **Reaching the data page.** The data page is reached as `lea
-  __vvar(%rip)` in inline assembly. `__vvar` is a hidden symbol one page
-  below the image, so the link resolves it to a fixed PC-relative offset
-  with no dynamic relocation. A Rust `extern static` would go through the
-  GOT and leave an `R_X86_64_RELATIVE` the kernel would have to apply: the
-  spike showed it.
-- **Where it ends up.** `make build` produces `build/vdso/lumen-vdso.so`
-  before the kernel, and the kernel embeds it (`include_bytes!`, through
-  `kernel/build.rs`; the kernel doesn't build without it).
-- **`make audit` checks the image** (hard rule 3), with a harness test of
-  the checker on bad images:
+  --hash-style=both --gc-sections`, with a version script and a linker
+  script whose
+  `PHDRS { text PT_LOAD FILEHDR PHDRS FLAGS(5); dynamic PT_DYNAMIC FLAGS(4); }`
+  puts every section in `:text` and `.dynamic` in `:text :dynamic`. The
+  result is one `R+X` `PT_LOAD` and no writable segment.
+- **The data page.** It is reached as `lea __vvar(%rip)` in inline
+  assembly. `__vvar` is a hidden symbol one page below the image, so the
+  link resolves it to a fixed PC-relative offset with no dynamic
+  relocation. A Rust `extern static` goes through the GOT and leaves an
+  `R_X86_64_RELATIVE`: the spike showed it.
+- **Embedding.** `make build` produces `build/vdso/lumen-vdso.so` before the
+  kernel. `lint`, `audit` and both kernel rules take it as a normal
+  prerequisite (CI's lint job runs `make lint` before `make build`). The
+  kernel embeds it with `include_bytes!` through `kernel/build.rs`, which
+  emits `rerun-if-changed` for it.
+- **`make audit` checks the image** (hard rule 3), with
+  `harness:test_audit::test_vdso_*` testing the checker on bad images:
   - `ET_DYN`, one `PT_LOAD` and it isn't writable;
   - no dynamic relocations and no undefined symbols;
-  - `DT_HASH`, `DT_GNU_HASH`, `DT_VERSYM` and `DT_VERDEF` all present;
-  - each export at `LINUX_2.6`;
-  - no SSE/AVX instructions, as for the kernel;
+  - `DT_HASH`, `DT_GNU_HASH`, `DT_VERSYM` and `DT_VERDEF` present;
+  - each of the ten exports at `LINUX_2.6`;
+  - no SSE/AVX instructions (the kernel's `scan_disassembly`);
   - no stack adjustment over 256 bytes, since Go calls the vDSO on small
     stacks;
   - at most two pages.
 
-**The data page (`vvar`).** One kernel-owned frame, shared read-only by
-every process. Its layout is a `#[repr(C)]` struct in the host-tested
+**The data page (`vvar`).** One dedicated frame from the frame allocator,
+zeroed. It holds only this `#[repr(C)]` struct, with no kernel pointers, and
+is shared read-only by every process. The struct lives in the host-tested
 `lumen-time` crate, used by the kernel and the vDSO alike:
 
 ```rust
 #[repr(C)]
 pub struct VvarData {
-    pub seq: AtomicU32,          // odd while the kernel writes
-    pub flags: u32,              // CLOCK_OK, GETCPU_RDPID, GETCPU_RDTSCP
-    pub tsc_hz: u64,             // the kernel's calibrated TSC clock
-    pub realtime_sec: u64,       // the realtime anchor: Unix seconds at...
-    pub realtime_mono_ns: u64,   // ...this monotonic time (0, 0: no RTC, time since boot)
+    pub seq: AtomicU32,               // odd while the kernel writes
+    pub flags: AtomicU32,             // CLOCK_OK, GETCPU_RDPID, GETCPU_RDTSCP
+    pub tsc_hz: AtomicU64,            // the kernel's calibrated TSC clock
+    pub realtime_sec: AtomicU64,      // the realtime anchor: Unix seconds at...
+    pub realtime_mono_ns: AtomicU64,  // ...this monotonic time (0, 0: no RTC, time since boot)
 }
 ```
 
-- **One function for both readers.** The vDSO computes monotonic time with
-  the same function the kernel's `time::now_ns` uses (`lumen_time::Clock::ns`
-  of `rdtsc`), and realtime with one shared function that
-  `time::realtime_sec_nsec` also moves to. So a vDSO read and a syscall read
-  of the same TSC value agree to the nanosecond.
-- **The seqlock.** The kernel writes with a seqlock: `seq` goes odd, a
-  `Release` fence, the fields, `seq` goes even. The vDSO retries while `seq`
-  is odd or changed across its reads.
-- **Who writes it, and when:**
-  - `time::init`, after calibration, sets `tsc_hz` and `CLOCK_OK`;
-  - a new `time::init_realtime`, at boot before the first Linux process,
-    reads the RTC once and publishes the anchor. Today's lazy first-call
-    anchor goes away; the RTC-failed case keeps today's meaning, time since
-    boot;
-  - the `GETCPU_*` bits, once every CPU is up.
+- **Shared arithmetic.** The vDSO and `time::now_ns` read the TSC the same
+  way: `lfence; rdtsc` (Linux's `rdtsc_ordered`, so the read can't run
+  ahead of the `seq` load), after the `seq` load. They compute monotonic
+  time with the same function, `lumen_time::Clock::ns`. Realtime uses one
+  shared function that `time::realtime_sec_nsec` also moves to. So a vDSO
+  read and a syscall read of the same TSC value agree to the nanosecond.
+- **The seqlock.** Every field is atomic, read and written `Relaxed`, which
+  is a plain `mov` on x86.
+  - **The writer:** `seq` goes odd (`Relaxed`), `fence(Release)`, the
+    fields, `seq` goes even (`Release`).
+  - **The reader:** `s1 = seq.load(Acquire)`, retrying with `pause` while
+    it is odd; then the fields and the TSC; then `fence(Acquire)`; then
+    `seq.load(Relaxed) == s1`, else retry.
 
-  Nothing sets the clock (`clock_settime` and `settimeofday` stay
-  unimplemented), so the page changes only at boot. The seqlock is there
-  for a later writer.
-- **What happens when a bit is clear.** With `CLOCK_OK` clear, every clock
-  function makes the syscall.
+  Review and the audit's disassembly check the ordering. The cargo test
+  checks the protocol's logic.
+- **Who writes it.** Only kmain on the boot CPU, in order, with interrupts
+  off. A later writer (`settimeofday`, if ever) takes a writer `SpinLock`.
+  - **At `time::init`**, after calibration: `tsc_hz`, and `CLOCK_OK` unless
+    the TSC check below fails.
+  - **At a new `time::init_realtime`**, right after `time::init`
+    (main.rs, before `drivers::probe_all` and `vfs::init`): the RTC is read
+    once and the anchor published. Today's lazy first-call anchor goes
+    away, so mounts never stamp times from before the anchor. The
+    RTC-failed case keeps today's meaning: time since boot.
+  - **After `smp::wait_online`**: the `GETCPU_*` bits, each the AND over
+    all CPUs.
+  - **Clearing `CLOCK_OK`** if any CPU's TSC check failed.
 
-**What each function does:**
+  Nothing else sets the clock (`clock_settime` and `settimeofday` stay
+  unimplemented).
+- **The TSC check.** Lumen's clock already assumes every CPU's TSC agrees;
+  this checks it.
+  - **The warp check.** As each AP comes up, after `enter_kernel_space`, it
+    and the boot CPU run a few rounds of a warp check in both directions.
+    One side stores its TSC; the other reads that, then its own. Its own
+    must not be smaller.
+  - **Why it can't false-alarm.** A host stall only makes the second read
+    later, so it can only pass.
+  - **On a warp:** `WARN  vdso: TSC warp of <n> ticks between CPU 0 and
+    CPU <k>; clock in the vDSO off` clears `CLOCK_OK`. The syscall path is
+    unchanged.
+  - **No invariant-TSC gate.** Invariant TSC (CPUID `0x8000_0007` EDX bit
+    8) is logged, not required: QEMU's default CPU model doesn't report it.
+- **`getcpu`'s register.** Each CPU writes `IA32_TSC_AUX = cpu_index` beside
+  `syscall::init_cpu` (the boot CPU in kmain, the others in `smp`), when
+  CPUID reports `RDTSCP` (`0x8000_0001` EDX bit 27) or `RDPID` (`(7, 0)`
+  ECX bit 22). It records its bits before it is marked online.
+- **The boot line.**
+  `INFO  vdso: clock <tsc|off>, getcpu <rdpid|rdtscp|syscall>`.
+
+**What each function does.** `CLOCK_OK` clear means every clock function,
+`time` included, makes the syscall.
 
 | Function | In user mode | Through the `syscall` instruction (same arguments, so errors are the syscall's) |
 |---|---|---|
 | `clock_gettime` | `REALTIME`, `REALTIME_COARSE`, `MONOTONIC`, `MONOTONIC_RAW`, `MONOTONIC_COARSE`, `BOOTTIME`: exactly `sys_clock_gettime`'s mapping | CPU-time clocks, `TAI`, invalid ids |
-| `clock_getres` | the same six clocks, the value `sys_clock_getres` gives | everything else |
-| `gettimeofday` | `tv` from realtime; `tv` null is fine | a non-null `tz` |
-| `time` | realtime seconds, stored through `t` if non-null | never |
-| `getcpu` | `cpu` from `RDPID` (or `RDTSCP`) reading `IA32_TSC_AUX`; `node` is 0; the cache argument is ignored | when neither instruction is usable |
+| `clock_getres` | the same six clocks: `{0, 1}` as `sys_clock_getres` gives; a null `res` returns 0 and writes nothing | everything else |
+| `gettimeofday` | `tv` from realtime; a null `tv` is fine | a non-null `tz` |
+| `time` | realtime seconds, stored through `t` if non-null | `CLOCK_OK` clear |
+| `getcpu` | `cpu` and `node` each written only if non-null: `cpu` from `RDPID` (or `RDTSCP`) reading `IA32_TSC_AUX`, `node` 0; the cache argument ignored; returns 0 | neither instruction usable |
 
-- **A bad pointer.** A pointer the vDSO writes through is a user write: a
-  bad one is `SIGSEGV`, not `EFAULT`. That is Linux's behaviour too.
-- **`getcpu`'s instructions.** Each CPU writes `IA32_TSC_AUX = cpu_index`
-  as it comes up (the boot CPU in `arch::init`, the others in
-  `smp::ap_entry`), when CPUID reports `RDTSCP` (`0x8000_0001` EDX bit 27).
-  The `GETCPU_*` bits are each the AND over all CPUs: `RDPID` is CPUID
-  `(7, 0)` ECX bit 22.
+A pointer the vDSO writes through is a user write: a bad one is `SIGSEGV`,
+not `EFAULT`. That is Linux's behaviour too.
 
-**The mappings.** Every exec, static or dynamic, maps two special VMAs
-side by side from the mmap region, top-down:
+**The mappings.** Exec's loader (`Exec::load_seeded`, both static and
+dynamic, not `AddressSpace::from_elf`) maps two VMAs side by side from the
+mmap region, top-down:
 - `[vvar]`: one page, `R`, NX;
-- `[vdso]`: the image's pages, `R+X`. The frames hold one copy made at boot
-  from the embedded bytes and are reserved for the boot.
+- `[vdso]`: the image's pages, `R+X`. They hold one copy made at boot from
+  the embedded bytes, with the last page zero past the image.
 
 Their behaviour:
-- `AT_SYSINFO_EHDR` is the first auxv entry, where Linux's `ARCH_DLINFO`
-  puts it.
-- `/proc/<pid>/maps` names them `[vvar]` and `[vdso]`.
-- `fork` shares the same frames; neither VMA is ever writable, so there is
-  no copy-on-write.
-- `munmap` of either works, and never frees the global frames.
-- **Deviations from Linux,** each `-EINVAL`/`-EACCES` by decision and
-  listed in the syscall census:
-  - `mprotect` adding `PROT_WRITE` to either is `-EACCES`. Linux would
-    copy-on-write, for a debugger; Lumen has no `ptrace` poke.
-  - `mremap` of either is `-EINVAL`. Linux allows moving the vDSO, for
+- **Backing.** Both are a new `Backing::Special(Vvar | Vdso)` in
+  `lumen-vm`. It never merges with a neighbour and carries its own maps
+  name.
+- **Frames.** Their leaves are counted user frames, like any leaf, and the
+  kernel holds one permanent reference to each frame. So these all release
+  and add references as for any leaf, and the count never reaches 0:
+  `munmap`, a `MAP_FIXED` or `mremap` overlap, exec teardown, exit, and
+  fork (which adds one). They are never `PTE_SHARED`, which is the page
+  cache's.
+- **Faults.** After `MADV_DONTNEED`, the fault handler maps the global
+  frame again instead of a zero page.
+- **Copy-on-write.** No VMA of this backing can become writable, so it
+  never runs.
+- **`AT_SYSINFO_EHDR`** is the first auxv entry, where Linux's
+  `ARCH_DLINFO` puts it. `lumen_elf::stack` gains the constant and a field
+  for it, and its host tests pin the new list. (`AT_MINSIGSTKSZ`, next in
+  Linux, stays absent.)
+- **`/proc/<pid>/maps`** prints `[vvar]` as `r--p` and `[vdso]` as
+  `r-xp`, at offset 0 on `00:00 0`, as Linux does. `MapsLayout` gains the
+  labels, and the maps validator (`is_maps_line`) accepts them.
+- **`mprotect` adding `PROT_WRITE`** is `-EACCES` on either. On `[vvar]`
+  that is Linux's own behaviour (no `VM_MAYWRITE`).
+- **Deviations from Linux**, listed in a new `DEVIATIONS` table in the
+  syscall census (`syscalls.py`), next to `ENOSYS_BY_DECISION`:
+  - `mprotect +W` on `[vdso]` is `-EACCES`: Linux would copy-on-write, for a
+    debugger, and Lumen has no `ptrace` poke;
+  - `mremap` of either is `-EINVAL`: Linux allows moving the vDSO, for
     CRIU.
-- **No grant needed.** M11's grants and sandboxes don't gate the clock for
-  Linux processes, so every process gets the vDSO. (WASM apps' `time` grant
-  is unrelated: apps aren't ELF.)
+- **No grant needed.** M11's sandboxes have no syscall filter, so the vDSO
+  bypasses nothing, and every process gets it. (WASM apps' `time` grant is
+  unrelated: apps aren't ELF.) The vvar page shows only what
+  `clock_gettime` and `getcpu` already give.
 
-**How V is tested:**
-- `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall`. A
-  static musl probe (`tools/linux-m12/`) checks `getauxval(AT_SYSINFO_EHDR)`
-  is set and calls `clock_gettime(CLOCK_MONOTONIC)` 100,000 times. The test
-  reads the kernel's per-process syscall counters (`trace_counters`, which
-  `trace linux on <pid>` fills). The shell has no per-number view of them
-  yet: V adds one line, `trace linux counts <pid> [nr]`, and USING.md lists
-  it. The test asserts `clock_gettime` (228) went up by less than 10,
-  against 100,000 without the vDSO. A count, never a timing.
-- The same probe checks a few more things:
-  - readings alternate between the vDSO and the raw syscall and never
-    decrease (a decision from the numbers);
-  - `gettimeofday` and `time` agree with `clock_gettime(REALTIME)` to the
-    second;
-  - `getcpu` equals the syscall's answer when pinned with
-    `sched_setaffinity`;
-  - an unserved clock (`CLOCK_PROCESS_CPUTIME_ID`) still works through the
-    fallback;
-  - `[vdso]` and `[vvar]` appear in `/proc/self/maps`.
-- One dynamic run: Alpine's own `date` through `ld-musl`.
-- `ktest:lumen_kernel::linux::*vdso*`: the mapping, auxv, fork, `munmap`,
-  and the refused `mprotect`/`mremap`.
-- `cargo:lumen-time`: the vvar seqlock reader against a writer interleaved
-  at every step; the shared functions match `now_ns`'s formula over seeded
-  inputs.
-- The audit checks above.
+**How V is tested.** The probe is `tools/linux-m12/vdso_probe.c`, static
+musl, built to `build/linux/m12_vdso` (added to `LINUX_TEST_BINS` and staged
+in `alpine-rootfs.ext4`, unlike `wl_probe`). It resolves each of the ten
+exports itself from `AT_SYSINFO_EHDR`, through both `DT_HASH` and
+`DT_GNU_HASH`, with a 40-line copy of musl's lookup, and calls them
+directly.
+
+`scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall` is
+parametrized over `cpu` in `["qemu64", "max"]` with `-smp 2`:
+1. **Start.** The probe prints `vdso: pid=<n> ready` and waits for a line
+   (as `signal-hold` does). The test runs `trace linux on <n>` and sends the
+   line.
+2. **The counted window.** The probe makes, in order:
+   - 1,000 raw `getppid` calls (the positive control);
+   - 100,000 calls of the vDSO `clock_gettime(MONOTONIC)`;
+   - 1,000 each of `clock_gettime(REALTIME)`, `gettimeofday`, `time`,
+     `clock_getres(MONOTONIC)` and, under `max`, `getcpu`.
+
+   It prints `vdso: counted` and waits again.
+3. **The counts.** The test reads `trace linux counts <n>`, a new line V
+   adds to `trace`. It prints `<nr> <name> <count>` for each non-zero
+   counter, and USING.md lists it. The test asserts:
+   - `getppid` (110) at least 1,000, so the counters were live;
+   - `clock_gettime` (228), `gettimeofday` (96), `time` (201) and
+     `clock_getres` (229) each up by less than 10;
+   - under `max`, `getcpu` (309) up by less than 10 too.
+
+   It then releases the probe. Counts, never timings.
+4. **After the window,** the probe checks:
+   - vDSO and raw-syscall readings of `MONOTONIC` and `REALTIME`, pinned to
+     one CPU, alternate without ever decreasing;
+   - bracketed realtime: `a = cgt(REALTIME)` (vDSO), then `time()`, then
+     `gettimeofday()`, then `b` = the raw syscall. It asserts
+     `a.sec <= t <= b.sec`, and the same for `gettimeofday`;
+   - `getcpu`: pinned to each online CPU in turn. It waits until the
+     syscall `getcpu` returns that CPU (an effect confirmed before the next
+     step), then asserts the vDSO's answer equals it;
+   - null `node` and null `cpu` both work;
+   - an unserved clock (`CLOCK_PROCESS_CPUTIME_ID`) still works through the
+     fallback;
+   - `[vdso]` `r-xp` and `[vvar]` `r--p` are in `/proc/self/maps`.
+5. **The boot line.** It must say `getcpu rdpid` or `getcpu rdtscp` under
+   `max`, and `getcpu syscall` under `qemu64`. Both runs must pass every
+   check.
+
+The other tests:
+- `scenario:test_linux_proc::test_vdso_dynamic_date`: Alpine's own
+  `date +%s` through `ld-musl` lies between host readings taken before and
+  after.
+- `ktest:lumen_kernel::linux::*vdso*`:
+  - the mapping and auxv;
+  - fork, `munmap`, `MADV_DONTNEED` and refault, and exit, after which each
+    frame's user count is back to 1 and its bytes are unchanged;
+  - the refused `mprotect` and `mremap`;
+  - the vvar holds nothing past `VvarData`;
+  - the anchor is set before `vfs::init`.
+- `cargo:lumen-time`:
+  - the seqlock reader against a writer interleaved at every step;
+  - the shared functions against `now_ns`'s formula over seeded inputs;
+  - the warp check's decision over made-up readings.
+- `cargo:lumen-elf`: the auxv list with `AT_SYSINFO_EHDR` first.
+- `audit:flags` with the vDSO checks, and `harness:test_audit::test_vdso_*`.
 
 ### Processes and threads (designed in #336, M8)
 
@@ -14985,8 +15210,9 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
 ### Boot mount sequence and shell commands (M7)
 
 - **Boot (`kernel/src/main.rs`, right after `drivers::probe_all()` and `rng::init()`):**
-  `vfs::init()` initializes the initial mount namespace and its boot mounts. Scanning bound `virtio-blk`
-  devices in PCI address order, it mounts the first device carrying a valid
+  `vfs::init()` initializes the initial mount namespace and its boot mounts. Scanning the registered
+  block devices in `BlkAddr` order (M12, #716: any bus, GPT partitions in place
+  of their disk, and `lumen.root=PARTUUID=`; "Native devices: shared groundwork" in section 7), it mounts the first device carrying a valid
   `ext4` superblock at `/` (read-write, or read-only if `VIRTIO_BLK_F_RO` is
   set); if none is present (including all M0–M6 scenarios without a disk
   attached, or a blank scratch disk in `test_blk`), it mounts a `tmpfs` root at
