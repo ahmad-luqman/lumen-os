@@ -62,6 +62,13 @@ struct BlkReqHeader {
 
 const _: () = assert!(core::mem::size_of::<BlkReqHeader>() == 16);
 
+#[cfg(feature = "ktest")]
+type WaitRecord = (&'static str, u64, (u64, u64));
+#[cfg(feature = "ktest")]
+static LAST_WAIT: SpinLock<Option<WaitRecord>> = SpinLock::new(None);
+#[cfg(feature = "ktest")]
+static LAST_LEAKED: SpinLock<Option<usize>> = SpinLock::new(None);
+
 static BELLS: [Doorbell; MAX_BLK_DEVICES] = [const { Doorbell::new() }; MAX_BLK_DEVICES];
 
 fn on_irq<const I: usize>() {
@@ -264,6 +271,8 @@ fn bring_up(slot: usize, res: DeviceResources) -> Result<BlkEntry, ProbeError> {
         wait_bounds: None,
         #[cfg(feature = "ktest")]
         wait_clock: None,
+        #[cfg(feature = "ktest")]
+        wait_bell: None,
     });
     let blk_dyn: Arc<dyn BlockDevice> = dev.clone();
     let cache = BlockCache::new(blk_dyn, DEFAULT_CAPACITY)
@@ -305,6 +314,8 @@ pub struct VirtioBlkDevice {
     wait_bounds: Option<(u64, u64)>,
     #[cfg(feature = "ktest")]
     wait_clock: Option<fn() -> u64>,
+    #[cfg(feature = "ktest")]
+    wait_bell: Option<&'static Doorbell>,
 }
 
 impl VirtioBlkDevice {
@@ -340,43 +351,75 @@ impl VirtioBlkDevice {
         let _ = pci::failed_after_bind(self.addr, DRIVER.name, msg);
     }
 
-    /// Waits through one diagnostic deadline before the retirement deadline.
+    /// Warns once, polling at absolute sub-deadlines until completion or retirement.
     /// `ready` and `indices` describe the same queue, held by the caller.
     fn wait_request(
         &self,
-        kind: &str,
+        kind: &'static str,
         sector: u64,
         mut ready: impl FnMut() -> bool,
-        indices: impl FnOnce() -> (u16, u16),
+        indices: impl FnOnce() -> Option<(u16, u16)>,
     ) -> Result<(), WaitError> {
         let bounds = (BLK_REQUEST_WARN_NS, BLK_REQUEST_TIMEOUT_NS);
         #[cfg(feature = "ktest")]
         let bounds = self.wait_bounds.unwrap_or(bounds);
+        #[cfg(feature = "ktest")]
+        {
+            *LAST_WAIT.lock() = Some((kind, sector, bounds));
+        }
         let (warn_ns, timeout_ns) = bounds;
         let now = crate::time::now_ns as fn() -> u64;
         #[cfg(feature = "ktest")]
         let now = self.wait_clock.unwrap_or(now);
         let start = now();
         let bell = &BELLS[self.slot];
-        match self.wait_stage(start, start.saturating_add(warn_ns), &mut ready) {
+        #[cfg(feature = "ktest")]
+        let bell = self.wait_bell.unwrap_or(bell);
+        // Every stage uses the same wait code, clock, bell and absolute start.
+        let wait_stage = |deadline, ready: &mut dyn FnMut() -> bool| {
+            self.status.wait_for_deadline(bell, start, deadline, ready, now)
+        };
+        let timeout = start.saturating_add(timeout_ns);
+        let mut deadline = start.saturating_add(warn_ns).min(timeout);
+        match wait_stage(deadline, &mut ready) {
             Err(WaitError::Timeout { status, .. }) => {
-                let (avail, used) = indices();
+                let indices = indices();
+                let avail = indices.as_ref().map_or(&"?" as &dyn core::fmt::Display, |(a, _)| a);
+                let used = indices.as_ref().map_or(&"?" as &dyn core::fmt::Display, |(_, u)| u);
                 let addr = self.addr;
                 let warn_ms = warn_ns / 1_000_000;
                 let missed = bell.missed();
                 warn!(target: "blk", "{addr}: request {kind} sector {sector} still waiting after {warn_ms} ms (avail {avail}, used {used}, status {status:#04x}, missed interrupts {missed})");
-                self.wait_stage(start, start.saturating_add(timeout_ns), ready)
+                loop {
+                    deadline = deadline.saturating_add(warn_ns).min(timeout);
+                    match wait_stage(deadline, &mut ready) {
+                        Err(WaitError::Timeout { waited_ns, .. }) if waited_ns < timeout_ns => continue,
+                        Ok(()) => {
+                            let ms = now().saturating_sub(start) / 1_000_000;
+                            info!(target: "blk", "{addr}: request {kind} sector {sector} completed after {ms} ms");
+                            return Ok(());
+                        }
+                        result => return result,
+                    }
+                }
             }
             result => result,
         }
     }
 
-    fn wait_stage(&self, start: u64, deadline: u64, ready: impl FnMut() -> bool) -> Result<(), WaitError> {
-        #[cfg(feature = "ktest")]
-        if let Some(now) = self.wait_clock {
-            return self.status.ktest_wait_for_deadline(start, deadline, ready, now);
-        }
-        self.status.wait_for_deadline(&BELLS[self.slot], start, deadline, ready)
+    /// Returns the live queue after waiting, or retires it before returning an error.
+    fn await_used<'a>(
+        &self,
+        guard: &'a mut Option<Inner>,
+        kind: &'static str,
+        sector: u64,
+        leaked: usize,
+    ) -> Result<&'a mut Inner, BlockError> {
+        let inner = guard.as_mut().ok_or(BlockError::DeviceFailed)?;
+        let result = self.wait_request(kind, sector, || inner.queue.can_pop(), || inner.transport.queue_indices(QUEUE));
+        self.finish_wait(guard, leaked, result)?;
+        // Only an error takes the inner out of the guard.
+        Ok(guard.as_mut().expect("successful wait preserves the live queue"))
     }
 
     fn finish_wait(
@@ -385,6 +428,10 @@ impl VirtioBlkDevice {
         leaked: usize,
         result: Result<(), WaitError>,
     ) -> Result<(), BlockError> {
+        #[cfg(feature = "ktest")]
+        {
+            *LAST_LEAKED.lock() = Some(leaked);
+        }
         result.map_err(|e| {
             self.retire(guard, leaked, &format!("{e}"));
             match e {
@@ -436,14 +483,7 @@ impl BlockDevice for VirtioBlkDevice {
                 inner.transport.notify(QUEUE);
             }
 
-            let wait_res = self.wait_request(
-                "read",
-                cur_lba,
-                || inner.queue.can_pop(),
-                || inner.transport.queue_indices(QUEUE).expect("live blk queue DMA"),
-            );
-            self.finish_wait(&mut guard, 3, wait_res)?;
-            let inner = guard.as_mut().ok_or(BlockError::DeviceFailed)?;
+            let inner = self.await_used(&mut guard, "read", cur_lba, 3)?;
 
             // SAFETY: same buffers passed to `add` for `token`.
             let used_len = match unsafe { inner.queue.pop_used(token, &inputs, &mut outputs) } {
@@ -491,14 +531,7 @@ impl BlockDevice for VirtioBlkDevice {
                 inner.transport.notify(QUEUE);
             }
 
-            let wait_res = self.wait_request(
-                "write",
-                cur_lba,
-                || inner.queue.can_pop(),
-                || inner.transport.queue_indices(QUEUE).expect("live blk queue DMA"),
-            );
-            self.finish_wait(&mut guard, 3, wait_res)?;
-            let inner = guard.as_mut().ok_or(BlockError::DeviceFailed)?;
+            let inner = self.await_used(&mut guard, "write", cur_lba, 3)?;
 
             // SAFETY: same buffers passed to `add` for `token`.
             let used_len = match unsafe { inner.queue.pop_used(token, &inputs, &mut outputs) } {
@@ -541,14 +574,7 @@ impl BlockDevice for VirtioBlkDevice {
             inner.transport.notify(QUEUE);
         }
 
-        let wait_res = self.wait_request(
-            "flush",
-            0,
-            || inner.queue.can_pop(),
-            || inner.transport.queue_indices(QUEUE).expect("live blk queue DMA"),
-        );
-        self.finish_wait(&mut guard, 2, wait_res)?;
-        let inner = guard.as_mut().ok_or(BlockError::DeviceFailed)?;
+        let inner = self.await_used(&mut guard, "flush", 0, 2)?;
 
         // SAFETY: same buffers passed to `add` for `token`.
         let used_len = match unsafe { inner.queue.pop_used(token, &inputs, &mut outputs) } {
@@ -598,6 +624,7 @@ mod wait_tests {
             state: SleepMutex::new(None),
             wait_bounds: Some((5 * TICK, 120 * TICK)),
             wait_clock: Some(now),
+            wait_bell: None,
         }
     }
 
@@ -618,14 +645,33 @@ crate::ktest!(
         let indices =
             || real.state.lock().as_mut().expect("live device").transport.queue_indices(QUEUE).expect("live DMA");
         let before = indices();
-        real.read_sectors(0, &mut [0; SECTOR_SIZE]).map_err(|_| "read for queue indices")?;
+        let bounds = (5_000_000_000, 120_000_000_000);
+        let mut sector = [0; SECTOR_SIZE];
+        *LAST_WAIT.lock() = None;
+        *LAST_LEAKED.lock() = None;
+        real.read_sectors(5, &mut sector).map_err(|_| "read for queue indices")?;
+        kassert_eq!(*LAST_WAIT.lock(), Some(("read", 5, bounds)));
+        kassert_eq!(*LAST_LEAKED.lock(), Some(3));
         kassert_eq!(indices(), (before.0.wrapping_add(1), before.1.wrapping_add(1)));
+        *LAST_WAIT.lock() = None;
+        *LAST_LEAKED.lock() = None;
+        real.write_sectors(5, &sector).map_err(|_| "write for wait wiring")?;
+        kassert_eq!(*LAST_WAIT.lock(), Some(("write", 5, bounds)));
+        kassert_eq!(*LAST_LEAKED.lock(), Some(3));
+        *LAST_WAIT.lock() = None;
+        *LAST_LEAKED.lock() = None;
+        real.flush().map_err(|_| "flush for wait wiring")?;
+        kassert_eq!(*LAST_WAIT.lock(), Some(("flush", 0, bounds)));
+        kassert_eq!(*LAST_LEAKED.lock(), Some(2));
         // Pin production policy; the injected clock scales seconds to ms.
         kassert_eq!(BLK_REQUEST_WARN_NS, 5_000_000_000);
         kassert_eq!(BLK_REQUEST_TIMEOUT_NS, 120_000_000_000);
         for (function, kind) in ["read", "write", "flush"].into_iter().enumerate() {
             let dev = wait_tests::device(function as u8);
-            kassert_eq!(dev.wait_request(kind, 17, || true, || panic!("completed request warned")), Ok(()));
+            // Mutants: warning/completion log on the fast path; constant missed count.
+            kassert_eq!(dev.wait_request(kind, 16, || true, || panic!("completed request warned")), Ok(()));
+            kassert!(!wait_tests::log().contains(&format!("{}: request {kind} sector 16", dev.addr)));
+            BELLS[dev.slot].ktest_set_missed(2);
             CLOCK.store(0, Ordering::Relaxed);
             let mut warned = 0;
             let mut warned_at = 0;
@@ -636,7 +682,7 @@ crate::ktest!(
                 || {
                     warned += 1;
                     warned_at = CLOCK.load(Ordering::Relaxed);
-                    (7, 6)
+                    Some((7, 6))
                 },
             );
             kassert_eq!(result, Ok(()));
@@ -646,11 +692,16 @@ crate::ktest!(
             kassert_eq!(warned_at, 6 * TICK); // one tick past the 5 ms clock read
             let log = wait_tests::log();
             let line = format!(
-                "WARN  blk: {}: request {kind} sector 17 still waiting after 5 ms (avail 7, used 6, status 0x0f, missed interrupts {})\n",
-                dev.addr,
-                BELLS[dev.slot].missed()
+                "WARN  blk: {}: request {kind} sector 17 still waiting after 5 ms (avail 7, used 6, status 0x0f, missed interrupts 2)\n",
+                dev.addr
             );
             kassert_eq!(log.matches(line.as_str()).count(), 1);
+            kassert_eq!(log.matches(&format!("{}: request {kind} sector 17 still waiting", dev.addr)).count(), 1);
+            kassert_eq!(
+                log.matches(&format!("INFO  blk: {}: request {kind} sector 17 completed after 20 ms\n", dev.addr))
+                    .count(),
+                1
+            );
             kassert!(!log.contains(&format!("{}: the device didn't answer", dev.addr)));
         }
         Ok(())
@@ -671,21 +722,20 @@ crate::ktest!(
                 warned_at = CLOCK.load(Ordering::Relaxed);
                 // Time spent producing the warning must not extend the final deadline.
                 CLOCK.store(40 * TICK, Ordering::Relaxed);
-                (8, 7)
+                Some((8, 7))
             },
         );
         kassert_eq!(warned_at, 6 * TICK);
         kassert_eq!(result, Err(WaitError::Timeout { waited_ns: 120 * TICK, status: 0x0f }));
+        // Mutant: restarting both stage 2's start and budget after the warning.
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), 121 * TICK);
         kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 0, result), Err(BlockError::Timeout));
         kassert!(dev.is_failed());
         kassert_eq!(dev.flush(), Err(BlockError::DeviceFailed));
         kassert_eq!(dev.read_sectors(0, &mut [0; SECTOR_SIZE]), Err(BlockError::DeviceFailed));
         kassert_eq!(dev.write_sectors(0, &[0; SECTOR_SIZE]), Err(BlockError::DeviceFailed));
         let log = wait_tests::log();
-        kassert_eq!(
-            log.matches(&format!("WARN  blk: {}: request flush sector 0 still waiting after 5 ms", dev.addr)).count(),
-            1
-        );
+        kassert_eq!(log.matches(&format!("WARN  blk: {}: request flush sector 0 still waiting", dev.addr)).count(), 1);
         kassert_eq!(
             log.matches(&format!(
                 "WARN  blk: {}: the device didn't answer in 120 ms (status 0x0f) (0 DMA runs leaked); device retired\n",
@@ -695,7 +745,17 @@ crate::ktest!(
             1
         );
 
-        // Faults terminate in either stage; there is no wait to 120 ms.
+        // Mutant: omit min(timeout) when the budget is not a whole number
+        // of poll intervals; the last poll must end at 12T, not 15T.
+        let mut capped = wait_tests::device(3);
+        capped.wait_bounds = Some((5 * TICK, 12 * TICK));
+        kassert_eq!(
+            capped.wait_request("read", 25, || false, || None),
+            Err(WaitError::Timeout { waited_ns: 12 * TICK, status: 0x0f })
+        );
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), 13 * TICK);
+
+        // Fault bits terminate on the next look in either stage.
         for status in [0x8f, 0x4f] {
             for fault_at in [0, 20 * TICK] {
                 let dev = wait_tests::device(4);
@@ -711,7 +771,7 @@ crate::ktest!(
                     },
                     || {
                         warnings += 1;
-                        (1, 0)
+                        Some((1, 0))
                     },
                 );
                 let expected =
@@ -721,6 +781,87 @@ crate::ktest!(
                 kassert_eq!(CLOCK.load(Ordering::Relaxed), fault_at.max(TICK));
                 kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 0, result), Err(BlockError::DeviceFailed));
                 kassert!(dev.is_failed());
+            }
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn blk_stage_two_recovers_a_missed_interrupt() {
+        use crate::{kassert, kassert_eq};
+        use wait_tests::*;
+        static BELL: Doorbell = Doorbell::ktest_with_clock(|deadline| CLOCK.store(deadline, Ordering::Relaxed));
+        let mut dev = wait_tests::device(5);
+        dev.wait_bell = Some(&BELL);
+        let missed = BELL.missed();
+        // Mutants: a single 120T stage, dropping the bell/MissedRule, or
+        // polling relative to now instead of the original start.
+        let result = dev.wait_request("read", 21, || CLOCK.load(Ordering::Relaxed) >= 12 * TICK, || Some((1, 0)));
+        kassert_eq!(result, Ok(()));
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), 16 * TICK); // completion log reads 15T
+        kassert_eq!(BELL.missed(), missed + 1);
+        kassert_eq!(BELL.rings(), 0);
+        kassert!(!dev.is_failed());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn blk_stage_two_observes_fault_at_next_poll() {
+        use crate::{kassert, kassert_eq};
+        use wait_tests::*;
+        static BELL: Doorbell = Doorbell::ktest_with_clock(|deadline| CLOCK.store(deadline, Ordering::Relaxed));
+        // Mutants: one long stage-2 wait, ignoring either fault bit, or
+        // continuing after a fault until the full retirement deadline.
+        for status in [0x8f, 0x4f] {
+            let mut dev = wait_tests::device(6);
+            dev.wait_bell = Some(&BELL);
+            let result = dev.wait_request(
+                "write",
+                22,
+                || {
+                    if CLOCK.load(Ordering::Relaxed) >= 12 * TICK {
+                        STATUS.store(status, Ordering::Relaxed);
+                    }
+                    false
+                },
+                || Some((1, 0)),
+            );
+            let expected = if status == 0x8f { WaitError::Failed { status } } else { WaitError::NeedsReset { status } };
+            kassert_eq!(result, Err(expected));
+            kassert_eq!(CLOCK.load(Ordering::Relaxed), 15 * TICK);
+            kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 3, result), Err(BlockError::DeviceFailed));
+            kassert!(dev.is_failed());
+            kassert_eq!(BELL.rings(), 0);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn blk_missing_indices_do_not_prevent_completion_or_retirement() {
+        use crate::{kassert, kassert_eq};
+        use wait_tests::*;
+        // Mutants: unwrap missing diagnostics, omit '?' or change the leaked
+        // count passed through finish_wait for read/write/flush.
+        for (kind, leaked) in [("read", 3), ("write", 3), ("flush", 2)] {
+            for complete in [true, false] {
+                let dev = wait_tests::device(7);
+                let sector = if complete { 23 } else { 24 };
+                let result =
+                    dev.wait_request(kind, sector, || complete && CLOCK.load(Ordering::Relaxed) >= 20 * TICK, || None);
+                let finished = dev.finish_wait(&mut dev.state.lock(), leaked, result);
+                kassert_eq!(finished, if complete { Ok(()) } else { Err(BlockError::Timeout) });
+                kassert_eq!(dev.is_failed(), !complete);
+                let log = wait_tests::log();
+                kassert!(log.contains(&format!(
+                    "{}: request {kind} sector {sector} still waiting after 5 ms (avail ?, used ?,",
+                    dev.addr
+                )));
+                if !complete {
+                    kassert!(log.contains(&format!("{}: the device didn't answer in 120 ms (status 0x0f) ({leaked} DMA runs leaked); device retired", dev.addr)));
+                }
             }
         }
         Ok(())

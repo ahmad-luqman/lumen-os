@@ -440,12 +440,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   refuse until it is unshared (after completion or reset); 234 worst-case
   runs, 22 spare;
   `transport`, `VirtioTransport` and its MSI-X
-  vectors, the device status handle, the `Doorbell` a driver's interrupt
+  vectors, `VirtioTransport::queue_indices` (optional live-DMA ring indices),
+  `StatusHandle::wait_for_deadline` (shared absolute start and deadline),
+  the `Doorbell` a driver's interrupt
   rings, or the driver itself to wake its thread: `mouse::hold`). `blk/` (M7, M11 #655): `virtio_blk.rs` the
   virtio-blk driver (`DRIVER`, `VirtioBlkDevice`: a `lumen_bcache::BlockDevice` over one queue and its
-  MSI-X vector; #688 `wait_request` warns once at 5 s with queue/status/missed-interrupt
-  diagnostics and retires at 120 s from the same start, preserving immediate fault exits;
-  deterministic clock/bounds ktests cover delayed completion and retirement) and each device's
+  MSI-X vector; #688 `await_used` shares read/write/flush waiting and retirement;
+  `wait_request` warns once at 5 s with optional queue indices, status and the device's
+  missed-interrupt count so far, logs slow completion, and retires at 120 s from the
+  same start. Stage 2 polls every 5 s for completion, missed interrupts and fault bits;
+  deterministic clock/bell ktests cover those polls, missing indices, request wiring,
+  leak counts and retirement) and each device's
   `BlockCache<Arc<dyn BlockDevice>>` (`devices`: the bound entries; `device`: one's driver;
   `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's

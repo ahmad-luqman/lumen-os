@@ -10,12 +10,17 @@ tests = [
 ]
 
 [[feature]]
-name = "`virtio-blk` MSI-X PCI driver (`kernel/src/blk/`) and `blk` shell command: bounded `MAX_BLK_DEVICES = 4` static doorbell pool (declining 5th+ device cleanly), `VERSION_1`/`RO`/`BLK_SIZE`/`FLUSH` negotiation, direct `VirtQueue` + `SleepMutex` + two-stage waits (#688: warn once at 5 s, retire at 120 s), `<= 4 KiB` multi-chunk transfers, `used_len` + status completion checks, sector read/write/flush persistence across QEMU reboots, and read-only enforcement"
+name = "`virtio-blk` MSI-X PCI driver (`kernel/src/blk/`) and `blk` shell command: bounded `MAX_BLK_DEVICES = 4` static doorbell pool (declining 5th+ device cleanly), `VERSION_1`/`RO`/`BLK_SIZE`/`FLUSH` negotiation, direct `VirtQueue` + `SleepMutex` + two-stage waits (#688: warn once at 5 s, poll every 5 s, log slow completion, retire at 120 s), `<= 4 KiB` multi-chunk transfers, `used_len` + status completion checks, sector read/write/flush persistence across QEMU reboots, and read-only enforcement"
 milestone = "M7"
 tests = [
     "ktest:lumen_kernel::blk::virtio_blk_reads_writes_flushes_and_checks_bounds",
     "ktest:lumen_kernel::blk::virtio_blk::blk_slow_request_warns_and_completes",
     "ktest:lumen_kernel::blk::virtio_blk::blk_unanswered_request_retires_at_the_bound",
+    "ktest:lumen_kernel::blk::virtio_blk::blk_stage_two_recovers_a_missed_interrupt",
+    "ktest:lumen_kernel::blk::virtio_blk::blk_stage_two_observes_fault_at_next_poll",
+    "ktest:lumen_kernel::blk::virtio_blk::blk_missing_indices_do_not_prevent_completion_or_retirement",
+    "ktest:lumen_kernel::virtio::absolute_wait_preserves_start_and_rechecks_completion",
+    "harness:test_klog::test_blk_slow_warning_is_host_timed_on_every_accelerator",
     "scenario:test_blk::test_read_write_sectors",
     "scenario:test_blk::test_readonly_device_rejects_writes",
     "scenario:test_blk::test_max_blk_devices_declines_fifth",

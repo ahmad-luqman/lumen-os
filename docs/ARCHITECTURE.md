@@ -523,10 +523,11 @@ that the image is still untouched; the failure's line and warning by a
 ktest over a failing sync; not tested: a failing disk, and the sync being
 skipped when ACPI gave no way to power off). Nothing stops other threads
 first, so what they write after the sync can still be lost. A device that
-stops answering doesn't hang the command (each virtio-blk request gives up
-after 120 s, warning once at 5 s, and the sync then fails), but a VFS or
-ext4 lock another thread never releases would. `exit` (the
-`lumen.qemu_exit` test hook), the ktest kernel's exit and the crash
+stops answering delays shutdown: each virtio-blk request warns at 5 s and
+gives up at 120 s, retiring the device, so the command waits at most 120 s
+per unresponsive device (a snapshotted root can involve two), and the sync
+then fails. A VFS or ext4 lock another thread never releases can hang it.
+`exit` (the `lumen.qemu_exit` test hook), the ktest kernel's exit and the crash
 reporter's don't sync: the first two end QEMU as pulling the plug would (a
 scenario that wants its writes kept runs `sync` first), and the crash
 reporter must take no lock it could deadlock on (`crash.rs`).
@@ -3333,7 +3334,9 @@ pub struct Driver {
   an error (naming it, the time and its status), its bus mastering turned
   off, and its `PciTransport` leaked instead of dropped, so boot doesn't
   hang in that spin (not tested: QEMU's devices reset). A bounded wait
-  (`StatusHandle::wait_for(bell, timeout, ready)`, below; `wait_until`,
+  (`StatusHandle::wait_for(bell, timeout, ready)`, below;
+  `StatusHandle::wait_for_deadline(bell, start, deadline, ready, now)` shares
+  an absolute start across stages; `wait_until`,
   spinning, only for the ktests' made-up device) checks `ready` once more at
   the deadline, gives up when the status shows `DEVICE_NEEDS_RESET` (set
   by the device) or `FAILED` (set by a driver; all ones, a device gone or
@@ -3446,8 +3449,12 @@ doesn't re-export them. Lumen supplies the transport and the `Hal`.
     crate's public, unsealed `Transport` trait by delegating, so it can add
     what the crate leaves out: the checked common configuration's base
     (the MSI-X vectors are written there) and the device status handle
-    derived from it (`StatusHandle`: `check_ready`, `wait_for`). The common configuration
-    offsets it uses are `lumen_pci::virtio::common`.
+    derived from it (`StatusHandle`: `check_ready`, `wait_for`,
+    `wait_for_deadline`). `VirtioTransport::queue_indices(queue)` snapshots
+    the available and used ring indices only inside live DMA allocations,
+    returning `None` if either address cannot be resolved. Its 64-bit common
+    fields are read with two 32-bit volatile accesses (virtio 1.2 §4.1.3.1).
+    The common configuration offsets it uses are `lumen_pci::virtio::common`.
   - **One aliasing exception.** The crate holds the common configuration
     as a `UniqueMmioPointer` (safe-mmio: nothing else may access it), and
     the `Hal` promises `mmio_phys_to_virt`'s memory isn't aliased;
@@ -3887,17 +3894,26 @@ pub trait BlockDevice: Send + Sync {
     reserved: 0 }]`, `[status]` with no data buffer; no-op `Ok(())` on
     `read_only` devices or when `VIRTIO_BLK_F_FLUSH` was not negotiated),
     waiting on the slot's MSI-X `Doorbell` via
-    `StatusHandle::wait_for_deadline` with a two-stage deadline (#688). At `BLK_REQUEST_WARN_NS = 5_000_000_000`
-    (5 s), an unanswered read, write or flush logs one warning with its PCI
-    address, request kind, sector, available/used ring indices, device status
-    and missed-interrupt count, then keeps waiting. Only at
-    `BLK_REQUEST_TIMEOUT_NS = 120_000_000_000` (120 s from the same start,
-    Linux's hung-task warning threshold) does it retire the device with the
-    existing timeout message. Host disk flush latency is host-controlled:
-    5 s on a busy CI runner is a diagnostic threshold, not evidence of a dead
-    device. `FAILED`/`DEVICE_NEEDS_RESET` still end either stage immediately
-    when observed; each deadline retains the completion recheck and
-    missed-interrupt recovery. Multi-sector transfers are chunked at `<= 4 KiB`
+    `StatusHandle::wait_for_deadline` with a two-stage deadline (#688).
+    At `BLK_REQUEST_WARN_NS = 5_000_000_000` (5 s), an unanswered read,
+    write or flush logs one warning with its PCI address, request kind,
+    sector, available/used ring indices (`?` if unavailable), device status
+    and the device's missed-interrupt count so far, then keeps waiting.
+    Stage 2 polls at `min(start + k * warn_ns, start + timeout_ns)` from
+    the same absolute start, without repeating the warning. Each
+    sub-deadline retains the completion recheck, missed-interrupt recovery
+    and fault-bit read: a lost interrupt or `FAILED`/`DEVICE_NEEDS_RESET`
+    is seen at the next wake or poll (at most 5 s, subject to scheduling).
+    A warned request that completes logs `INFO  blk: <addr>: request
+    <kind> sector <n> completed after <ms> ms`; prompt completion logs none.
+    Only at `BLK_REQUEST_TIMEOUT_NS = 120_000_000_000` (120 s from the
+    same start, Linux's hung-task warning threshold) does an unanswered
+    request retire the device with the existing timeout message.
+    Host disk flush latency is host-controlled: 5 s on a busy CI runner
+    is a diagnostic threshold, not evidence of a dead device. The harness
+    accepts that warning as host-timed only when the known ring indices
+    show exactly one outstanding request (`(avail - used) & 0xffff == 1`).
+    Multi-sector transfers are chunked at `<= 4 KiB`
     (`BLOCK_SIZE`, 1 physical frame per data descriptor—preventing contiguous-frame
     `VirtioHal::share` OOM panics under fragmentation and respecting any
     `VIRTIO_BLK_F_SIZE_MAX >= 4096`). Each bound device uses **5 runs** in
@@ -19112,6 +19128,27 @@ test server:
   the immutable master `build/alpine-rootfs.ext4` into their own per-test
   artifact/temp path before passing `Devices(blk_image=...)` to QEMU, so
   parallel `pytest-xdist` workers never collide.
+
+**Block-request deadlines (#688).** The `blk::virtio_blk` ktests
+`blk_slow_request_warns_and_completes` and
+`blk_unanswered_request_retires_at_the_bound` pin the one-warning policy,
+slow-completion log, absolute budget, capped final poll and fault exits.
+The former also issues real read(5), write(5) and flush requests on the
+ktest scratch disk, recording their kind, sector, bounds and leaked-run
+budget, and checks the diagnostic's actual ring addresses and indices.
+`blk_stage_two_recovers_a_missed_interrupt` and
+`blk_stage_two_observes_fault_at_next_poll` exercise the production stage
+code with a synthetic clock and a real `Doorbell`: its ktest clock adapter
+advances to the requested deadline and lets `WaitQueue` observe an expired
+deadline, so no wall-clock ceiling is asserted. These test polling and
+missed-interrupt accounting, not timer scheduling.
+`virtio::absolute_wait_preserves_start_and_rechecks_completion` pins elapsed
+time from an earlier start and the final completion recheck.
+`blk_missing_indices_do_not_prevent_completion_or_retirement` checks unknown
+indices and the retirement counts. The harness test
+`test_klog::test_blk_slow_warning_is_host_timed_on_every_accelerator` accepts
+only the slow warning with exactly one outstanding request; unknown indices,
+other levels/tags/kinds and retirement remain unexpected.
 
 Because M10's full compiler/runtime tests (multi-file C++20 builds, `go build`,
 `rustc`/`cargo` with proc-macros, `node` V8 + `npm`, 2–4 GiB page-cache
