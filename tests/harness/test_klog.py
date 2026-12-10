@@ -443,3 +443,33 @@ def test_wayland_log_patterns_match_kernel_strings(name, source, snippet, exampl
     found = re.fullmatch(pattern, example)
     assert found and found.groupdict() == groups
     assert not re.fullmatch(pattern, example + "\nforged")
+
+
+def test_blk_slow_warning_is_host_timed_on_every_accelerator():
+    line = (
+        "[    5.200000] WARN  blk: 0000:00:04.0: request flush sector 0 still waiting "
+        "after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)"
+    )
+    retired = (
+        "[  120.200000] WARN  blk: 0000:00:04.0: the device didn't answer in 120000 ms "
+        "(status 0x0f) (2 DMA runs leaked); device retired"
+    )
+    for accel in ("tcg", "kvm", "hvf"):
+        assert unexpected_warnings(line + "\n" + retired + "\n", accel=accel) == [retired]
+        assert not is_host_timed(line + "; device retired", accel=accel)
+        # Mutants: omit the ring delta, forget u16 wrap, accept ERROR/another
+        # tag/trim, treat unknown indices as host latency, or accept delta 0xffff.
+        wrapped = line.replace("avail 9, used 8", "avail 0, used 65535")
+        assert is_host_timed(wrapped, accel=accel)
+        for bad in (
+            line.replace("avail 9", "avail 8"),
+            line.replace("avail 9", "avail 10"),
+            line.replace("used 8", "used 10"),
+            line.replace("avail 9", "avail ?"),
+            line.replace("used 8", "used ?"),
+            line.replace("WARN  blk:", "ERROR blk:"),
+            line.replace("WARN  blk:", "WARN  snap:"),
+            line.replace("request flush", "request trim"),
+        ):
+            assert not is_host_timed(bad, accel=accel)
+            assert unexpected_warnings(bad + "\n", accel=accel) == [bad]

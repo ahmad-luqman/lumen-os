@@ -153,9 +153,10 @@ SNAP_COMMIT_UNREADABLE_ERROR = (
 
 @dataclass(frozen=True)
 class HostTimed:
-    """A warning a loaded host can cause on its own: stalling the vCPU
-    decides whether it is logged, not the code. A whole run's "no warning"
-    check leaves these out (CLAUDE.md, "Tests on a busy host")."""
+    """A warning a loaded host can cause on its own through a stalled vCPU
+    or slow host I/O. A whole run's "no warning" check leaves these out
+    when their diagnostic fields support that explanation (CLAUDE.md,
+    "Tests on a busy host")."""
 
     # The line from its level on (as `shell.run`'s `allow`), matched from
     # its start.
@@ -176,6 +177,36 @@ class HostTimed:
 
 
 HOST_TIMED = (
+    HostTimed(
+        r"WARN  blk: [0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: request (?:read|write|flush) "
+        r"sector \d+ still waiting after 5000 ms \(avail (?P<avail>\d+), used (?P<used>\d+), status 0x[0-9a-f]{2}, "
+        r"missed interrupts \d+\)$",
+        "kernel/src/blk/virtio_blk.rs",
+        "{addr}: request {kind} sector {sector} still waiting after {warn_ms} ms (avail {avail}, used {used}, status {status:#04x}, missed interrupts {missed})",
+        (
+            "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
+            "WARN  blk: 0000:00:04.0: request read sector 128 still waiting after 5000 ms (avail 0, used 65535, status 0x0f, missed interrupts 2)",
+            "WARN  blk: 0000:00:04.0: request write sector 256 still waiting after 5000 ms (avail 10, used 9, status 0x0f, missed interrupts 1)",
+        ),
+        (
+            "WARN  blk: 0000:00:04.0: the device didn't answer in 120000 ms (status 0x0f) (2 DMA runs leaked); device retired",
+            "WARN  blk: 0000:00:04.0: the device needs a reset (status 0x4f) (2 DMA runs leaked); device retired",
+            "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 120000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
+            "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 8, used 8, status 0x0f, missed interrupts 0)",
+            "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 9, used 10, status 0x0f, missed interrupts 0)",
+            "ERROR blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
+            "WARN  snap: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
+            "WARN  blk: 0000:00:04.0: request trim sector 0 still waiting after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
+            "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail ?, used 8, status 0x0f, missed interrupts 0)",
+            "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 9, used ?, status 0x0f, missed interrupts 0)",
+            "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 10, used 8, status 0x0f, missed interrupts 0)",
+        ),
+        "host disk I/O can exceed 5 s even while the vCPU runs (#688); the driver keeps waiting, "
+        "and the blk_slow_request_warns_and_completes and blk_unanswered_request_retires_at_the_bound "
+        "ktests check warning and retirement with a synthetic clock; retirement stays unexpected. "
+        "avail == used fails closed on purpose: it does not show an outstanding request",
+        holds=lambda m, _accel: (int(m["avail"]) - int(m["used"])) & 0xFFFF == 1,
+    ),
     HostTimed(
         r"WARN  time: (?:tsc|local APIC timer) calibration: only \d+ of \d+ windows read promptly \(5 wanted; ",
         "kernel/src/time.rs",

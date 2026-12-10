@@ -849,6 +849,59 @@ impl VirtioTransport {
         }
     }
 
+    /// Snapshot a split queue's available and used indices. Only addresses
+    /// inside live DMA allocations are read; an unset queue or an address
+    /// outside a live DMA run returns `None`. Ktest builds assert the
+    /// virtio-drivers ring layout for the resolved addresses.
+    pub fn queue_indices(&mut self, queue: u16) -> Option<(u16, u16)> {
+        self.common_write16(common::QUEUE_SELECT, queue);
+        let table = TABLE.lock();
+        let index = |offset: u64| {
+            let offset = offset as usize;
+            // SAFETY: the checked, aligned 56-byte common configuration holds
+            // queue_driver at 40 and queue_device at 48 (virtio 1.2 §4.1.4.3).
+            // §4.1.3.1 requires two 32-bit accesses for each 64-bit field.
+            let base = unsafe {
+                let lo = self.common.add(offset).cast::<u32>().read_volatile();
+                let hi = self.common.add(offset + 4).cast::<u32>().read_volatile();
+                u64::from(lo) | (u64::from(hi) << 32)
+            };
+            let addr = base.checked_add(2)?; // idx follows the 16-bit flags.
+            table.iter().flatten().find_map(|entry| {
+                if !matches!(entry.kind, Kind::Dma { .. }) {
+                    return None;
+                }
+                let offset = addr.checked_sub(entry.run.phys())? as usize;
+                if !offset.is_multiple_of(2) || offset.checked_add(2)? > entry.run.len() {
+                    return None;
+                }
+                // SAFETY: the table lock pins this live DMA run; the aligned
+                // two-byte index lies wholly inside it. The device may update it.
+                let value = unsafe { entry.run.ptr().add(offset).cast::<u16>().read_volatile() };
+                Some((base, entry.run.phys(), value))
+            })
+        };
+        let (_avail_addr, _avail_run, avail) = index(common::QUEUE_DRIVER)?;
+        let (_used_addr, _used_run, used) = index(common::QUEUE_DEVICE)?;
+        #[cfg(feature = "ktest")]
+        {
+            // Pin virtio-drivers' modern layout using the very addresses
+            // resolved above: swapping/duplicating 40 and 48 must fail.
+            // SAFETY: aligned fields in the checked common configuration.
+            let desc = unsafe {
+                u64::from(self.common.add(common::QUEUE_DESC as usize).cast::<u32>().read_volatile())
+                    | (u64::from(self.common.add(common::QUEUE_DESC as usize + 4).cast::<u32>().read_volatile()) << 32)
+            };
+            let size = u64::from(self.common_read16(common::QUEUE_SIZE));
+            assert_eq!(_avail_addr, desc + 16 * size);
+            assert_eq!(_avail_run, desc);
+            assert_ne!(_used_addr, _avail_addr);
+            assert_ne!(_used_run, desc);
+            assert_eq!(_used_run, _used_addr);
+        }
+        Some((avail, used))
+    }
+
     /// Ktests: the device's features as the crate's transport reads them
     /// (before [`Transport::read_device_features`] hides any).
     #[cfg(feature = "ktest")]
@@ -1102,10 +1155,45 @@ impl StatusHandle {
         self.wait(timeout_ns, Some(bell), ready)
     }
 
-    fn wait(&self, timeout_ns: u64, bell: Option<&Doorbell>, mut ready: impl FnMut() -> bool) -> Result<(), WaitError> {
+    fn wait(&self, timeout_ns: u64, bell: Option<&Doorbell>, ready: impl FnMut() -> bool) -> Result<(), WaitError> {
         let start = crate::time::now_ns();
-        let deadline = start.saturating_add(timeout_ns);
-        let mut rule = MissedRule::default();
+        self.wait_to(
+            start,
+            start.saturating_add(timeout_ns),
+            bell,
+            &mut MissedRule::default(),
+            ready,
+            crate::time::now_ns,
+        )
+    }
+
+    /// Like `wait_for`, with an absolute deadline and the original request's
+    /// start time for timeout diagnostics. Successive stages share one budget
+    /// and the caller's `rule`, preserving silent deadlines between stages.
+    /// `now` uses the same time base as the bell's deadlines.
+    #[allow(clippy::too_many_arguments)] // Keep the shared rule explicit beside the bell and time base.
+    pub fn wait_for_deadline(
+        &self,
+        bell: &Doorbell,
+        rule: &mut MissedRule,
+        start: u64,
+        deadline: u64,
+        ready: impl FnMut() -> bool,
+        now: impl FnMut() -> u64,
+    ) -> Result<(), WaitError> {
+        self.wait_to(start, deadline, Some(bell), rule, ready, now)
+    }
+
+    #[allow(clippy::too_many_arguments)] // Same explicit wait state as wait_for_deadline.
+    fn wait_to(
+        &self,
+        start: u64,
+        deadline: u64,
+        bell: Option<&Doorbell>,
+        rule: &mut MissedRule,
+        mut ready: impl FnMut() -> bool,
+        mut now: impl FnMut() -> u64,
+    ) -> Result<(), WaitError> {
         let answered = |rule: &mut MissedRule, seen: Option<u64>| {
             if let (Some(bell), Some(seen)) = (bell, seen)
                 && rule.answered(seen)
@@ -1118,7 +1206,7 @@ impl StatusHandle {
             // Read before looking, so a ring after the look ends the wait.
             let seen = bell.map(Doorbell::rings);
             if ready() {
-                return answered(&mut rule, seen);
+                return answered(rule, seen);
             }
             let status = self.raw();
             let s = bits(status);
@@ -1128,11 +1216,11 @@ impl StatusHandle {
             if s.contains(DeviceStatus::DEVICE_NEEDS_RESET) {
                 return Err(WaitError::NeedsReset { status });
             }
-            let now = crate::time::now_ns();
+            let now = now();
             if now >= deadline {
                 let seen = bell.map(Doorbell::rings);
                 return if ready() {
-                    answered(&mut rule, seen)
+                    answered(rule, seen)
                 } else {
                     Err(WaitError::Timeout { waited_ns: now - start, status })
                 };
@@ -1163,6 +1251,8 @@ pub struct Doorbell {
     /// Waits that ran to their deadline with no ring though the device had
     /// answered ([`note_missed`](Self::note_missed)).
     missed: AtomicU64,
+    #[cfg(feature = "ktest")]
+    advance_clock: Option<fn(u64)>,
 }
 
 /// The missed-interrupt rule every wait for a [`Doorbell`] uses: the
@@ -1205,7 +1295,28 @@ pub enum Wake {
 
 impl Doorbell {
     pub const fn new() -> Doorbell {
-        Doorbell { rings: AtomicU64::new(0), queue: WaitQueue::new(), missed: AtomicU64::new(0) }
+        Doorbell {
+            rings: AtomicU64::new(0),
+            queue: WaitQueue::new(),
+            missed: AtomicU64::new(0),
+            #[cfg(feature = "ktest")]
+            advance_clock: None,
+        }
+    }
+
+    /// Ktests: a real bell whose deadlines advance a synthetic clock. The
+    /// WaitQueue observes an expired deadline, without a wall-clock delay.
+    #[cfg(feature = "ktest")]
+    pub const fn ktest_with_clock(advance: fn(u64)) -> Self {
+        let mut bell = Self::new();
+        bell.advance_clock = Some(advance);
+        bell
+    }
+
+    /// Ktests: seed the device's cumulative missed count without logging.
+    #[cfg(feature = "ktest")]
+    pub fn ktest_set_missed(&self, count: u64) {
+        self.missed.store(count, Ordering::Relaxed);
     }
 
     /// From the interrupt handler: count the ring and wake every waiter.
@@ -1224,6 +1335,13 @@ impl Doorbell {
     /// block.
     #[must_use = "a deadline or no block at all means nothing rang"]
     pub fn wait_after(&self, seen: u64, deadline: u64) -> Wake {
+        #[cfg(feature = "ktest")]
+        let deadline = if let Some(advance) = self.advance_clock {
+            advance(deadline);
+            0
+        } else {
+            deadline
+        };
         if !crate::sched::can_block_now() {
             return Wake::CannotBlock;
         }
@@ -1259,7 +1377,6 @@ impl Doorbell {
     }
 
     /// How many waits ran to their deadline though the device had answered.
-    #[cfg(feature = "ktest")]
     pub fn missed(&self) -> u64 {
         self.missed.load(Ordering::Relaxed)
     }
@@ -1936,6 +2053,63 @@ crate::ktest!(
         // SAFETY: both pages remain allocated, with no outstanding device access.
         kassert_eq!(unsafe { VirtioHal::dma_dealloc(phys, ptr, 2) }, 0);
         kassert_eq!(outstanding_runs(), before);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn absolute_wait_preserves_start_and_rechecks_completion() {
+        use crate::kassert_eq;
+        use core::sync::atomic::AtomicU8;
+        static CLOCK: AtomicU64 = AtomicU64::new(0);
+        static BYTE: AtomicU8 = AtomicU8::new(0x0f);
+        static BELL: Doorbell = Doorbell::ktest_with_clock(|deadline| CLOCK.store(deadline, Ordering::Relaxed));
+        let status = StatusHandle::ktest_reading(&BYTE, None);
+        CLOCK.store(40, Ordering::Relaxed);
+        // Mutants: restarting a stage budget, replacing the original start,
+        // or losing the deadline's final completion recheck.
+        kassert_eq!(
+            status.wait_for_deadline(
+                &BELL,
+                &mut MissedRule::default(),
+                7,
+                50,
+                || false,
+                || CLOCK.load(Ordering::Relaxed)
+            ),
+            Err(WaitError::Timeout { waited_ns: 43, status: 0x0f })
+        );
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), 50);
+        CLOCK.store(40, Ordering::Relaxed);
+        let mut looks = 0;
+        let missed = BELL.missed();
+        kassert_eq!(
+            status.wait_for_deadline(
+                &BELL,
+                &mut MissedRule::default(),
+                7,
+                50,
+                || {
+                    looks += 1;
+                    looks == 3 // first look, post-wait look, final deadline recheck
+                },
+                || CLOCK.load(Ordering::Relaxed)
+            ),
+            Ok(())
+        );
+        kassert_eq!(looks, 3);
+        kassert_eq!(BELL.missed(), missed + 1);
+
+        // Mutant: return CannotBlock before advancing the synthetic clock.
+        // Check one wait directly so the mutant fails instead of hanging.
+        CLOCK.store(40, Ordering::Relaxed);
+        let lock = SpinLock::new(());
+        let wake = {
+            let _held = lock.lock();
+            BELL.wait_after(BELL.rings(), 50)
+        };
+        kassert_eq!(wake, Wake::CannotBlock);
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), 50);
         Ok(())
     }
 );

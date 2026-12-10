@@ -447,10 +447,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   refuse until it is unshared (after completion or reset); 234 worst-case
   runs, 22 spare;
   `transport`, `VirtioTransport` and its MSI-X
-  vectors, the device status handle, the `Doorbell` a driver's interrupt
+  vectors, `VirtioTransport::queue_indices` (optional live-DMA ring indices),
+  `StatusHandle::wait_for_deadline` (#688: shared absolute start and
+  `MissedRule` across deadlines),
+  the `Doorbell` a driver's interrupt
   rings, or the driver itself to wake its thread: `mouse::hold`). `blk/` (M7, M11 #655): `virtio_blk.rs` the
   virtio-blk driver (`DRIVER`, `VirtioBlkDevice`: a `lumen_bcache::BlockDevice` over one queue and its
-  MSI-X vector) and each device's `BlockCache<Arc<dyn BlockDevice>>` (`devices`: the bound entries; `device`: one's driver;
+  MSI-X vector; #688 `await_used` shares read/write/flush waiting and retirement;
+  `wait_request` warns once at 5 s with optional queue indices, status and the device's
+  missed-interrupt count so far, logs slow completion, and retires at 120 s from the
+  same start. Stage 2 polls every 5 s for completion, missed interrupts and fault bits;
+  deterministic clock/bell ktests start at nonzero uptime and cover those polls,
+  completion during the index read, missed interrupts across stages, missing indices,
+  per-chunk sectors in read/write waiting, leak counts and retirement) and each device's
+  `BlockCache<Arc<dyn BlockDevice>>` (`devices`: the bound entries; `device`: one's driver;
   `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
@@ -2130,7 +2140,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (`CapList::interrupt_cap_at`, `msi_len`), MSI-X's table location and
   entry encoding (`msix`), and virtio's capabilities with
   the checks around `PciTransport::new` (`virtio`) (host-tested against a
-  fake configuration space).
+  fake configuration space); #688 `virtio::common` names the queue size and
+  descriptor/available/used addresses, pinned by `common_queue_offsets_match_the_spec`.
 - `crates/lumen-uart`: 16550 UART logic: presence probe (scratch or
   interrupt enable register), FIFO detection, `\n` as `\r\n` in 15-byte
   bursts (one FIFO slot left for the crash reporter's byte), the receive
