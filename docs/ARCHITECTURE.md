@@ -550,6 +550,9 @@ desktop's theme, said at INFO; a name that isn't a theme is warned about
 and ignored; section 11) and, in the test kernel,
 `lumen.ktest=<prefix>[,<prefix>...]` (run only the ktests whose names start
 with one of them, said in a TAP comment; none selected fails the run).
+After each ktest the runner disarms both heap refusals (`heap::refuse_from`/
+`refuse_after`) and fails a test that left one armed, with a
+`# ktest: <name> left a heap refusal armed` TAP comment (#702).
 
 ## 5. Memory layout
 
@@ -9936,7 +9939,7 @@ S stale inode(s)`.
     `ext4_corrupt_trip_after_store_full_escalates_and_refuses_undo`,
     `snap_engine_io_errors_trip_device_latch_and_store_full_allows_undo`);
   - pre-commit refusals and zero post-commit allocation: ENOMEM countdown,
-    pinned-block `EBUSY` before discard, zero allocation from step 4 to step 8
+    pinned-block `EBUSY` before discard, zero allocation on the undoing thread from step 4 to step 8
     (including detached mounts with cached inodes), step-7 read error fail-closed
     under `refuse_from(1)`, reclaim race on skipped unreferenced inodes, step-5
     failure boot recovery, and clean `has_journal` live undo
