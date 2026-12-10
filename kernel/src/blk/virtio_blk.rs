@@ -30,7 +30,8 @@ pub const DRIVER: Driver = Driver { name: "virtio-blk", matches, probe };
 const VIRTIO_BLK: u16 = 2;
 const QUEUE: u16 = 0;
 const QUEUE_SIZE: usize = 16;
-const BLK_REQUEST_TIMEOUT_NS: u64 = 5_000_000_000;
+const BLK_REQUEST_WARN_NS: u64 = 5_000_000_000;
+const BLK_REQUEST_TIMEOUT_NS: u64 = 120_000_000_000;
 
 // virtio 1.2 §5.2.3 & §6 feature bits.
 const VIRTIO_BLK_F_RO: u64 = 1 << 5;
@@ -259,6 +260,10 @@ fn bring_up(slot: usize, res: DeviceResources) -> Result<BlkEntry, ProbeError> {
         writes: AtomicU64::new(0),
         flushes: AtomicU64::new(0),
         state: SleepMutex::new(Some(inner)),
+        #[cfg(feature = "ktest")]
+        wait_bounds: None,
+        #[cfg(feature = "ktest")]
+        wait_clock: None,
     });
     let blk_dyn: Arc<dyn BlockDevice> = dev.clone();
     let cache = BlockCache::new(blk_dyn, DEFAULT_CAPACITY)
@@ -296,6 +301,10 @@ pub struct VirtioBlkDevice {
     writes: AtomicU64,
     flushes: AtomicU64,
     state: SleepMutex<Option<Inner>>,
+    #[cfg(feature = "ktest")]
+    wait_bounds: Option<(u64, u64)>,
+    #[cfg(feature = "ktest")]
+    wait_clock: Option<fn() -> u64>,
 }
 
 impl VirtioBlkDevice {
@@ -329,6 +338,60 @@ impl VirtioBlkDevice {
         let msg = format!("{why} ({leaked} DMA runs leaked)");
         warn!(target: "blk", "{}: {msg}; device retired", self.addr);
         let _ = pci::failed_after_bind(self.addr, DRIVER.name, msg);
+    }
+
+    /// Waits through one diagnostic deadline before the retirement deadline.
+    /// `ready` and `indices` describe the same queue, held by the caller.
+    fn wait_request(
+        &self,
+        kind: &str,
+        sector: u64,
+        mut ready: impl FnMut() -> bool,
+        indices: impl FnOnce() -> (u16, u16),
+    ) -> Result<(), WaitError> {
+        let bounds = (BLK_REQUEST_WARN_NS, BLK_REQUEST_TIMEOUT_NS);
+        #[cfg(feature = "ktest")]
+        let bounds = self.wait_bounds.unwrap_or(bounds);
+        let (warn_ns, timeout_ns) = bounds;
+        let now = crate::time::now_ns as fn() -> u64;
+        #[cfg(feature = "ktest")]
+        let now = self.wait_clock.unwrap_or(now);
+        let start = now();
+        let bell = &BELLS[self.slot];
+        match self.wait_stage(start, start.saturating_add(warn_ns), &mut ready) {
+            Err(WaitError::Timeout { status, .. }) => {
+                let (avail, used) = indices();
+                let addr = self.addr;
+                let warn_ms = warn_ns / 1_000_000;
+                let missed = bell.missed();
+                warn!(target: "blk", "{addr}: request {kind} sector {sector} still waiting after {warn_ms} ms (avail {avail}, used {used}, status {status:#04x}, missed interrupts {missed})");
+                self.wait_stage(start, start.saturating_add(timeout_ns), ready)
+            }
+            result => result,
+        }
+    }
+
+    fn wait_stage(&self, start: u64, deadline: u64, ready: impl FnMut() -> bool) -> Result<(), WaitError> {
+        #[cfg(feature = "ktest")]
+        if let Some(now) = self.wait_clock {
+            return self.status.ktest_wait_for_deadline(start, deadline, ready, now);
+        }
+        self.status.wait_for_deadline(&BELLS[self.slot], start, deadline, ready)
+    }
+
+    fn finish_wait(
+        &self,
+        guard: &mut Option<Inner>,
+        leaked: usize,
+        result: Result<(), WaitError>,
+    ) -> Result<(), BlockError> {
+        result.map_err(|e| {
+            self.retire(guard, leaked, &format!("{e}"));
+            match e {
+                WaitError::Timeout { .. } => BlockError::Timeout,
+                WaitError::NeedsReset { .. } | WaitError::Failed { .. } => BlockError::DeviceFailed,
+            }
+        })
     }
 
     fn validate_range(&self, lba: u64, len: usize) -> Result<(), BlockError> {
@@ -373,18 +436,14 @@ impl BlockDevice for VirtioBlkDevice {
                 inner.transport.notify(QUEUE);
             }
 
-            let wait_res = {
-                let queue = &inner.queue;
-                self.status.wait_for(&BELLS[self.slot], BLK_REQUEST_TIMEOUT_NS, || queue.can_pop())
-            };
-            if let Err(e) = wait_res {
-                let why = format!("{e}");
-                self.retire(&mut guard, 3, &why);
-                return Err(match e {
-                    WaitError::Timeout { .. } => BlockError::Timeout,
-                    WaitError::NeedsReset { .. } | WaitError::Failed { .. } => BlockError::DeviceFailed,
-                });
-            }
+            let wait_res = self.wait_request(
+                "read",
+                cur_lba,
+                || inner.queue.can_pop(),
+                || inner.transport.queue_indices(QUEUE).expect("live blk queue DMA"),
+            );
+            self.finish_wait(&mut guard, 3, wait_res)?;
+            let inner = guard.as_mut().ok_or(BlockError::DeviceFailed)?;
 
             // SAFETY: same buffers passed to `add` for `token`.
             let used_len = match unsafe { inner.queue.pop_used(token, &inputs, &mut outputs) } {
@@ -432,18 +491,14 @@ impl BlockDevice for VirtioBlkDevice {
                 inner.transport.notify(QUEUE);
             }
 
-            let wait_res = {
-                let queue = &inner.queue;
-                self.status.wait_for(&BELLS[self.slot], BLK_REQUEST_TIMEOUT_NS, || queue.can_pop())
-            };
-            if let Err(e) = wait_res {
-                let why = format!("{e}");
-                self.retire(&mut guard, 3, &why);
-                return Err(match e {
-                    WaitError::Timeout { .. } => BlockError::Timeout,
-                    WaitError::NeedsReset { .. } | WaitError::Failed { .. } => BlockError::DeviceFailed,
-                });
-            }
+            let wait_res = self.wait_request(
+                "write",
+                cur_lba,
+                || inner.queue.can_pop(),
+                || inner.transport.queue_indices(QUEUE).expect("live blk queue DMA"),
+            );
+            self.finish_wait(&mut guard, 3, wait_res)?;
+            let inner = guard.as_mut().ok_or(BlockError::DeviceFailed)?;
 
             // SAFETY: same buffers passed to `add` for `token`.
             let used_len = match unsafe { inner.queue.pop_used(token, &inputs, &mut outputs) } {
@@ -486,18 +541,14 @@ impl BlockDevice for VirtioBlkDevice {
             inner.transport.notify(QUEUE);
         }
 
-        let wait_res = {
-            let queue = &inner.queue;
-            self.status.wait_for(&BELLS[self.slot], BLK_REQUEST_TIMEOUT_NS, || queue.can_pop())
-        };
-        if let Err(e) = wait_res {
-            let why = format!("{e}");
-            self.retire(&mut guard, 2, &why);
-            return Err(match e {
-                WaitError::Timeout { .. } => BlockError::Timeout,
-                WaitError::NeedsReset { .. } | WaitError::Failed { .. } => BlockError::DeviceFailed,
-            });
-        }
+        let wait_res = self.wait_request(
+            "flush",
+            0,
+            || inner.queue.can_pop(),
+            || inner.transport.queue_indices(QUEUE).expect("live blk queue DMA"),
+        );
+        self.finish_wait(&mut guard, 2, wait_res)?;
+        let inner = guard.as_mut().ok_or(BlockError::DeviceFailed)?;
 
         // SAFETY: same buffers passed to `add` for `token`.
         let used_len = match unsafe { inner.queue.pop_used(token, &inputs, &mut outputs) } {
@@ -516,3 +567,162 @@ impl BlockDevice for VirtioBlkDevice {
         Ok(())
     }
 }
+
+// Synthetic devices exercise the production wait and retirement paths without
+// retiring a mounted disk or handing any buffers to DMA.
+#[cfg(feature = "ktest")]
+mod wait_tests {
+    use super::*;
+    use core::sync::atomic::AtomicU8;
+
+    pub static CLOCK: AtomicU64 = AtomicU64::new(0);
+    pub static STATUS: AtomicU8 = AtomicU8::new(0x0f);
+    pub const TICK: u64 = 1_000_000;
+
+    fn now() -> u64 {
+        CLOCK.fetch_add(TICK, Ordering::Relaxed)
+    }
+
+    pub fn device(function: u8) -> VirtioBlkDevice {
+        CLOCK.store(0, Ordering::Relaxed);
+        STATUS.store(0x0f, Ordering::Relaxed);
+        VirtioBlkDevice {
+            slot: MAX_BLK_DEVICES - 1,
+            addr: PciAddr::new(0, 0x80, 30, function).expect("test PCI address"),
+            info: BlockInfo { sector_size: 512, sector_count: 1, read_only: false, flush_supported: true },
+            status: StatusHandle::ktest_reading(&STATUS, None),
+            failed: AtomicBool::new(false),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            flushes: AtomicU64::new(0),
+            state: SleepMutex::new(None),
+            wait_bounds: Some((5 * TICK, 120 * TICK)),
+            wait_clock: Some(now),
+        }
+    }
+
+    pub fn log() -> String {
+        let mut bytes = alloc::vec![0; crate::klog::RING_BYTES];
+        let (n, _) = crate::klog::copy_recent(&mut bytes);
+        String::from_utf8(bytes[..n].to_vec()).expect("UTF-8 log")
+    }
+}
+
+crate::ktest!(
+    fn blk_slow_request_warns_and_completes() {
+        use crate::{kassert, kassert_eq};
+        use wait_tests::*;
+        // The diagnostic reads the actual split-ring indices, including
+        // wrapping counters, rather than descriptor tokens or queue size.
+        let real = crate::blk::device(0).ok_or("no blk device")?;
+        let indices =
+            || real.state.lock().as_mut().expect("live device").transport.queue_indices(QUEUE).expect("live DMA");
+        let before = indices();
+        real.read_sectors(0, &mut [0; SECTOR_SIZE]).map_err(|_| "read for queue indices")?;
+        kassert_eq!(indices(), (before.0.wrapping_add(1), before.1.wrapping_add(1)));
+        // Pin production policy; the injected clock scales seconds to ms.
+        kassert_eq!(BLK_REQUEST_WARN_NS, 5_000_000_000);
+        kassert_eq!(BLK_REQUEST_TIMEOUT_NS, 120_000_000_000);
+        for (function, kind) in ["read", "write", "flush"].into_iter().enumerate() {
+            let dev = wait_tests::device(function as u8);
+            kassert_eq!(dev.wait_request(kind, 17, || true, || panic!("completed request warned")), Ok(()));
+            CLOCK.store(0, Ordering::Relaxed);
+            let mut warned = 0;
+            let mut warned_at = 0;
+            let result = dev.wait_request(
+                kind,
+                17,
+                || CLOCK.load(Ordering::Relaxed) >= 20 * TICK,
+                || {
+                    warned += 1;
+                    warned_at = CLOCK.load(Ordering::Relaxed);
+                    (7, 6)
+                },
+            );
+            kassert_eq!(result, Ok(()));
+            kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 0, result), Ok(()));
+            kassert!(!dev.is_failed());
+            kassert_eq!(warned, 1);
+            kassert_eq!(warned_at, 6 * TICK); // one tick past the 5 ms clock read
+            let log = wait_tests::log();
+            let line = format!(
+                "WARN  blk: {}: request {kind} sector 17 still waiting after 5 ms (avail 7, used 6, status 0x0f, missed interrupts {})\n",
+                dev.addr,
+                BELLS[dev.slot].missed()
+            );
+            kassert_eq!(log.matches(line.as_str()).count(), 1);
+            kassert!(!log.contains(&format!("{}: the device didn't answer", dev.addr)));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn blk_unanswered_request_retires_at_the_bound() {
+        use crate::{kassert, kassert_eq};
+        use wait_tests::*;
+        let dev = wait_tests::device(3);
+        let mut warned_at = 0;
+        let result = dev.wait_request(
+            "flush",
+            0,
+            || false,
+            || {
+                warned_at = CLOCK.load(Ordering::Relaxed);
+                // Time spent producing the warning must not extend the final deadline.
+                CLOCK.store(40 * TICK, Ordering::Relaxed);
+                (8, 7)
+            },
+        );
+        kassert_eq!(warned_at, 6 * TICK);
+        kassert_eq!(result, Err(WaitError::Timeout { waited_ns: 120 * TICK, status: 0x0f }));
+        kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 0, result), Err(BlockError::Timeout));
+        kassert!(dev.is_failed());
+        kassert_eq!(dev.flush(), Err(BlockError::DeviceFailed));
+        kassert_eq!(dev.read_sectors(0, &mut [0; SECTOR_SIZE]), Err(BlockError::DeviceFailed));
+        kassert_eq!(dev.write_sectors(0, &[0; SECTOR_SIZE]), Err(BlockError::DeviceFailed));
+        let log = wait_tests::log();
+        kassert_eq!(
+            log.matches(&format!("WARN  blk: {}: request flush sector 0 still waiting after 5 ms", dev.addr)).count(),
+            1
+        );
+        kassert_eq!(
+            log.matches(&format!(
+                "WARN  blk: {}: the device didn't answer in 120 ms (status 0x0f) (0 DMA runs leaked); device retired\n",
+                dev.addr
+            ))
+            .count(),
+            1
+        );
+
+        // Faults terminate in either stage; there is no wait to 120 ms.
+        for status in [0x8f, 0x4f] {
+            for fault_at in [0, 20 * TICK] {
+                let dev = wait_tests::device(4);
+                let mut warnings = 0;
+                let result = dev.wait_request(
+                    "read",
+                    0,
+                    || {
+                        if CLOCK.load(Ordering::Relaxed) >= fault_at {
+                            STATUS.store(status, Ordering::Relaxed);
+                        }
+                        false
+                    },
+                    || {
+                        warnings += 1;
+                        (1, 0)
+                    },
+                );
+                let expected =
+                    if status == 0x8f { WaitError::Failed { status } } else { WaitError::NeedsReset { status } };
+                kassert_eq!(result, Err(expected));
+                kassert_eq!(warnings, usize::from(fault_at != 0));
+                kassert_eq!(CLOCK.load(Ordering::Relaxed), fault_at.max(TICK));
+                kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 0, result), Err(BlockError::DeviceFailed));
+                kassert!(dev.is_failed());
+            }
+        }
+        Ok(())
+    }
+);

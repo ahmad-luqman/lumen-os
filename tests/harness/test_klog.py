@@ -443,3 +443,17 @@ def test_wayland_log_patterns_match_kernel_strings(name, source, snippet, exampl
     found = re.fullmatch(pattern, example)
     assert found and found.groupdict() == groups
     assert not re.fullmatch(pattern, example + "\nforged")
+
+
+def test_blk_slow_warning_is_host_timed_on_every_accelerator():
+    line = (
+        "[    5.200000] WARN  blk: 0000:00:04.0: request flush sector 0 still waiting "
+        "after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)"
+    )
+    retired = (
+        "[  120.200000] WARN  blk: 0000:00:04.0: the device didn't answer in 120000 ms "
+        "(status 0x0f) (2 DMA runs leaked); device retired"
+    )
+    for accel in ("tcg", "kvm", "hvf"):
+        assert unexpected_warnings(line + "\n" + retired + "\n", accel=accel) == [retired]
+        assert not is_host_timed(line + "; device retired", accel=accel)

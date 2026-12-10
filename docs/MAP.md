@@ -443,7 +443,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   vectors, the device status handle, the `Doorbell` a driver's interrupt
   rings, or the driver itself to wake its thread: `mouse::hold`). `blk/` (M7, M11 #655): `virtio_blk.rs` the
   virtio-blk driver (`DRIVER`, `VirtioBlkDevice`: a `lumen_bcache::BlockDevice` over one queue and its
-  MSI-X vector) and each device's `BlockCache<Arc<dyn BlockDevice>>` (`devices`: the bound entries; `device`: one's driver;
+  MSI-X vector; #688 `wait_request` warns once at 5 s with queue/status/missed-interrupt
+  diagnostics and retires at 120 s from the same start, preserving immediate fault exits;
+  deterministic clock/bounds ktests cover delayed completion and retirement) and each device's
+  `BlockCache<Arc<dyn BlockDevice>>` (`devices`: the bound entries; `device`: one's driver;
   `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and

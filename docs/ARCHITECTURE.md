@@ -524,8 +524,8 @@ ktest over a failing sync; not tested: a failing disk, and the sync being
 skipped when ACPI gave no way to power off). Nothing stops other threads
 first, so what they write after the sync can still be lost. A device that
 stops answering doesn't hang the command (each virtio-blk request gives up
-after 5 s, and the sync then fails), but a VFS or ext4 lock another thread
-never releases would. `exit` (the
+after 120 s, warning once at 5 s, and the sync then fails), but a VFS or
+ext4 lock another thread never releases would. `exit` (the
 `lumen.qemu_exit` test hook), the ktest kernel's exit and the crash
 reporter's don't sync: the first two end QEMU as pulling the plug would (a
 scenario that wants its writes kept runs `sync` first), and the crash
@@ -3886,10 +3886,19 @@ pub trait BlockDevice: Send + Sync {
     and `VIRTIO_BLK_T_FLUSH` (4: 2-descriptor chain `[req_hdr { sector: 0,
     reserved: 0 }]`, `[status]` with no data buffer; no-op `Ok(())` on
     `read_only` devices or when `VIRTIO_BLK_F_FLUSH` was not negotiated),
-    waiting on the slot's MSI-X `Doorbell` via `StatusHandle::wait_for` with a
-    bounded deadline (`BLK_REQUEST_TIMEOUT_NS = 5_000_000_000`, 5 s for loaded
-    TCG hosts). Multi-sector transfers are chunked at `<= 4 KiB` (`BLOCK_SIZE`,
-    1 physical frame per data descriptor—preventing contiguous-frame
+    waiting on the slot's MSI-X `Doorbell` via
+    `StatusHandle::wait_for_deadline` with a two-stage deadline (#688). At `BLK_REQUEST_WARN_NS = 5_000_000_000`
+    (5 s), an unanswered read, write or flush logs one warning with its PCI
+    address, request kind, sector, available/used ring indices, device status
+    and missed-interrupt count, then keeps waiting. Only at
+    `BLK_REQUEST_TIMEOUT_NS = 120_000_000_000` (120 s from the same start,
+    Linux's hung-task warning threshold) does it retire the device with the
+    existing timeout message. Host disk flush latency is host-controlled:
+    5 s on a busy CI runner is a diagnostic threshold, not evidence of a dead
+    device. `FAILED`/`DEVICE_NEEDS_RESET` still end either stage immediately
+    when observed; each deadline retains the completion recheck and
+    missed-interrupt recovery. Multi-sector transfers are chunked at `<= 4 KiB`
+    (`BLOCK_SIZE`, 1 physical frame per data descriptor—preventing contiguous-frame
     `VirtioHal::share` OOM panics under fragmentation and respecting any
     `VIRTIO_BLK_F_SIZE_MAX >= 4096`). Each bound device uses **5 runs** in
     `VirtioHal::TABLE` (2 persistent queue `Dma` runs + up to 3 transient

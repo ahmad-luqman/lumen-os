@@ -849,6 +849,32 @@ impl VirtioTransport {
         }
     }
 
+    /// Snapshot a split queue's available and used indices. Only addresses
+    /// inside live DMA allocations are read; an unset queue returns `None`.
+    pub fn queue_indices(&mut self, queue: u16) -> Option<(u16, u16)> {
+        self.common_write16(common::QUEUE_SELECT, queue);
+        let table = TABLE.lock();
+        let index = |offset: usize| {
+            // SAFETY: the checked, aligned 56-byte common configuration holds
+            // queue_driver at 40 and queue_device at 48 (virtio 1.2 §4.1.4.3).
+            let base = unsafe { self.common.add(offset).cast::<u64>().read_volatile() };
+            let addr = base.checked_add(2)?; // idx follows the 16-bit flags.
+            table.iter().flatten().find_map(|entry| {
+                if !matches!(entry.kind, Kind::Dma { .. }) {
+                    return None;
+                }
+                let offset = addr.checked_sub(entry.run.phys())? as usize;
+                if !offset.is_multiple_of(2) || offset.checked_add(2)? > entry.run.len() {
+                    return None;
+                }
+                // SAFETY: the table lock pins this live DMA run; the aligned
+                // two-byte index lies wholly inside it. The device may update it.
+                Some(unsafe { entry.run.ptr().add(offset).cast::<u16>().read_volatile() })
+            })
+        };
+        Some((index(40)?, index(48)?))
+    }
+
     /// Ktests: the device's features as the crate's transport reads them
     /// (before [`Transport::read_device_features`] hides any).
     #[cfg(feature = "ktest")]
@@ -1102,9 +1128,44 @@ impl StatusHandle {
         self.wait(timeout_ns, Some(bell), ready)
     }
 
-    fn wait(&self, timeout_ns: u64, bell: Option<&Doorbell>, mut ready: impl FnMut() -> bool) -> Result<(), WaitError> {
+    fn wait(&self, timeout_ns: u64, bell: Option<&Doorbell>, ready: impl FnMut() -> bool) -> Result<(), WaitError> {
         let start = crate::time::now_ns();
-        let deadline = start.saturating_add(timeout_ns);
+        self.wait_to(start, start.saturating_add(timeout_ns), bell, ready, crate::time::now_ns)
+    }
+
+    /// Like `wait_for`, with an absolute deadline and the original request's
+    /// start time for timeout diagnostics. Successive stages share one budget.
+    pub fn wait_for_deadline(
+        &self,
+        bell: &Doorbell,
+        start: u64,
+        deadline: u64,
+        ready: impl FnMut() -> bool,
+    ) -> Result<(), WaitError> {
+        self.wait_to(start, deadline, Some(bell), ready, crate::time::now_ns)
+    }
+
+    /// Ktests: the same deadline/status/completion checks with a synthetic
+    /// clock, spinning instead of arming the scheduler's real-clock timer.
+    #[cfg(feature = "ktest")]
+    pub fn ktest_wait_for_deadline(
+        &self,
+        start: u64,
+        deadline: u64,
+        ready: impl FnMut() -> bool,
+        now: impl FnMut() -> u64,
+    ) -> Result<(), WaitError> {
+        self.wait_to(start, deadline, None, ready, now)
+    }
+
+    fn wait_to(
+        &self,
+        start: u64,
+        deadline: u64,
+        bell: Option<&Doorbell>,
+        mut ready: impl FnMut() -> bool,
+        mut now: impl FnMut() -> u64,
+    ) -> Result<(), WaitError> {
         let mut rule = MissedRule::default();
         let answered = |rule: &mut MissedRule, seen: Option<u64>| {
             if let (Some(bell), Some(seen)) = (bell, seen)
@@ -1128,7 +1189,7 @@ impl StatusHandle {
             if s.contains(DeviceStatus::DEVICE_NEEDS_RESET) {
                 return Err(WaitError::NeedsReset { status });
             }
-            let now = crate::time::now_ns();
+            let now = now();
             if now >= deadline {
                 let seen = bell.map(Doorbell::rings);
                 return if ready() {
@@ -1259,7 +1320,6 @@ impl Doorbell {
     }
 
     /// How many waits ran to their deadline though the device had answered.
-    #[cfg(feature = "ktest")]
     pub fn missed(&self) -> u64 {
         self.missed.load(Ordering::Relaxed)
     }
