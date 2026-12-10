@@ -801,13 +801,14 @@ crate::ktest!(
                     if case == 4 {
                         kassert_eq!(c.caps().permitted, 1 << CAP_SETUID);
                     }
-                    let mut word = [0; 8];
-                    // argc=1, no env; five fixed entries precede UID/EUID/GID/EGID/SECURE.
-                    for (slot, expected) in
-                        [(5, c.uids().real as u64), (6, c.uids().effective as u64), (9, u64::from(secure))]
-                    {
-                        crate::user::copy_from_user(&mut word, program.rsp + 32 + slot * 16 + 8).map_err(|_| "auxv")?;
-                        kassert_eq!(u64::from_ne_bytes(word), expected);
+                    // Found by key: AT_SYSINFO_EHDR and AT_BASE shift every position.
+                    let auxv = crate::linux::exec::read_test_auxv(program.rsp)?;
+                    for (key, expected) in [
+                        (lumen_elf::stack::AT_UID, c.uids().real as u64),
+                        (lumen_elf::stack::AT_EUID, c.uids().effective as u64),
+                        (lumen_elf::stack::AT_SECURE, u64::from(secure)),
+                    ] {
+                        kassert_eq!(auxv.iter().find(|(k, _)| *k == key).map(|(_, v)| *v), Some(expected));
                     }
                     Ok(())
                 });

@@ -3110,3 +3110,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
+
+- M12 vDSO (#718): `vdso/` is a separate `no_std` staticlib workspace; `linker.ld`,
+  `versions.ld`, and `link.sh` produce the two-hash, LINUX_2.6 shared image with
+  five functions and five weak aliases. `kernel/build.rs` embeds its bytes.
+  `crates/lumen-time/src/vvar.rs` owns the atomic data ABI, seqlock, shared
+  realtime arithmetic and warp decision; `Clock` uses an inline nonzero divisor.
+  `kernel/src/time.rs` publishes the boot RTC anchor and final per-CPU capabilities,
+  checks ordered TSC handshakes, and initializes TSC_AUX beside syscall setup.
+  `mm/user_vm.rs` owns permanent special frames, ELF layout/auxv integration,
+  counted mappings and refaults. `lumen-vm::Backing::Special` preserves split
+  offsets, never coalesces, and enforces protection/remap restrictions; its maps
+  renderer names `[vvar]` and `[vdso]`. `lumen-elf::stack::AuxvInfo::sysinfo_ehdr`
+  emits `AT_SYSINFO_EHDR` first. `linux::exec` registers the mapping/lifetime ktest.
+  `tools/linux-m12/vdso_probe.c` resolves both hashes and aliases, measures syscall
+  counts and checks clock/CPU behavior; `test_linux_proc.py` drives it and dynamic
+  Alpine date. `shell/xray.rs` exposes `trace linux counts`; `audit.py` checks the
+  shipped ELF and instructions, with corrupt-image tests in `test_audit.py`.

@@ -282,10 +282,9 @@ ENOSYS_BY_DECISION: frozenset[str] = frozenset({
 })
 # fmt: on
 
-# Calls Linux normally answers from the vDSO, so strace doesn't see them. Lumen maps no
-# vDSO, so musl falls back to syscalls there: clock_gettime (which its
-# gettimeofday and time call too) and getcpu. The report lists them apart.
-VDSO = ("clock_gettime", "gettimeofday", "time", "getcpu")
+# Linux and Lumen answer these from the vDSO when supported, so the syscall
+# census cannot see their fast-path calls. The report lists them separately.
+VDSO = ("clock_gettime", "gettimeofday", "time", "getcpu", "clock_getres")
 
 
 class CensusError(Exception):
@@ -1072,8 +1071,7 @@ _VDSO_FOOTER = (
     "",
     "vDSO calls (Linux normally answers these without a syscall, so the census can't see them):",
     f"{', '.join(VDSO)}.",
-    "Without a vDSO, musl makes clock_gettime (for gettimeofday and time too) and getcpu",
-    "syscalls on Lumen.",
+    "Lumen also answers these through its vDSO; unsupported operations fall back to syscalls.",
 )
 
 

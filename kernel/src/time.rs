@@ -935,6 +935,8 @@ pub fn init() {
     let hz = cal.hz;
     *BOOT_CALIBRATION.lock() = Some(cal);
     TSC_HZ.store(hz, Ordering::Relaxed);
+    crate::mm::user_vm::init_vdso();
+    publish_vvar(lumen_time::vvar::CLOCK_OK);
     REFERENCE.store(reference as u8, Ordering::Relaxed);
     info!(target: "time", "tsc {} (calibrated against {reference})", Hz(hz));
     act_on(&tsc_report);
@@ -1052,35 +1054,34 @@ pub fn ticks() -> u64 {
 /// Cached `(unix_epoch_seconds, monotonic_anchor_ns)` sampled once from CMOS RTC.
 static REALTIME_ANCHOR: SpinLock<Option<Option<(u64, u64)>>> = SpinLock::new(None);
 
-/// Current wall-clock time as `(unix_seconds, nanoseconds)`, anchored to the
-/// CMOS RTC on first call and advanced via the monotonic TSC clock.
-///
-/// The first call's RTC reading is kept for the rest of the boot, failed or
-/// not: if it failed, every later call returns the time since boot (dates in
-/// January 1970) rather than polling the RTC again.
+/// Publish the realtime anchor before any filesystem timestamps are made.
+pub fn init_realtime() {
+    let sampled = crate::rtc::now_quiet().ok().and_then(|dt| dt.unix_seconds()).map(|sec| (sec, now_ns()));
+    *REALTIME_ANCHOR.lock() = Some(sampled);
+    publish_vvar(lumen_time::vvar::CLOCK_OK);
+}
+
+/// Whether the RTC anchor (including a failed reading) has been published.
+pub fn realtime_anchor_ready() -> bool {
+    REALTIME_ANCHOR.lock().is_some()
+}
+
+/// Current wall-clock time using the boot-published RTC anchor, or time since
+/// counter reset if the RTC reading failed.
 pub fn realtime_sec_nsec() -> (u64, u64) {
-    let anchor = {
-        let guard = REALTIME_ANCHOR.lock();
-        *guard
-    };
-    let anchor = match anchor {
-        Some(cached) => cached,
-        None => {
-            // Read RTC outside the lock (`rtc::now_quiet` polls CMOS ports).
-            let sampled =
-                crate::rtc::now_quiet().ok().and_then(|dt| dt.unix_seconds()).map(|unix_sec| (unix_sec, now_ns()));
-            let mut guard = REALTIME_ANCHOR.lock();
-            *guard.get_or_insert(sampled)
-        }
-    };
-    let now = now_ns();
-    match anchor {
-        Some((base_sec, base_ns)) => {
-            let delta = now.saturating_sub(base_ns);
-            (base_sec.saturating_add(delta / 1_000_000_000), delta % 1_000_000_000)
-        }
-        None => (now / 1_000_000_000, now % 1_000_000_000),
-    }
+    let (sec, ns) = REALTIME_ANCHOR.lock().flatten().unwrap_or((0, 0));
+    lumen_time::vvar::realtime(now_ns(), sec, ns)
+}
+
+fn publish_vvar(flags: u32) {
+    let (sec, ns) = REALTIME_ANCHOR.lock().flatten().unwrap_or((0, 0));
+    let _irq = arch::irq::push_off();
+    crate::mm::user_vm::vvar().publish(lumen_time::vvar::Snapshot {
+        flags,
+        tsc_hz: TSC_HZ.load(Ordering::Relaxed),
+        realtime_sec: sec,
+        realtime_mono_ns: ns,
+    });
 }
 
 /// Current wall-clock time as a VFS [`lumen_vfs::Timespec`].
@@ -3076,6 +3077,134 @@ crate::ktest!(
             }
         }
         kassert_eq!(unexpected, 0);
+        Ok(())
+    }
+);
+
+static CPU_VDSO_FLAGS: [AtomicU32; arch::percpu::MAX_CPUS] = [const { AtomicU32::new(0) }; arch::percpu::MAX_CPUS];
+
+/// Set this CPU's user-visible index only when TSC_AUX is supported.
+pub fn init_tsc_aux() {
+    use lumen_time::vvar::{GETCPU_RDPID, GETCPU_RDTSCP};
+    let mut flags = 0;
+    if arch::cpuid(0).0 >= 7 && arch::cpuid_count(7, 0).2 & (1 << 22) != 0 {
+        flags |= GETCPU_RDPID;
+    }
+    if arch::cpuid(0x8000_0000).0 >= 0x8000_0001 && arch::cpuid(0x8000_0001).3 & (1 << 27) != 0 {
+        flags |= GETCPU_RDTSCP;
+    }
+    if flags != 0 {
+        // SAFETY: RDTSCP/RDPID CPUID support guarantees IA32_TSC_AUX; the
+        // small logical CPU index is valid, with all reserved bits zero.
+        unsafe {
+            arch::wrmsr(0xc000_0103, arch::cpu_index() as u64);
+        }
+    }
+    CPU_VDSO_FLAGS[arch::cpu_index()].store(flags, Ordering::Release);
+}
+
+struct WarpRound {
+    sent: AtomicU32,
+    received: AtomicU32,
+    first: AtomicU64,
+    second: AtomicU64,
+    warp: AtomicU64,
+}
+static WARP: [WarpRound; arch::percpu::MAX_CPUS] = [const {
+    WarpRound {
+        sent: AtomicU32::new(0),
+        received: AtomicU32::new(0),
+        first: AtomicU64::new(0),
+        second: AtomicU64::new(0),
+        warp: AtomicU64::new(0),
+    }
+}; arch::percpu::MAX_CPUS];
+const WARP_WAIT_NS: u64 = 1_000_000_000;
+
+fn warp_job() {
+    let w = &WARP[arch::cpu_index()];
+    for round in 1..=16 {
+        let deadline = now_ns().saturating_add(WARP_WAIT_NS);
+        while w.sent.load(Ordering::Acquire) != round {
+            if now_ns() >= deadline {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        let t = arch::rdtsc();
+        let first = w.first.load(Ordering::Relaxed);
+        w.warp.fetch_max(lumen_time::vvar::warp_ticks(first, t), Ordering::Relaxed);
+        w.second.store(arch::rdtsc(), Ordering::Relaxed);
+        w.received.store(round, Ordering::Release);
+    }
+}
+
+/// Finalize the vDSO capabilities after all APs start and before scheduling.
+/// Each ordered handshake checks both directions; stalls only increase the
+/// second sample. Each AP has independent storage so a late job cannot affect
+/// another AP's check.
+pub fn finish_vdso() {
+    use lumen_time::vvar::{CLOCK_OK, GETCPU_RDPID, GETCPU_RDTSCP};
+    let mut flags = CLOCK_OK | CPU_VDSO_FLAGS[0].load(Ordering::Acquire);
+    let invariant = arch::cpuid(0x8000_0000).0 >= 0x8000_0007 && arch::cpuid(0x8000_0007).3 & (1 << 8) != 0;
+    info!(target: "vdso", "invariant TSC {invariant}");
+    for cpu in 1..arch::percpu::MAX_CPUS {
+        if crate::smp::is_starting(cpu) {
+            flags &= !CLOCK_OK;
+            flags &= !(GETCPU_RDPID | GETCPU_RDTSCP);
+        }
+        if crate::smp::online_lapic_id(cpu).is_none() {
+            continue;
+        }
+        flags &= CPU_VDSO_FLAGS[cpu].load(Ordering::Acquire) | CLOCK_OK;
+        let w = &WARP[cpu];
+        let mut ok = crate::smp::run_on(cpu, warp_job).is_ok();
+        let mut warp = 0;
+        for round in 1..=16 {
+            if !ok {
+                break;
+            }
+            w.first.store(arch::rdtsc(), Ordering::Relaxed);
+            w.sent.store(round, Ordering::Release);
+            let deadline = now_ns().saturating_add(WARP_WAIT_NS);
+            while w.received.load(Ordering::Acquire) != round {
+                if now_ns() >= deadline {
+                    ok = false;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if ok {
+                warp = warp.max(lumen_time::vvar::warp_ticks(w.second.load(Ordering::Relaxed), arch::rdtsc()));
+            }
+        }
+        warp = warp.max(w.warp.load(Ordering::Relaxed));
+        if !ok {
+            crate::smp::withdraw(cpu);
+            warn!(target: "vdso", "CPU {cpu} TSC check timed out; clock in the vDSO off");
+            flags &= !CLOCK_OK;
+        }
+        if warp != 0 {
+            warn!(target: "vdso", "TSC warp of {warp} ticks between CPU 0 and CPU {cpu}; clock in the vDSO off");
+            flags &= !CLOCK_OK;
+        }
+    }
+    publish_vvar(flags);
+    let clock = if flags & CLOCK_OK != 0 { "tsc" } else { "off" };
+    let getcpu = if flags & GETCPU_RDPID != 0 {
+        "rdpid"
+    } else if flags & GETCPU_RDTSCP != 0 {
+        "rdtscp"
+    } else {
+        "syscall"
+    };
+    info!(target: "vdso", "clock {clock}, getcpu {getcpu}");
+}
+
+crate::ktest!(
+    fn realtime_anchor_precedes_vfs_init() {
+        crate::kassert!(realtime_anchor_ready());
+        crate::kassert!(crate::vfs::REALTIME_ANCHOR_AT_INIT.load(Ordering::Relaxed));
         Ok(())
     }
 );

@@ -277,9 +277,18 @@ pub struct FileMapping {
     pub may_write: bool,
 }
 
+/// Kernel-owned immutable userspace mappings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecialKind {
+    Vvar,
+    Vdso,
+}
+
 /// Backing store of a [`Vma`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing {
+    /// Permanent shared frames, never writable or coalesced.
+    Special { kind: SpecialKind, offset: u64 },
     /// Private demand-zeroed memory.
     Anonymous,
     /// Shared anonymous object, with byte offset advanced by splits/remaps.
@@ -293,7 +302,7 @@ impl Backing {
     /// leaf accounting (`PTE_SHARED` / `Mapping::shared`).
     pub const fn is_shared(self) -> bool {
         match self {
-            Self::Anonymous => false,
+            Self::Anonymous | Self::Special { .. } => false,
             Self::SharedAnon { .. } => true,
             Self::File(fm) => fm.shared,
         }
@@ -303,7 +312,7 @@ impl Backing {
     pub const fn offset(self) -> Option<u64> {
         match self {
             Self::Anonymous => None,
-            Self::SharedAnon { offset, .. } => Some(offset),
+            Self::SharedAnon { offset, .. } | Self::Special { offset, .. } => Some(offset),
             Self::File(f) => Some(f.offset),
         }
     }
@@ -312,6 +321,10 @@ impl Backing {
     /// Returns `None` if advancing the offset overflows `u64`.
     pub const fn advance(self, byte_delta: u64) -> Option<Self> {
         match self {
+            Backing::Special { kind, offset } => match offset.checked_add(byte_delta) {
+                Some(offset) => Some(Backing::Special { kind, offset }),
+                None => None,
+            },
             Backing::Anonymous => Some(Backing::Anonymous),
             Backing::SharedAnon { object_id, offset } => match offset.checked_add(byte_delta) {
                 Some(offset) => Some(Backing::SharedAnon { object_id, offset }),
@@ -762,6 +775,10 @@ impl VmaMap {
         limits: VmLimits,
         stack: StackBounds,
     ) -> Result<Mapped, VmError> {
+        if matches!(backing, Backing::Special { kind, .. } if prot.write() || (kind == SpecialKind::Vvar && prot.exec()))
+        {
+            return Err(VmError::Access);
+        }
         if len == 0 {
             return Err(VmError::InvalidRange);
         }
@@ -917,6 +934,11 @@ impl VmaMap {
         for &vma in self.overlapping(start, end) {
             if vma.start > covered {
                 return Err(VmError::NoMem);
+            }
+            if matches!(vma.backing, Backing::Special { kind, .. }
+                if prot.write() || (kind == SpecialKind::Vvar && prot.exec()))
+            {
+                return Err(VmError::Access);
             }
             if prot.write() && matches!(vma.backing, Backing::File(fm) if !fm.may_write) {
                 return Err(VmError::Access);
@@ -2259,6 +2281,7 @@ mod tests {
                     let addr = BASE + i as u64 * P;
                     let got = map.find(addr).map(|v| {
                         let pb = match v.backing {
+                            Backing::Special { .. } => unreachable!("model does not create special mappings"),
                             Backing::Anonymous | Backing::SharedAnon { .. } => PageBacking::Anon,
                             Backing::File(fm) => PageBacking::File {
                                 open_id: fm.open_id,
@@ -2326,6 +2349,7 @@ mod tests {
                 let fill_model = |model: &mut [Option<(Prot, PageBacking)>; N], lo: usize, pages: usize| {
                     for (idx, slot) in model[lo..lo + pages].iter_mut().enumerate() {
                         let pb = match backing {
+                            Backing::Special { .. } => unreachable!("model does not create special mappings"),
                             Backing::Anonymous | Backing::SharedAnon { .. } => PageBacking::Anon,
                             Backing::File(f) => PageBacking::File {
                                 open_id: f.open_id,
@@ -2754,5 +2778,51 @@ mod tests {
         check(&combined, bottom + P, 17 * P);
         // Fault at the very bottom of the lowest piece: span = 24P, obstacles = 6P -> 18P growth.
         check(&combined, bottom, 18 * P);
+    }
+}
+
+#[cfg(test)]
+mod special_tests {
+    use super::*;
+    #[test]
+    fn special_backings_never_merge_and_keep_split_offsets() {
+        let a = USER_MIN + 16 * PAGE_SIZE;
+        for kind in [SpecialKind::Vvar, SpecialKind::Vdso] {
+            let mut map = VmaMap::new();
+            let backing = Backing::Special { kind, offset: 0 };
+            map.map(MapPlace::FixedNoReplace(a), 3 * PAGE_SIZE, Prot::READ, backing).unwrap();
+            map.map(
+                MapPlace::FixedNoReplace(a + 3 * PAGE_SIZE),
+                PAGE_SIZE,
+                Prot::READ,
+                Backing::Special { kind, offset: 3 * PAGE_SIZE },
+            )
+            .unwrap();
+            assert_eq!(map.iter().count(), 2);
+            map.unmap(a + PAGE_SIZE, PAGE_SIZE).unwrap();
+            assert_eq!(map.find(a + 2 * PAGE_SIZE).unwrap().backing, Backing::Special { kind, offset: 2 * PAGE_SIZE });
+            assert_eq!(backing.advance(u64::MAX).unwrap().advance(1), None);
+            assert!(!backing.is_shared());
+        }
+    }
+    #[test]
+    fn special_permissions_and_remaps_are_refused_without_changes() {
+        let a = USER_MIN + 16 * PAGE_SIZE;
+        for kind in [SpecialKind::Vvar, SpecialKind::Vdso] {
+            let mut map = VmaMap::new();
+            let backing = Backing::Special { kind, offset: 0 };
+            assert_eq!(map.map(MapPlace::Fixed(a), PAGE_SIZE, Prot::WRITE, backing), Err(VmError::Access));
+            map.map(MapPlace::Fixed(a), PAGE_SIZE, Prot::READ, backing).unwrap();
+            assert_eq!(map.protect(a, PAGE_SIZE, Prot::WRITE), Err(VmError::Access));
+            assert_eq!(
+                map.protect(a, PAGE_SIZE, Prot::READ | Prot::EXEC),
+                if kind == SpecialKind::Vvar { Err(VmError::Access) } else { Ok(()) }
+            );
+            let before = *map.find(a).unwrap();
+            for dest in [a, a + 4 * PAGE_SIZE] {
+                assert_eq!(map.remap_to(a, PAGE_SIZE, dest, PAGE_SIZE, StackBounds::EMPTY), Err(VmError::InvalidRange));
+                assert_eq!(*map.find(a).unwrap(), before);
+            }
+        }
     }
 }

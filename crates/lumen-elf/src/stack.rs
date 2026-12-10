@@ -25,6 +25,8 @@ pub const USER_STACK_TOP: u64 = 0x0000_7fff_f000_0000;
 
 /// Auxiliary vector end marker.
 pub const AT_NULL: u64 = 0;
+/// ELF header address of the vDSO.
+pub const AT_SYSINFO_EHDR: u64 = 33;
 /// Program headers address in memory.
 pub const AT_PHDR: u64 = 3;
 /// Size of one program header entry.
@@ -64,6 +66,8 @@ const END_MARKER_BYTES: usize = 8;
 /// Metadata written into the Linux / System V auxiliary vector (`auxv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuxvInfo {
+    /// Optional vDSO ELF header, emitted first when present.
+    pub sysinfo_ehdr: Option<u64>,
     /// `AT_PHDR`: mapped user VA of the program header table (`0` if unmapped).
     pub phdr: u64,
     /// `AT_PHENT`: byte size of one program header entry.
@@ -103,6 +107,7 @@ impl AuxvInfo {
             None => (0, 0),
         };
         Self {
+            sysinfo_ehdr: None,
             phdr,
             phent: loaded.phent as u64,
             phnum,
@@ -247,7 +252,7 @@ pub fn build_initial_stack(
     let pad_bytes: usize = if (ptr_words & 1) == 1 { 8 } else { 0 };
 
     // 14 standard entries (including AT_NULL), plus optional AT_BASE.
-    let auxv_pairs: usize = if auxv.base.is_some() { 15 } else { 14 };
+    let auxv_pairs: usize = 14 + usize::from(auxv.base.is_some()) + usize::from(auxv.sysinfo_ehdr.is_some());
     let auxv_words = auxv_pairs * 2;
 
     let table_words = ptr_words.checked_add(auxv_words).ok_or(StackBuildError::SizeOverflow)?;
@@ -306,6 +311,9 @@ pub fn build_initial_stack(
         write_u64(buf, &mut ptr_cursor, key);
         write_u64(buf, &mut ptr_cursor, val);
     };
+    if let Some(address) = auxv.sysinfo_ehdr {
+        write_aux(AT_SYSINFO_EHDR, address);
+    }
     write_aux(AT_PHDR, auxv.phdr);
     write_aux(AT_PHENT, auxv.phent);
     write_aux(AT_PHNUM, auxv.phnum);
@@ -335,6 +343,7 @@ pub fn build_initial_stack(
 #[cfg(test)]
 pub(crate) fn sample_auxv(base: Option<u64>) -> AuxvInfo {
     AuxvInfo {
+        sysinfo_ehdr: None,
         phdr: 0x0000_5555_5555_4040,
         phent: 56,
         phnum: 4,
@@ -904,5 +913,24 @@ mod tests {
         assert_eq!(checked_align_up_16(usize::MAX - 15), Some(usize::MAX - 15));
         assert_eq!(checked_align_up_16(usize::MAX - 14), None);
         assert_eq!(checked_align_up_16(usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod vdso_tests {
+    use super::*;
+    #[test]
+    fn sysinfo_ehdr_is_the_first_auxv_entry() {
+        for base in [None, Some(0x400000)] {
+            let mut aux = sample_auxv(base);
+            aux.sysinfo_ehdr = Some(0x7fff0000);
+            let mut buf = [0u8; 1024];
+            let stack = build_initial_stack(&mut buf, USER_STACK_TOP, &[], &[], b"x", [0; 16], &aux).unwrap();
+            let offset = (stack.rsp - (USER_STACK_TOP - buf.len() as u64)) as usize + 24;
+            let words: alloc::vec::Vec<u64> =
+                buf[offset..offset + 32].as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
+            assert_eq!(words, [AT_SYSINFO_EHDR, 0x7fff0000, AT_PHDR, aux.phdr]);
+            assert_eq!(stack.rsp % 16, 0);
+        }
     }
 }

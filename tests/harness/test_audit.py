@@ -617,7 +617,11 @@ def _make_kernels(
 
 
 @pytest.mark.parametrize("missing", [None, "normal", "ktest", "ir", "ktest_ir", "smoltcp_dep"])
-def test_audit_requires_smoltcp_in_each_elf_kernel_and_dep_ir(monkeypatch, tmp_path, missing):
+def test_audit_requires_smoltcp_in_each_elf_kernel_and_dep_ir(
+    monkeypatch, tmp_path, missing, vdso_image
+):
+    (tmp_path / "vdso").mkdir()
+    (tmp_path / "vdso/lumen-vdso.so").write_bytes(vdso_image[0])
     # Exercise run_audit with stubbed LLVM/Cargo outputs so dropping any
     # smoltcp check from run_audit fails even if the helper tests pass.
     monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
@@ -637,7 +641,11 @@ def test_audit_requires_smoltcp_in_each_elf_kernel_and_dep_ir(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("case", ["defined", "enabled-simd"])
-def test_audit_requires_sha2_definitions_without_enabled_simd(monkeypatch, tmp_path, case):
+def test_audit_requires_sha2_definitions_without_enabled_simd(
+    monkeypatch, tmp_path, case, vdso_image
+):
+    (tmp_path / "vdso").mkdir()
+    (tmp_path / "vdso/lumen-vdso.so").write_bytes(vdso_image[0])
     monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
     _stub_elf_tools(monkeypatch)
     ir = IR_OK if case == "defined" else IR_OK.replace("+soft-float", "+soft-float,+sse2,+sha")
@@ -663,7 +671,9 @@ def test_audit_requires_sha2_definitions_without_enabled_simd(monkeypatch, tmp_p
     ],
     ids=["missing", "wrong-kind"],
 )
-def test_dependency_ir_missing_stack_probe_fails_audit(monkeypatch, tmp_path, bad_ir):
+def test_dependency_ir_missing_stack_probe_fails_audit(monkeypatch, tmp_path, bad_ir, vdso_image):
+    (tmp_path / "vdso").mkdir()
+    (tmp_path / "vdso/lumen-vdso.so").write_bytes(vdso_image[0])
     # Even when both kernels and smoltcp are clean, a dependency lacking inline
     # stack probes must fail both check_crate_irs and run_audit.
     monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
@@ -1397,3 +1407,127 @@ def test_emit_kernel_ir_rejects_rustflags_environment_overrides(monkeypatch, tmp
 
 def test_cargo_config_has_no_smoltcp_overrides():
     assert "SMOLTCP_" not in (REPO_ROOT / ".cargo/config.toml").read_text()
+
+
+@pytest.fixture
+def vdso_image():
+    """The same linked image make audit checks; make test-host builds it first."""
+    path = REPO_ROOT / "build/vdso/lumen-vdso.so"
+    data = path.read_bytes()
+    dis = subprocess.check_output(
+        [
+            audit.llvm_tool("llvm-objdump"),
+            "-d",
+            "--no-show-raw-insn",
+            "--x86-asm-syntax=att",
+            str(path),
+        ],
+        text=True,
+    )
+    return data, dis
+
+
+def test_vdso_shipped_image(vdso_image):
+    assert audit.check_vdso(*vdso_image) == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "type",
+        "writable",
+        "load_count",
+        "hash",
+        "gnu_hash",
+        "version",
+        "version_hash",
+        "symbol_version",
+        "undefined",
+        "relocation",
+        "size",
+        "export",
+        "alias",
+    ],
+)
+def test_vdso_rejects_bad_elf(vdso_image, change):
+    import struct
+
+    data, dis = vdso_image
+    data = bytearray(data)
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    shnum = struct.unpack_from("<H", data, 60)[0]
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + 64 * i) for i in range(shnum)]
+    sym = next(s for s in sections if s[1] == 11)
+    dyn = next(s for s in sections if s[1] == 6)
+    if change == "type":
+        struct.pack_into("<H", data, 16, 2)
+    elif change == "writable":
+        struct.pack_into("<I", data, phoff + 4, 7)
+    elif change == "load_count":
+        struct.pack_into("<I", data, phoff + 56, 1)
+    elif change in ("hash", "gnu_hash", "version"):
+        tag = {"hash": 4, "gnu_hash": 0x6FFFFEF5, "version": 0x6FFFFFFC}[change]
+        for off in range(dyn[4], dyn[4] + dyn[5], 16):
+            if struct.unpack_from("<Q", data, off)[0] == tag:
+                struct.pack_into("<Q", data, off, 0x70001234)
+    elif change == "version_hash":
+        tags = dict(
+            struct.unpack_from("<qQ", data, off) for off in range(dyn[4], dyn[4] + dyn[5], 16)
+        )
+        off = tags[0x6FFFFFFC]
+        while struct.unpack_from("<H", data, off + 2)[0] & 1:
+            off += struct.unpack_from("<I", data, off + 16)[0]
+        struct.pack_into("<I", data, off + 8, 0)
+    elif change == "undefined":
+        struct.pack_into("<H", data, sym[4] + 24 + 6, 0)
+    elif change == "relocation":
+        # Turn the existing SysV hash section into a nonempty RELA section.
+        i = next(i for i, s in enumerate(sections) if s[1] == 5)
+        struct.pack_into("<I", data, shoff + 64 * i + 4, 4)
+    elif change == "size":
+        data.extend(bytes(8193 - len(data)))
+    else:
+        strings = sections[sym[6]][4]
+        for off in range(sym[4], sym[4] + sym[5], 24):
+            name = strings + struct.unpack_from("<I", data, off)[0]
+            if data[name : name + 5] == b"time\0":
+                if change == "symbol_version":
+                    tags = dict(
+                        struct.unpack_from("<qQ", data, d)
+                        for d in range(dyn[4], dyn[4] + dyn[5], 16)
+                    )
+                    index = (off - sym[4]) // 24
+                    struct.pack_into("<H", data, tags[0x6FFFFFF0] + 2 * index, 1)
+                elif change == "export":
+                    data[name] = ord("z")
+                else:
+                    value = struct.unpack_from("<Q", data, off + 8)[0]
+                    struct.pack_into("<Q", data, off + 8, value + 1)
+                break
+        else:
+            pytest.fail("time alias missing from fixture")
+    assert any(f.check == "vdso-elf" for f in audit.check_vdso(bytes(data), dis)), change
+
+
+@pytest.mark.parametrize(
+    "instruction,check",
+    [
+        ("rdtsc", "vdso-fence"),
+        ("rdtscp", "vdso-fence"),
+        ("subq $0x108, %rsp", "vdso-stack"),
+        ("movaps %xmm0, (%rdi)", "simd"),
+    ],
+)
+def test_vdso_rejects_bad_instructions(vdso_image, instruction, check):
+    data, dis = vdso_image
+    dis += f"\n0000000000001000 <bad>:\n1000: {instruction}\n"
+    assert any(f.check == check for f in audit.check_vdso(data, dis))
+
+
+def test_vdso_accepts_fenced_reads_and_small_stack(vdso_image):
+    data, _ = vdso_image
+    dis = "1000: subq $0x100, %rsp\n1004: lfence\n1007: rdtsc\n1009: lfence\n100c: rdtscp\n"
+    assert audit.check_vdso(data, dis) == []
+    separated = dis.replace("1007: rdtsc", "1006: nop\n1007: rdtsc")
+    assert any(f.check == "vdso-fence" for f in audit.check_vdso(data, separated))

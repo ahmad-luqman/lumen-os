@@ -11,6 +11,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=--no-pie");
     }
     println!("cargo:rerun-if-changed={dir}/linker.ld");
+    let vdso = Path::new(&dir).join("../build/vdso/lumen-vdso.so");
+    println!("cargo:rerun-if-changed={}", vdso.display());
+    println!("cargo:rustc-env=LUMEN_VDSO={}", vdso.display());
     embed_apps(Path::new(&dir).join("../build/apps").as_path());
 }
 

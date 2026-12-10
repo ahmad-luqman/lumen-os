@@ -262,6 +262,14 @@ where
     let heap = (layout.brk_mapped_end > layout.brk_initial).then_some((layout.brk_initial, layout.brk_mapped_end));
     for vma in vmas {
         let (start, end, prot) = (vma.start, vma.end, vma.prot);
+        if let Backing::Special { kind, .. } = vma.backing {
+            let label = match kind {
+                crate::SpecialKind::Vvar => "[vvar]",
+                crate::SpecialKind::Vdso => "[vdso]",
+            };
+            Line { start, end, prot, shared: false, offset: 0, name: Name::Label(label) }.write(out)?;
+            continue;
+        }
         if let Backing::File(fm) = vma.backing {
             let name = files(fm.file_id).map_or(Name::None, Name::File);
             Line { start, end, prot, shared: fm.shared, offset: fm.offset, name }.write(out)?;
@@ -317,6 +325,24 @@ mod tests {
         R: Fn(u64) -> Option<FileInfo<'n>>,
     {
         try_write_maps(out, vmas, layout, images, image_file, files).unwrap();
+    }
+
+    #[test]
+    fn special_maps_keep_names_and_zero_offsets_after_splits() {
+        let mut map = VmaMap::new();
+        let base = 0x6000_0000;
+        for (i, kind, prot) in [(0, crate::SpecialKind::Vvar, Prot::READ), (1, crate::SpecialKind::Vdso, RX)] {
+            map.map(MapPlace::Fixed(base + i * P), P, prot, Backing::Special { kind, offset: 4 * P }).unwrap();
+        }
+        let mut out = Vec::new();
+        write_maps::<(), _, _>(&mut out, map.iter(), &LAYOUT, &[], |_| unreachable!(), |_| None);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("r--p 00000000 00:00 0"));
+        assert!(lines[0].ends_with("[vvar]"));
+        assert!(lines[1].contains("r-xp 00000000 00:00 0"));
+        assert!(lines[1].ends_with("[vdso]"));
     }
 
     const P: u64 = PAGE_SIZE;

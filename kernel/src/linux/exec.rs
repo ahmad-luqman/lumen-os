@@ -407,7 +407,7 @@ impl Exec {
         budget: Option<Arc<lumen_proc::budget::MemBudget>>,
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
         let (main, interp) = self.images();
-        AddressSpace::from_images_with_stack(main, interp, argv, envp, execfn, random, stack, rlimit_as, budget)
+        AddressSpace::from_images_with_stack(main, interp, argv, envp, execfn, random, stack, rlimit_as, budget, true)
             .map_err(ExecError::Load)
     }
 
@@ -520,7 +520,7 @@ fn test_interp(
 /// The auxiliary vector on a freshly built initial stack at `rsp` (past
 /// `argc`, `argv` and `envp`), read through the current address space.
 #[cfg(feature = "ktest")]
-fn read_test_auxv(rsp: u64) -> Result<Vec<(u64, u64)>, &'static str> {
+pub(crate) fn read_test_auxv(rsp: u64) -> Result<Vec<(u64, u64)>, &'static str> {
     use crate::user::copy_from_user;
     let word = |va: u64| -> Result<u64, &'static str> {
         let mut b = [0u8; 8];
@@ -1194,5 +1194,11 @@ crate::ktest!(
         kassert_eq!(gate.current_thread_depth(), 0);
 
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn vdso_mapping_auxv_permissions_refault_and_frame_lifetime() {
+        crate::mm::user_vm::test_vdso_mappings_and_lifetime()
     }
 );

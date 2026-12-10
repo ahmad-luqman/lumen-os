@@ -18,6 +18,10 @@
 #![no_std]
 
 use core::fmt;
+use core::num::NonZeroU64;
+
+pub mod vvar;
+pub use vvar::VvarData;
 
 pub mod handoff;
 pub mod rtc;
@@ -752,30 +756,36 @@ pub fn per_second(count: u64, ns: u64) -> u64 {
 /// A counter of fixed, known frequency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
-    hz: u64,
+    hz: NonZeroU64,
 }
 
 impl Clock {
     /// `None` for 0 Hz.
+    #[inline(always)]
     pub const fn new(hz: u64) -> Option<Clock> {
-        if hz == 0 { None } else { Some(Clock { hz }) }
+        match NonZeroU64::new(hz) {
+            Some(hz) => Some(Clock { hz }),
+            None => None,
+        }
     }
 
+    #[inline(always)]
     pub const fn hz(&self) -> u64 {
-        self.hz
+        self.hz.get()
     }
 
     /// The nanoseconds `ticks` take, rounded down (saturating, which takes
     /// centuries at any real frequency).
+    #[inline(always)]
     pub fn ns(&self, ticks: u64) -> u64 {
-        let ns = u128::from(ticks) * u128::from(NS_PER_SEC) / u128::from(self.hz);
+        let ns = u128::from(ticks) * u128::from(NS_PER_SEC) / u128::from(self.hz.get());
         u64::try_from(ns).unwrap_or(u64::MAX)
     }
 
     /// The ticks in `ns`, rounded up: waiting that many ticks waits at least
     /// `ns`.
     pub fn ticks(&self, ns: u64) -> u64 {
-        let ticks = (u128::from(ns) * u128::from(self.hz)).div_ceil(u128::from(NS_PER_SEC));
+        let ticks = (u128::from(ns) * u128::from(self.hz.get())).div_ceil(u128::from(NS_PER_SEC));
         u64::try_from(ticks).unwrap_or(u64::MAX)
     }
 }

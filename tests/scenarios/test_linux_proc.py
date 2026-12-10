@@ -750,3 +750,58 @@ def test_pdeathsig_and_procfs(boot, tmp_path):
     assert "FAIL" not in out, out
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+@pytest.mark.parametrize("cpu", ["qemu64", "max"])
+def test_vdso_clock_gettime_without_syscall(boot, tmp_path, cpu):
+    """Resolved vDSO calls avoid syscalls while a raw getppid control is counted."""
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        cpu=cpu,
+        extra=["-smp", "2"],
+        devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),
+    )
+    m.expect(r"lumen> ", 60)
+    expected = "(?:rdpid|rdtscp)" if cpu == "max" else "syscall"
+    assert re.search(rf"INFO  vdso: clock tsc, getcpu {expected}", m.output), m.output
+    confirmed_keys(m, ["alt", "f2"])
+    expect_screen(m, r"\Alumen>\s*\Z")
+    extra = " fast-getcpu" if cpu == "max" else ""
+    type_confirmed(m, f"linux /usr/local/bin/m12_vdso{extra}\n")
+    pid = int(expect_screen(m, r"^vdso: pid=(\d+) ready$", 30)[1])
+    run(m, f"trace linux on {pid}")
+    confirmed_keys(m, "\n")
+    expect_screen(m, r"^vdso: counted$", 120)
+    out = run(m, f"trace linux counts {pid}")
+    counts = {
+        int(nr): int(count) for nr, count in re.findall(r"^(\d+) \w+ (\d+)$", out, re.MULTILINE)
+    }
+    assert counts.get(110, 0) >= 1000, out
+    for nr in [228, 96, 201, 229] + ([309] if cpu == "max" else []):
+        assert counts.get(nr, 0) < 10, out
+    confirmed_keys(m, "\n")
+    expect_screen(m, r"^vdso: all checks passed$", 120)
+    expect_screen(m, r"^linux: /usr/local/bin/m12_vdso exit=0 leaked_frames=-?\d+$", 30)
+    run(m, "trace linux off")
+
+
+def test_vdso_dynamic_date(boot, tmp_path):
+    """Alpine's dynamic loader receives vDSO auxv and RTC-anchored time."""
+    import math
+
+    before = time.time()
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    out = run(m, "linux /bin/date +%s", 60)
+    after = time.time()
+    seconds = re.findall(r"^\d{9,}$", out, re.MULTILINE)
+    assert len(seconds) == 1, out
+    assert math.floor(before) - 1 <= int(seconds[0]) <= math.ceil(after), out
+    assert "exit=0" in out, out
+    maps = run(m, "linux /bin/cat /proc/self/maps", 60)
+    assert re.search(r"r-xp .+\[vdso\]", maps), maps
+    assert re.search(r"r--p .+\[vvar\]", maps), maps
+    assert "ld-musl" in maps, maps

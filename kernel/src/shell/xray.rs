@@ -355,8 +355,23 @@ pub fn events(ctx: &mut Ctx<'_>, args: &[String]) {
 
 /// `trace linux <on [pid] | off>`: control Linux workload tracing (`Stream::Linux`).
 pub fn linux(ctx: &mut Ctx<'_>, args: &[String]) {
-    const USAGE: &str = "usage: trace linux <on [pid] | off>";
+    const USAGE: &str = "usage: trace linux <on [pid] | off | counts pid>";
     match args {
+        [mode, pid] if mode == "counts" => {
+            let Ok(pid) = pid.parse::<u32>() else {
+                ctx.fail(USAGE);
+                return;
+            };
+            let Some(proc) = crate::linux::process::lookup_task_process(pid) else {
+                ctx.fail("no such Linux process");
+                return;
+            };
+            let counts = proc.trace_counters().snapshot(pid);
+            for &(nr, count) in &counts.syscalls {
+                let name = lumen_trace::syscall_name(u64::from(nr)).unwrap_or("unknown");
+                let _ = writeln!(ctx.out, "{nr} {name} {count}");
+            }
+        }
         [mode] if mode == "on" => {
             trace::set_linux_filter(trace::LinuxFilter::All);
             let _ = writeln!(ctx.out, "trace linux: on (all)");

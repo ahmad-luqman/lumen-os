@@ -459,3 +459,32 @@ $(BUILD)/alpine-gui-apps.ext4: tools/mkrootfs-gui-apps.sh tools/gen-gtk-caches.s
 	tools/mkrootfs-gui-apps.sh $@
 
 rootfs-gui-apps: $(BUILD)/alpine-gui-apps.ext4 ## Build the deterministic Alpine GUI apps image (foot, font-dejavu, gtk3-demo, wl_probe) for M12
+
+# M12 vDSO (#718): a separate PIE workspace, linked without runtime relocations.
+VDSO_IMAGE := $(BUILD)/vdso/lumen-vdso.so
+VDSO_SRCS := $(shell find vdso crates/lumen-time -name '*.rs' -o -name '*.toml' -o -name '*.ld' -o -name '*.sh')
+$(VDSO_IMAGE): $(VDSO_SRCS) rust-toolchain.toml
+	env RUSTFLAGS='-C relocation-model=pie -C code-model=small -C relro-level=off' cargo build --manifest-path vdso/Cargo.toml --target $(TARGET) --target-dir target/vdso --release
+	bash vdso/link.sh
+
+$(BUILD)/lumen-kernel $(BUILD)/lumen-kernel-ktest: $(VDSO_IMAGE)
+.PHONY: vdso-lint vdso-fmt vdso-fmt-check
+lint: $(VDSO_IMAGE) vdso-lint
+vdso-lint: $(VDSO_IMAGE)
+	env RUSTFLAGS='-C relocation-model=pie -C code-model=small -C relro-level=off' cargo clippy --manifest-path vdso/Cargo.toml --target $(TARGET) --target-dir target/vdso --release -- -D warnings
+audit: $(VDSO_IMAGE)
+fmt: vdso-fmt
+vdso-fmt:
+	cd vdso && cargo fmt --all
+fmt-check: vdso-fmt-check
+vdso-fmt-check:
+	cd vdso && cargo fmt --all -- --check
+
+LINUX_TEST_BINS += $(BUILD)/linux/m12_vdso
+build: $(VDSO_IMAGE) $(BUILD)/linux/m12_vdso
+$(BUILD)/linux/m12_vdso: tools/linux-m12/vdso_probe.c
+	@mkdir -p $(@D)
+	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
+$(BUILD)/alpine-rootfs.ext4: $(BUILD)/linux/m12_vdso
+# Harness vDSO audit tests inspect the linked artifact, just as the flag audit does.
+test-host: $(VDSO_IMAGE)

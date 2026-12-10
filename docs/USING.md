@@ -695,3 +695,11 @@ the volume as it was *before* step K ran, `all` restores before step 1, and no
 argument restores before the latest step (undoing only the last tool). Session
 numbers, sandbox ids and step mappings restart on each boot, so the persistent
 audit log's `agent` field is unique only within a boot.
+
+`trace linux counts <pid>` prints each nonzero syscall counter as
+`<number> <name> <count>` for a live Linux process. Enable counting first with
+`trace linux on <pid>`; `trace linux off` stops tracing. These counters measure
+kernel entries: calls answered by the vDSO do not increment them. Every Linux
+exec receives `[vvar]` and `[vdso]` mappings and `AT_SYSINFO_EHDR`; the boot line
+`INFO  vdso: clock <tsc|off>, getcpu <rdpid|rdtscp|syscall>` reports which fast
+paths were enabled. Unsupported clocks and operations use the syscall fallback.

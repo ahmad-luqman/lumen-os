@@ -95,3 +95,18 @@ tests = [
     "ktest:lumen_kernel::time::a_held_lock_holds_off_the_timer",
     "scenario:test_crash::test_report_is_written_with_interrupts_off[*]",
 ]
+
+[[feature]]
+name = "Linux vDSO: clock_gettime, gettimeofday, time, getcpu and clock_getres with LINUX_2.6 aliases, both ELF hashes, first AT_SYSINFO_EHDR, counted read-only special mappings, split-offset refaults, permission/remap restrictions, boot-published RTC anchor and ordered cross-CPU TSC check"
+milestone = "M12"
+tests = [
+    "cargo:lumen-time",
+    "cargo:lumen-elf",
+    "cargo:lumen-vm",
+    "ktest:lumen_kernel::linux::exec::vdso_mapping_auxv_permissions_refault_and_frame_lifetime",
+    "ktest:lumen_kernel::time::realtime_anchor_precedes_vfs_init",
+    "scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall[*]",
+    "scenario:test_linux_proc::test_vdso_dynamic_date",
+    "audit:flags",
+    "harness:test_audit::test_vdso_*",
+]

@@ -8,7 +8,7 @@ default-members = ["crates/*"]
 # `vendor/` holds patched copies of crates.io dependencies (`[patch.crates-io]`
 # below), built as dependencies, never as members: Lumen's commands don't
 # lint, format or test them.
-exclude = ["apps", "vendor"]
+exclude = ["apps", "vendor", "vdso"]
 
 [workspace.package]
 version = "0.0.1"

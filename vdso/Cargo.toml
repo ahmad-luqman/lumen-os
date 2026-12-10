@@ -1,0 +1,25 @@
+[package]
+name = "lumen-vdso"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+lumen-time = { path = "../crates/lumen-time" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+overflow-checks = false
+debug-assertions = false
+
+[workspace]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
