@@ -51,7 +51,7 @@
  *                        SIGINT; 1 on setup/protocol/I/O error; 2 on malformed
  *                        event.
  *
- *   wl_probe sub         opaque red and half-transparent premultiplied green children.
+ *   wl_probe sub         opaque red and half-transparent premultiplied green children; prints ready sub.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -1578,7 +1578,7 @@ struct shm_buffer {
     int32_t stride;
 };
 
-static bool create_shm_buffer(struct wl_client *c, int32_t w, int32_t h, struct shm_buffer *out) {
+static bool create_shm_buffer(struct wl_client *c, int32_t w, int32_t h, uint32_t format, struct shm_buffer *out) {
     memset(out, 0, sizeof(*out));
     out->memfd = -1;
     out->w = w;
@@ -1600,7 +1600,7 @@ static bool create_shm_buffer(struct wl_client *c, int32_t w, int32_t h, struct 
     out->pixels = (uint32_t *)map;
     out->pool_id = req_shm_create_pool(c, out->memfd, (int32_t)out->size);
     out->buf_id = req_pool_create_buffer(
-        c, out->pool_id, 0, w, h, out->stride, WL_SHM_FORMAT_XRGB8888
+        c, out->pool_id, 0, w, h, out->stride, format
     );
     return true;
 }
@@ -1708,7 +1708,7 @@ static bool open_window(
         c->fd = -1;
         return false;
     }
-    if (!create_shm_buffer(c, w, h, buf)) {
+    if (!create_shm_buffer(c, w, h, WL_SHM_FORMAT_XRGB8888, buf)) {
         close(c->fd);
         c->fd = -1;
         return false;
@@ -1744,9 +1744,8 @@ static int run_sub(void) {
     int rc = 1;
     memset(&opaque, 0, sizeof(opaque)); opaque.memfd = -1;
     memset(&alpha, 0, sizeof(alpha)); alpha.memfd = -1;
-    if (!bind_subcompositor(&c) || !create_shm_buffer(&c, 32, 32, &opaque)
-        || !create_shm_buffer(&c, 32, 32, &alpha)) goto out;
-    alpha.buf_id = req_pool_create_buffer(&c, alpha.pool_id, 0, 32, 32, 128, 0);
+    if (!bind_subcompositor(&c) || !create_shm_buffer(&c, 32, 32, WL_SHM_FORMAT_XRGB8888, &opaque)
+        || !create_shm_buffer(&c, 32, 32, 0, &alpha)) goto out;
     fill_solid(root.pixels, 64, 48, 0x000000ff);
     fill_solid(opaque.pixels, 32, 32, 0x00ff0000);
     fill_solid(alpha.pixels, 32, 32, 0x80008000);
@@ -1754,7 +1753,7 @@ static int run_sub(void) {
     for (int i = 0; i < 2; i++) {
         uint32_t sub = req_subsurface(&c, children[i], win.surf_id);
         struct msg_buf b;
-        msg_begin(&b); msg_put_i32(&b, 8 + 16*i); msg_put_i32(&b, 8);
+        msg_begin(&b); msg_put_i32(&b, i == 0 ? 8 : 40); msg_put_i32(&b, 8);
         send_msg(&c, &b, sub, 1);
         commit_buffer(&c, children[i], i == 0 ? opaque.buf_id : alpha.buf_id, 32, 32, false);
     }
@@ -2175,7 +2174,7 @@ static int bad_remap(struct wl_client *c) {
         return setup_failed(c, "remap initial configure failed");
     }
     struct shm_buffer buf;
-    if (!create_shm_buffer(c, 64, 48, &buf)) {
+    if (!create_shm_buffer(c, 64, 48, WL_SHM_FORMAT_XRGB8888, &buf)) {
         return 1;
     }
     fill_quadrants(buf.pixels, 64, 48);
@@ -2236,7 +2235,7 @@ static int bad_remap(struct wl_client *c) {
 
 static int bad_windows(struct wl_client *c) {
     struct shm_buffer buf;
-    if (!create_shm_buffer(c, 32, 32, &buf)) {
+    if (!create_shm_buffer(c, 32, 32, WL_SHM_FORMAT_XRGB8888, &buf)) {
         return 1;
     }
     fill_solid(buf.pixels, 32, 32, 0x004080c0U);
@@ -2301,7 +2300,7 @@ static int bad_big(struct wl_client *c) {
         return setup_failed(c, "big configure failed");
     }
     struct shm_buffer buf;
-    if (!create_shm_buffer(c, bw, bh, &buf)) {
+    if (!create_shm_buffer(c, bw, bh, WL_SHM_FORMAT_XRGB8888, &buf)) {
         return 1;
     }
     fill_solid(buf.pixels, bw, bh, 0x00112233U);
@@ -2317,7 +2316,9 @@ static int bad_cycle(struct wl_client *c) {
     req_subsurface(c, b, a);
     if (!roundtrip(c)) return setup_failed(c, "first subsurface failed");
     req_subsurface(c, a, b);
-    return wait_bad_result(c);
+    int rc = wait_bad_result(c);
+    /* wl_subcompositor.error.bad_parent is 1 in the protocol XML. */
+    return rc == 0 && c->err_code != 1 ? 1 : rc;
 }
 
 static int bad_subsurfaces(struct wl_client *c) {

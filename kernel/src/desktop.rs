@@ -785,17 +785,7 @@ impl State {
                 if matches!(d, lumen_wm::Delivery::FocusGained(_)) {
                     inner.focus_mods = mods;
                 }
-                match d {
-                    lumen_wm::Delivery::FocusGained(_) => {
-                        inner.queue.set_focus_state(true, mods.0, mods.1);
-                        None
-                    }
-                    lumen_wm::Delivery::FocusLost(_) => {
-                        inner.queue.set_focus_state(false, mods.0, mods.1);
-                        None
-                    }
-                    _ => lumen_wm::deliver(&mut inner.queue, d),
-                }
+                lumen_wm::deliver(&mut inner.queue, d, mods.0, mods.1)
             });
         }
     }
@@ -963,9 +953,14 @@ impl Desktop {
 
     /// Select the oldest seat event while routing is excluded by the desktop lock.
     /// Later producers can only append events newer than the selected event.
-    pub fn oldest_seat_window(&self, windows: &[&WindowHandle]) -> Option<u32> {
+    pub fn oldest_seat_window(&self, windows: &[(u32, &WindowHandle)]) -> Option<usize> {
         let _routing = self.home.lock();
-        windows.iter().filter_map(|w| w.next_seat_order().map(|order| (order, w.id()))).min().map(|(_, id)| id)
+        windows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, w))| w.next_seat_order().map(|order| (order, i)))
+            .min()
+            .map(|(_, i)| i)
     }
 
     /// Open a window of `width` x `height` client pixels titled `title`,

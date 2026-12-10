@@ -776,6 +776,17 @@ def assert_heavy_workflow(workflow):
         "kernel/src/shell/commands.rs",
         "crates/lumen-shell/src/agent.rs",
         "crates/lumen-net/src/namespace.rs",
+        "kernel/src/wayland/**",
+        "kernel/src/desktop.rs",
+        "crates/lumen-wayland/**",
+        "crates/lumen-wm/**",
+        "tools/linux-m12/**",
+        "tools/alpine-gui-apps.*",
+        "tools/mkrootfs-gui-apps.sh",
+        "tools/gui-apps-caches/**",
+        "tools/gen-gtk-caches.sh",
+        "tools/harness/lumen_harness/__init__.py",
+        "tools/harness/lumen_harness/gui.py",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
@@ -868,6 +879,45 @@ def assert_heavy_workflow(workflow):
     assert "path: build/deps/agent" in agent_save
     assert "key: ${{ steps.agent-sdk.outputs.cache-primary-key }}" in agent_save
     assert re.search(r"^        run: make rootfs-agent$", agent_build, re.MULTILINE)
+    # Mutants: remove/mask the W4 mirror, dependency, image or allowlist step;
+    # move it off shard 4, omit cache inputs, or upload no harness evidence.
+    gui_names = [
+        "Check the pinned GUI apps mirror",
+        "Restore GUI apps packages",
+        "Verify pinned GUI apps packages",
+        "Save verified GUI apps packages",
+        "Build the GUI apps image",
+    ]
+    gui_steps = [next(step for step in steps if f"name: {name}\n" in step) for name in gui_names]
+    assert steps.index(agent_build) < steps.index(gui_steps[0])
+    assert [steps.index(step) for step in gui_steps] == sorted(
+        steps.index(step) for step in gui_steps
+    )
+    assert steps.index(gui_steps[-1]) < steps.index(scenarios)
+    for step in gui_steps:
+        assert re.search(
+            r"^        if: (?:always\(\) && )?matrix.shard == 4(?:$| && steps.gui-apps-packages.outputs.cache-hit != 'true'$)",
+            step,
+            re.MULTILINE,
+        )
+    mirror, restore, fetch, save, build = gui_steps
+    for step, command in [
+        (mirror, "tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock"),
+        (fetch, "make deps-gui-apps"),
+        (build, "make rootfs-gui-apps"),
+    ]:
+        assert re.search(rf"^        run: {re.escape(command)}$", step, re.MULTILINE)
+    assert "id: gui-apps-packages" in restore
+    assert "uses: actions/cache/restore@v6" in restore
+    assert "path: build/deps/alpine-gui-apps" in restore
+    assert (
+        "key: alpine-gui-apps-${{ runner.os }}-${{ hashFiles('tools/alpine-gui-apps.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}"
+        in restore
+    )
+    assert "uses: actions/cache/save@v6" in save
+    assert "path: build/deps/alpine-gui-apps" in save
+    assert "if: matrix.shard == 4 && steps.gui-apps-packages.outputs.cache-hit != 'true'" in save
+    assert "key: ${{ steps.gui-apps-packages.outputs.cache-primary-key }}" in save
     assert kvm.index("udevadm trigger") < kvm.index("udevadm settle") < kvm.index("test -c")
     assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
     assert "exit 1" in kvm
@@ -1696,6 +1746,15 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
 @pytest.mark.parametrize(
     ("before", "after"),
     [
+        ("run: make rootfs-gui-apps", "run: make rootfs-gui-apps || true"),
+        ("run: make deps-gui-apps", "run: make deps-gui-apps || true"),
+        ("run: tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock", "run: true"),
+        (
+            "run: tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock",
+            "run: tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock || true",
+        ),
+        ("      - 'tools/gui-apps-caches/**'\n", ""),
+        ("      - 'tools/gen-gtk-caches.sh'\n", ""),
         ("run: make test-heavy", "run: make test-heavy || true"),
         ("run: make deps-runtimes", "run: make deps-runtimes || true"),
         ("run: make rootfs-runtimes", "run: make rootfs-runtimes || true"),
@@ -2036,6 +2095,11 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tools/alpine-gui-apps.lock", "+pkg\n", True),
         ("tools/mkrootfs-gui-apps.sh", "+echo changed\n", True),
         ("tools/gui-apps-caches/VERSIONS", "+hash\n", True),
+        ("tools/alpine-gui-apps.txt", "+foot\n", True),
+        ("tools/gen-gtk-caches.sh", "+echo stale\n", True),
+        ("tools/harness/lumen_harness/__init__.py", "+pass\n", True),
+        ("tools/harness/lumen_harness/gui.py", "+pass\n", True),
+        ("crates/lumen-wayland/src/object.rs", "+// changed\n", True),
         ("tests/scenarios/test_wayland.py", "+    pass\n", True),
         ("pyproject.toml", "+line-length = 99\n", False),
         ("tests/scenarios/test_net.py", " @pytest.mark.heavy\n+    pass\n", False),
@@ -2737,7 +2801,7 @@ def test_heavy_gate_slots_are_pinned():
     """Changing a non-runtime gate's slot requires revisiting the shared budget comment."""
     trees = {
         name: ast.parse((REPO_ROOT / f"tests/scenarios/{name}.py").read_text())
-        for name in ("test_linux_vm", "test_gui", "test_agent", "test_mm_scale")
+        for name in ("test_linux_vm", "test_gui", "test_agent", "test_mm_scale", "test_wayland")
     }
     [agent_gate] = [
         node
@@ -2749,6 +2813,20 @@ def test_heavy_gate_slots_are_pinned():
         and node.args[0].value == "agent-heavy"
     ]
     assert len(agent_gate.args) == 2 and not agent_gate.keywords
+    apps = [
+        node
+        for node in ast.walk(trees["test_wayland"])
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "require_heavy_shard"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "Wayland real apps"
+    ]
+    assert len(apps) == 2
+    assert all(
+        len(node.args) == 2 and not node.keywords and ast.literal_eval(node.args[1]) == 4
+        for node in apps
+    )
     slots = {
         "test_page_cache_reclaim_under_memory_pressure": ast.literal_eval(
             _assigned_value(trees["test_linux_vm"], "_RECLAIM_HEAVY_SHARD")
@@ -3687,3 +3765,16 @@ def test_ci_mirrors_caches_and_builds_gui_rootfs():
 
     audit_deps = ci_step("boot and userspace dependencies", job_id="audit")
     assert "!build/deps/alpine-gui" in _upload_paths(audit_deps)
+
+
+def test_host_job_fetches_gui_apps_before_allowlist_tests():
+    # Mutants: omit the host deps/cache/mirror inputs so the PR-tier test skips.
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    host = ci.split("      - name: Host tests (", 1)[0]
+    assert "tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock" in host
+    assert "path: build/deps/alpine-gui-apps" in host
+    assert (
+        "key: alpine-gui-apps-${{ runner.os }}-${{ hashFiles('tools/alpine-gui-apps.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}"
+        in host
+    )
+    assert re.search(r"^        run: make deps-gui-apps$", host, re.MULTILINE)

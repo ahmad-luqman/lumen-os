@@ -38,6 +38,10 @@ on:
       - 'tools/harness/lumen_harness/shell.py'
       # M11 T (#652): PTY terminal windows and their heavy gate in test_gui.py
       # (`tests/scenarios/**` and `tools/alpine-runtimes.*` are already above).
+      - 'kernel/src/termwin.rs'
+      - 'kernel/src/vfs/devpts.rs'
+      - 'crates/lumen-term/**'
+      # M12 W4 (#698): Wayland real apps and their separate image.
       - 'kernel/src/wayland/**'
       - 'kernel/src/desktop.rs'
       - 'crates/lumen-wayland/**'
@@ -46,11 +50,9 @@ on:
       - 'tools/alpine-gui-apps.*'
       - 'tools/mkrootfs-gui-apps.sh'
       - 'tools/gui-apps-caches/**'
+      - 'tools/gen-gtk-caches.sh'
       - 'tools/harness/lumen_harness/__init__.py'
       - 'tools/harness/lumen_harness/gui.py'
-      - 'kernel/src/termwin.rs'
-      - 'kernel/src/vfs/devpts.rs'
-      - 'crates/lumen-term/**'
       # M11 C2 (#661): the SDK agent, mock API and control protocol.
       - 'tools/lumen-agent/**'
       - 'tools/harness/lumen_harness/mock_claude.py'
@@ -168,14 +170,16 @@ jobs:
                   "tools/harness/lumen_harness/rootfs.py",
                   "tools/harness/lumen_harness/shell.py",
                   "kernel/src/termwin.rs",
+                  "kernel/src/vfs/devpts.rs",
+                  # M12 W4: Wayland and the GUI apps image.
                   "kernel/src/desktop.rs",
                   "tests/scenarios/test_wayland.py",
                   "tools/alpine-gui-apps.lock",
                   "tools/alpine-gui-apps.txt",
                   "tools/mkrootfs-gui-apps.sh",
+                  "tools/gen-gtk-caches.sh",
                   "tools/harness/lumen_harness/__init__.py",
                   "tools/harness/lumen_harness/gui.py",
-                  "kernel/src/vfs/devpts.rs",
               }
               needed = bool(whole_files.intersection(paths)) or any(
                   p.startswith((
@@ -441,7 +445,7 @@ jobs:
       - name: Build the M11 agent image
         if: matrix.shard == 4
         run: make rootfs-agent
-      # W4 runs on shard 4, after the M11 agent gate; no GUI image in other shards.
+      # W4 runs on shard 4, after the M11 agent gate; no GUI apps image in other shards.
       - name: Check the pinned GUI apps mirror
         if: matrix.shard == 4
         env:

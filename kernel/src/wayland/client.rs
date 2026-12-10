@@ -258,7 +258,7 @@ pub(super) struct Client {
     uid: u32,
     accepted_keys: u64,
     opens: usize,
-    tree_changed: bool,
+    selection: Option<u32>,
     #[cfg(feature = "ktest")]
     stop_after_dispatch: bool,
     pub(super) decoder: Decoder<Rc<Received>>,
@@ -292,7 +292,7 @@ impl Client {
             uid,
             accepted_keys,
             opens: 0,
-            tree_changed: false,
+            selection: None,
             #[cfg(feature = "ktest")]
             stop_after_dispatch: false,
             decoder: Decoder::new(),
@@ -382,7 +382,6 @@ impl Client {
         let mut input = bytes;
         while let Some(message) = self.decoder.next(&mut input, &mut incoming)? {
             self.dispatch(message)?;
-            self.refresh_trees()?;
             #[cfg(feature = "ktest")]
             if self.stop_after_dispatch {
                 self.hub.stop.store(true, Ordering::Release);
@@ -392,7 +391,7 @@ impl Client {
             }
             self.counters.objects.store(self.decoder.objects().len(), Ordering::Release);
         }
-        Ok(())
+        self.refresh_trees()
     }
     pub(super) fn flush(&mut self) -> Result<()> {
         let (bytes, rights) = self.encoder.batch();
@@ -778,7 +777,7 @@ impl Client {
                         return Err(error(
                             "zxdg_toplevel_decoration_v1",
                             decoration,
-                            2,
+                            t::ZxdgToplevelDecorationV1Error::Orphaned as u32,
                             "toplevel destroyed before decoration",
                         ));
                     }
@@ -859,7 +858,7 @@ impl Client {
             return Ok(());
         }
         if let Some(decoration) = s.decoration {
-            self.event(decoration, 0, vec![A::Uint(2)])?;
+            self.event(decoration, 0, vec![A::Uint(t::ZxdgToplevelDecorationV1Mode::ServerSide as u32)])?;
         }
         let serial = self.serial.next_serial();
         self.event(xdg, 0, vec![A::Uint(serial)])?;
@@ -991,39 +990,17 @@ impl Client {
             self.counters.memory.fetch_sub(reserved - bytes, Ordering::AcqRel);
             mapped.bytes = bytes;
         }
-        if !s.tree.pending.is_empty() || s.copy.is_some() || layout.format() == t::WlShmFormat::Argb8888 as u32 {
+        if !s.tree.pending.is_empty() || s.copy.is_some() {
             self.ensure_copy(s, w, h)?;
         }
+        let full_copy = s.mapped.as_ref().is_none_or(|m| m.copy_key != Some(copy_key));
+        let mut damage = damage_for(sid, s, s.mapped.as_ref().and_then(|m| m.copy_key), copy_key)?;
         let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
         mapped.geometry_origin = (geometry.x, geometry.y);
-        let full_copy = mapped.copy_key != Some(copy_key);
-        let mut damage = Region::new((w as i32, h as i32));
-        if full_copy {
-            damage.add(Rect::new(0, 0, w as i32, h as i32));
-        } else {
-            for r in s.damage.rectangles() {
-                damage.add(Rect::new(
-                    r.x.saturating_sub(geometry.x),
-                    r.y.saturating_sub(geometry.y),
-                    r.width,
-                    r.height,
-                ));
-            }
-            for r in s.buffer_damage.rectangles() {
-                let r = transform::to_surface(*r, s.transform, s.scale, size).map_err(|e| e.protocol_error(sid))?;
-                damage.add(Rect::new(
-                    r.x.saturating_sub(geometry.x),
-                    r.y.saturating_sub(geometry.y),
-                    r.width,
-                    r.height,
-                ));
-            }
-        }
-        bound_damage(&mut damage, w, h);
         if attaching {
             let live =
                 matches!(self.states.get(&attached.id), Some(State::Buffer(b)) if Rc::ptr_eq(b, &attached.buffer));
-            copy_pixels_inner(
+            copy_pixels(
                 s.copy.is_some(),
                 &attached,
                 geometry,
@@ -1034,10 +1011,8 @@ impl Client {
                 &self.hub.stop,
             )
             .map_err(|e| buffer_copy_fault(e, live))?;
-            if s.copy.is_none() {
-                for pixel in mapped.handle.surface_mut().pixels_mut() {
-                    *pixel &= 0xff_ffff;
-                }
+            if !damage.rectangles().is_empty() {
+                s.tree.revision = s.tree.revision.wrapping_add(1);
             }
             if full_copy {
                 mapped.copy_key = Some(copy_key);
@@ -1050,10 +1025,14 @@ impl Client {
             .iter()
             .map(|r| lumen_gfx::Rect::new(r.x, r.y, r.width as u32, r.height as u32))
             .collect();
-        let sequence = mapped.handle.commit(&rects);
-        s.waiting.extend(s.callbacks.drain(..).map(|id| (id, sequence)));
-        if !s.waiting.is_empty() {
-            mapped.handle.request_present();
+        if s.copy.is_some() {
+            s.ready_callbacks.append(&mut s.callbacks);
+        } else {
+            let sequence = mapped.handle.commit(&rects);
+            s.waiting.extend(s.callbacks.drain(..).map(|id| (id, sequence)));
+            if !s.waiting.is_empty() {
+                mapped.handle.request_present();
+            }
         }
         s.damage.clear();
         s.buffer_damage.clear();
@@ -1100,17 +1079,12 @@ impl Client {
             let windows: Vec<_> = surfaces
                 .iter()
                 .filter_map(|sid| match self.states.get(sid) {
-                    Some(State::Surface(s)) => s.mapped.as_ref().map(|m| &m.handle),
+                    Some(State::Surface(s)) => s.mapped.as_ref().map(|m| (*sid, &m.handle)),
                     _ => None,
                 })
                 .collect();
-            let Some(wid) = self.hub.desktop.oldest_seat_window(&windows) else { break };
-            // `wid` came from this list of mapped surfaces, so the search finds it.
-            let Some(sid) = surfaces.iter().copied().find(|sid| {
-                matches!(self.states.get(sid), Some(State::Surface(s)) if s.mapped.as_ref().is_some_and(|m| m.handle.id() == wid))
-            }) else {
-                break;
-            };
+            let Some(index) = self.hub.desktop.oldest_seat_window(&windows) else { break };
+            let sid = windows[index].0;
             self.with_surface(sid, |c, s| {
                 let drain_result: Result<()> = (|| {
                     if let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
@@ -1408,6 +1382,27 @@ fn socket_fault(e: u32) -> Fault {
     if matches!(e, errno::EPIPE | errno::ECONNRESET) { Fault::Closed("hangup") } else { Fault::Socket(e) }
 }
 
+/// The shared root/child damage pipeline, in the copy's geometry coordinates.
+fn damage_for(sid: u32, s: &Surface, previous: Option<CopyKey>, key: CopyKey) -> Result<Region> {
+    let geometry = key.geometry;
+    let mut damage = Region::new((geometry.width, geometry.height));
+    if previous != Some(key) {
+        damage.add(Rect::new(0, 0, geometry.width, geometry.height));
+    } else {
+        let mut add = |r: Rect| {
+            damage.add(Rect::new(r.x.saturating_sub(geometry.x), r.y.saturating_sub(geometry.y), r.width, r.height));
+        };
+        for &r in s.damage.rectangles() {
+            add(r);
+        }
+        for &r in s.buffer_damage.rectangles() {
+            add(transform::to_surface(r, s.transform, s.scale, key.buffer_size).map_err(|e| e.protocol_error(sid))?);
+        }
+    }
+    bound_damage(&mut damage, geometry.width as u32, geometry.height as u32);
+    Ok(damage)
+}
+
 /// Bound repeated overlapping damage independently of the protocol Region cap.
 fn bound_damage(damage: &mut Region, w: u32, h: u32) {
     let area: u64 = damage.rectangles().iter().map(|r| r.width as u64 * r.height as u64).sum();
@@ -1427,7 +1422,7 @@ fn bound_damage(damage: &mut Region, w: u32, h: u32) {
 /// Copy damaged pixels by source row spans, including rotated/scaled buffers.
 /// Scratch space is bounded by the source pixel row (never its stride padding).
 #[allow(clippy::too_many_arguments, reason = "copy geometry, destination and cancellation are independent")]
-fn copy_pixels_inner(
+fn copy_pixels(
     alpha: bool,
     a: &Attached,
     geometry: Rect,
@@ -1510,19 +1505,6 @@ fn copy_pixels_inner(
         }
     }
     Ok(())
-}
-
-#[cfg(feature = "ktest")]
-fn copy_pixels(
-    a: &Attached,
-    geometry: Rect,
-    scale: i32,
-    transform: t::WlOutputTransform,
-    damage: &[Rect],
-    target: &mut lumen_gfx::Surface,
-    stop: &core::sync::atomic::AtomicBool,
-) -> Result<()> {
-    copy_pixels_inner(false, a, geometry, scale, transform, damage, target, stop)
 }
 
 #[cfg(feature = "ktest")]

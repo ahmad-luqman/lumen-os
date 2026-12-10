@@ -7,7 +7,7 @@
 #
 #   tools/mirror-alpine-packages.sh check|upload [lock [apk-dir]]
 # Default lock: tools/alpine-packages.lock; apk-dir: build/deps/alpine-packages,
-# build/deps/alpine-runtimes or build/deps/alpine-gui, selected by the lock.
+# build/deps/alpine-runtimes, build/deps/alpine-gui or build/deps/alpine-gui-apps, by lock.
 # check reads only release metadata and HTTP headers; upload uses local APKs.
 #
 # An asset counts only when GitHub says its upload finished (`state`
@@ -21,7 +21,7 @@
 # (DURABLE_MIRROR, read from tools/fetch-alpine-packages.sh), so a release
 # listed but not downloadable fails too. `upload` takes the files from
 # the apk dir (default per lock; `make deps-dev`, `make deps-runtimes` or
-# `make deps-gui` first): it finds the locked
+# `make deps-gui` / `make deps-gui-apps` first): it finds the locked
 # files the release lacks, checks every one of them against the lock's sha256
 # before uploading any, creates the release if there is none, uploads each
 # from a staged copy whose sha256 it checked, and ends with `check`'s pass

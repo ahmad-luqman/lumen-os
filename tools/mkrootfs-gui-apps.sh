@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Assemble the deterministic Alpine GUI image into build/alpine-gui-apps.ext4 (#698).
+# Assemble the deterministic Alpine GUI apps image into build/alpine-gui-apps.ext4 (#698).
 #
 #   tools/mkrootfs-gui-apps.sh [output.ext4]
 # Pinned foot/DejaVu/GTK3 closure and host-copied, verified GTK caches.
@@ -12,7 +12,7 @@ APK_DIR="$ROOT/build/deps/alpine-gui-apps"
 LOCK="$ROOT/tools/alpine-gui-apps.lock"
 WL_PROBE="$ROOT/build/gui/wl_probe"
 
-# Separate from the W1 GUI image: fixed W4 UUID for reproducible assembly.
+# Separate from the lane I GUI image: fixed W4 UUID for reproducible assembly.
 FIXED_UUID=4c756d65-6e2d-3132-8000-000000000002
 
 IMAGE_NAME=mkrootfs-gui-apps

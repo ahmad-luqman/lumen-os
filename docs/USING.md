@@ -463,14 +463,14 @@ The separate heavy apps image (#698) contains `foot`, DejaVu fonts and
 
 ```bash
 make deps-gui-apps rootfs-gui-apps
+cp build/alpine-gui-apps.ext4 build/alpine-gui-apps-run.ext4
 PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness run \
-    --iso build/lumen.iso --rootfs build/alpine-gui-apps.ext4
+    --iso build/lumen.iso --rootfs build/alpine-gui-apps-run.ext4
 ```
 
-The apps image's `ncurses-terminfo` package contains case-distinct filenames.
-Build it on Linux, or set `TMPDIR` to a directory on a case-sensitive macOS
-volume. The builder refuses a case-insensitive staging directory before
-extracting packages; it leaves any existing image untouched.
+The apps image filters `ncurses-terminfo` to foot's three entries, avoiding
+case collisions when staging on macOS. Boot a copy as above so a writable
+guest session leaves the reproducible master image intact.
 
 Start `desktop`, then `wayland start`, then
 `terminal linux /usr/bin/foot --title=foot /bin/sh` or

@@ -22,7 +22,8 @@
 //! one bounded FIFO. Their shared sequence numbers let the owner merge windows
 //! in input order. Moves coalesce only with the immediately preceding event
 //! across all seat queues. Overflow retains `Lost` and the final focus snapshot,
-//! and refuses new entries until `Lost` has been delivered.
+//! ordered after its `Lost`. Later events still queue; `Lost` takes no slot.
+//! Button releases remain paired; only unpaired key releases are retained.
 //!
 //! **Ordinary queues:** [`CAPACITY`] entries.
 //! - A move replaces a move at the tail (unless a flag is due after the
@@ -254,7 +255,8 @@ pub struct EventQueue<K: KeyLike, R> {
     forgotten: Vec<Button>,
     keep_unpaired_keys: bool,
     seat_events: VecDeque<(u64, Next<Entry<K, R>>)>,
-    seat_lost: Option<u64>,
+    #[cfg(test)]
+    seat_order: &'static AtomicU64,
     seat_focus: Option<(u64, bool, lumen_input::Mods, u8)>,
     seat_close: Option<u64>,
     /// Each flag set, with how many entries come before it.
@@ -283,7 +285,8 @@ impl<K: KeyLike, R> EventQueue<K, R> {
             forgotten: Vec::with_capacity(5),
             keep_unpaired_keys: false,
             seat_events: VecDeque::new(),
-            seat_lost: None,
+            #[cfg(test)]
+            seat_order: &SEAT_ORDER,
             seat_focus: None,
             seat_close: None,
             lost: None,
@@ -298,12 +301,24 @@ impl<K: KeyLike, R> EventQueue<K, R> {
 
     /// A seat keeps releases whose press went to another window, for modifier updates.
     pub fn for_seat() -> Self {
-        Self { keep_unpaired_keys: true, seat_events: VecDeque::with_capacity(CAPACITY), ..Self::new() }
+        Self { keep_unpaired_keys: true, seat_events: VecDeque::with_capacity(2 * CAPACITY + 1), ..Self::new() }
+    }
+
+    fn seat_order(&self) -> u64 {
+        #[cfg(test)]
+        let counter = self.seat_order;
+        #[cfg(not(test))]
+        let counter = &SEAT_ORDER;
+        counter.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Entries queued (pending flags aren't counted).
     pub fn len(&self) -> usize {
-        if self.keep_unpaired_keys { self.seat_events.len() } else { self.entries.len() }
+        if self.keep_unpaired_keys {
+            self.seat_events.iter().filter(|(_, e)| !matches!(e, Next::Lost)).count()
+        } else {
+            self.entries.len()
+        }
     }
 
     /// No entry queued; a flag may still be pending (owners block on
@@ -315,7 +330,6 @@ impl<K: KeyLike, R> EventQueue<K, R> {
     /// Nothing to deliver: no entry and no flag.
     pub fn is_idle(&self) -> bool {
         self.seat_events.is_empty()
-            && self.seat_lost.is_none()
             && self.seat_focus.is_none()
             && self.seat_close.is_none()
             && self.entries.is_empty()
@@ -339,9 +353,8 @@ impl<K: KeyLike, R> EventQueue<K, R> {
         if self.keep_unpaired_keys {
             let limit = if matches!(e.class(), Class::Release(_) | Class::HoverLeave) { CAPACITY } else { RATIONED };
             debug_assert!(!matches!(e, Entry::Request(_)), "use `push_request`");
-            let order = SEAT_ORDER.fetch_add(1, Ordering::Relaxed);
-            if self.seat_lost.is_none()
-                && matches!(e.class(), Class::Move)
+            let order = self.seat_order();
+            if matches!(e.class(), Class::Move)
                 && let Some((last_order, Next::Event(last))) = self.seat_events.back_mut()
                 && last_order.checked_add(1) == Some(order)
                 && matches!(last.class(), Class::Move)
@@ -351,9 +364,31 @@ impl<K: KeyLike, R> EventQueue<K, R> {
                 self.counts.merged += 1;
                 return Pushed::Merged;
             }
-            if self.seat_lost.is_none() && self.seat_events.len() < limit {
+            if let Class::Release(h) = e.class()
+                && !remove(&mut self.pressed, h)
+                && let Held::Button(b) = h
+            {
+                if remove(&mut self.forgotten, b) {
+                    self.counts.stray_forgotten += 1;
+                } else {
+                    self.counts.stray_unpressed += 1;
+                }
+                return Pushed::Stray;
+            }
+            if self.len() < limit {
+                if let Class::Press(h) = e.class() {
+                    add(&mut self.pressed, h);
+                    if let Held::Button(b) = h {
+                        remove(&mut self.forgotten, b);
+                    }
+                }
                 self.seat_events.push_back((order, Next::Event(e)));
                 return Pushed::Queued;
+            }
+            if let Class::Press(Held::Button(b)) = e.class()
+                && !self.pressed.contains(&Held::Button(b))
+            {
+                add(&mut self.forgotten, b);
             }
             if limit == CAPACITY {
                 self.counts.overflowed += 1;
@@ -459,11 +494,11 @@ impl<K: KeyLike, R> EventQueue<K, R> {
             return Err(Refused::Dead(r));
         }
         if self.keep_unpaired_keys {
-            if self.seat_events.len() >= RATIONED || self.seat_lost.is_some() {
+            if self.len() >= RATIONED {
                 self.counts.busy += 1;
                 return Err(Refused::Busy(r));
             }
-            self.seat_events.push_back((SEAT_ORDER.fetch_add(1, Ordering::Relaxed), Next::Event(Entry::Request(r))));
+            self.seat_events.push_back((self.seat_order(), Next::Event(Entry::Request(r))));
             return Ok(());
         }
         if self.entries.len() < RATIONED {
@@ -483,7 +518,10 @@ impl<K: KeyLike, R> EventQueue<K, R> {
             return;
         }
         if self.keep_unpaired_keys {
-            self.seat_lost.get_or_insert_with(|| SEAT_ORDER.fetch_add(1, Ordering::Relaxed));
+            if !matches!(self.seat_events.back(), Some((_, Next::Lost))) {
+                self.seat_events.push_back((self.seat_order(), Next::Lost));
+            }
+            self.forget_presses();
             return;
         }
         self.lost = Some(self.entries.len());
@@ -518,7 +556,7 @@ impl<K: KeyLike, R> EventQueue<K, R> {
             return;
         }
         if self.keep_unpaired_keys {
-            let order = SEAT_ORDER.fetch_add(1, Ordering::Relaxed);
+            let order = self.seat_order();
             self.seat_close = Some(order);
             return;
         }
@@ -531,7 +569,6 @@ impl<K: KeyLike, R> EventQueue<K, R> {
     #[must_use = "the requests still queued must be answered (after the locks)"]
     pub fn kill(&mut self) -> Vec<R> {
         self.dead = true;
-        self.seat_lost = None;
         self.seat_focus = None;
         self.seat_close = None;
         if self.keep_unpaired_keys {
@@ -562,7 +599,6 @@ impl<K: KeyLike, R> EventQueue<K, R> {
             .front()
             .map(|e| e.0)
             .into_iter()
-            .chain(self.seat_lost)
             .chain(self.seat_focus.map(|e| e.0))
             .chain(self.seat_close)
             .min()
@@ -578,12 +614,16 @@ impl<K: KeyLike, R> EventQueue<K, R> {
             self.counts.dead_pushes += 1;
             return;
         }
-        let order = SEAT_ORDER.fetch_add(1, Ordering::Relaxed);
-        if self.seat_lost.is_none() && self.seat_events.len() < CAPACITY {
+        let order = self.seat_order();
+        if !gained {
+            self.forget_presses();
+        }
+        if self.len() < CAPACITY {
             self.seat_events.push_back((order, Next::FocusState { gained, mods, logo }));
         } else {
+            // Older queued snapshots remain; the final snapshot follows this loss.
             self.set_lost();
-            self.seat_focus = Some((SEAT_ORDER.fetch_add(1, Ordering::Relaxed), gained, mods, logo));
+            self.seat_focus = Some((self.seat_order(), gained, mods, logo));
         }
     }
 
@@ -593,9 +633,6 @@ impl<K: KeyLike, R> EventQueue<K, R> {
             let order = self.next_order()?;
             let event = if self.seat_events.front().is_some_and(|e| e.0 == order) {
                 self.seat_events.pop_front().map(|e| e.1)
-            } else if self.seat_lost == Some(order) {
-                self.seat_lost = None;
-                Some(Next::Lost)
             } else if self.seat_focus.is_some_and(|e| e.0 == order) {
                 let (_, gained, mods, logo) = self.seat_focus.take()?;
                 Some(Next::FocusState { gained, mods, logo })
@@ -720,7 +757,9 @@ mod tests {
     }
 
     fn drain(q: &mut Q) -> Vec<Next<E>> {
-        core::iter::from_fn(|| q.next_event()).collect()
+        let events: Vec<_> = core::iter::from_fn(|| q.next_event()).take(2 * CAPACITY + 4).collect();
+        assert!(q.is_idle(), "drain must terminate within the queue bound");
+        events
     }
 
     /// 48 presses (keys 0 to 47), then releases of 1 to 16: full at 64.
@@ -1171,6 +1210,7 @@ mod tests {
                 .filter_map(|(i, order)| order.map(|order| (order, i)))
                 .min();
             let Some((_, i)) = next else { break };
+            assert!(got.len() < 2 * (2 * CAPACITY + 4), "drain must terminate");
             got.push((i, if i == 0 { a.next_event().unwrap() } else { b.next_event().unwrap() }));
         }
         assert_eq!(
@@ -1222,5 +1262,133 @@ mod tests {
         q.push_request(19).unwrap();
         assert_eq!(q.kill(), vec![19]);
         assert!(q.next_order().is_none());
+    }
+    #[test]
+    fn seat_lost_accepts_later_events_and_requests() {
+        // Mutants: refuse pushes/requests/focus while Lost is pending; count Lost as a slot.
+        let mut q = Q::for_seat();
+        q.set_lost();
+        assert!(!q.is_idle());
+        assert_eq!(q.push(down(1)), Pushed::Queued);
+        q.set_focus(true);
+        assert_eq!(q.push_request(7), Ok(()));
+        assert_eq!(
+            drain(&mut q),
+            [
+                Next::Lost,
+                Next::Event(down(1)),
+                Next::FocusState { gained: true, mods: lumen_input::Mods::NONE, logo: 0 },
+                Next::Event(ask(7))
+            ]
+        );
+        assert_eq!(q.counts(), QueueCounts::default());
+        q.set_lost();
+        for i in 0..RATIONED {
+            assert_eq!(q.push(down(i as u8)), Pushed::Queued);
+        }
+    }
+
+    #[test]
+    fn seat_rationed_button_press_drops_its_release() {
+        // Mutants: omit seat pressed/forgotten tracking, or forget_presses in set_lost.
+        let mut q = Q::for_seat();
+        for i in 0..RATIONED {
+            q.push(down(i as u8));
+        }
+        assert_eq!(q.push(bdown(Button::Left)), Pushed::Dropped { first_in_burst: true });
+        assert_eq!(q.push(bup(Button::Left)), Pushed::Stray);
+        assert_eq!(q.counts().stray_forgotten, 1);
+        drain(&mut q);
+        assert_eq!(q.push(bdown(Button::Left)), Pushed::Queued);
+        q.set_lost();
+        assert_eq!(q.push(bup(Button::Left)), Pushed::Stray);
+        assert_eq!(q.counts().stray_forgotten, 2);
+        assert_eq!(q.push(bup(Button::Right)), Pushed::Stray);
+        assert_eq!(q.counts().stray_unpressed, 1);
+        assert_eq!(q.push(bdown(Button::Left)), Pushed::Queued);
+        assert_eq!(q.push(bup(Button::Left)), Pushed::Queued);
+    }
+
+    #[test]
+    fn seat_merge_rations_close_and_idle() {
+        // Mutants: disable merge, keep the old merge order, use CAPACITY for rations,
+        // ignore seat entries/flags in is_idle, order Close last, use ordinary set_focus.
+        static ORDER: AtomicU64 = AtomicU64::new(1);
+        let mut q = Q::for_seat();
+        q.seat_order = &ORDER;
+        assert_eq!(q.push(mv(1)), Pushed::Queued);
+        let first = q.next_order();
+        assert!(!q.is_idle());
+        assert_eq!(q.push(mv(2)), Pushed::Merged);
+        assert!(q.next_order() > first);
+        assert_eq!(drain(&mut q), [Next::Event(mv(2))]);
+        q.request_close();
+        assert!(!q.is_idle());
+        q.push(down(1));
+        q.set_focus(true);
+        assert_eq!(
+            drain(&mut q),
+            [
+                Next::Close,
+                Next::Event(down(1)),
+                Next::FocusState { gained: true, mods: lumen_input::Mods::NONE, logo: 0 }
+            ]
+        );
+        for i in 0..RATIONED {
+            q.push(down(i as u8));
+        }
+        for entry in [down(99), mv(3), Entry::Pointer(PointerEntry::Enter { x: 0, y: 0 })] {
+            assert!(matches!(q.push(entry), Pushed::Dropped { .. }));
+        }
+        assert_eq!(q.push_request(9), Err(Refused::Busy(9)));
+        assert_eq!(q.push(Entry::Pointer(PointerEntry::Leave)), Pushed::Queued);
+        assert_eq!(q.counts().rationed, 3);
+        drain(&mut q);
+        for i in 0..CAPACITY {
+            q.push(up(i as u8));
+        }
+        q.set_focus(true);
+        for _ in 0..=CAPACITY {
+            assert!(q.next_event().is_some());
+        }
+        assert!(!q.is_idle(), "the out-of-band focus snapshot is still pending");
+        assert_eq!(q.next_event(), Some(Next::FocusState { gained: true, mods: lumen_input::Mods::NONE, logo: 0 }));
+        assert!(q.is_idle());
+    }
+
+    #[test]
+    fn seat_two_overflows_keep_both_losses_and_reset_behind() {
+        // Mutants: re-stamp/merge a prior Lost; emit Lost before old entries; omit behind reset.
+        let mut q = Q::for_seat();
+        for i in 0..CAPACITY {
+            q.push(up(i as u8));
+        }
+        assert_eq!(q.push(up(99)), Pushed::Dropped { first_in_burst: true });
+        assert_eq!(q.next_event(), Some(Next::Event(up(0))));
+        assert_eq!(q.push(up(100)), Pushed::Queued);
+        assert_eq!(q.push(up(101)), Pushed::Dropped { first_in_burst: false });
+        let events = drain(&mut q);
+        assert_eq!(&events[CAPACITY - 1..], &[Next::Lost, Next::Event(up(100)), Next::Lost]);
+        for i in 0..CAPACITY {
+            q.push(up(i as u8));
+        }
+        assert_eq!(q.push(up(99)), Pushed::Dropped { first_in_burst: true });
+    }
+
+    #[test]
+    fn seat_kill_clears_events_and_all_flags() {
+        // Mutant: kill retains seat focus/close/Lost or next_order.
+        let mut q = Q::for_seat();
+        q.push_request(7).unwrap();
+        for i in 1..CAPACITY {
+            q.push(up(i as u8));
+        }
+        q.set_focus(true); // full: out-of-band snapshot after Lost
+        q.request_close();
+        assert_eq!(q.kill(), [7]);
+        assert!(q.is_idle());
+        assert_eq!(q.next_order(), None);
+        assert_eq!(q.next_event(), None);
+        assert_eq!(q.push(down(1)), Pushed::Dead);
     }
 }

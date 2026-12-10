@@ -1451,8 +1451,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   buffer caches, charged copies, iterative premultiplied composition and
   parent-buffered stacking/position. `decoration.rs` orders server-side
   decoration configures; `data_device.rs` accepts sources/devices without
-  offers. `client.rs` integrates their lifetimes and presents. #706's seat
-  queues in `lumen-wm/queue.rs` retain ordered focus/modifier snapshots;
+  offers. `client.rs` integrates their lifetimes and presents. Composition runs
+  once per receive batch for dirty roots, repainting the union of changed layer
+  rectangles; callbacks keep their root's composite sequence. #706's seat queues
+  in `lumen-wm/queue.rs` retain ordered focus/modifier snapshots and Lost entries.
   `Desktop::oldest_seat_window` and `Client::service` merge the per-window
   streams without reordering input. The W4 ktests and probe check these
   paths; heavy scenarios measure foot's shell and GTK's first committed buffer.
@@ -2774,8 +2776,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `require_gui_rootfs()` and `rootfs.copy_gui_rootfs()`;
   `mkrootfs-gui-apps.sh` (#698, `deps-gui-apps`/`rootfs-gui-apps`) builds
   `alpine-gui-apps.ext4` with UUID `4c756d65-6e2d-3132-8000-000000000002`.
-  It verifies/copies `gui-apps-caches` through `alpine-lock.py gui-apps-caches`,
-  reproduces the twelve pinned install-script cases, and checks foot/GTK ELF
+  `tools/alpine-gui-apps.{txt,lock}` pins the closure; `tools/gen-gtk-caches.sh`
+  generates the committed `tools/gui-apps-caches/`. It verifies/copies them through `alpine-lock.py gui-apps-caches`,
+  handles the twelve pinned install-script cases, and checks foot/GTK ELF
   closures. `require_gui_apps_rootfs` selects that heavy image; heavy.yml
   builds it on shard 4 and checks/caches its APK closure. Cache checks and
   corruption tests live in `tests/harness/test_rootfs_gui_apps.py`.

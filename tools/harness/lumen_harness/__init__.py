@@ -112,7 +112,9 @@ def require_runtime_rootfs(path: Path | None = None) -> Path:
 # - shard 3: PTY gate (`test_gui.py`).
 # - shard 4: `agent-heavy` (`test_agent.py`).
 # Gates placed since run 48002447020: W4 foot/GTK on shard 4 (#698).
-# Their combined boot/step watchdog budget is under 16 min: 19.3 + 16 < 50.
+# Their combined boot/step watchdog budget is under 16 minutes. Reserve another
+# 10 minutes for the W4 mirror check, APK fetch/verification, cache and image
+# assembly steps (an allowance, not a measured duration): 19.3 + 16 + 10 < 50 min.
 def require_heavy_shard(name: str, slot: int) -> None:
     """Run a non-gVisor heavy test once across `heavy.yml`'s KVM shards."""
     import pytest

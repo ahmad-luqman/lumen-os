@@ -1032,12 +1032,12 @@ HANDLED_SCRIPTS: dict[tuple[str, str, str], str] = {
         "shared-mime-info",
         ".post-deinstall",
         "ff4d2b3e67576e02cc06ace8a16113f2839b656ebe1ffceea8f76b33c97140ea",
-    ): "no packages are removed from the fresh image; shared-mime-info caches copied from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
+    ): "no packages are removed from the fresh image; shared-mime-info indexes copied (per-type description XML not reproduced) from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
     (
         "shared-mime-info",
         ".trigger",
         "b68b78c1a662082c7c321649979c3884cbc8d89c7bf07e2dbc723c3d33bce723",
-    ): "shared-mime-info caches copied from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
+    ): "shared-mime-info indexes copied (per-type description XML not reproduced) from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
 }
 
 
@@ -1434,14 +1434,33 @@ def copy_gui_apps_caches(stage: Path, lock: Path, caches: Path) -> None:
     manifest = (caches / "VERSIONS").read_text()
     if f"(sha256 {sha256_file(lock)})" not in manifest:
         raise LockError("GUI cache VERSIONS does not match the apps lock")
+    epoch = re.search(
+        r"^FIXED_EPOCH=(\d+)$", (ROOT / "tools/ext4-image.sh").read_text(), re.MULTILINE
+    )
+    if epoch is None or f"font directories at mtime {epoch[1]}." not in manifest:
+        raise LockError("GUI cache VERSIONS mtime does not match FIXED_EPOCH")
+    generator = "tools/gen-gtk-caches.sh"
+    if (
+        f"# generator {generator} sha256 {sha256_file(ROOT / generator)}"
+        not in manifest.splitlines()
+    ):
+        raise LockError("GUI cache VERSIONS does not match the generator")
     files = []
     for line in manifest.splitlines():
         if not line or line.startswith("#"):
             continue
-        digest, name = line.split("  ", 1)
+        fields = line.split("  ", 1)
+        if len(fields) != 2:
+            raise LockError(f"malformed GUI cache VERSIONS line: {line}")
+        digest, name = fields
         parts = _safe_parts(name)
         source = caches.joinpath(*parts)
-        if not _SHA256.fullmatch(digest) or source.is_symlink() or sha256_file(source) != digest:
+        if (
+            not _SHA256.fullmatch(digest)
+            or not source.is_file()
+            or any(caches.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1))
+            or sha256_file(source) != digest
+        ):
             raise LockError(f"GUI cache hash mismatch: {name}")
         files.append((source, parts))
     actual = {
@@ -1457,11 +1476,7 @@ def copy_gui_apps_caches(stage: Path, lock: Path, caches: Path) -> None:
             raise LockError(f"GUI cache destination is a symlink: {target}")
         shutil.copyfile(source, target)
         target.chmod(0o644)
-    # Match the directory timestamps embedded in the pre-generated font caches.
-    fonts = stage / "usr/share/fonts"
-    if fonts.is_dir():
-        for directory in [fonts, *(p for p in fonts.rglob("*") if p.is_dir())]:
-            os.utime(directory, (1700000000, 1700000000))
+    # ext4-image.sh normalizes all staged timestamps to the verified FIXED_EPOCH.
 
 
 def cmd_gui_apps_caches(a: argparse.Namespace) -> int:

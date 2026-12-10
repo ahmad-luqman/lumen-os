@@ -61,6 +61,7 @@ jobs:
             !build/deps/libc-test
             !build/deps/alpine-packages
             !build/deps/alpine-gui
+            !build/deps/alpine-gui-apps
           key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
 
       - run: make deps
@@ -101,6 +102,7 @@ jobs:
           tools/mirror-alpine-packages.sh check
           tools/mirror-alpine-packages.sh check tools/alpine-runtimes.lock
           tools/mirror-alpine-packages.sh check tools/alpine-gui.lock
+          tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock
 
       # Alpine developer (#344) and GUI (#695) images: tests/harness/test_rootfs_dev.py,
       # tests/harness/test_rootfs_gui.py and tests/harness/test_netfix.py check the
@@ -124,6 +126,16 @@ jobs:
       - name: Build the Alpine GUI image
         timeout-minutes: 5
         run: make rootfs-gui
+
+      # The W4 install-script allowlist is a PR-tier host test; fetch its closure here.
+      - name: Cache GUI apps packages for host tests
+        uses: actions/cache@v6
+        with:
+          path: build/deps/alpine-gui-apps
+          key: alpine-gui-apps-${{ runner.os }}-${{ hashFiles('tools/alpine-gui-apps.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}
+      - name: Verify GUI apps packages for host tests
+        timeout-minutes: 15
+        run: make deps-gui-apps
 
       - name: Host tests (Rust crates and harness self-tests)
         id: host-tests
@@ -215,6 +227,7 @@ jobs:
             !build/deps/libc-test
             !build/deps/alpine-packages
             !build/deps/alpine-gui
+            !build/deps/alpine-gui-apps
           key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
 
       - run: make deps
@@ -230,6 +243,7 @@ jobs:
             !build/deps/libc-test
             !build/deps/alpine-packages
             !build/deps/alpine-gui
+            !build/deps/alpine-gui-apps
           key: ${{ steps.deps-cache.outputs.cache-primary-key }}
 
       # musl libc-test (#345): the pinned zig and libc-test checkout, keyed on
@@ -405,6 +419,7 @@ jobs:
             !build/deps/libc-test
             !build/deps/alpine-packages
             !build/deps/alpine-gui
+            !build/deps/alpine-gui-apps
           key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
 
       - run: make deps

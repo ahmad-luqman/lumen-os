@@ -16608,6 +16608,30 @@ client area with, a window's first event and again after each switch).
   `lumen_wm::deliver` puts each `lumen_wm::Delivery` on the queue of its
   window (`Delivery::window`): a pointer event as an `Entry::Pointer`, the
   rest as flags.
+- **Seat queues (M12 W4, #706).** A Wayland window's queue
+  (`EventQueue::for_seat`) keeps one client's input in order across its
+  windows, so it differs from the above:
+  - Every entry, focus change, request, `Lost` and `Close` takes a number
+    from one global counter (`SEAT_ORDER`), drawn under the window's lock
+    while the desktop's home lock is held. The client thread serves the
+    window whose next item is oldest (`Desktop::oldest_seat_window`, under
+    the home lock), so `leave(B)` precedes `enter(A)` and keys stay in
+    typing order across windows.
+  - A focus change is an ordered entry carrying the modifiers routed so far
+    (`FocusState`), and every one is kept: a gain then a loss delivers
+    both. Only when the queue is full does a focus change set `Lost` and
+    wait in one slot beside the queue, ordered after that `Lost`.
+  - `Lost` is an ordered entry that takes no slot; a second `Lost` right
+    after one is folded into it. Events after it still queue: nothing is
+    refused until the client reads it. `Lost` forgets presses as above.
+  - A move merges with a move only when it is the very next number (no
+    other seat event, on any window, came between); otherwise it takes a
+    slot. Presses, moves, hover enters and requests stop at 48 entries;
+    releases and leaves may use all 64.
+  - Button releases stay paired (strays are counted as above); only
+    unpaired key releases are kept (W3).
+  - The queue holds at most 64 entries plus one `Lost` per entry plus one,
+    and is allocated at that size up front.
 - **Held state never goes stale:** on `FocusLost` and `Lost` an owner
   treats every key and button as released. The grabbing window is always
   the focused one (a grab ends when its window loses the focus or closes,
@@ -17868,8 +17892,8 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
   | `windows` | opens a fifth window | `error wl_display#1 2 ...` (`no_memory`) |
   | `fds` | 65 pools | `error wl_display#1 2 ...` (`no_memory`) |
   | `big` | a buffer one pixel wider than the screen, committed | `error wl_display#1 2 ...` (`no_memory`) |
-  | `cycle` (W4) | a subsurface made the parent of its own parent | `error wl_subcompositor#N 0 ...` (`bad_parent`) |
-  | `subsurfaces` (W4) | a 17th subsurface | `error wl_display#1 2 ...` (`no_memory`) |
+  | `cycle` (W4) | a subsurface made the parent of its own parent | `error wl_subcompositor#N 1 subsurface parent would create a cycle` (`bad_parent`, as wayland.xml numbers it; weston 14 posts 0, from before `bad_parent` existed) |
+  | `subsurfaces` (W4) | a 17th subsurface | `error wl_display#1 2 too many subsurfaces` (`no_memory`) |
 
   The table's `...` parts are fixed by W2 (W4 for its rows) against
   libwayland's or the protocol's text before the test lands.
@@ -18272,7 +18296,10 @@ read outside its pool, or block another client or the compositor.
   section 9's lock table.
 - The stop flag is the hub's atomic, read without a lock, because a wait
   predicate runs under a `SpinLock`.
-- Per-client state has no lock: its thread owns it.
+- Per-client state has no lock: its thread owns it. To pick which window
+  to serve next, the client thread takes the desktop's home lock and then
+  each of its seat windows' locks in turn (`Desktop::oldest_seat_window`,
+  W4), in section 11's existing order, and allocates nothing under them.
 - A `WaitSet`'s queue lock is a leaf, taken only to wait or wake. Its
   fired flag is atomic. It is fired only after the desktop, window and
   socket locks it was fired from are released, except the socket's poll
@@ -18408,9 +18435,9 @@ libwayland would post on the dead object, which the encoder refuses).
   windows) get the new events and ungrabbed moves: the desktop doesn't
   push them to any other window, so M4's queues, rations and wake-ups are
   unchanged (its owners skip them too, as defence in depth). Hover moves
-  follow the queue's ration (a move replaces a move at the tail); an
-  enter is rationed like a press, and a leave is always queued or sets
-  `Lost` (section 11's queue). With these, the server's
+  follow the seat queue's ration (a move merges only with the event just
+  before it, W4's #706); an enter is rationed like a press, and a leave is
+  always queued or sets `Lost` (section 11's seat queues). With these, the server's
   `wl_pointer.enter`/`leave` follow the real pointer.
 - **Modifiers travel with the events.** Nothing reads the keyboard's
   current state: it runs ahead of the keys still queued for a window.
@@ -18465,12 +18492,29 @@ libwayland would post on the dead object, which the encoder refuses).
 
 #### Real apps (W4)
 
-- **`wl_subcompositor`:** each surface in a window keeps a kernel copy of
-  its current content, charged to the surface-memory caps and clipped to
-  the window. The client thread composites those copies into the
-  toplevel's owner surface, walking the tree iteratively, whenever any of
-  them changes, moves or restacks. Each layer is drawn over the one below
-  it in stacking order, ARGB premultiplied.
+- **`wl_subcompositor`:** each surface in a window that has subsurfaces
+  keeps a kernel copy of its current content, charged to the
+  surface-memory caps. A copy is bounded by the screen at the buffer's
+  origin (so a moved child needs no reread of a released buffer);
+  composition clips it to the window. A child buffer larger than the
+  screen at a negative offset loses its far edge.
+  - The client thread composites those copies into the toplevel's owner
+    surface, walking the tree iteratively, once per received batch for
+    each root that changed, over the union of the changed layers'
+    rectangles. Each layer is drawn over the one below it in stacking
+    order, ARGB premultiplied.
+  - A toplevel without subsurfaces keeps no copy, ARGB or not: its
+    buffer goes straight to the owner surface with alpha dropped (W2's
+    path, damage-limited). The root's copy is seeded from the owner
+    surface when its first child appears.
+  - A root's frame callbacks complete with that root's own composite;
+    children of a root with no window (unmapped, or a cursor's) have
+    theirs answered at once.
+  - Input always goes to the root surface; subsurface input regions are
+    ignored (`foot` and GTK3 give theirs empty ones).
+  - Destroying a child `wl_surface` makes its `wl_subsurface` inert (only
+    `destroy` does anything), keyed by the role object, so a reused
+    surface id is never confused with it.
   - Synchronized subsurfaces cache their pending state until the parent's
     commit. The cache holds their unreleased buffer, not a copy; the
     parent's commit copies it into the subsurface's own copy and releases
@@ -18478,10 +18522,15 @@ libwayland would post on the dead object, which the encoder refuses).
   - A desynchronized subsurface under a synchronized parent acts
     synchronized, as the protocol says.
   - A subsurface whose parent is itself or its own descendant is
-    `bad_parent`.
-  - At most 16 subsurfaces per tree and a depth of 4, counted over the
-    whole tree at `get_subsurface` (a detached tree counts too, so it
-    can't be grown and attached later).
+    `bad_parent` (1).
+  - A `set_desync` that leaves a subtree effectively desynchronized
+    applies every cached descendant, whether or not the child itself had
+    a cache.
+  - At most 16 subsurfaces per tree and a depth of 4 edges below the
+    root, counted over the whole tree at `get_subsurface` (a detached tree
+    counts too, so it can't be grown and attached later).
+  - `place_*` and `set_position` after the parent is destroyed are
+    ignored (weston posts `bad_surface`).
   - `place_above`/`place_below` and `set_position` follow the protocol.
   - The window's size is the toplevel's buffer size (or its window
     geometry). Subsurfaces are clipped to it.
@@ -18491,23 +18540,37 @@ libwayland would post on the dead object, which the encoder refuses).
   frame, so `foot` draws none.
   - `get_toplevel_decoration` on a toplevel with a buffer is
     `unconfigured_buffer` (0), and a second one is `already_constructed`
-    (1).
+    (1). Destroying the toplevel first is `orphaned` (2); a `set_mode`
+    outside the enum is `invalid_mode` (3).
+  - A decoration made after the toplevel's first configure, and any
+    `set_mode`/`unset_mode` after it, get a fresh three-event configure.
   - GTK3 doesn't use this protocol and draws its own decorations inside
     Lumen's frame. The extra frame is accepted.
 - **`wl_data_device_manager` is a stub.**
-  - `get_data_device` returns a device that never offers.
-  - `create_data_source` is accepted. `set_selection` is ignored.
-- **The apps image:** `foot`, `font-dejavu` and `gtk+3.0-demo` come with
-  their full closure, in a separate heavy-only image (`make rootfs-gui-apps`,
-  `tools/alpine-gui-apps.lock`).
+  - `get_data_device` returns a device that never offers, nor sends
+    `selection(NULL)` on focus (`foot` and GTK3 don't need it).
+  - `create_data_source`, `offer`, `set_actions` and `release` are
+    accepted. `set_selection` keeps the source only to cancel it: the
+    replaced source gets `wl_data_source.cancelled`. `start_drag` with a
+    source cancels it at once, as weston does with a drag it refuses, so
+    GTK3 never waits on a drag.
+- **The apps image:** `font-dejavu` and `gtk+3.0-demo` come with their
+  full closure, and `foot` with its libraries, in a separate heavy-only
+  image (`make rootfs-gui-apps`, `tools/alpine-gui-apps.lock`). `foot` and
+  `ncurses-terminfo` are filtered to the files `foot` uses (its binary and
+  `foot.ini`; terminfo's three `foot` entries), which also avoids the
+  case-distinct terminfo names, so the image stages on macOS.
   - Their trigger tools (`fc-cache`, `glib-compile-schemas`,
     `gdk-pixbuf-query-loaders`, `gtk-update-icon-cache`) are Alpine
     binaries and can't run on a macOS host. So the lead generates the
-    caches GTK needs to start (`loaders.cache`, `gschemas.compiled`, the
-    fontconfig cache) on Linux from the pinned apks, and W4 commits them
-    with a versions header, as with the keymaps. Their `HANDLED_SCRIPTS`
-    entries copy them in. The icon cache is left out: GTK falls back to
-    scanning the icon theme.
+    caches GTK needs to start (`loaders.cache`, `gschemas.compiled`,
+    `immodules.cache`, the fontconfig cache and `update-mime-database`'s
+    index files) on Linux from the pinned apks (`tools/gen-gtk-caches.sh`,
+    Docker, no network), and W4 commits them with a versions header that
+    pins the lock's and the generator's sha256 and the font directories'
+    mtime (`FIXED_EPOCH`), as with the keymaps. Their `HANDLED_SCRIPTS`
+    entries copy them in. Not reproduced: the icon cache (GTK falls back to
+    scanning the icon theme) and the MIME database's per-type XML.
   - W4 owns the same plumbing for this image that I owns for the GUI image
     (`make deps-gui-apps`, `make rootfs-gui-apps`, its script and
     `FIXED_UUID`, the apk-dir mapping, the mirror upload and `check` line,

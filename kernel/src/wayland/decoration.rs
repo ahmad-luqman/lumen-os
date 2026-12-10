@@ -14,12 +14,12 @@ impl Client {
                 let sid = *sid;
                 let decoration = m.new_id(0)?;
                 self.child(decoration, &t::ZXDG_TOPLEVEL_DECORATION_V1, id, State::Decoration(sid))?;
-                self.with_surface(sid, |_, s| {
+                self.with_surface(sid, |c, s| {
                     if s.decoration.is_some() {
                         return Err(error(
                             "zxdg_toplevel_decoration_v1",
                             decoration,
-                            1,
+                            t::ZxdgToplevelDecorationV1Error::AlreadyConstructed as u32,
                             "toplevel already has a decoration",
                         ));
                     }
@@ -27,12 +27,14 @@ impl Client {
                         return Err(error(
                             "zxdg_toplevel_decoration_v1",
                             decoration,
-                            0,
+                            t::ZxdgToplevelDecorationV1Error::UnconfiguredBuffer as u32,
                             "toplevel already has a buffer",
                         ));
                     }
                     s.decoration = Some(decoration);
-                    // Its first configure is emitted by the initial surface commit.
+                    if s.configured {
+                        c.configure(s)?;
+                    }
                     Ok(())
                 })
             }
@@ -47,8 +49,15 @@ impl Client {
                             c.delete(id)?;
                         }
                         "set_mode" | "unset_mode" => {
-                            if m.spec.name == "set_mode" && !matches!(m.uint(0)?, 1 | 2) {
-                                return Err(error("zxdg_toplevel_decoration_v1", id, 3, "invalid decoration mode"));
+                            if m.spec.name == "set_mode"
+                                && t::ZxdgToplevelDecorationV1Mode::from_u32(m.uint(0)?).is_none()
+                            {
+                                return Err(error(
+                                    "zxdg_toplevel_decoration_v1",
+                                    id,
+                                    t::ZxdgToplevelDecorationV1Error::InvalidMode as u32,
+                                    "invalid decoration mode",
+                                ));
                             }
                             if s.configured {
                                 c.configure(s)?;

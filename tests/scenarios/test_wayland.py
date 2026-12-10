@@ -340,8 +340,9 @@ def test_subsurfaces_composite(boot, tmp_path):
         60,
     )
     row = gui.wait_for(m, "subsurface toplevel", lambda: surfaces(m), bool, 60)[0]
-    gui.invoke(m, row["id"], "focus", animating=True)
-    x, y, w, h = gui.bounds(row)
+    reply = gui.invoke(m, row["id"], "focus", animating=True)
+    assert reply.row is not None and "focused" in reply.row["state"], reply
+    x, y, w, h = gui.bounds(reply.row)
     assert (w, h) == (64, 48)
     with Image.open(m.screendump("subsurfaces.png")) as image:
         pixels = image.convert("RGB")
@@ -351,14 +352,18 @@ def test_subsurfaces_composite(boot, tmp_path):
                 expected = (0, 0, 255)
                 if 8 <= px < 40 and 8 <= py < 40:
                     expected = (255, 0, 0)
-                if 24 <= px < 56 and 8 <= py < 40:
-                    expected = (127, 128, 0) if px < 40 else (0, 128, 127)
+                if 40 <= px < 64 and 8 <= py < 40:
+                    expected = (0, 128, 127)
                 assert pixels.getpixel((x + px, y + py)) == expected, (px, py)
+        # The overhanging eight columns must not paint the right-hand frame.
+        border = pixels.getpixel((x + w, y + 4))
+        for py in range(8, 40):
+            assert pixels.getpixel((x + w, y + py)) == border, py
     run(m, "wayland stop", 60)
     wait_gone(m)
     run(m, "wayland start")
     for case, expected in {
-        "cycle": r"error wl_subcompositor#\d+ 0 subsurface parent would create a cycle",
+        "cycle": r"error wl_subcompositor#\d+ 1 subsurface parent would create a cycle",
         "subsurfaces": r"error wl_display#1 2 too many subsurfaces",
     }.items():
         out = run(m, f"linux {PROBE} bad {case}", 60)
@@ -370,7 +375,7 @@ def test_subsurfaces_composite(boot, tmp_path):
 
 def start_apps(boot, tmp_path):
     disk = copy_gui_rootfs(tmp_path, src=require_gui_apps_rootfs(), name="alpine-gui-apps.ext4")
-    m = boot("qemutest", devices=Devices(blk_image=disk), cmdline="lumen.log=debug")
+    m = boot("qemutest", devices=Devices(blk_image=disk), cmdline="lumen.log=wayland=debug")
     m.expect(PROMPT, 120)
     gui.start_desktop(m)
     run(m, "wayland start")
@@ -424,5 +429,9 @@ def test_gtk3_demo_opens_a_window(boot, tmp_path):
         lambda rows: any(progress(r)[3] >= 1 for r in rows),
         120,
     )
+    # Mutants: silently accept an unhandled request or disconnect GTK on startup.
+    serial = m.output
+    assert "unhandled " not in serial, serial
+    assert not re.search(r"wayland:.*disconnected: protocol error\b", serial), serial
     run(m, "wayland stop", 60)
     wait_gone(m)

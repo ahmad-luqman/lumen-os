@@ -11,8 +11,29 @@ impl Client {
             ("wl_data_device_manager", "get_data_device") => {
                 self.child(m.new_id(0)?, &t::WL_DATA_DEVICE, id, State::Other)
             }
-            ("wl_data_source", "offer" | "set_actions") | ("wl_data_device", "set_selection" | "start_drag") => Ok(()),
-            ("wl_data_source", "destroy") | ("wl_data_device", "release") => self.delete(id),
+            ("wl_data_source", "offer" | "set_actions") => Ok(()),
+            ("wl_data_device", "start_drag") => {
+                if let Some(source) = m.object(0)? {
+                    self.event(source, 2, vec![])?;
+                }
+                Ok(())
+            }
+            ("wl_data_device", "set_selection") => {
+                let next = m.object(0)?;
+                if self.selection != next {
+                    if let Some(source) = self.selection {
+                        self.event(source, 2, vec![])?;
+                    }
+                    self.selection = next;
+                }
+                Ok(())
+            }
+            ("wl_data_source", "destroy") | ("wl_data_device", "release") => {
+                if self.selection == Some(id) {
+                    self.selection = None;
+                }
+                self.delete(id)
+            }
             _ => Err(WireError::InvalidMethod { object: m.object, opcode: m.opcode }.into()),
         }
     }

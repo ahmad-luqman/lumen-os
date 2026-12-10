@@ -711,7 +711,7 @@ impl Owners {
     /// window's queue.
     fn deliver(&mut self, out: &Outcome) {
         for d in &out.deliveries {
-            let _ = deliver(self.queues.entry(d.window()).or_default(), d);
+            let _ = deliver(self.queues.entry(d.window()).or_default(), d, lumen_input::Mods::NONE, 0);
         }
     }
 
