@@ -5434,7 +5434,7 @@ byte 4096). What is read:
   - `size_of_entry` 128, 256 or 512 (128·2^n; only an entry's first 128
     bytes are read);
   - the array, `n * size` bytes computed in `u64`, is at most 1 MiB (else
-    the table is rejected). It lies on the disk, outside the usable range
+    the table is rejected), and `entries_lba + sectors` is a checked add. It lies on the disk, outside the usable range
     and clear of both headers;
   - the array's CRC, over all `n * size` bytes, streamed one sector at a
     time through a fixed buffer. `lumen-part` never allocates in proportion
@@ -5538,8 +5538,11 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
 
   So memory a device may write is never handed to anyone else (hard
   rule 2). Drivers still declare runs after the device handle.
-- **Where a `Device` run may be dropped.** Never under a 10f or 10i lock,
-  and never in IRQ context: the failure path takes ECAM.
+- **Where a `Device` run may be dropped.** One without `device_done` is
+  never dropped under a 10f or 10i lock, or in IRQ context, because the
+  failure path takes ECAM. After `device_done`, a drop only frees (an IRQ
+  handler should still defer frees to its thread, as the frame
+  allocator's lock is 10i).
 - **Limits.** `Below4G` uses a new
   `frame::alloc_contiguous_below(count, align, limit)` (first-fit from the
   bottom, so it fails only when no low run exists).
@@ -10983,14 +10986,16 @@ below, which proved the one-segment shape.
   puts every section, `.rodata*` included, in `:text`, and `.dynamic` in
   `:text :dynamic`. The result is one `R+X` `PT_LOAD` and no writable
   segment. A `.data*` or `.got` section is an orphan, so the link fails
-  instead of silently dropping it.
+  instead of silently dropping it. The script also names `.shstrtab`
+  (no phdr), the one non-alloc section left after `--strip-all`, which
+  lld 1.99.1 otherwise rejects as an orphan.
 - **No panics, no calls out.** The vDSO calls nothing outside its crate
   that isn't `#[inline(always)]`, and has no panicking path (indexing,
   dividing by a variable). Either would leave a GOT call and an
   `R_X86_64_RELATIVE`, as a reviewer measured with `Clock::ns` as it is
   today.
-  - **So `lumen_time::Clock` holds a `NonZeroU64`.** `Clock::ns` is
-    `#[inline(always)]`, and a `tsc_hz` of 0 makes the vDSO fall back to
+  - **So `lumen_time::Clock` holds a `NonZeroU64`.** `Clock::new`, `hz`
+    and `ns` are `#[inline(always)]`, and a `tsc_hz` of 0 makes the vDSO fall back to
     the syscall. With `relro-level=off`, the u128 division's
     `__udivti3` is a direct call, with no relocation. The reviewer measured
     this.
@@ -11084,7 +11089,10 @@ pub struct VvarData {
     calibrated by then) and run with interrupts on. A host stall only makes
     the second read later, so it can only pass.
   - **An AP that never takes the job** gets a `WARN` and clears
-    `CLOCK_OK`.
+    `CLOCK_OK`. The boot CPU then calls `smp::withdraw(k)`, so a stale job
+    can't run later beside the next AP's handshake.
+  - **Before `sched::init`.** The check runs before `sched::init`, so no
+    ready thread on an AP can delay its job past the deadline.
   - **On a warp:** `WARN  vdso: TSC warp of <n> ticks between CPU 0 and
     CPU <k>; clock in the vDSO off` clears `CLOCK_OK`. The syscall path is
     unchanged.
@@ -15630,7 +15638,8 @@ charges with atomics and drops retired snapshots after both guards.
     f. VirtioHal::TABLE, then mm::dma's run table (M12, #716: fixed size,
        never allocates, released before the frame allocator; a `Device`
        run's failure-path Drop takes ECAM, so it never runs under a 10f or
-       10i lock or in IRQ context); WaitQueue locks; the scheduler's run queues
+       10i lock or in IRQ context); WaitQueue locks; (ECAM's lock is a
+       leaf, taken only with the dma table released); the scheduler's run queues
        (two in ascending CPU order for stealing, affinity relocation from
        set_affinity/wake/kick/route_ready, or finish_switch, section 6).
        Signal locks may enclose kick; no run queue holder takes a wait
