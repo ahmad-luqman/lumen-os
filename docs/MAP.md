@@ -200,8 +200,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   processes and their threads, #372, and `mem` showing the frame low-water mark `min_free`, #394), pipelines (`pipe.rs`: `cpus |
   where busy > 50`), deliberate faults (`crash.rs`) and `trace runq`/`trace xray`/`trace linux`
   (`xray.rs`: run queues by X-ray and the scheduler, `park` holding the shell's CPU still, `spin` keeping
-  threads spinning on the last CPU until stopped, #208; `trace linux on [pid] | off` toggling the global
-  Linux workload trace filter, #654). `fb.rs`:
+  threads spinning on the last CPU until stopped, #208; `trace linux on [pid] | off`
+  toggling the global Linux workload trace filter, #654, and `trace linux counts <pid>`
+  printing nonzero syscall counters, #718). `fb.rs`:
   framebuffer pixels, the header (`draw_header`, again when the desktop is left) and the crash screen. `term.rs`: the
   terminals on the framebuffer (four virtual ones, one shown: log lines on the first, the screen shells, scrollback, `view_text`, and
   `Canvas`: the pixels below the header for one command, the terminals paused meanwhile;
@@ -326,7 +327,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   identities and survival. `klog.py` owns the kill/fallback WARN and
   exiting/poll INFO patterns; `mm_scale.py` uses the kill and ring-3 fallback
   patterns for capacity-kill outcomes.
-  `mm/user_vm.rs`: per-process address spaces (`AddressSpace`: VMAs,
+  `mm/user_vm.rs`: permanent special frames, vDSO layout/auxv integration,
+  counted read-only mappings and split-offset refaults (#718); `Backing::Special`
+  never coalesces and restricts protection/remapping. `linux::exec` registers
+  the mapping/lifetime ktest. Per-process address spaces (`AddressSpace`: VMAs,
   ELF loading, streaming `from_images_with_stack` from `ImageSource` with
   `rlimit`-sized stack (#381), anonymous and file-backed `mmap` (`mmap_file`, `Sharing`,
   #255), per-open-mount `NOEXEC`/`VM_MAYEXEC` and mapping writer references
@@ -438,7 +442,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   from `idt.rs` ring-3 `#PF`, and `record_linux_futex_wait` from `linux::futex::wait`;
   per-process atomic `TraceCounters` on `Process` with a lazily heap-allocated
   512-entry syscall array; `FaultResult::Resolved(Resolution)` in `mm/user_vm.rs`;
-  `trace linux on [pid] | off` in `shell/xray.rs`). `acpi.rs`: ACPI
+  `trace linux on [pid] | off | counts <pid>` in `shell/xray.rs`). `acpi.rs`: ACPI
   discovery (CPUs, LAPIC, I/O APICs, HPET, the MCFG's ECAM regions, the S5
   power-off registers) and the firmware-table reader. `pci/mod.rs`: PCI
   functions found over ECAM at boot (`pci::devices`, which `lspci` lists,
@@ -524,7 +528,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `subscribe_poll`), console tty instances (`tty::init`, `tty::console`) and
   `ConsoleSession` (exclusive `tty-serial`/`tty-vt1..4` input threads for
   running Linux root processes, #389).
-  `time.rs`: TSC and LAPIC timer calibration (judged by each clock's
+  `time.rs`: boot RTC anchor and final per-CPU vDSO capabilities, ordered
+  TSC handshakes (`lumen.tsc_warp` scenario seam), TSC_AUX setup (#718);
+  TSC and LAPIC timer calibration (judged by each clock's
   tolerance; `lumen.stall_tsc_windows=`/`lumen.stall_timer_windows=` stall
   them for scenarios), the boot origin
   (`mark_boot`, `since_boot_ns`), `now_ns`, `sleep`, `ticks`.
@@ -1418,7 +1424,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `crates/lumen-demo`: fixed-point Mandelbrot, dealing image rows to CPUs
   in bands, and Game of Life with its patterns (host-tested; the `life`
   command's and the Life app's, a path dependency of `apps/`, #202).
-- `crates/lumen-elf`: ELF symbol-table reader, `loader` (`ElfHeader`,
+- `crates/lumen-elf`: `stack::AuxvInfo::sysinfo_ehdr` emits optional
+  `AT_SYSINFO_EHDR` first (#718). ELF symbol-table reader, `loader` (`ElfHeader`,
   bounded header-only parsing `parse_headers`/`parse_headers_with_pie_base`/
   `parse_interp_headers`, `validate_interp`, `tests/allocations.rs`, #381),
   `stack` (`build_initial_stack`, `AuxvInfo`, `InitialStack`, `StackBuildError`:
@@ -2110,7 +2117,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   a path's last component, the name a binary run by `linux /path` gets; `From<&str>`, the kernel's
   names, refuses one that wouldn't fit by a debug assertion; names written as literals at a call
   naming a thread are linted, `tests/harness/test_thread_names.py`; app names are at most 11 bytes).
-- `crates/lumen-time`: timekeeping arithmetic: `slice_ticks` (nice-weighted
+- `crates/lumen-time`: `vvar` owns the atomic data ABI, seqlock, shared
+  clock eligibility/conversion and warp decision; `Clock` uses an inline
+  `NonZeroU64` divisor (#718). Timekeeping arithmetic: `slice_ticks` (nice-weighted
   scheduler slice, #377), calibration (windows'
   steadiness, the ones with the smallest bounds filling in, how far off a
   median can be for either rate, `tsc_error_ppm`, a window slow to read
@@ -2279,6 +2288,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   descriptor scratch, `Inode::read_into`/`into_raw_buf`, `Journal::clear`, and
   `Ext4Error::ReloadShared`/`CorruptKind::ReloadGeometryMismatch`), host-tested
   in `crates/lumen-vfs/tests/ext4plus_inode_generation.rs`).
+- `vdso/`: separate `no_std` staticlib workspace (#718); `linker.ld`,
+  `versions.ld` and `link.sh` produce the two-hash LINUX_2.6 image with five
+  functions and five weak aliases. `kernel/build.rs` embeds it; `audit.py`
+  checks the image and instructions with negative tests in `test_audit.py`.
 - `apps/`: the WASM apps (M5), their own cargo workspace (out of the root
   one; every directory but dot ones a member, named after its crate; output
   in `target-apps/`) for `wasm32-unknown-unknown`, `no_std`
@@ -2928,6 +2941,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   on refresh, `ESTALE`/`SIGBUS` on the stale file, and `ENOENT`/`ESTALE` on
   the stale cwd/dirfd. `test_sandbox.py` drives the credential, escape, net,
   and mem probes, and `test_fs.py` drives `m11_undo`.
+- `tools/linux-m12/vdso_probe.c` (#718): resolves both hashes and aliases,
+  counts all six clocks and libc wrappers, checks clock/CPU behavior across
+  migration and syscall fallback. `test_linux_proc.py` drives the probe,
+  forced TSC warp and dynamic Alpine date.
 - `tools/linux-m12/wl_probe.c` (#695): static musl C Wayland wire-protocol
   probe built with `zig cc` (`build/gui/wl_probe`, outside `build/linux` so the
   other images don't pick it up) and staged at `/usr/local/bin/wl_probe` in
@@ -3110,20 +3127,3 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
-
-- M12 vDSO (#718): `vdso/` is a separate `no_std` staticlib workspace; `linker.ld`,
-  `versions.ld`, and `link.sh` produce the two-hash, LINUX_2.6 shared image with
-  five functions and five weak aliases. `kernel/build.rs` embeds its bytes.
-  `crates/lumen-time/src/vvar.rs` owns the atomic data ABI, seqlock, shared
-  realtime arithmetic and warp decision; `Clock` uses an inline nonzero divisor.
-  `kernel/src/time.rs` publishes the boot RTC anchor and final per-CPU capabilities,
-  checks ordered TSC handshakes, and initializes TSC_AUX beside syscall setup.
-  `mm/user_vm.rs` owns permanent special frames, ELF layout/auxv integration,
-  counted mappings and refaults. `lumen-vm::Backing::Special` preserves split
-  offsets, never coalesces, and enforces protection/remap restrictions; its maps
-  renderer names `[vvar]` and `[vdso]`. `lumen-elf::stack::AuxvInfo::sysinfo_ehdr`
-  emits `AT_SYSINFO_EHDR` first. `linux::exec` registers the mapping/lifetime ktest.
-  `tools/linux-m12/vdso_probe.c` resolves both hashes and aliases, measures syscall
-  counts and checks clock/CPU behavior; `test_linux_proc.py` drives it and dynamic
-  Alpine date. `shell/xray.rs` exposes `trace linux counts`; `audit.py` checks the
-  shipped ELF and instructions, with corrupt-image tests in `test_audit.py`.

@@ -798,6 +798,7 @@ def check_vdso(data: bytes, disassembly: str) -> list[Finding]:
     import struct
 
     findings = scan_disassembly(disassembly)
+    load_memsz = 0
 
     def require(ok, message):
         if not ok:
@@ -827,6 +828,7 @@ def check_vdso(data: bytes, disassembly: str) -> list[Finding]:
         loads = [p for p in phdrs if p[0] == 1]
         require(len(loads) == 1, "expected one PT_LOAD")
         load = loads[0]
+        load_memsz = load[6]
         require(
             load[1] == 5 and load[2] == 0 and load[3] == 0, "PT_LOAD must map headers at zero, R+X"
         )
@@ -840,12 +842,14 @@ def check_vdso(data: bytes, disassembly: str) -> list[Finding]:
             all(t in tags for t in (4, 5, 6, 0x6FFFFEF5, 0x6FFFFFF0, 0x6FFFFFFC)),
             "missing hash/version/symbol dynamic tag",
         )
+        require(not any(t in tags for t in (7, 17, 22, 36)), "dynamic relocation tag")
         require(not any(tags.get(t, 0) for t in (2, 8, 18, 35)), "dynamic relocations")
         sections = [unpack("<IIQQQQIIQQ", shoff + i * shsize) for i in range(shnum)]
         require(not any(s[1] in (4, 9, 19) and s[5] for s in sections), "relocation section")
         symbols = [s for s in sections if s[1] == 11]
         require(len(symbols) == 1 and symbols[0][9] == 24, "missing dynamic symbols")
         sym = symbols[0]
+        require(unpack("<II", tags[4])[1] == sym[5] // 24, "hash symbol count mismatch")
         require(sym[4] == tags[6], "dynamic symbol address mismatch")
         versions = {}
         offset = tags[0x6FFFFFFC]
@@ -866,9 +870,7 @@ def check_vdso(data: bytes, disassembly: str) -> list[Finding]:
             name = string(tags[5] + name)
             versym = unpack("<H", tags[0x6FFFFFF0] + 2 * i)[0]
             if name in VDSO_EXPORTS:
-                require(
-                    info >> 4 in (1, 2) and info & 15 in (0, 2), "export not a global/weak function"
-                )
+                require(info >> 4 in (1, 2) and info & 15 == 2, "export not a global/weak function")
                 require(
                     versions.get(versym) == ("LINUX_2.6", 0x03AE75F6, 0),
                     "export version is not LINUX_2.6",
@@ -897,6 +899,12 @@ def check_vdso(data: bytes, disassembly: str) -> list[Finding]:
         _, mnemonic, operands = match.groups()
         if mnemonic in ("rdtsc", "rdtscp") and previous != "lfence":
             findings.append(Finding("vdso-fence", line.strip()))
+        if mnemonic in ("lea", "leaq") and "%rip" in operands:
+            target = re.search(r"#\s*(?:0x)?([0-9a-fA-F]+)", operands)
+            if target is None or not (
+                0 <= int(target[1], 16) < load_memsz or int(target[1], 16) == 0xFFFFFFFFFFFFF000
+            ):
+                findings.append(Finding("vdso-vvar", line.strip()))
         adjustment = re.search(r"\$(0x[0-9a-fA-F]+|\d+),\s*%rsp", operands)
         if (
             mnemonic in ("subq", "addq", "sub", "add")

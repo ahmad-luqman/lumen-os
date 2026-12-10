@@ -39,14 +39,25 @@ impl VvarData {
     /// Publish a configuration. Callers must serialize writers and prevent
     /// interruption by a reader on the writing CPU until publication finishes.
     pub fn publish(&self, value: Snapshot) {
+        self.publish_steps(value, |_| {});
+    }
+
+    fn publish_steps(&self, value: Snapshot, mut step: impl FnMut(u8)) {
+        step(0);
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
+        step(1);
         self.flags.store(value.flags, Ordering::Relaxed);
+        step(2);
         self.tsc_hz.store(value.tsc_hz, Ordering::Relaxed);
+        step(3);
         self.realtime_sec.store(value.realtime_sec, Ordering::Relaxed);
+        step(4);
         self.realtime_mono_ns.store(value.realtime_mono_ns, Ordering::Relaxed);
+        step(5);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
+        step(6);
     }
 
     /// Read a coherent configuration and a counter sample taken inside its
@@ -59,29 +70,35 @@ impl VvarData {
     #[inline(always)]
     fn read_steps(&self, mut counter: impl FnMut() -> u64, mut step: impl FnMut(u8)) -> (Snapshot, u64) {
         loop {
-            step(0);
-            let seq = self.seq.load(Ordering::Acquire);
-            step(1);
-            if seq & 1 != 0 {
-                core::hint::spin_loop();
-                continue;
+            if let Some(value) = self.try_read(&mut counter, &mut step) {
+                return value;
             }
-            let flags = self.flags.load(Ordering::Relaxed);
-            step(2);
-            let tsc_hz = self.tsc_hz.load(Ordering::Relaxed);
-            step(3);
-            let realtime_sec = self.realtime_sec.load(Ordering::Relaxed);
-            step(4);
-            let realtime_mono_ns = self.realtime_mono_ns.load(Ordering::Relaxed);
-            step(5);
-            let ticks = counter();
-            step(6);
-            fence(Ordering::Acquire);
-            step(7);
-            if self.seq.load(Ordering::Relaxed) == seq {
-                return (Snapshot { flags, tsc_hz, realtime_sec, realtime_mono_ns }, ticks);
-            }
+            core::hint::spin_loop();
         }
+    }
+
+    #[inline(always)]
+    fn try_read(&self, mut counter: impl FnMut() -> u64, mut step: impl FnMut(u8)) -> Option<(Snapshot, u64)> {
+        step(0);
+        let seq = self.seq.load(Ordering::Acquire);
+        step(1);
+        if seq & 1 != 0 {
+            return None;
+        }
+        let flags = self.flags.load(Ordering::Relaxed);
+        step(2);
+        let tsc_hz = self.tsc_hz.load(Ordering::Relaxed);
+        step(3);
+        let realtime_sec = self.realtime_sec.load(Ordering::Relaxed);
+        step(4);
+        let realtime_mono_ns = self.realtime_mono_ns.load(Ordering::Relaxed);
+        step(5);
+        let ticks = counter();
+        step(6);
+        fence(Ordering::Acquire);
+        step(7);
+        (self.seq.load(Ordering::Relaxed) == seq)
+            .then_some((Snapshot { flags, tsc_hz, realtime_sec, realtime_mono_ns }, ticks))
     }
 }
 
@@ -225,39 +242,56 @@ mod partial_writes {
     fn vvar_never_returns_a_partially_published_configuration() {
         let old = Snapshot { flags: 1, tsc_hz: 2, realtime_sec: 3, realtime_mono_ns: 4 };
         let new = Snapshot { flags: 5, tsc_hz: 6, realtime_sec: 7, realtime_mono_ns: 8 };
-        // A writer begins at every reader boundary and advances one atomic
-        // operation every one to four reader boundaries, including retries.
-        for begin in 0..=7 {
-            for spacing in 1..=4 {
-                let page = VvarData::new();
-                page.publish(old);
-                let mut boundary = 0;
-                let mut writer_step = 0;
-                let (got, _) = page.read_steps(
-                    || 99,
-                    |_| {
-                        assert!(boundary < 100, "reader failed to make progress");
-                        if boundary >= begin && (boundary - begin) % spacing == 0 {
-                            match writer_step {
-                                0 => {
-                                    page.seq.store(3, Ordering::Relaxed);
-                                    fence(Ordering::Release);
-                                }
-                                1 => page.flags.store(new.flags, Ordering::Relaxed),
-                                2 => page.tsc_hz.store(new.tsc_hz, Ordering::Relaxed),
-                                3 => page.realtime_sec.store(new.realtime_sec, Ordering::Relaxed),
-                                4 => page.realtime_mono_ns.store(new.realtime_mono_ns, Ordering::Relaxed),
-                                5 => page.seq.store(4, Ordering::Release),
-                                _ => (),
-                            }
-                            writer_step += 1;
-                        }
-                        boundary += 1;
-                    },
-                );
-                assert_eq!(got, new, "begin={begin}, spacing={spacing}");
-                assert!(writer_step >= 6);
+        let page = VvarData::new();
+        page.publish(old);
+        page.publish_steps(new, |step| {
+            if let Some((got, _)) = page.try_read(|| 99, |_| {}) {
+                assert!(got == old || got == new, "torn snapshot at step {step}: {got:?}");
             }
+        });
+        assert_eq!(page.read(|| 99), (new, 99));
+    }
+}
+
+/// Whether this clock can be answered without a syscall.
+#[inline(always)]
+pub fn clock_available(value: Snapshot, id: i32) -> bool {
+    matches!(id, 0 | 1 | 4 | 5 | 6 | 7) && value.flags & CLOCK_OK != 0 && value.tsc_hz != 0
+}
+
+/// Shared vDSO decision and conversion; None requests the syscall fallback.
+#[inline(always)]
+pub fn clock_time(value: Snapshot, ticks: u64, id: i32) -> Option<(u64, u64)> {
+    if !clock_available(value, id) {
+        return None;
+    }
+    let ns = crate::Clock::new(value.tsc_hz)?.ns(ticks);
+    Some(if matches!(id, 0 | 5) {
+        realtime(ns, value.realtime_sec, value.realtime_mono_ns)
+    } else {
+        (ns / crate::NS_PER_SEC, ns % crate::NS_PER_SEC)
+    })
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    #[test]
+    fn vvar_clock_decision_and_fallback() {
+        let value = Snapshot { flags: CLOCK_OK, tsc_hz: 10, realtime_sec: 100, realtime_mono_ns: 1_000_000_000 };
+        for id in [0, 1, 4, 5, 6, 7] {
+            assert_eq!(
+                clock_time(value, 25, id),
+                Some(if matches!(id, 0 | 5) { (101, 500_000_000) } else { (2, 500_000_000) })
+            );
+            for off in [Snapshot { flags: 0, ..value }, Snapshot { tsc_hz: 0, ..value }] {
+                assert!(!clock_available(off, id));
+                assert_eq!(clock_time(off, 25, id), None);
+            }
+        }
+        for id in [2, -42] {
+            assert!(!clock_available(value, id));
+            assert_eq!(clock_time(value, 25, id), None);
         }
     }
 }

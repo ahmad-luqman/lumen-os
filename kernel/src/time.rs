@@ -1062,6 +1062,7 @@ pub fn init_realtime() {
 }
 
 /// Whether the RTC anchor (including a failed reading) has been published.
+#[cfg(feature = "ktest")]
 pub fn realtime_anchor_ready() -> bool {
     REALTIME_ANCHOR.lock().is_some()
 }
@@ -1074,6 +1075,7 @@ pub fn realtime_sec_nsec() -> (u64, u64) {
 }
 
 fn publish_vvar(flags: u32) {
+    // Single writer: kmain on CPU 0; future runtime writers must take a writer SpinLock.
     let (sec, ns) = REALTIME_ANCHOR.lock().flatten().unwrap_or((0, 0));
     let _irq = arch::irq::push_off();
     crate::mm::user_vm::vvar().publish(lumen_time::vvar::Snapshot {
@@ -3119,10 +3121,12 @@ static WARP: [WarpRound; arch::percpu::MAX_CPUS] = [const {
         warp: AtomicU64::new(0),
     }
 }; arch::percpu::MAX_CPUS];
-const WARP_WAIT_NS: u64 = 1_000_000_000;
+const WARP_WAIT_NS: u64 = 10_000_000_000;
 
 fn warp_job() {
     let w = &WARP[arch::cpu_index()];
+    // Scenario seam: advance the AP-to-BSP sample to force a backwards comparison.
+    let injected = crate::cmdline::value("lumen.tsc_warp").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     for round in 1..=16 {
         let deadline = now_ns().saturating_add(WARP_WAIT_NS);
         while w.sent.load(Ordering::Acquire) != round {
@@ -3134,7 +3138,7 @@ fn warp_job() {
         let t = arch::rdtsc();
         let first = w.first.load(Ordering::Relaxed);
         w.warp.fetch_max(lumen_time::vvar::warp_ticks(first, t), Ordering::Relaxed);
-        w.second.store(arch::rdtsc(), Ordering::Relaxed);
+        w.second.store(arch::rdtsc().saturating_add(injected), Ordering::Relaxed);
         w.received.store(round, Ordering::Release);
     }
 }
@@ -3158,7 +3162,12 @@ pub fn finish_vdso() {
         }
         flags &= CPU_VDSO_FLAGS[cpu].load(Ordering::Acquire) | CLOCK_OK;
         let w = &WARP[cpu];
-        let mut ok = crate::smp::run_on(cpu, warp_job).is_ok();
+        if let Err(error) = crate::smp::run_on(cpu, warp_job) {
+            warn!(target: "vdso", "CPU {cpu} TSC check run_on failed: {error:?}; clock in the vDSO off");
+            flags &= !CLOCK_OK;
+            continue;
+        }
+        let mut ok = true;
         let mut warp = 0;
         for round in 1..=16 {
             if !ok {

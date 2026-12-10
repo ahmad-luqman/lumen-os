@@ -251,7 +251,7 @@ pub fn build_initial_stack(
     // number of u64 words).
     let pad_bytes: usize = if (ptr_words & 1) == 1 { 8 } else { 0 };
 
-    // 14 standard entries (including AT_NULL), plus optional AT_BASE.
+    // 14 standard entries (including AT_NULL), plus optional AT_BASE and AT_SYSINFO_EHDR.
     let auxv_pairs: usize = 14 + usize::from(auxv.base.is_some()) + usize::from(auxv.sysinfo_ehdr.is_some());
     let auxv_words = auxv_pairs * 2;
 
@@ -443,71 +443,81 @@ mod tests {
         let random = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
 
         for base in [None, Some(0x0000_7f00_0000_0000)] {
-            let auxv = sample_auxv(base);
-            for argc in 0..=3 {
-                for envc in 0..=3 {
-                    let argv = &all_args[..argc];
-                    let envp = &all_envs[..envc];
-                    let mut buf = vec![0xCCu8; 4096];
-                    let stack_top = USER_STACK_TOP;
-                    let stack_bottom = stack_top - buf.len() as u64;
+            for sysinfo_ehdr in [None, Some(0x7fff0000)] {
+                let mut auxv = sample_auxv(base);
+                auxv.sysinfo_ehdr = sysinfo_ehdr;
+                for argc in 0..=3 {
+                    for envc in 0..=3 {
+                        let argv = &all_args[..argc];
+                        let envp = &all_envs[..envc];
+                        let mut buf = vec![0xCCu8; 4096];
+                        let stack_top = USER_STACK_TOP;
+                        let stack_bottom = stack_top - buf.len() as u64;
 
-                    let info = build_initial_stack(&mut buf, stack_top, argv, envp, execfn, random, &auxv).unwrap();
+                        let info = build_initial_stack(&mut buf, stack_top, argv, envp, execfn, random, &auxv).unwrap();
 
-                    // 16-byte alignment at argc AND at AT_RANDOM
-                    assert_eq!(info.rsp % 16, 0, "rsp misaligned for argc={argc}, envc={envc}");
-                    assert_eq!(info.random_vaddr % 16, 0);
-                    assert_eq!(info.rsp, stack_top - info.bytes_written as u64);
+                        // 16-byte alignment at argc AND at AT_RANDOM
+                        assert_eq!(info.rsp % 16, 0, "rsp misaligned for argc={argc}, envc={envc}");
+                        assert_eq!(info.random_vaddr % 16, 0);
+                        assert_eq!(info.rsp, stack_top - info.bytes_written as u64);
 
-                    // Unused bytes below rsp remain untouched
-                    let frame_start = buf.len() - info.bytes_written;
-                    assert!(buf[..frame_start].iter().all(|&b| b == 0xCC));
+                        // Unused bytes below rsp remain untouched
+                        let frame_start = buf.len() - info.bytes_written;
+                        assert!(buf[..frame_start].iter().all(|&b| b == 0xCC));
 
-                    let (mut cur, _) = assert_linux_string_layout(&buf, stack_bottom, &info, argv, envp, execfn);
+                        let (mut cur, _) = assert_linux_string_layout(&buf, stack_bottom, &info, argv, envp, execfn);
 
-                    // auxv pairs
-                    let mut pairs = Vec::new();
-                    loop {
-                        let key = read_u64_at(&buf, stack_bottom, cur);
-                        let val = read_u64_at(&buf, stack_bottom, cur + 8);
-                        cur += 16;
-                        pairs.push((key, val));
-                        if key == AT_NULL {
-                            assert_eq!(val, 0);
-                            break;
+                        // auxv pairs
+                        let mut pairs = Vec::new();
+                        loop {
+                            let key = read_u64_at(&buf, stack_bottom, cur);
+                            let val = read_u64_at(&buf, stack_bottom, cur + 8);
+                            cur += 16;
+                            pairs.push((key, val));
+                            if key == AT_NULL {
+                                assert_eq!(val, 0);
+                                break;
+                            }
                         }
-                    }
 
-                    let mut expected_pairs =
-                        vec![(AT_PHDR, auxv.phdr), (AT_PHENT, auxv.phent), (AT_PHNUM, auxv.phnum), (AT_PAGESZ, 4096)];
-                    if let Some(b) = base {
-                        expected_pairs.push((AT_BASE, b));
-                    }
-                    expected_pairs.extend_from_slice(&[
-                        (AT_ENTRY, auxv.entry),
-                        (AT_UID, 0),
-                        (AT_EUID, 0),
-                        (AT_GID, 0),
-                        (AT_EGID, 0),
-                        (AT_SECURE, 0),
-                        (AT_CLKTCK, 100),
-                        (AT_EXECFN, info.execfn_vaddr),
-                        (AT_RANDOM, info.random_vaddr),
-                        (AT_NULL, 0),
-                    ]);
-                    assert_eq!(pairs, expected_pairs);
+                        let mut expected_pairs = vec![
+                            (AT_PHDR, auxv.phdr),
+                            (AT_PHENT, auxv.phent),
+                            (AT_PHNUM, auxv.phnum),
+                            (AT_PAGESZ, 4096),
+                        ];
+                        if let Some(v) = sysinfo_ehdr {
+                            expected_pairs.insert(0, (33, v));
+                        }
+                        if let Some(b) = base {
+                            expected_pairs.push((AT_BASE, b));
+                        }
+                        expected_pairs.extend_from_slice(&[
+                            (AT_ENTRY, auxv.entry),
+                            (AT_UID, 0),
+                            (AT_EUID, 0),
+                            (AT_GID, 0),
+                            (AT_EGID, 0),
+                            (AT_SECURE, 0),
+                            (AT_CLKTCK, 100),
+                            (AT_EXECFN, info.execfn_vaddr),
+                            (AT_RANDOM, info.random_vaddr),
+                            (AT_NULL, 0),
+                        ]);
+                        assert_eq!(pairs, expected_pairs);
 
-                    // Verify optional 8-byte pad above auxv matches parity of `1 + argc + 1 + envc + 1`
-                    let odd = (1 + argc + 1 + envc + 1) % 2 == 1;
-                    let expected_gap = if odd { 8u64 } else { 0u64 };
-                    assert_eq!(info.random_vaddr - cur, expected_gap);
-                    if odd {
-                        assert_eq!(read_u64_at(&buf, stack_bottom, cur), 0);
-                    }
+                        // Verify optional 8-byte pad above auxv matches parity of `1 + argc + 1 + envc + 1`
+                        let odd = (1 + argc + 1 + envc + 1) % 2 == 1;
+                        let expected_gap = if odd { 8u64 } else { 0u64 };
+                        assert_eq!(info.random_vaddr - cur, expected_gap);
+                        if odd {
+                            assert_eq!(read_u64_at(&buf, stack_bottom, cur), 0);
+                        }
 
-                    // Verify AT_RANDOM bytes
-                    let rand_off = usize::try_from(info.random_vaddr - stack_bottom).unwrap();
-                    assert_eq!(&buf[rand_off..rand_off + 16], &random);
+                        // Verify AT_RANDOM bytes
+                        let rand_off = usize::try_from(info.random_vaddr - stack_bottom).unwrap();
+                        assert_eq!(&buf[rand_off..rand_off + 16], &random);
+                    }
                 }
             }
         }
@@ -929,7 +939,8 @@ mod vdso_tests {
             let offset = (stack.rsp - (USER_STACK_TOP - buf.len() as u64)) as usize + 24;
             let words: alloc::vec::Vec<u64> =
                 buf[offset..offset + 32].as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
-            assert_eq!(words, [AT_SYSINFO_EHDR, 0x7fff0000, AT_PHDR, aux.phdr]);
+            assert_eq!(AT_SYSINFO_EHDR, 33);
+            assert_eq!(words, [33, 0x7fff0000, AT_PHDR, aux.phdr]);
             assert_eq!(stack.rsp % 16, 0);
         }
     }

@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn special_maps_keep_names_and_zero_offsets_after_splits() {
+    fn special_maps_render_names_and_zero_offsets() {
         let mut map = VmaMap::new();
         let base = 0x6000_0000;
         for (i, kind, prot) in [(0, crate::SpecialKind::Vvar, Prot::READ), (1, crate::SpecialKind::Vdso, RX)] {

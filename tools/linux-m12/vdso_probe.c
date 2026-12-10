@@ -96,7 +96,11 @@ static int before(struct timespec a, struct timespec b) {
 static void wait_line(void) { char line[32]; assert(fgets(line, sizeof line, stdin)); }
 
 int main(int argc, char **argv) {
-    (void)argv;
+    int fast_getcpu = 0, expect_syscalls = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "fast-getcpu")) fast_getcpu = 1;
+        else { assert(!strcmp(argv[i], "expect-syscalls")); expect_syscalls = 1; }
+    }
     setbuf(stdout, NULL);
     discover();
     int (*cgt)(clockid_t, struct timespec *) = resolve("__vdso_clock_gettime");
@@ -111,17 +115,27 @@ int main(int argc, char **argv) {
     unsigned c, node;
     for (int i = 0; i < 1000; ++i) assert(syscall(SYS_getppid) >= 0);
     for (int i = 0; i < 100000; ++i) assert(!cgt(CLOCK_MONOTONIC, &t));
+    const clockid_t clocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW,
+        CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE, CLOCK_BOOTTIME};
     for (int i = 0; i < 1000; ++i) {
-        assert(!cgt(CLOCK_REALTIME, &t));
+        for (unsigned j = 0; j < sizeof clocks / sizeof clocks[0]; ++j) {
+            assert(!cgt(clocks[j], &t));
+            assert(!res(clocks[j], &t) && t.tv_sec == 0 && t.tv_nsec == 1);
+        }
+        assert(!clock_gettime(CLOCK_MONOTONIC, &t));
         assert(!gtod(&tv, NULL));
         assert(tm(NULL) >= 0);
         assert(!res(CLOCK_MONOTONIC, &t) && t.tv_sec == 0 && t.tv_nsec == 1);
-        if (argc > 1) assert(!cpu(&c, &node, NULL) && node == 0);
+        if (fast_getcpu) {
+            assert(!cpu(&c, &node, NULL) && node == 0);
+            assert(sched_getcpu() >= 0);
+        }
     }
-    puts("vdso: counted");
+    puts(expect_syscalls ? "vdso: counted syscalls expected" : "vdso: counted");
     wait_line();
     cpu_set_t available;
     assert(!sched_getaffinity(0, sizeof available, &available));
+    struct timespec last[6] = {{0}};
     for (int k = 0; k < CPU_SETSIZE; ++k) {
         if (!CPU_ISSET(k, &available)) continue;
         cpu_set_t one;
@@ -132,16 +146,14 @@ int main(int argc, char **argv) {
         assert(!cpu(&c, NULL, NULL) && c == (unsigned)k);
         assert(!cpu(NULL, &node, NULL) && node == 0);
         assert(!cpu(NULL, NULL, NULL));
-        const clockid_t clocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW,
-            CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE, CLOCK_BOOTTIME};
         for (unsigned clock_index = 0; clock_index < sizeof clocks / sizeof clocks[0]; ++clock_index) {
             clockid_t clock = clocks[clock_index];
             assert(!res(clock, &t) && t.tv_sec == 0 && t.tv_nsec == 1);
             assert(!res(clock, NULL));
-            struct timespec last = {0}, now;
+            struct timespec now;
             for (int i = 0; i < 1000; ++i) {
-                assert(!cgt(clock, &now) && before(last, now)); last = now;
-                assert(!syscall(SYS_clock_gettime, clock, &now) && before(last, now)); last = now;
+                assert(!cgt(clock, &now) && before(last[clock_index], now)); last[clock_index] = now;
+                assert(!syscall(SYS_clock_gettime, clock, &now) && before(last[clock_index], now)); last[clock_index] = now;
             }
         }
     }
@@ -149,10 +161,15 @@ int main(int argc, char **argv) {
     assert(!cgt(CLOCK_REALTIME, &a));
     time_t stored = -1, seconds = tm(&stored);
     assert(stored == seconds);
+    /* Cross a microsecond boundary so truncation cannot precede raw a. */
+    do { assert(!cgt(CLOCK_REALTIME, &b)); }
+    while (b.tv_sec == a.tv_sec && b.tv_nsec / 1000 == a.tv_nsec / 1000);
     assert(!gtod(&tv, NULL));
     assert(!syscall(SYS_clock_gettime, CLOCK_REALTIME, &b));
     assert(a.tv_sec <= seconds && seconds <= b.tv_sec);
-    assert(a.tv_sec <= tv.tv_sec && tv.tv_sec <= b.tv_sec);
+    assert(0 <= tv.tv_usec && tv.tv_usec < 1000000);
+    struct timespec tv_ns = {tv.tv_sec, tv.tv_usec * 1000};
+    assert(before(a, tv_ns) && before(tv_ns, b));
     assert(!gtod(NULL, NULL));
     assert(!res(CLOCK_REALTIME, NULL));
     assert(!cgt(CLOCK_PROCESS_CPUTIME_ID, &t));

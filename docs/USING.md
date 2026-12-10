@@ -213,6 +213,10 @@ kernel.
 
 ## Linux programs
 
+Every Linux exec receives `[vvar]` and `[vdso]` mappings and `AT_SYSINFO_EHDR`.
+The boot line `INFO  vdso: clock <tsc|off>, getcpu <rdpid|rdtscp|syscall>`
+reports the enabled fast paths; unsupported operations use syscalls.
+
 Lumen runs unmodified x86-64 Linux binaries.
 
 **Without a disk**, two programs come built into the boot image:
@@ -537,7 +541,7 @@ Lumen is a teaching OS, so most of its state can be read from the shell:
 | `lspci`, `blk`, `net` | PCI devices and drivers; block devices with kind (`virtio`, `nvme`, `part`) and address (`n<ns>`, `p<n>`); the network device |
 | `top` | CPUs, interrupts, heap and threads once a second (`q` quits) |
 | `perf top` | the functions the CPUs spend their time in, sampled on the timer tick |
-| `trace [n]` | this CPU's last trace events; `trace xray <cpu>` one CPU's; `trace linux on [pid] \| off` toggles Linux workload tracing |
+| `trace [n]` | this CPU's last trace events; `trace xray <cpu>` one CPU's; `trace linux on [pid] \| off` toggles Linux workload tracing; `trace linux counts <pid>` prints nonzero syscall counters as `<number> <name> <count>` after tracing is enabled (vDSO fast paths do not increment them) |
 | `dmesg` | the newest log lines |
 
 `crash <kind>` faults on purpose and prints a symbolized crash report:
@@ -695,11 +699,3 @@ the volume as it was *before* step K ran, `all` restores before step 1, and no
 argument restores before the latest step (undoing only the last tool). Session
 numbers, sandbox ids and step mappings restart on each boot, so the persistent
 audit log's `agent` field is unique only within a boot.
-
-`trace linux counts <pid>` prints each nonzero syscall counter as
-`<number> <name> <count>` for a live Linux process. Enable counting first with
-`trace linux on <pid>`; `trace linux off` stops tracing. These counters measure
-kernel entries: calls answered by the vDSO do not increment them. Every Linux
-exec receives `[vvar]` and `[vdso]` mappings and `AT_SYSINFO_EHDR`; the boot line
-`INFO  vdso: clock <tsc|off>, getcpu <rdpid|rdtscp|syscall>` reports which fast
-paths were enabled. Unsupported clocks and operations use the syscall fallback.

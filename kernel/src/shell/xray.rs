@@ -3,6 +3,7 @@
 //!
 //! - `trace linux on [pid]` / `trace linux off`: toggle the global Linux
 //!   workload trace filter (`Stream::Linux`, off by default).
+//! - `trace linux counts <pid>`: nonzero syscall counters for a live process.
 //!
 //! - `trace xray <cpu> [since]`: CPU `cpu`'s X-ray events from sequence
 //!   number `since` on (the newest 16 without it), read as the `Trace`

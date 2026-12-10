@@ -752,34 +752,45 @@ def test_pdeathsig_and_procfs(boot, tmp_path):
     assert m.wait_exit(10) == EXIT_SUCCESS
 
 
-@pytest.mark.parametrize("cpu", ["qemu64", "max"])
-def test_vdso_clock_gettime_without_syscall(boot, tmp_path, cpu):
-    """Resolved vDSO calls avoid syscalls while a raw getppid control is counted."""
+@pytest.mark.parametrize("cpu,warp", [("qemu64", False), ("max", False), ("max", True)])
+def test_vdso_clock_gettime_without_syscall(boot, tmp_path, cpu, warp):
+    """Count all fast paths, or require clock syscalls after an injected TSC warp."""
     m = boot_with_virtio_rng(
         boot,
         "qemutest",
         cpu=cpu,
+        cmdline="lumen.tsc_warp=1000000000000000" if warp else "",
         extra=["-smp", "2"],
         devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),
     )
     m.expect(r"lumen> ", 60)
     expected = "(?:rdpid|rdtscp)" if cpu == "max" else "syscall"
-    assert re.search(rf"INFO  vdso: clock tsc, getcpu {expected}", m.output), m.output
+    clock = "off" if warp else "tsc"
+    assert re.search(rf"INFO  vdso: clock {clock}, getcpu {expected}", m.output), m.output
+    if warp:
+        assert "WARN  vdso: TSC warp of" in m.output, m.output
     confirmed_keys(m, ["alt", "f2"])
     expect_screen(m, r"\Alumen>\s*\Z")
     extra = " fast-getcpu" if cpu == "max" else ""
+    if warp:
+        extra += " expect-syscalls"
     type_confirmed(m, f"linux /usr/local/bin/m12_vdso{extra}\n")
     pid = int(expect_screen(m, r"^vdso: pid=(\d+) ready$", 30)[1])
     run(m, f"trace linux on {pid}")
     confirmed_keys(m, "\n")
-    expect_screen(m, r"^vdso: counted$", 120)
+    expect_screen(m, r"^vdso: counted syscalls expected$" if warp else r"^vdso: counted$", 120)
     out = run(m, f"trace linux counts {pid}")
     counts = {
         int(nr): int(count) for nr, count in re.findall(r"^(\d+) \w+ (\d+)$", out, re.MULTILINE)
     }
     assert counts.get(110, 0) >= 1000, out
-    for nr in [228, 96, 201, 229] + ([309] if cpu == "max" else []):
-        assert counts.get(nr, 0) < 10, out
+    for nr in [228, 96, 201, 229]:
+        if warp:
+            assert counts.get(nr, 0) >= 1000, out
+        else:
+            assert counts.get(nr, 0) < 10, out
+    if cpu == "max":
+        assert counts.get(309, 0) < 10, out
     confirmed_keys(m, "\n")
     expect_screen(m, r"^vdso: all checks passed$", 120)
     expect_screen(m, r"^linux: /usr/local/bin/m12_vdso exit=0 leaked_frames=-?\d+$", 30)

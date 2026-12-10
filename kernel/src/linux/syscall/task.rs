@@ -182,7 +182,6 @@ struct PreparedExec {
     name: crate::sched::TaskName,
     credential_facts: lumen_cred::ExecFile,
     aux_start: u64,
-    has_base: bool,
 }
 
 fn prepare_exec(
@@ -196,7 +195,6 @@ fn prepare_exec(
     let exe_location = file.source.location();
     let exec = crate::linux::exec::Exec::from_file(file, open_exec).map_err(|e| e.to_errno())?;
     let credential_facts = exec.credential_facts().map_err(|e| e.to_errno())?;
-    let has_base = exec.has_interp();
     let argc = argv.refs()?.len();
     let envc = envp.refs()?.len();
     let rlimit_as = current_process().vm_limits().rlimit_as;
@@ -221,7 +219,6 @@ fn prepare_exec(
             name,
             credential_facts,
             aux_start: program.aux_start(argc, envc),
-            has_base,
         },
         program,
     ))
@@ -255,7 +252,7 @@ fn commit_exec(prepared: PreparedExec) {
     if result.clear_pdeathsig {
         p.clear_pdeath_signals();
     }
-    prepared.space.set_exec_ids(prepared.aux_start, prepared.has_base, &result).expect("fresh initial stack");
+    prepared.space.set_exec_ids(prepared.aux_start, &result).expect("fresh initial stack");
     process::commit_unshare(prepared.files);
     process::finish_exec();
     current_process().complete_vfork();

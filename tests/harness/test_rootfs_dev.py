@@ -2904,6 +2904,8 @@ M11_PROGRAMS = {
     "m11_net": "tools/linux-m11/m11_net.c",
     "m11_mem": "tools/linux-m11/m11_mem.c",
 }
+# M12's vDSO probe (#718), in LINUX_TEST_BINS like the M11 programs.
+M12_PROGRAMS = {"m12_vdso": "tools/linux-m12/vdso_probe.c"}
 
 
 @pytest.mark.parametrize(
@@ -2920,6 +2922,7 @@ def test_make_rootfs_dev_rebuilds_after_a_lock_or_stager_change(tmp_path, newer)
         "linux/m8_post_m10",
         *(f"linux/{n}" for n in M9_PROGRAMS),
         *(f"linux/{n}" for n in M11_PROGRAMS),
+        *(f"linux/{n}" for n in M12_PROGRAMS),
         "deps/alpine-packages/.lock",
         "alpine-dev.ext4",
     ]
@@ -2954,6 +2957,7 @@ def test_make_rootfs_dev_rebuilds_after_a_lock_or_stager_change(tmp_path, newer)
                 ),
                 *(f"tools/linux-m9/{n}.rs" for n in ("common", *M9_PROGRAMS)),
                 *M11_PROGRAMS.values(),
+                *M12_PROGRAMS.values(),
             )
         )
         + 200

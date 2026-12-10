@@ -473,6 +473,7 @@ pub(crate) fn mount_ext4_with_outcome(
 /// the mounts that succeeded. `/dev/pts` and `/dev/shm` are devfs's fixed
 /// directories, present wherever `/dev` is mounted, on a read-only root too.
 pub fn init() {
+    #[cfg(feature = "ktest")]
     REALTIME_ANCHOR_AT_INIT.store(crate::time::realtime_anchor_ready(), core::sync::atomic::Ordering::Relaxed);
     page_cache::init_limits();
     let tmpfs_quota_bytes = page_cache::tmpfs_default_quota_bytes();
@@ -2357,4 +2358,5 @@ pub(crate) enum WritePos {
 }
 
 /// Whether the realtime anchor was published when VFS initialization began.
+#[cfg(feature = "ktest")]
 pub(crate) static REALTIME_ANCHOR_AT_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

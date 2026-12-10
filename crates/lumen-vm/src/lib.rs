@@ -2812,12 +2812,27 @@ mod special_tests {
             let mut map = VmaMap::new();
             let backing = Backing::Special { kind, offset: 0 };
             assert_eq!(map.map(MapPlace::Fixed(a), PAGE_SIZE, Prot::WRITE, backing), Err(VmError::Access));
+            assert_eq!(
+                map.map(MapPlace::Fixed(a), PAGE_SIZE, Prot::READ, Backing::Special { kind, offset: 1 }),
+                Err(VmError::Misaligned)
+            );
+            if kind == SpecialKind::Vvar {
+                assert_eq!(
+                    map.map(MapPlace::Fixed(a), PAGE_SIZE, Prot::READ | Prot::EXEC, backing),
+                    Err(VmError::Access)
+                );
+            }
             map.map(MapPlace::Fixed(a), PAGE_SIZE, Prot::READ, backing).unwrap();
+            let before = *map.find(a).unwrap();
             assert_eq!(map.protect(a, PAGE_SIZE, Prot::WRITE), Err(VmError::Access));
+            assert_eq!(*map.find(a).unwrap(), before);
             assert_eq!(
                 map.protect(a, PAGE_SIZE, Prot::READ | Prot::EXEC),
                 if kind == SpecialKind::Vvar { Err(VmError::Access) } else { Ok(()) }
             );
+            if kind == SpecialKind::Vvar {
+                assert_eq!(*map.find(a).unwrap(), before);
+            }
             let before = *map.find(a).unwrap();
             for dest in [a, a + 4 * PAGE_SIZE] {
                 assert_eq!(map.remap_to(a, PAGE_SIZE, dest, PAGE_SIZE, StackBounds::EMPTY), Err(VmError::InvalidRange));

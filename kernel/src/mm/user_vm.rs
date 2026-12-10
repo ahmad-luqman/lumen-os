@@ -699,7 +699,9 @@ fn set_all_locked(inner: &mut AddressSpaceInner, locked: bool) {
     let mut cursor = USER_MIN;
     while let Some(vma) = next_vma(&inner.vmas, cursor, USER_MAX) {
         cursor = vma.end;
-        inner.vmas.set_flag(vma.start, vma.len(), VmaFlags::LOCKED, locked).expect("existing VMA");
+        if !matches!(vma.backing, Backing::Special { .. }) {
+            inner.vmas.set_flag(vma.start, vma.len(), VmaFlags::LOCKED, locked).expect("existing VMA");
+        }
     }
     sync_writable_vmas(inner);
 }
@@ -3013,7 +3015,10 @@ impl AddressSpace {
 
         if matches!(vma.backing, Backing::Special { .. }) {
             return match self.map_special(&vma, page_va) {
+                // Anon is the trace category for non-file refaults, including special frames.
                 Ok(()) => FaultResult::Resolved(Resolution::Anon),
+                Err(UserVmError::OutOfMemory) => FaultResult::OutOfMemory,
+                Err(UserVmError::Vm(VmError::NoMem)) => FaultResult::BudgetExceeded,
                 Err(_) => FaultResult::Invalid,
             };
         }
@@ -3585,13 +3590,7 @@ impl AddressSpace {
     /// found by its key, never by position (the vector's layout changes:
     /// `AT_SYSINFO_EHDR` and `AT_BASE` are optional), and must be present
     /// exactly once before `AT_NULL`, or the call fails without writing.
-    /// `has_base` is kept for the callers; the scan doesn't need it.
-    pub(crate) fn set_exec_ids(
-        &self,
-        aux_start: u64,
-        _has_base: bool,
-        result: &lumen_cred::ExecResult,
-    ) -> Result<(), UserVmError> {
+    pub(crate) fn set_exec_ids(&self, aux_start: u64, result: &lumen_cred::ExecResult) -> Result<(), UserVmError> {
         use lumen_elf::stack::{AT_EGID, AT_EUID, AT_GID, AT_NULL, AT_SECURE, AT_UID};
         /// More pairs than lumen-elf ever emits: a missing `AT_NULL` is an error.
         const MAX_PAIRS: u64 = 64;
@@ -6416,15 +6415,29 @@ impl AddressSpace {
         let extra: u64 = inner
             .vmas
             .overlapping(start, end)
-            .filter(|v| !v.flags.contains(VmaFlags::LOCKED))
+            .filter(|v| !v.flags.contains(VmaFlags::LOCKED) && !matches!(v.backing, Backing::Special { .. }))
             .map(|v| v.end.min(end) - v.start.max(start))
             .sum();
         if locked && inner.vmas.locked_bytes().saturating_add(extra) > limit {
             return Err(errno::ENOMEM);
         }
-        inner.vmas.set_flag(start, end - start, VmaFlags::LOCKED, locked).map_err(|_| errno::ENOMEM)?;
+        let mut cursor = start;
+        while let Some(vma) = next_vma(&inner.vmas, cursor, end) {
+            cursor = vma.end;
+            if !matches!(vma.backing, Backing::Special { .. }) {
+                let a = start.max(vma.start);
+                let b = end.min(vma.end);
+                inner.vmas.set_flag(a, b - a, VmaFlags::LOCKED, locked).map_err(|_| errno::ENOMEM)?;
+            }
+        }
         sync_writable_vmas(&mut inner);
-        if locked && !onfault && inner.vmas.overlapping(start, end).any(|v| v.prot.is_none()) {
+        if locked
+            && !onfault
+            && inner
+                .vmas
+                .overlapping(start, end)
+                .any(|v| v.prot.is_none() && !matches!(v.backing, Backing::Special { .. }))
+        {
             return Err(errno::ENOMEM);
         }
         Ok(())
@@ -6436,7 +6449,10 @@ impl AddressSpace {
             return Err(errno::EPERM);
         }
         let mut inner = self.inner.lock();
-        if current && inner.vmas.iter().map(Vma::len).sum::<u64>() > limit {
+        if current
+            && inner.vmas.iter().filter(|v| !matches!(v.backing, Backing::Special { .. })).map(Vma::len).sum::<u64>()
+                > limit
+        {
             return Err(errno::ENOMEM);
         }
         if current {
@@ -6645,6 +6661,11 @@ impl AddressSpace {
             let b = end.min(vma.end);
             if matches!(advice, general::MADV_DONTNEED | general::MADV_COLD | general::MADV_PAGEOUT)
                 && vma.flags.contains(VmaFlags::LOCKED)
+            {
+                return Err(errno::EINVAL);
+            }
+            if advice == general::MADV_DONTFORK
+                && matches!(vma.backing, Backing::Special { kind: SpecialKind::Vvar, .. })
             {
                 return Err(errno::EINVAL);
             }
@@ -9738,7 +9759,7 @@ impl AddressSpace {
             let frame = frames.get(index).and_then(Option::as_ref).ok_or(UserVmError::InvalidArg)?;
             // SAFETY: the permanent reference is protected by the frames lock.
             // Special VMAs can never be writable.
-            unsafe { frame::UserFrame::share_leaf(frame.frame()) }.ok_or(UserVmError::OutOfMemory)?
+            unsafe { frame::UserFrame::share_leaf(frame.frame()) }.ok_or(UserVmError::InvalidArg)?
         };
         let mut reservation = self.reserve(1).map_err(map_error_vm)?;
         // SAFETY: caller holds Lock 1, the leaf is absent, and the counted
@@ -9755,6 +9776,9 @@ pub(crate) fn test_vdso_mappings_and_lifetime() -> crate::ktest::TestResult {
     kassert_eq!(check_layout(&clash, &[], USER_STACK_BOTTOM, true), Err(UserVmError::Layout(LayoutClash::VdsoOverlap)));
     kassert_eq!(check_layout(&[], &clash, USER_STACK_BOTTOM, true), Err(UserVmError::Layout(LayoutClash::VdsoOverlap)));
     kassert_eq!(check_layout(&clash, &[], USER_STACK_BOTTOM, false), Ok(()));
+    let clash = [MappedRange { start: VDSO_BASE, end: VDSO_BASE + PAGE_SIZE, perm: Perm::RX }];
+    kassert_eq!(check_layout(&clash, &[], USER_STACK_BOTTOM, true), Err(UserVmError::Layout(LayoutClash::VdsoOverlap)));
+    kassert_eq!(check_layout(&[], &clash, USER_STACK_BOTTOM, true), Err(UserVmError::Layout(LayoutClash::VdsoOverlap)));
     let frames = {
         let storage = SPECIAL_FRAMES.lock();
         core::array::from_fn::<_, 3, _>(|i| storage[i].as_ref().unwrap().frame())
@@ -9793,6 +9817,32 @@ pub(crate) fn test_vdso_mappings_and_lifetime() -> crate::ktest::TestResult {
         kassert_eq!(copy_from_user(&mut aux, prog.aux_start(0, 0)), Ok(()));
         kassert_eq!(u64::from_le_bytes(aux[..8].try_into().unwrap()), lumen_elf::stack::AT_SYSINFO_EHDR);
         kassert_eq!(u64::from_le_bytes(aux[8..].try_into().unwrap()), VDSO_BASE);
+        kassert!(crate::user::copy_to_user(VVAR_BASE, &[1]).is_err());
+        kassert!(crate::user::copy_to_user(VDSO_BASE, &[1]).is_err());
+        kassert_eq!(
+            parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DONTFORK as i32),
+            Err(errno::EINVAL)
+        );
+        // [vvar] and [vdso] only: the page below MMAP_TOP is unmapped, and mlock over a hole is ENOMEM.
+        let special_len = VDSO_BASE + VDSO_PAGES as u64 * PAGE_SIZE - VVAR_BASE;
+        kassert_eq!(parent.mlock(VVAR_BASE, special_len, true, 1), Ok(()));
+        kassert_eq!(parent.vm_status().locked_bytes, 0);
+        let ordinary_bytes = parent
+            .inner
+            .lock()
+            .vmas
+            .iter()
+            .filter(|v| !matches!(v.backing, Backing::Special { .. }))
+            .map(Vma::len)
+            .sum::<u64>();
+        kassert_eq!(parent.mlockall(true, false, ordinary_bytes), Ok(()));
+        kassert_eq!(parent.vm_status().locked_bytes, ordinary_bytes);
+        for addr in [VVAR_BASE, VDSO_BASE] {
+            kassert!(!parent.inner.lock().vmas.find(addr).unwrap().flags.contains(VmaFlags::LOCKED));
+        }
+        kassert_eq!(parent.madvise(VDSO_BASE, VDSO_BASE + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert!(parent.handle_page_fault(VDSO_BASE, 0).is_resolved());
+        parent.munlockall();
         let maps = parent.format_maps_text();
         kassert!(maps.lines().any(|l| l.contains("r-xp") && l.ends_with("[vdso]")));
         kassert!(maps.lines().any(|l| l.contains("r--p") && l.ends_with("[vvar]")));
@@ -9866,3 +9916,43 @@ pub(crate) fn test_vdso_mappings_and_lifetime() -> crate::ktest::TestResult {
     }
     Ok(())
 }
+
+crate::ktest!(
+    fn set_exec_ids_rejects_bad_auxv_without_writes() {
+        use crate::kassert_eq;
+        use lumen_elf::stack::{AT_EGID, AT_EUID, AT_GID, AT_NULL, AT_SECURE, AT_UID};
+        let elf = build_relro_test_elf();
+        let (space, program) = AddressSpace::from_elf(&elf, &[], &[], b"auxv", [0; 16]).map_err(|_| "ELF")?;
+        let result = lumen_cred::ExecResult {
+            creds: lumen_cred::Creds::root(),
+            secure: true,
+            dumpable: true,
+            clear_pdeathsig: false,
+        };
+        let at = program.rsp - 2048;
+        for bad in 0..3 {
+            let mut bytes = [0xa5u8; 64 * 16];
+            for (i, key) in [AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE, AT_NULL].into_iter().enumerate() {
+                let key = match (bad, i) {
+                    (0, 1) => AT_UID,
+                    (1, 4) => 0x1234,
+                    (2, 5) => 0x1234,
+                    _ => key,
+                };
+                bytes[i * 16..i * 16 + 8].copy_from_slice(&key.to_ne_bytes());
+            }
+            {
+                let _inner = space.inner.lock();
+                space.write_mapped_bytes_locked(at, &bytes).map_err(|_| "write auxv")?;
+            }
+            kassert_eq!(space.set_exec_ids(at, &result), Err(UserVmError::InvalidArg));
+            let mut after = [0u8; 64 * 16];
+            {
+                let _inner = space.inner.lock();
+                space.read_mapped_bytes_locked(at, &mut after).map_err(|_| "read auxv")?;
+            }
+            kassert_eq!(after, bytes);
+        }
+        Ok(())
+    }
+);

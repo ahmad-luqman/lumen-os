@@ -1447,6 +1447,17 @@ def test_vdso_shipped_image(vdso_image):
         "size",
         "export",
         "alias",
+        "rela_tag",
+        "object",
+        "notype",
+        "export_bounds",
+        "dynamic_note",
+        "load_vaddr",
+        "load_bounds",
+        "dynamic_bounds",
+        "versym",
+        "version_flags",
+        "nchain",
     ],
 )
 def test_vdso_rejects_bad_elf(vdso_image, change):
@@ -1460,14 +1471,44 @@ def test_vdso_rejects_bad_elf(vdso_image, change):
     sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + 64 * i) for i in range(shnum)]
     sym = next(s for s in sections if s[1] == 11)
     dyn = next(s for s in sections if s[1] == 6)
-    if change == "type":
+    tags = dict(struct.unpack_from("<qQ", data, off) for off in range(dyn[4], dyn[4] + dyn[5], 16))
+    if change == "rela_tag":
+        off = next(
+            off
+            for off in range(dyn[4], dyn[4] + dyn[5], 16)
+            if struct.unpack_from("<q", data, off)[0] == 0
+        )
+        struct.pack_into("<qQ", data, off, 7, 1)
+    elif change in ("object", "notype"):
+        data[sym[4] + 24 + 4] = 0x10 | (1 if change == "object" else 0)
+    elif change == "export_bounds":
+        struct.pack_into("<Q", data, sym[4] + 24 + 8, len(data) + 1)
+    elif change == "dynamic_note":
+        struct.pack_into("<I", data, phoff + 56, 4)
+    elif change == "load_vaddr":
+        struct.pack_into("<Q", data, phoff + 16, 0x1000)
+    elif change == "load_bounds":
+        memsz = struct.unpack_from("<Q", data, phoff + 40)[0]
+        struct.pack_into("<Q", data, phoff + 32, memsz + 1)
+    elif change == "dynamic_bounds":
+        struct.pack_into("<Q", data, phoff + 56 + 8, len(data) + 1)
+    elif change == "nchain":
+        struct.pack_into("<I", data, tags[4] + 4, sym[5] // 24 - 1)
+    elif change == "version_flags":
+        off = tags[0x6FFFFFFC]
+        while struct.unpack_from("<H", data, off + 2)[0] & 1:
+            off += struct.unpack_from("<I", data, off + 16)[0]
+        struct.pack_into("<H", data, off + 2, 1)
+    elif change == "type":
         struct.pack_into("<H", data, 16, 2)
     elif change == "writable":
         struct.pack_into("<I", data, phoff + 4, 7)
     elif change == "load_count":
         struct.pack_into("<I", data, phoff + 56, 1)
-    elif change in ("hash", "gnu_hash", "version"):
-        tag = {"hash": 4, "gnu_hash": 0x6FFFFEF5, "version": 0x6FFFFFFC}[change]
+    elif change in ("hash", "gnu_hash", "version", "versym"):
+        tag = {"hash": 4, "gnu_hash": 0x6FFFFEF5, "version": 0x6FFFFFFC, "versym": 0x6FFFFFF0}[
+            change
+        ]
         for off in range(dyn[4], dyn[4] + dyn[5], 16):
             if struct.unpack_from("<Q", data, off)[0] == tag:
                 struct.pack_into("<Q", data, off, 0x70001234)
@@ -1531,3 +1572,12 @@ def test_vdso_accepts_fenced_reads_and_small_stack(vdso_image):
     assert audit.check_vdso(data, dis) == []
     separated = dis.replace("1007: rdtsc", "1006: nop\n1007: rdtsc")
     assert any(f.check == "vdso-fence" for f in audit.check_vdso(data, separated))
+
+
+def test_vdso_rejects_wrong_vvar_reach(vdso_image):
+    data, _ = vdso_image
+    assert any(
+        f.check == "vdso-vvar"
+        for f in audit.check_vdso(data, " 100: leaq -0x2107(%rip), %rax # 0xffffffffffffe000")
+    )
+    assert not audit.check_vdso(data, " 100: leaq -0x1107(%rip), %rax # 0xfffffffffffff000")

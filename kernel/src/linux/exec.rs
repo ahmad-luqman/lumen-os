@@ -338,9 +338,6 @@ impl Exec {
             },
         })
     }
-    pub(crate) fn has_interp(&self) -> bool {
-        self.interp.is_some()
-    }
 
     /// The actual main-image mount and inode, retained across namespace changes.
     pub fn exe_location(&self) -> Option<lumen_vfs::Path> {
@@ -957,13 +954,24 @@ crate::ktest!(
                 kassert_eq!(p.creds().caps().permitted, caps);
                 let (space, program) =
                     exec.load_seeded(&[b"cred-exec"], &[], b"/tmp/cred-exec", [1; 16]).map_err(|_| "load")?;
-                space.set_exec_ids(program.rsp + 32, false, &result).map_err(|_| "patch auxv")?;
+                let space = Arc::new(space);
                 let previous = p.address_space().ok_or("previous mm")?;
                 assert!(previous.add_user());
-                process::replace_current_mm(Arc::new(space));
+                process::replace_current_mm(space.clone());
+                let before = read_test_auxv(program.rsp);
+                let patched = space.set_exec_ids(program.rsp + 32, &result);
                 let aux = read_test_auxv(program.rsp);
                 process::replace_current_mm(previous);
+                let before = before?;
+                patched.map_err(|_| "patch auxv")?;
                 let aux = aux?;
+                kassert_eq!(before.len(), aux.len());
+                for (old, new) in before.iter().zip(&aux) {
+                    kassert_eq!(old.0, new.0);
+                    if !matches!(old.0, AT_UID | AT_EUID | AT_GID | AT_EGID | AT_SECURE) {
+                        kassert_eq!(old, new);
+                    }
+                }
                 for (key, value) in [
                     (AT_UID, result.creds.uids().real as u64),
                     (AT_EUID, euid as u64),

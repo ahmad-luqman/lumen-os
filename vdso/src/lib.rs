@@ -2,8 +2,8 @@
 #![no_std]
 
 use core::arch::{asm, global_asm};
-use lumen_time::vvar::{CLOCK_OK, GETCPU_RDPID, GETCPU_RDTSCP, realtime};
-use lumen_time::{Clock, VvarData};
+use lumen_time::VvarData;
+use lumen_time::vvar::{GETCPU_RDPID, GETCPU_RDTSCP, clock_available, clock_time};
 
 global_asm!(
     ".weak clock_gettime",
@@ -64,22 +64,9 @@ fn syscall(nr: u64, a: u64, b: u64, c: u64) -> i64 {
 }
 
 #[inline(always)]
-fn clock(realtime_clock: bool) -> Option<(u64, u64)> {
+fn clock(id: i32) -> Option<(u64, u64)> {
     let (value, ticks) = vvar().read(rdtsc);
-    if value.flags & CLOCK_OK == 0 {
-        return None;
-    }
-    let ns = Clock::new(value.tsc_hz)?.ns(ticks);
-    Some(if realtime_clock {
-        realtime(ns, value.realtime_sec, value.realtime_mono_ns)
-    } else {
-        (ns / 1_000_000_000, ns % 1_000_000_000)
-    })
-}
-
-#[inline(always)]
-fn served(id: i32) -> bool {
-    matches!(id, 0 | 1 | 4 | 5 | 6 | 7)
+    clock_time(value, ticks, id)
 }
 
 /// Read a supported clock, or forward the same arguments to Linux.
@@ -87,9 +74,7 @@ fn served(id: i32) -> bool {
 /// `out` must be writable for a timespec; a bad user pointer faults.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vdso_clock_gettime(id: i32, out: *mut Timespec) -> i32 {
-    if served(id)
-        && let Some((sec, nsec)) = clock(matches!(id, 0 | 5))
-    {
+    if let Some((sec, nsec)) = clock(id) {
         // SAFETY: the caller supplies writable user storage, as required by the ABI.
         unsafe {
             out.write(Timespec { sec: sec as i64, nsec: nsec as i64 });
@@ -105,7 +90,7 @@ pub unsafe extern "C" fn __vdso_clock_gettime(id: i32, out: *mut Timespec) -> i3
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vdso_gettimeofday(out: *mut Timeval, tz: *mut u8) -> i32 {
     if tz.is_null()
-        && let Some((sec, nsec)) = clock(true)
+        && let Some((sec, nsec)) = clock(0)
     {
         if !out.is_null() {
             // SAFETY: a non-null output is writable by the caller's ABI contract.
@@ -123,7 +108,7 @@ pub unsafe extern "C" fn __vdso_gettimeofday(out: *mut Timeval, tz: *mut u8) -> 
 /// Non-null `out` must be writable for an i64.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vdso_time(out: *mut i64) -> i64 {
-    if let Some((sec, _)) = clock(true) {
+    if let Some((sec, _)) = clock(0) {
         if !out.is_null() {
             // SAFETY: a non-null output is writable by the caller's ABI contract.
             unsafe {
@@ -140,7 +125,7 @@ pub unsafe extern "C" fn __vdso_time(out: *mut i64) -> i64 {
 /// Non-null `out` must be writable for a timespec.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __vdso_clock_getres(id: i32, out: *mut Timespec) -> i32 {
-    if served(id) && clock(false).is_some() {
+    if clock_available(vvar().read(|| 0).0, id) {
         if !out.is_null() {
             // SAFETY: a non-null output is writable by the caller's ABI contract.
             unsafe {

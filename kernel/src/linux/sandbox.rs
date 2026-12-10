@@ -56,7 +56,7 @@ fn load_initial(
         )
         .map_err(|e| format!("{e}"))?;
     space
-        .set_exec_ids(program.aux_start(argv.len(), envp.len()), exec.has_interp(), &result)
+        .set_exec_ids(program.aux_start(argv.len(), envp.len()), &result)
         .map_err(|_| String::from("initial stack failed"))?;
     p.update_creds(|_| Ok((result.creds.clone(), ()))).map_err(|_| String::from("initial exec credentials"))?;
     process::set_exe_path(exec.exe_path());

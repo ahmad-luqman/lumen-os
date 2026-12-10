@@ -143,6 +143,8 @@ $(M11_LINUX_OUT): $(BUILD)/linux/%: tools/linux-m11/%.rs $(BUILD)/deps/alpine-mi
 
 # Every Linux test binary: built by `build`, staged by both images.
 $(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem $(BUILD)/linux/m11_undo: $(BUILD)/linux/%: tools/linux-m11/%.c
+$(BUILD)/linux/m12_vdso: tools/linux-m12/vdso_probe.c
+$(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem $(BUILD)/linux/m11_undo $(BUILD)/linux/m12_vdso:
 	@mkdir -p $(BUILD)/linux
 	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -157,7 +159,7 @@ $(BUILD)/gui/wl_probe: tools/linux-m12/wl_probe.c
 	@mkdir -p $(BUILD)/gui
 	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
 
-LINUX_TEST_BINS := $(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_xray $(BUILD)/linux/m11_undo $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7_vfs $(BUILD)/linux/libm7.so $(M8_LINUX_OUT) $(BUILD)/linux/m8_post_m10 $(M9_LINUX_OUT) $(M11_LINUX_OUT) $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem
+LINUX_TEST_BINS := $(BUILD)/linux/m12_vdso $(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_xray $(BUILD)/linux/m11_undo $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7_vfs $(BUILD)/linux/libm7.so $(M8_LINUX_OUT) $(BUILD)/linux/m8_post_m10 $(M9_LINUX_OUT) $(M11_LINUX_OUT) $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem
 
 # Two kernels: the normal one (the shells) and the in-kernel test build.
 # `| apps`: built first (order-only: the kernel rebuilds when cargo says).
@@ -260,6 +262,7 @@ test-host: ## Host-side unit tests (Rust crates + harness self-tests)
 	cargo test
 	# The stacks tests again, optimized: compiler-reordering mistakes in the seqlock are likelier to surface.
 	cargo test --release -p lumen-mm stacks
+	cargo test --release -p lumen-time vvar
 	@printf '{%s}\n' "$$(ls crates | sed 's/.*/"&": true/' | paste -sd, -)" > $(RESULTS)/cargo.json
 	uv run --frozen pytest tests/harness -q --junitxml=$(RESULTS)/harness.xml
 
@@ -462,16 +465,17 @@ rootfs-gui-apps: $(BUILD)/alpine-gui-apps.ext4 ## Build the deterministic Alpine
 
 # M12 vDSO (#718): a separate PIE workspace, linked without runtime relocations.
 VDSO_IMAGE := $(BUILD)/vdso/lumen-vdso.so
-VDSO_SRCS := $(shell find vdso crates/lumen-time -name '*.rs' -o -name '*.toml' -o -name '*.ld' -o -name '*.sh')
+VDSO_SRCS := $(shell find vdso crates/lumen-time -name '*.rs' -o -name '*.toml' -o -name '*.ld' -o -name '*.sh') vdso/Cargo.lock
+# RUSTFLAGS intentionally replaces the kernel flags from .cargo/config.toml.
 $(VDSO_IMAGE): $(VDSO_SRCS) rust-toolchain.toml
-	env RUSTFLAGS='-C relocation-model=pie -C code-model=small -C relro-level=off' cargo build --manifest-path vdso/Cargo.toml --target $(TARGET) --target-dir target/vdso --release
-	bash vdso/link.sh
+	env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS='-C relocation-model=pie -C code-model=small -C relro-level=off' cargo build --manifest-path vdso/Cargo.toml --target $(TARGET) --target-dir target/vdso --release
+	bash vdso/link.sh "$@" "target/vdso/$(TARGET)/release/liblumen_vdso.a"
 
 $(BUILD)/lumen-kernel $(BUILD)/lumen-kernel-ktest: $(VDSO_IMAGE)
 .PHONY: vdso-lint vdso-fmt vdso-fmt-check
 lint: $(VDSO_IMAGE) vdso-lint
 vdso-lint: $(VDSO_IMAGE)
-	env RUSTFLAGS='-C relocation-model=pie -C code-model=small -C relro-level=off' cargo clippy --manifest-path vdso/Cargo.toml --target $(TARGET) --target-dir target/vdso --release -- -D warnings
+	env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS='-C relocation-model=pie -C code-model=small -C relro-level=off' cargo clippy --manifest-path vdso/Cargo.toml --target $(TARGET) --target-dir target/vdso --release -- -D warnings
 audit: $(VDSO_IMAGE)
 fmt: vdso-fmt
 vdso-fmt:
@@ -480,11 +484,5 @@ fmt-check: vdso-fmt-check
 vdso-fmt-check:
 	cd vdso && cargo fmt --all -- --check
 
-LINUX_TEST_BINS += $(BUILD)/linux/m12_vdso
-build: $(VDSO_IMAGE) $(BUILD)/linux/m12_vdso
-$(BUILD)/linux/m12_vdso: tools/linux-m12/vdso_probe.c
-	@mkdir -p $(@D)
-	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
-$(BUILD)/alpine-rootfs.ext4: $(BUILD)/linux/m12_vdso
 # Harness vDSO audit tests inspect the linked artifact, just as the flag audit does.
 test-host: $(VDSO_IMAGE)
