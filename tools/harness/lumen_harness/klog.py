@@ -193,6 +193,7 @@ HOST_TIMED = (
             "WARN  blk: 0000:00:04.0: the device needs a reset (status 0x4f) (2 DMA runs leaked); device retired",
             "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 120000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
             "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 8, used 8, status 0x0f, missed interrupts 0)",
+            "WARN  blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 9, used 10, status 0x0f, missed interrupts 0)",
             "ERROR blk: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
             "WARN  snap: 0000:00:04.0: request flush sector 0 still waiting after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
             "WARN  blk: 0000:00:04.0: request trim sector 0 still waiting after 5000 ms (avail 9, used 8, status 0x0f, missed interrupts 0)",
@@ -202,7 +203,8 @@ HOST_TIMED = (
         ),
         "host disk I/O can exceed 5 s even while the vCPU runs (#688); the driver keeps waiting, "
         "and the blk_slow_request_warns_and_completes and blk_unanswered_request_retires_at_the_bound "
-        "ktests check warning and retirement with a synthetic clock; retirement stays unexpected",
+        "ktests check warning and retirement with a synthetic clock; retirement stays unexpected. "
+        "avail == used fails closed on purpose: it does not show an outstanding request",
         holds=lambda m, _accel: (int(m["avail"]) - int(m["used"])) & 0xFFFF == 1,
     ),
     HostTimed(

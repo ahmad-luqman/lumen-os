@@ -15,6 +15,8 @@ milestone = "M7"
 tests = [
     "ktest:lumen_kernel::blk::virtio_blk_reads_writes_flushes_and_checks_bounds",
     "ktest:lumen_kernel::blk::virtio_blk::blk_slow_request_warns_and_completes",
+    "ktest:lumen_kernel::blk::virtio_blk::blk_completion_during_indices_read_does_not_warn",
+    "cargo:lumen-pci",
     "ktest:lumen_kernel::blk::virtio_blk::blk_unanswered_request_retires_at_the_bound",
     "ktest:lumen_kernel::blk::virtio_blk::blk_stage_two_recovers_a_missed_interrupt",
     "ktest:lumen_kernel::blk::virtio_blk::blk_stage_two_observes_fault_at_next_poll",

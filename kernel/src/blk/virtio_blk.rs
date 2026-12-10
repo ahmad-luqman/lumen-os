@@ -18,7 +18,7 @@ use zerocopy::IntoBytes;
 use crate::drivers::Driver;
 use crate::pci::{self, DeviceInfo, DeviceResources};
 use crate::sync::{SleepMutex, SpinLock};
-use crate::virtio::{self, Doorbell, ProbeError, StatusHandle, VirtioHal, VirtioTransport, WaitError};
+use crate::virtio::{self, Doorbell, MissedRule, ProbeError, StatusHandle, VirtioHal, VirtioTransport, WaitError};
 
 /// Maximum number of bound `virtio-blk` devices (each holds one static MSI-X [`Doorbell`]).
 #[allow(dead_code)]
@@ -375,15 +375,19 @@ impl VirtioBlkDevice {
         let bell = &BELLS[self.slot];
         #[cfg(feature = "ktest")]
         let bell = self.wait_bell.unwrap_or(bell);
-        // Every stage uses the same wait code, clock, bell and absolute start.
-        let wait_stage = |deadline, ready: &mut dyn FnMut() -> bool| {
-            self.status.wait_for_deadline(bell, start, deadline, ready, now)
+        // Every stage shares the clock, bell, absolute start and missed-interrupt history.
+        let mut rule = MissedRule::default();
+        let mut wait_stage = |deadline, ready: &mut dyn FnMut() -> bool| {
+            self.status.wait_for_deadline(bell, &mut rule, start, deadline, ready, now)
         };
         let timeout = start.saturating_add(timeout_ns);
         let mut deadline = start.saturating_add(warn_ns).min(timeout);
         match wait_stage(deadline, &mut ready) {
             Err(WaitError::Timeout { status, .. }) => {
                 let indices = indices();
+                if ready() {
+                    return Ok(());
+                }
                 let avail = indices.as_ref().map_or(&"?" as &dyn core::fmt::Display, |(a, _)| a);
                 let used = indices.as_ref().map_or(&"?" as &dyn core::fmt::Display, |(_, u)| u);
                 let addr = self.addr;
@@ -415,7 +419,7 @@ impl VirtioBlkDevice {
         sector: u64,
         leaked: usize,
     ) -> Result<&'a mut Inner, BlockError> {
-        let inner = guard.as_mut().ok_or(BlockError::DeviceFailed)?;
+        let inner = guard.as_mut().expect("caller posted buffers on the live queue under this guard");
         let result = self.wait_request(kind, sector, || inner.queue.can_pop(), || inner.transport.queue_indices(QUEUE));
         self.finish_wait(guard, leaked, result)?;
         // Only an error takes the inner out of the guard.
@@ -604,13 +608,14 @@ mod wait_tests {
     pub static CLOCK: AtomicU64 = AtomicU64::new(0);
     pub static STATUS: AtomicU8 = AtomicU8::new(0x0f);
     pub const TICK: u64 = 1_000_000;
+    pub const BASE: u64 = 1000 * TICK;
 
     fn now() -> u64 {
         CLOCK.fetch_add(TICK, Ordering::Relaxed)
     }
 
     pub fn device(function: u8) -> VirtioBlkDevice {
-        CLOCK.store(0, Ordering::Relaxed);
+        CLOCK.store(BASE, Ordering::Relaxed);
         STATUS.store(0x0f, Ordering::Relaxed);
         VirtioBlkDevice {
             slot: MAX_BLK_DEVICES - 1,
@@ -663,6 +668,14 @@ crate::ktest!(
         real.flush().map_err(|_| "flush for wait wiring")?;
         kassert_eq!(*LAST_WAIT.lock(), Some(("flush", 0, bounds)));
         kassert_eq!(*LAST_LEAKED.lock(), Some(2));
+        // Mutants: pass lba instead of cur_lba to either chunk's wait.
+        let mut chunks = alloc::vec![0; 2 * BLOCK_SIZE];
+        *LAST_WAIT.lock() = None;
+        real.read_sectors(5, &mut chunks).map_err(|_| "two-chunk read for wait wiring")?;
+        kassert_eq!(*LAST_WAIT.lock(), Some(("read", 13, bounds)));
+        *LAST_WAIT.lock() = None;
+        real.write_sectors(5, &chunks).map_err(|_| "two-chunk write for wait wiring")?;
+        kassert_eq!(*LAST_WAIT.lock(), Some(("write", 13, bounds)));
         // Pin production policy; the injected clock scales seconds to ms.
         kassert_eq!(BLK_REQUEST_WARN_NS, 5_000_000_000);
         kassert_eq!(BLK_REQUEST_TIMEOUT_NS, 120_000_000_000);
@@ -672,13 +685,15 @@ crate::ktest!(
             kassert_eq!(dev.wait_request(kind, 16, || true, || panic!("completed request warned")), Ok(()));
             kassert!(!wait_tests::log().contains(&format!("{}: request {kind} sector 16", dev.addr)));
             BELLS[dev.slot].ktest_set_missed(2);
-            CLOCK.store(0, Ordering::Relaxed);
+            CLOCK.store(BASE, Ordering::Relaxed);
             let mut warned = 0;
             let mut warned_at = 0;
+            // Mutants: start = 0, drop start from either deadline, or log
+            // uptime / the sub-deadline instead of elapsed completion time.
             let result = dev.wait_request(
                 kind,
                 17,
-                || CLOCK.load(Ordering::Relaxed) >= 20 * TICK,
+                || CLOCK.load(Ordering::Relaxed) >= BASE + 18 * TICK,
                 || {
                     warned += 1;
                     warned_at = CLOCK.load(Ordering::Relaxed);
@@ -689,7 +704,7 @@ crate::ktest!(
             kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 0, result), Ok(()));
             kassert!(!dev.is_failed());
             kassert_eq!(warned, 1);
-            kassert_eq!(warned_at, 6 * TICK); // one tick past the 5 ms clock read
+            kassert_eq!(warned_at, BASE + 6 * TICK); // one tick past the 5 ms clock read
             let log = wait_tests::log();
             let line = format!(
                 "WARN  blk: {}: request {kind} sector 17 still waiting after 5 ms (avail 7, used 6, status 0x0f, missed interrupts 2)\n",
@@ -698,7 +713,7 @@ crate::ktest!(
             kassert_eq!(log.matches(line.as_str()).count(), 1);
             kassert_eq!(log.matches(&format!("{}: request {kind} sector 17 still waiting", dev.addr)).count(), 1);
             kassert_eq!(
-                log.matches(&format!("INFO  blk: {}: request {kind} sector 17 completed after 20 ms\n", dev.addr))
+                log.matches(&format!("INFO  blk: {}: request {kind} sector 17 completed after 18 ms\n", dev.addr))
                     .count(),
                 1
             );
@@ -721,14 +736,14 @@ crate::ktest!(
             || {
                 warned_at = CLOCK.load(Ordering::Relaxed);
                 // Time spent producing the warning must not extend the final deadline.
-                CLOCK.store(40 * TICK, Ordering::Relaxed);
+                CLOCK.store(BASE + 40 * TICK, Ordering::Relaxed);
                 Some((8, 7))
             },
         );
-        kassert_eq!(warned_at, 6 * TICK);
+        kassert_eq!(warned_at, BASE + 6 * TICK);
         kassert_eq!(result, Err(WaitError::Timeout { waited_ns: 120 * TICK, status: 0x0f }));
         // Mutant: restarting both stage 2's start and budget after the warning.
-        kassert_eq!(CLOCK.load(Ordering::Relaxed), 121 * TICK);
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), BASE + 121 * TICK);
         kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 0, result), Err(BlockError::Timeout));
         kassert!(dev.is_failed());
         kassert_eq!(dev.flush(), Err(BlockError::DeviceFailed));
@@ -753,7 +768,7 @@ crate::ktest!(
             capped.wait_request("read", 25, || false, || None),
             Err(WaitError::Timeout { waited_ns: 12 * TICK, status: 0x0f })
         );
-        kassert_eq!(CLOCK.load(Ordering::Relaxed), 13 * TICK);
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), BASE + 13 * TICK);
 
         // Fault bits terminate on the next look in either stage.
         for status in [0x8f, 0x4f] {
@@ -764,7 +779,7 @@ crate::ktest!(
                     "read",
                     0,
                     || {
-                        if CLOCK.load(Ordering::Relaxed) >= fault_at {
+                        if CLOCK.load(Ordering::Relaxed) >= BASE + fault_at {
                             STATUS.store(status, Ordering::Relaxed);
                         }
                         false
@@ -778,7 +793,7 @@ crate::ktest!(
                     if status == 0x8f { WaitError::Failed { status } } else { WaitError::NeedsReset { status } };
                 kassert_eq!(result, Err(expected));
                 kassert_eq!(warnings, usize::from(fault_at != 0));
-                kassert_eq!(CLOCK.load(Ordering::Relaxed), fault_at.max(TICK));
+                kassert_eq!(CLOCK.load(Ordering::Relaxed), BASE + fault_at.max(TICK));
                 kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 0, result), Err(BlockError::DeviceFailed));
                 kassert!(dev.is_failed());
             }
@@ -797,12 +812,40 @@ crate::ktest!(
         let missed = BELL.missed();
         // Mutants: a single 120T stage, dropping the bell/MissedRule, or
         // polling relative to now instead of the original start.
-        let result = dev.wait_request("read", 21, || CLOCK.load(Ordering::Relaxed) >= 12 * TICK, || Some((1, 0)));
+        let result =
+            dev.wait_request("read", 21, || CLOCK.load(Ordering::Relaxed) >= BASE + 12 * TICK, || Some((1, 0)));
         kassert_eq!(result, Ok(()));
-        kassert_eq!(CLOCK.load(Ordering::Relaxed), 16 * TICK); // completion log reads 15T
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), BASE + 16 * TICK); // completion log reads 15T
         kassert_eq!(BELL.missed(), missed + 1);
         kassert_eq!(BELL.rings(), 0);
         kassert!(!dev.is_failed());
+
+        // Mutant: reset MissedRule between stages. Complete at stage 2's
+        // first look, after the post-indices recheck still found no answer.
+        let mut dev = wait_tests::device(5);
+        dev.wait_bell = Some(&BELL);
+        let indices_read = core::cell::Cell::new(false);
+        let mut after_indices = 0;
+        let missed = BELL.missed();
+        let result = dev.wait_request(
+            "read",
+            26,
+            || {
+                if indices_read.get() {
+                    after_indices += 1;
+                }
+                after_indices == 2
+            },
+            || {
+                indices_read.set(true);
+                Some((1, 0))
+            },
+        );
+        kassert_eq!(result, Ok(()));
+        kassert_eq!(after_indices, 2);
+        kassert_eq!(BELL.missed(), missed + 1);
+        kassert_eq!(BELL.rings(), 0);
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), BASE + 7 * TICK);
         Ok(())
     }
 );
@@ -821,7 +864,7 @@ crate::ktest!(
                 "write",
                 22,
                 || {
-                    if CLOCK.load(Ordering::Relaxed) >= 12 * TICK {
+                    if CLOCK.load(Ordering::Relaxed) >= BASE + 12 * TICK {
                         STATUS.store(status, Ordering::Relaxed);
                     }
                     false
@@ -830,7 +873,7 @@ crate::ktest!(
             );
             let expected = if status == 0x8f { WaitError::Failed { status } } else { WaitError::NeedsReset { status } };
             kassert_eq!(result, Err(expected));
-            kassert_eq!(CLOCK.load(Ordering::Relaxed), 15 * TICK);
+            kassert_eq!(CLOCK.load(Ordering::Relaxed), BASE + 15 * TICK);
             kassert_eq!(dev.finish_wait(&mut dev.state.lock(), 3, result), Err(BlockError::DeviceFailed));
             kassert!(dev.is_failed());
             kassert_eq!(BELL.rings(), 0);
@@ -843,14 +886,19 @@ crate::ktest!(
     fn blk_missing_indices_do_not_prevent_completion_or_retirement() {
         use crate::{kassert, kassert_eq};
         use wait_tests::*;
-        // Mutants: unwrap missing diagnostics, omit '?' or change the leaked
-        // count passed through finish_wait for read/write/flush.
+        // Mutants: unwrap missing diagnostics, omit '?' or change the given
+        // leaked count in the retirement message. Per-kind call-site counts
+        // are pinned by LAST_LEAKED in blk_slow_request_warns_and_completes.
         for (kind, leaked) in [("read", 3), ("write", 3), ("flush", 2)] {
             for complete in [true, false] {
                 let dev = wait_tests::device(7);
                 let sector = if complete { 23 } else { 24 };
-                let result =
-                    dev.wait_request(kind, sector, || complete && CLOCK.load(Ordering::Relaxed) >= 20 * TICK, || None);
+                let result = dev.wait_request(
+                    kind,
+                    sector,
+                    || complete && CLOCK.load(Ordering::Relaxed) >= BASE + 20 * TICK,
+                    || None,
+                );
                 let finished = dev.finish_wait(&mut dev.state.lock(), leaked, result);
                 kassert_eq!(finished, if complete { Ok(()) } else { Err(BlockError::Timeout) });
                 kassert_eq!(dev.is_failed(), !complete);
@@ -864,6 +912,32 @@ crate::ktest!(
                 }
             }
         }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn blk_completion_during_indices_read_does_not_warn() {
+        use crate::{kassert, kassert_eq};
+        use wait_tests::*;
+        let dev = wait_tests::device(0);
+        let ready = core::cell::Cell::new(false);
+        // Mutant: omit the post-indices ready check, logging a spurious
+        // warning and completion for a request already answered.
+        let result = dev.wait_request(
+            "read",
+            27,
+            || ready.get(),
+            || {
+                ready.set(true);
+                Some((9, 9))
+            },
+        );
+        kassert_eq!(result, Ok(()));
+        kassert!(ready.get());
+        kassert_eq!(CLOCK.load(Ordering::Relaxed), BASE + 6 * TICK);
+        kassert!(!wait_tests::log().contains(&format!("{}: request read sector 27", dev.addr)));
+        kassert!(!dev.is_failed());
         Ok(())
     }
 );

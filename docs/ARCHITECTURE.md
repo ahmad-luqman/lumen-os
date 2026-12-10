@@ -3335,15 +3335,15 @@ pub struct Driver {
   off, and its `PciTransport` leaked instead of dropped, so boot doesn't
   hang in that spin (not tested: QEMU's devices reset). A bounded wait
   (`StatusHandle::wait_for(bell, timeout, ready)`, below;
-  `StatusHandle::wait_for_deadline(bell, start, deadline, ready, now)` shares
-  an absolute start across stages; `wait_until`,
+  `StatusHandle::wait_for_deadline(bell, rule, start, deadline, ready, now)` shares
+  an absolute start and `MissedRule` across stages; `wait_until`,
   spinning, only for the ktests' made-up device) checks `ready` once more at
   the deadline, gives up when the status shows `DEVICE_NEEDS_RESET` (set
   by the device) or `FAILED` (set by a driver; all ones, a device gone or
   not decoding, shows as `FAILED`), seen at the next wake or the
   deadline, and otherwise returns a
-  timeout carrying the time waited and the status byte rather than
-  hanging.
+  timeout carrying the time waited (since `start` for `wait_for_deadline`)
+  and the status byte rather than hanging.
 - **Drop order.** DMA memory must not be freed under a live device: reset
   the transport before any queue is dropped. A driver keeps its queues in
   a struct field declared after the transport (fields drop in order) or
@@ -3452,8 +3452,10 @@ doesn't re-export them. Lumen supplies the transport and the `Hal`.
     derived from it (`StatusHandle`: `check_ready`, `wait_for`,
     `wait_for_deadline`). `VirtioTransport::queue_indices(queue)` snapshots
     the available and used ring indices only inside live DMA allocations,
-    returning `None` if either address cannot be resolved. Its 64-bit common
-    fields are read with two 32-bit volatile accesses (virtio 1.2 §4.1.3.1).
+    returning `None` for an unset queue or either address outside a live DMA
+    run. Ktest builds assert virtio-drivers' ring layout at the resolved
+    addresses. Its 64-bit common fields are read with two 32-bit volatile
+    accesses (virtio 1.2 §4.1.3.1).
     The common configuration offsets it uses are `lumen_pci::virtio::common`.
   - **One aliasing exception.** The crate holds the common configuration
     as a `UniqueMmioPointer` (safe-mmio: nothing else may access it), and
@@ -3899,11 +3901,15 @@ pub trait BlockDevice: Send + Sync {
     write or flush logs one warning with its PCI address, request kind,
     sector, available/used ring indices (`?` if unavailable), device status
     and the device's missed-interrupt count so far, then keeps waiting.
+    Completion is rechecked after the index snapshot: a request already
+    answered then returns without a warning or completion line.
     Stage 2 polls at `min(start + k * warn_ns, start + timeout_ns)` from
     the same absolute start, without repeating the warning. Each
     sub-deadline retains the completion recheck, missed-interrupt recovery
-    and fault-bit read: a lost interrupt or `FAILED`/`DEVICE_NEEDS_RESET`
-    is seen at the next wake or poll (at most 5 s, subject to scheduling).
+    and fault-bit read; one `MissedRule` spans all stages, including an
+    answer at the next stage's first look after a silent deadline. A lost
+    interrupt or `FAILED`/`DEVICE_NEEDS_RESET` is seen at the next wake or
+    poll (at most 5 s, subject to scheduling).
     A warned request that completes logs `INFO  blk: <addr>: request
     <kind> sector <n> completed after <ms> ms`; prompt completion logs none.
     Only at `BLK_REQUEST_TIMEOUT_NS = 120_000_000_000` (120 s from the
@@ -3914,11 +3920,11 @@ pub trait BlockDevice: Send + Sync {
     accepts that warning as host-timed only when the known ring indices
     show exactly one outstanding request (`(avail - used) & 0xffff == 1`).
     Multi-sector transfers are chunked at `<= 4 KiB`
-    (`BLOCK_SIZE`, 1 physical frame per data descriptor—preventing contiguous-frame
-    `VirtioHal::share` OOM panics under fragmentation and respecting any
-    `VIRTIO_BLK_F_SIZE_MAX >= 4096`). Each bound device uses **5 runs** in
-    `VirtioHal::TABLE` (2 persistent queue `Dma` runs + up to 3 transient
-    `Bounce` runs; the `virtio-blk` PR updates the budget comment in
+    (`BLOCK_SIZE`, 1 physical frame per data descriptor—preventing
+    contiguous-frame `VirtioHal::share` OOM panics under fragmentation and
+    respecting any `VIRTIO_BLK_F_SIZE_MAX >= 4096`). Each bound device uses
+    **5 runs** in `VirtioHal::TABLE` (2 persistent queue `Dma` runs + up to
+    3 transient `Bounce` runs; the `virtio-blk` PR updates the budget comment in
     `kernel/src/virtio.rs`).
   - **Completion validation (`used_len` check):** because `VirtioHal::share`
     zero-fills `DeviceToDriver` bounce buffers and `VIRTIO_BLK_S_OK == 0`, an
@@ -19132,20 +19138,31 @@ test server:
 **Block-request deadlines (#688).** The `blk::virtio_blk` ktests
 `blk_slow_request_warns_and_completes` and
 `blk_unanswered_request_retires_at_the_bound` pin the one-warning policy,
-slow-completion log, absolute budget, capped final poll and fault exits.
+slow-completion log (18 ms, between poll deadlines), absolute budget from
+a nonzero start, capped final poll and fault exits.
 The former also issues real read(5), write(5) and flush requests on the
 ktest scratch disk, recording their kind, sector, bounds and leaked-run
-budget, and checks the diagnostic's actual ring addresses and indices.
+budget through `LAST_WAIT`/`LAST_LEAKED`, and checks the diagnostic's actual
+ring addresses and indices. Two-chunk 8 KiB reads and writes from sector 5
+end with sector 13 in `LAST_WAIT`.
+`blk_completion_during_indices_read_does_not_warn` checks that completion
+during the index snapshot produces neither warning nor completion log.
 `blk_stage_two_recovers_a_missed_interrupt` and
 `blk_stage_two_observes_fault_at_next_poll` exercise the production stage
 code with a synthetic clock and a real `Doorbell`: its ktest clock adapter
 advances to the requested deadline and lets `WaitQueue` observe an expired
 deadline, so no wall-clock ceiling is asserted. These test polling and
-missed-interrupt accounting, not timer scheduling.
+missed-interrupt accounting, including an answer at stage 2's first look
+after a silent stage-1 deadline, not timer scheduling.
 `virtio::absolute_wait_preserves_start_and_rechecks_completion` pins elapsed
-time from an earlier start and the final completion recheck.
+time from an earlier start, the final completion recheck and synthetic
+clock progress even when the caller cannot block.
 `blk_missing_indices_do_not_prevent_completion_or_retirement` checks unknown
-indices and the retirement counts. The harness test
+indices and the retirement message; the per-kind leaked counts are pinned
+through `await_used` by the slow test's `LAST_LEAKED`. The host test
+`virtio::tests::common_queue_offsets_match_the_spec` in `lumen-pci` pins
+`QUEUE_SIZE`, `QUEUE_DESC`, `QUEUE_DRIVER`, `QUEUE_DEVICE` and the mapped
+common-configuration extent. The harness test
 `test_klog::test_blk_slow_warning_is_host_timed_on_every_accelerator` accepts
 only the slow warning with exactly one outstanding request; unknown indices,
 other levels/tags/kinds and retirement remain unexpected.

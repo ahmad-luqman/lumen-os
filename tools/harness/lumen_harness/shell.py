@@ -18,8 +18,9 @@ the result (`Output.logs`), from the prompt before the echo on. A WARN or
 ERROR line among them fails the run, unless the caller expects it
 (`allow`): it is something a test should see, and before #124 it showed up
 as output a test didn't expect. One a loaded host can cause on its own
-(`klog.HOST_TIMED`; a sound's late underrun or blk's slow-request warning
-can arrive mid-command) doesn't fail it, and stays in the logs. A command
+(`klog.HOST_TIMED`, e.g. a sound's late underrun, blk's slow request or a TLB
+shootdown's wait, any of which can arrive mid-command) doesn't fail it, and
+stays in the logs. A command
 whose output *is* log lines (`dmesg`) is read with `keep_logs`, which
 skips that check (its lines can't be told from live ones), or with
 `run_dmesg`, which tells them apart.

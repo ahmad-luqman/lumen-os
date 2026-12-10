@@ -54,7 +54,7 @@ pub const NOTIFY_MULTIPLIER_AT: u8 = 16;
 
 /// Offsets in the common configuration structure, `virtio_pci_common_cfg`
 /// (virtio 1.2 §4.1.4.3): what the kernel reads or writes beside the crate
-/// (the device status handle; the MSI-X vectors).
+/// (the device status handle, MSI-X vectors and queue diagnostics).
 pub mod common {
     /// `msix_config` (1.2's `config_msix_vector`), 16 bits.
     pub const MSIX_CONFIG: u64 = 16;
@@ -64,10 +64,18 @@ pub mod common {
     pub const DEVICE_STATUS: u64 = 20;
     /// `queue_select`, 16 bits: which queue the `queue_*` fields show.
     pub const QUEUE_SELECT: u64 = 22;
+    /// `queue_size`, 16 bits.
+    pub const QUEUE_SIZE: u64 = 24;
     /// `queue_msix_vector`, 16 bits.
     pub const QUEUE_MSIX_VECTOR: u64 = 26;
     /// `queue_notify_off`, 16 bits.
     pub const QUEUE_NOTIFY_OFF: u64 = 30;
+    /// `queue_desc`, 64-bit physical address of the descriptor table.
+    pub const QUEUE_DESC: u64 = 32;
+    /// `queue_driver`, 64-bit physical address of the available ring.
+    pub const QUEUE_DRIVER: u64 = 40;
+    /// `queue_device`, 64-bit physical address of the used ring.
+    pub const QUEUE_DEVICE: u64 = 48;
     /// What `msix_config` and `queue_msix_vector` hold for no vector, and
     /// read back when the device can't map the one written (virtio 1.2
     /// §4.1.5.1.2).
@@ -298,5 +306,20 @@ pub fn notify_fits(notify: VirtioCap, multiplier: u32, queue: u16, queue_notify_
         Ok(())
     } else {
         Err(CapProblem::NotifyPastEnd { cap: notify, queue, notify_off: queue_notify_off, multiplier })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::common;
+
+    #[test]
+    fn common_queue_offsets_match_the_spec() {
+        // Mutants: move/swap a queue field or truncate the mapped common configuration.
+        assert_eq!(common::QUEUE_SIZE, 24);
+        assert_eq!(common::QUEUE_DESC, 32);
+        assert_eq!(common::QUEUE_DRIVER, 40);
+        assert_eq!(common::QUEUE_DEVICE, 48);
+        assert_eq!(common::QUEUE_DEVICE + 8, u64::from(common::LEN));
     }
 }

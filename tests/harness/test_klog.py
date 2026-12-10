@@ -458,12 +458,13 @@ def test_blk_slow_warning_is_host_timed_on_every_accelerator():
         assert unexpected_warnings(line + "\n" + retired + "\n", accel=accel) == [retired]
         assert not is_host_timed(line + "; device retired", accel=accel)
         # Mutants: omit the ring delta, forget u16 wrap, accept ERROR/another
-        # tag/trim, or treat unknown indices as host latency.
+        # tag/trim, treat unknown indices as host latency, or accept delta 0xffff.
         wrapped = line.replace("avail 9, used 8", "avail 0, used 65535")
         assert is_host_timed(wrapped, accel=accel)
         for bad in (
             line.replace("avail 9", "avail 8"),
             line.replace("avail 9", "avail 10"),
+            line.replace("used 8", "used 10"),
             line.replace("avail 9", "avail ?"),
             line.replace("used 8", "used ?"),
             line.replace("WARN  blk:", "ERROR blk:"),
