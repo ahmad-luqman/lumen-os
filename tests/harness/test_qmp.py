@@ -5,13 +5,18 @@ absolute pointer (pixels to QEMU's 0-32767 axes) and its buttons."""
 import json
 import socket
 import tempfile
+import time
+from itertools import chain, repeat
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 from lumen_harness.qmp import (
     ABS_MAX,
     QmpClient,
     QmpError,
+    QmpTimeout,
     abs_of,
     button_args,
     pointer_move_args,
@@ -105,7 +110,7 @@ def test_a_move_sends_both_axes_and_a_button_its_state():
         button_args("wheel", True)
 
 
-def _client(*lines: dict) -> tuple[QmpClient, socket.socket]:
+def _client(*lines: object) -> tuple[QmpClient, socket.socket]:
     """A client whose QEMU end has already sent `lines`."""
     ours, theirs = socket.socketpair()
     for line in lines:
@@ -184,6 +189,156 @@ def test_connect_aborts_when_stop_is_set():
     ):
         QmpClient.connect(Path(short) / "missing.sock", timeout=10, stop=stop)
     assert checks == 2
+
+
+@pytest.fixture
+def connecting_socket(monkeypatch):
+    """A real socketpair with only the pathname connect replaced."""
+    ours, qemu = socket.socketpair()
+    fake = Mock(wraps=ours)
+    fake.connect = Mock()
+    monkeypatch.setattr("lumen_harness.qmp.socket.socket", lambda *args, **kwargs: fake)
+    try:
+        yield fake, qemu
+    finally:
+        ours.close()
+        qemu.close()
+
+
+def test_qmp_connect_skips_events_before_the_greeting(connecting_socket):
+    sock, qemu = connecting_socket
+    events = [{"event": "RESUME"}, {"event": "RESET", "data": {}}]
+    for msg in [events[0], {"QMP": {"capabilities": []}}, events[1], {"return": {}}]:
+        qemu.sendall(json.dumps(msg).encode() + b"\n")
+    client = QmpClient.connect(Path("fake.sock"), timeout=5)
+    try:
+        sock.connect.assert_called_once_with("fake.sock")
+        assert client.events == events
+        assert json.loads(_sent(qemu)) == {"execute": "qmp_capabilities"}
+        assert _sent(qemu) == b""
+        assert sock.gettimeout() == 5
+        # A single capabilities _recv would leave its return queued and
+        # mistake that for the next command's reply.
+        qemu.sendall(b'{"return": {"status": "running"}}\n')
+        assert client.command("query-status") == {"status": "running"}
+        assert json.loads(_sent(qemu)) == {"execute": "query-status"}
+        assert client.wait_event("RESUME") == events[0]
+        assert client.events == events[1:]
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("junk", [{"return": {}}, {"error": {"desc": "junk"}}, {}])
+def test_qmp_connect_rejects_junk_before_the_greeting(connecting_socket, junk):
+    sock, qemu = connecting_socket
+    qemu.sendall(json.dumps(junk).encode() + b"\n")
+    with pytest.raises(QmpError, match="unexpected QMP greeting"):
+        QmpClient.connect(Path("fake.sock"), timeout=5)
+    assert _sent(qemu) == b""  # no capabilities command before a greeting
+    sock.close.assert_called_once()
+
+
+def test_qmp_connect_greeting_uses_one_deadline(connecting_socket, monkeypatch):
+    sock, qemu = connecting_socket
+    for _ in range(3):
+        qemu.sendall(b'{"event": "RESUME"}\n')
+    # The socket always has another event ready. A single deadline must
+    # still stop reading it; no wall-clock sleeps or timing tolerances.
+    times = chain([0.0, 1.0, 3.0, 5.0], repeat(99.0))
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "lumen_harness.qmp.time",
+            SimpleNamespace(monotonic=lambda: next(times), sleep=time.sleep),
+        )
+        with pytest.raises(QmpTimeout, match="QMP greeting timed out"):
+            QmpClient.connect(Path("fake.sock"), timeout=5)
+    assert sock.settimeout.call_args_list == [call(5), call(4.0), call(2.0)]
+    sock.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "timeout, now, expected",
+    [
+        (5, 5.0, [call(5), call(1.0), call(5)]),
+        (5, 5.1, [call(5), call(1.0), call(5)]),
+        (0.5, 0.5, [call(0.5)] * 3),
+    ],
+)
+def test_qmp_connect_reads_a_queued_greeting_after_the_deadline(
+    connecting_socket, monkeypatch, timeout, now, expected
+):
+    sock, qemu = connecting_socket
+    qemu.sendall(b'{"QMP": {"capabilities": []}}\n{"return": {}}\n')
+    times = chain([0.0, now], repeat(99.0))
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "lumen_harness.qmp.time",
+            SimpleNamespace(monotonic=lambda: next(times), sleep=time.sleep),
+        )
+        client = QmpClient.connect(Path("fake.sock"), timeout=timeout)
+    try:
+        # The short timeout kills an unconditional one-second floor.
+        assert sock.settimeout.call_args_list == expected
+        assert json.loads(_sent(qemu)) == {"execute": "qmp_capabilities"}
+    finally:
+        client.close()
+
+
+def test_qmp_connect_greeting_keeps_the_read_floor_after_an_event(connecting_socket, monkeypatch):
+    sock, qemu = connecting_socket
+    qemu.sendall(
+        b'{"event": "RESUME"}\n{"QMP": {"capabilities": []}}\n{"event": "RESUME"}\n{"return": {}}\n'
+    )
+    # The first event leaves 0.1 s for the greeting, which must get the
+    # one-second floor. The second event arrives during capabilities.
+    times = chain([0.0, 1.0, 4.9, 5.0], repeat(99.0))
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "lumen_harness.qmp.time",
+            SimpleNamespace(monotonic=lambda: next(times), sleep=time.sleep),
+        )
+        client = QmpClient.connect(Path("fake.sock"), timeout=5)
+    try:
+        # Kills a floor applied only to the first greeting read.
+        assert sock.settimeout.call_args_list == [call(5), call(4.0), call(1.0), call(5)]
+        assert client.events == [{"event": "RESUME"}, {"event": "RESUME"}]
+        assert json.loads(_sent(qemu)) == {"execute": "qmp_capabilities"}
+    finally:
+        client.close()
+
+
+def test_qmp_connect_silent_greeting_times_out(connecting_socket):
+    sock, qemu = connecting_socket
+    start = time.monotonic()
+    with pytest.raises(QmpTimeout, match="^QMP greeting timed out$"):
+        QmpClient.connect(Path("fake.sock"), timeout=0.05)
+    assert time.monotonic() - start >= 0.05  # floor only: a busy host can take longer
+    assert _sent(qemu) == b""
+    sock.close.assert_called_once()
+
+
+@pytest.mark.parametrize("reply", [None, 1, True, [], "QMP"])
+def test_qmp_non_object_reply_breaks_the_client(reply):
+    client, qemu = _client(reply)
+    try:
+        with pytest.raises(QmpError, match="^unreadable QMP reply "):
+            client._recv()
+        with pytest.raises(QmpError, match="unusable: unreadable reply"):
+            client.command("stop")
+        assert _sent(qemu) == b""
+    finally:
+        client.close()
+        qemu.close()
+
+
+@pytest.mark.parametrize("reply", [None, 1, True, [], "QMP"])
+def test_qmp_connect_rejects_non_object_greetings(connecting_socket, reply):
+    sock, qemu = connecting_socket
+    qemu.sendall(json.dumps(reply).encode() + b"\n")
+    with pytest.raises(QmpError, match="^unreadable QMP reply "):
+        QmpClient.connect(Path("fake.sock"), timeout=5)
+    assert _sent(qemu) == b""
+    sock.close.assert_called_once()
 
 
 def _sent(qemu: socket.socket) -> bytes:

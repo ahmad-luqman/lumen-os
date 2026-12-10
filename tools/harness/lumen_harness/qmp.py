@@ -131,6 +131,13 @@ class QmpClient:
     ) -> QmpClient:
         """Connect to a QMP Unix socket, polling every 0.05 s until `timeout`.
 
+        Events before the greeting are kept on `events`; waiting for the
+        greeting shares the connect deadline, with a per-read floor of
+        min(timeout, 1 second). A connected socket always gets one greeting
+        read, even if connecting used up the deadline: a late connect leaves
+        the greeting at least that floor. The capabilities handshake then
+        gets `timeout` per read.
+
         If `stop` is given, it is checked only between failed connect attempts
         (`FileNotFoundError` or `ConnectionRefusedError`); when it returns true,
         connect stops polling and raises `QmpError` with the reason in the message.
@@ -150,10 +157,26 @@ class QmpClient:
                     raise QmpError(f"QMP socket {path} not available after {timeout}s") from None
                 time.sleep(0.05)
         client = cls(s)
-        greeting = client._recv()
-        if "QMP" not in greeting:
-            raise QmpError(f"unexpected QMP greeting: {greeting}")
-        client.command("qmp_capabilities")
+        try:
+            remaining = deadline - time.monotonic()
+            while True:
+                s.settimeout(max(remaining, min(timeout, 1.0)))
+                try:
+                    greeting = client._recv()
+                except QmpTimeout:
+                    raise QmpTimeout("QMP greeting timed out") from None
+                if "QMP" in greeting:
+                    break
+                if "event" not in greeting:
+                    raise QmpError(f"unexpected QMP greeting: {greeting}")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise QmpTimeout("QMP greeting timed out")
+            s.settimeout(timeout)
+            client.command("qmp_capabilities")
+        except QmpError:
+            client.close()
+            raise
         return client
 
     def _check(self) -> None:
@@ -181,6 +204,9 @@ class QmpClient:
         except ValueError as e:
             self._broken = f"unreadable reply {line!r}"
             raise QmpError(f"unreadable QMP reply {line!r}") from e
+        if not isinstance(msg, dict):
+            self._broken = f"unreadable reply {line!r}"
+            raise QmpError(f"unreadable QMP reply {line!r}")
         if "event" in msg:
             self.events.append(msg)
         return msg

@@ -1,7 +1,7 @@
 # Features: kernel tracing. See tests/features/README.md for the format.
 
 [[feature]]
-name = "Lock-free trace ring buffer: boot phases, exceptions and log lines recorded"
+name = "Lock-free trace ring buffer: boot phases, exceptions and log lines recorded; the shell's and the crash report's count lines read before their (indented, in the report) event lists, so events recorded while printing are neither listed nor counted"
 milestone = "M1"
 tests = [
     "cargo:lumen-trace",
@@ -15,6 +15,7 @@ tests = [
     "scenario:test_crash::test_report_shows_the_trace_events_leading_up_to_it",
     "scenario:test_crash::test_panic_report_trace_ends_with_the_panic",
     "ktest:lumen_kernel::trace::describe_prints_unknown_values_raw",
+    "ktest:lumen_kernel::trace::trace_claimed_count_matches_printed_events",
 ]
 
 [[feature]]

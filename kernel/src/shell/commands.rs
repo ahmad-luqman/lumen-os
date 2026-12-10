@@ -582,14 +582,7 @@ fn trace(ctx: &mut Ctx<'_>, args: &[String]) {
     let Some(n) = n else {
         return ctx.fail(TRACE_USAGE);
     };
-    let out = &mut *ctx.out;
-    let ring = crate::trace::ring();
-    let cap = ring.capacity() as u64;
-    if n > cap {
-        let _ = writeln!(out, "(the ring holds {cap} events; showing those)");
-    }
-    let _ = crate::trace::write_recent(out, n, "");
-    let _ = writeln!(out, "trace: {} events claimed, {} dropped", ring.written(), ring.dropped());
+    let _ = crate::trace::write_report(ctx.out, crate::trace::ring(), n, "");
 }
 
 fn heap(ctx: &mut Ctx<'_>, _: &[String]) {
