@@ -23,4 +23,7 @@ tests = [
     "harness:test_qmp::test_a_command_that_times_out_breaks_the_client",
     "harness:test_qemu::test_machine_waits_for_events_with_scaled_timeouts",
     "harness:test_qemu::test_machine_event_failures_show_the_serial_output",
+    "harness:test_qmp::test_qmp_connect_skips_events_before_the_greeting",
+    "harness:test_qmp::test_qmp_connect_rejects_junk_before_the_greeting[*]",
+    "harness:test_qmp::test_qmp_connect_greeting_uses_one_deadline",
 ]

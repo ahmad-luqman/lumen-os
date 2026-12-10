@@ -131,6 +131,9 @@ class QmpClient:
     ) -> QmpClient:
         """Connect to a QMP Unix socket, polling every 0.05 s until `timeout`.
 
+        Events before the greeting are kept on `events`; waiting for the
+        greeting shares the connect deadline.
+
         If `stop` is given, it is checked only between failed connect attempts
         (`FileNotFoundError` or `ConnectionRefusedError`); when it returns true,
         connect stops polling and raises `QmpError` with the reason in the message.
@@ -150,10 +153,22 @@ class QmpClient:
                     raise QmpError(f"QMP socket {path} not available after {timeout}s") from None
                 time.sleep(0.05)
         client = cls(s)
-        greeting = client._recv()
-        if "QMP" not in greeting:
-            raise QmpError(f"unexpected QMP greeting: {greeting}")
-        client.command("qmp_capabilities")
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise QmpTimeout("QMP greeting timed out")
+                s.settimeout(remaining)
+                greeting = client._recv()
+                if "QMP" in greeting:
+                    break
+                if "event" not in greeting:
+                    raise QmpError(f"unexpected QMP greeting: {greeting}")
+            s.settimeout(timeout)
+            client.command("qmp_capabilities")
+        except QmpError:
+            client.close()
+            raise
         return client
 
     def _check(self) -> None:

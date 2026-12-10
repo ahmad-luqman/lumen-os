@@ -15,6 +15,7 @@ tests = [
     "scenario:test_crash::test_report_shows_the_trace_events_leading_up_to_it",
     "scenario:test_crash::test_panic_report_trace_ends_with_the_panic",
     "ktest:lumen_kernel::trace::describe_prints_unknown_values_raw",
+    "ktest:lumen_kernel::trace::trace_claimed_count_matches_printed_events",
 ]
 
 [[feature]]
