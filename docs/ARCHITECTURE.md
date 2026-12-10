@@ -2817,7 +2817,7 @@ pipelines, `pipe.rs`; the deliberate faults, `crash.rs`; `trace runq` and
     device's MSI-X vector (`idt::vector_count`: `lumen_exception_dispatch`
     counts every vector, all CPUs together), with what the vector map uses
     it for, or for a device's MSI-X vector `msix <pci address> #<table
-    entry>` (`pci::msix_vectors`), listed with a count of 0 before it
+    entry>` (`pci::interrupt_vectors`), listed with a count of 0 before it
     fires.
   - `lspci`: the PCI functions found at boot (`pci::devices`: address,
     vendor and device ids, class and device names, and the driver that
@@ -3477,14 +3477,14 @@ doesn't re-export them. Lumen supplies the transport and the `Hal`.
     `PciTransport::new`; the lookup panics outside that scope or outside
     that device's BARs, naming it (made unreachable by the check before
     it). It never maps anything.
-  - **Contiguous runs** are an `OwnedRun { first, count }` (frames from
-    `frame::alloc_contiguous`; `Drop` frees them). Every run handed out
+  - **Contiguous runs** are a `mm::dma::DmaRun` (zeroed frames from
+    the frame allocator; `CpuOnly` follows virtio completion/reset drop order). Every run handed out
     stays owned by a fixed table of outstanding runs until it comes back:
     no heap, `RUNS = 256` entries, with its own lock, taken before the
-    probe owner's and the frame allocator's (a run is freed with the
-    table's lock held). Each
-    entry records its kind (a DMA buffer, or a bounce buffer of a given
-    length) and the function whose probe handed it out. A run comes back
+    dma `PROBE` leaf (released before `RUNS`) and `RUNS`, then the frame
+    allocator (a run is freed with the table's lock held). Each entry
+    records its kind (a DMA buffer, or a bounce buffer of a given length);
+    mm::dma's separate run table records the probe attempt. A run comes back
     only at its address with its kind and length, so the table catches a
     wrong length or kind, an address never handed out and a free of a run
     not outstanding (not a stale free after the frames were handed out
@@ -3493,7 +3493,7 @@ doesn't re-export them. Lumen supplies the transport and the `Hal`.
     queue) plus rng about 3 is about 79 at boot; up to about 178 with
     sound's whole tx queue in flight (96 runs, 3 a period) and 3 for a
     control request; Lumen keeps 8 periods (24 runs): about 106.
-  - `dma_alloc`: an `OwnedRun`, zeroed through the HHDM, returned as
+  - `dma_alloc`: a `DmaRun`, zeroed through the HHDM, returned as
     (physical, HHDM address); 0 pages, a full table (checked before
     allocating) or no contiguous run free returns `(0,
     NonNull::dangling())` with a warning, which the crate turns into
@@ -3512,7 +3512,7 @@ doesn't re-export them. Lumen supplies the transport and the `Hal`.
     contiguous, but the heap and the stacks are windows mapped on fresh
     frames one page at a time: a buffer that crosses a page there is in
     general not contiguous, and the HHDM is the only contiguous view of
-    RAM. So `share` takes an `OwnedRun` of `ceil(len / 4096)` frames (one
+    RAM. So `share` takes a `DmaRun` of `ceil(len / 4096)` frames (one
     for an empty buffer), records it, and copies the buffer in
     (`DriverToDevice`) or zeroes it (`DeviceToDriver`, so stale memory
     never reaches the caller); `BufferDirection::Both` never reaches
@@ -3769,12 +3769,12 @@ groundwork" below for programming order and unmasked-MSI readiness rules.
   Other errors: no capability (or not MSI-X), a reserved BAR indicator,
   every vector taken, the boot CPU offline or its APIC id too large for a
   message (x2APIC ids past 255). Only `MsiVector::unmask` unmasks the
-  entry. `MsiVector` has private fields `{ pci, entry, vector, at }` (`at`:
+  entry. `MsixVector` has private fields `{ pci, entry, vector, at }` (`at`:
   where the entry is mapped, so unmasking takes no lock) with
   `table_entry()` and `idt_vector()`, and is neither `Copy` nor `Clone`:
   one owner, the transport. Listings (`irqs`) get a read-only
-  `MsixRecord { pci, table_entry, idt_vector }` from
-  `pci::msix_vectors()`. One vector per device (its configuration changes and all its
+  `InterruptRecord { kind, pci, entry, vector }` from
+  `pci::interrupt_vectors()`. One vector per device (its configuration changes and all its
   queues), to the boot CPU. A probe that fails after `msix` keeps its
   vector and handler; its bus mastering is off, so it can't send the
   message (a memory write).
@@ -5438,7 +5438,7 @@ byte 4096). What is read:
   - `my_lba < first_usable <= last_usable < last LBA`;
   - `size_of_entry` 128, 256 or 512 (128·2^n; only an entry's first 128
     bytes are read);
-  - the array, `n * size` bytes computed in `u64`, is at most 1 MiB (else
+  - the array, `n * size` bytes computed in `u64`, is nonzero and at most 1 MiB (else
     the table is rejected), and `entries_lba + sectors` is a checked add. It lies on the disk, outside the usable range
     and clear of both headers;
   - the array's CRC, over all `n * size` bytes, streamed one sector at a
@@ -5452,9 +5452,10 @@ byte 4096). What is read:
   fails. The parse returns `recovered: true` then, and the kernel prints a
   `WARN  blk: blk<id>: GPT primary header bad (<why>); using the backup`.
 - **What makes an entry valid,** in two passes:
-  1. Every entry with a zero type GUID, a zero unique GUID, `first > last`,
-     or an end outside the usable range is invalid. Then every unique GUID
-     that appears more than once makes *all* its entries invalid.
+  1. A zero type GUID marks an unused entry, skipped silently. Used entries
+     with a zero unique GUID, `first > last`, or an end outside the usable
+     range are invalid. Count duplicate unique GUIDs only among used entries:
+     a GUID appearing more than once makes *all* its used entries invalid.
   2. Among the rest, in table order, an entry overlapping an earlier valid
      one is invalid.
 
@@ -5467,8 +5468,12 @@ byte 4096). What is read:
   GUIDs; see below).
 - **Partition devices.**
   - **When the scan runs.** `blk::register` runs it for each whole disk,
-    after registering the disk, outside the registry lock. It is charged to
-    the probe that called `register`.
+    before publishing the disk, outside the registry lock. It is charged to
+    the probe that called `register`. Disks under three sectors skip the scan
+    silently. Any read error aborts the scan (including primary I/O failure,
+    without backup recovery): publish the disk with no cache, protected and
+    not mountable, with a WARN naming `blk<id>`. Other rejected GPTs warn as
+    `blk<id>: GPT rejected (<why>); using whole disk` after publication.
   - **What a partition is.** Each valid entry is a `PartitionDevice` that
     wraps the parent's `RegisteredBlock`, not its cache. It offsets every
     LBA by the start, with `lba.checked_add(count) <= len` and
@@ -5514,6 +5519,7 @@ pub enum DmaOwner { Device(PciAddr), CpuOnly }
 impl DmaRun {
     pub fn alloc(pages: usize, limit: DmaLimit, owner: DmaOwner) -> Result<DmaRun, DmaError>; // zeroed, contiguous, page-aligned
     pub fn phys(&self) -> u64;
+    pub fn pages(&self) -> usize;
     pub fn as_mut_ptr(&self) -> *mut u8;            // valid for pages * 4096 bytes
     pub fn device_done(&mut self);                  // the device holds no reference: Drop frees
     pub fn leak_for_failed_device(self, why: &str); // reserved for the boot, with a WARN
@@ -5536,8 +5542,10 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
   return after its address was programmed) is a bug or a failure.
   1. A `WARN` is printed, and the owner's bus mastering is turned off (read
      back).
-  2. mm::dma records the function. `pci::probed` then turns that attempt's
-     `Declined` into `Failed` and never restores the claim-time command
+  2. mm::dma records the function. Each claim resets the stopped flag;
+     `pci::probed` records both `Declined` and `Bound` as `Failed` with a WARN
+     if DMA stopped, rechecking and restoring commands under its final registry hold so a racing
+     stop cannot restore DMA after frames are freed. It never restores the claim-time command
      register (firmware often leaves `BUS_MASTER` on).
   3. The frames are freed. If bus mastering won't go off, they leak instead.
 
@@ -5545,14 +5553,15 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
   rule 2). Drivers still declare runs after the device handle.
 - **Where a `Device` run may be dropped.** One without `device_done` is
   never dropped under a 10f or 10i lock, or in IRQ context, because the
-  failure path takes ECAM. After `device_done`, a drop only frees (an IRQ
+  failure path takes the PCI REGISTRY lock via `stop_dma`, then ECAM. After `device_done`, a drop only frees (an IRQ
   handler should still defer frees to its thread, as the frame
   allocator's lock is 10i).
 - **Limits.** `Below4G` uses a new
   `frame::alloc_contiguous_below(count, align, limit)` (first-fit from the
   bottom, so it fails only when no low run exists).
 - **Accounting.** mm::dma keeps a fixed table of live runs, `RUNS` (256,
-  virtio's) plus 256 for native drivers. Each run is tagged with the probe
+  virtio's, reserved for `CpuOnly`) plus 256 reserved for native `Device`
+  drivers, so leaked native runs cannot starve virtio. Each run is tagged with the probe
   `Attempt` that made it, so `drivers::probe_with`'s "outstanding runs"
   warning counts native runs too.
   - **What moves.** `Attempt`, `begin_probe`, `end_probe` and the counts
@@ -5564,8 +5573,8 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
     `virtio::begin_probe(attempt)`, which resets those and keeps the
     attempt for `latch`. At the end it calls `virtio::end_probe`, then
     `dma::end_probe`.
-- **Lock order (§9, at 10f).** `VirtioHal::TABLE` → the dma table → the
-  frame allocator. The dma table is fixed-size and never allocates.
+- **Lock order (§9, at 10f).** `VirtioHal::TABLE` → dma `PROBE` (leaf, released before `RUNS`)
+  → dma `RUNS` → the frame allocator (with `RUNS` released). The dma table is fixed-size and never allocates.
 - **Coherence and isolation.** x86 DMA is cache-coherent on write-back
   memory, so there's no flush API. There is no IOMMU either, as in M3: a
   device can still write any physical memory (see "Resources" above).
@@ -5587,12 +5596,12 @@ edge, fixed delivery.
 - **With per-vector masking,** it is programmed masked, and the vector's
   `unmask` clears the mask bit, as MSI-X's table entry does.
 - **The vector type.** `MsiVector` becomes an enum over the two kinds, and
-  `MsixRecord` becomes `InterruptRecord { kind, vector, entry }`.
+  the listing is `InterruptRecord { kind, pci, entry, vector }`.
 - **Rules shared with MSI-X:** one vector per function, claimed before any
   write; a second call (`msi` or `msix`) is `AlreadyAllocated`; declining
   after it records the function as failed.
 - **Choosing.** `DeviceResources::interrupt(handler)` takes MSI-X when the
-  function has it, else MSI, else `MsiError::NoCapability` (the existing
+  function has it (clearing and reading back any leftover MSI Enable first), else MSI, else `MsiError::NoCapability` (the existing
   error, whose messages stop saying only "MSI-X"). Every native driver
   calls `interrupt`.
 - **Native drivers use one vector:** NVMe points every queue at vector 0,
@@ -5631,7 +5640,7 @@ preference test.
 
 **How P is tested:**
 - `cargo:lumen-part`, with each check above as its own case (including
-  `n = u32::MAX`, an array of 1 MiB + 1, and a valid backup without a
+  `n = u32::MAX`, an exact 1 MiB array and an 8193 × 128-byte array, and a valid backup without a
   protective MBR):
   - the backup fallback and `recovered`;
   - mixed-endian GUID text;
@@ -5645,7 +5654,8 @@ preference test.
     unique GUID);
   - the `BlkAddr` sort (a pure function);
 - `ktest:lumen_kernel::blk::*registry*`: ids after bring-up, never reused.
-  It uses one fake entry at most, never mounted;
+  It appends unmounted fake entries, checks consecutive ids independent of
+  virtio slots, and removes its test-only tail afterwards;
 - `ktest:lumen_kernel::blk::*partition*`, over an in-memory parent that is
   never registered: the last LBA reads; last+1, a straddling read and
   `lba = u64::MAX - 1` are `OutOfRange`; read-only is inherited;
@@ -9800,10 +9810,10 @@ together with its credentials and its descriptors:
   holds the format and the logic.
 - **The device.** The kernel wraps the root volume's device in a
   `SnapDevice`, which implements `BlockDevice` and sits between
-  `BlockCache` and `VirtioBlkDevice`. `BlkEntry`'s cache becomes
+  `BlockCache` and the registered backing device. `BlkEntry`'s cache becomes
   `BlockCache<Arc<dyn BlockDevice>>`. Since #719 the backing device may be a
-  `PartitionDevice`; registry caches are replaced only after releasing the
-  registry lock, and PARTUUID-selected roots pair stores only on their parent disk.
+  `PartitionDevice`; registry caches are swapped under the registry lock
+  and the old cache is dropped after releasing it, and PARTUUID-selected roots pair stores only on their parent disk.
   `SnapDevice` splits multi-block and
   partial-block requests into its 4 KiB blocks.
 - **With no snapshot taken,** every read and write passes straight to the
@@ -15643,9 +15653,11 @@ charges with atomics and drops retired snapshots after both guards.
        still takes the legacy holder and notifies its subscribers.
        `rng::SEED_WAIT` is also a leaf holder, held only to clone or install
        the head, never with POOL, DEVICE or TOKEN; notify runs with none held
-    f. VirtioHal::TABLE, then mm::dma's run table (M12, #716: fixed size,
+    f. VirtioHal::TABLE, then mm::dma's PROBE (leaf, released before RUNS),
+       then its RUNS table (M12, #719: fixed size,
        never allocates, released before the frame allocator; a `Device`
-       run's failure-path Drop takes ECAM, so it never runs under a 10f or
+       run's failure-path Drop takes PCI REGISTRY via stop_dma, then ECAM,
+       so it never runs under a 10f or
        10i lock or in IRQ context); WaitQueue locks; (ECAM's lock is a
        leaf, taken only with the dma table released); the scheduler's run queues
        (two in ascending CPU order for stealing, affinity relocation from

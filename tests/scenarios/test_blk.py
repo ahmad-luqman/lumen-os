@@ -132,15 +132,18 @@ def test_max_blk_devices_declines_fifth(boot, tmp_path):
 
 def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
     import shutil
+    import struct
     import subprocess
+    import sys
     from uuid import UUID
 
+    from lumen_harness import REPO_ROOT
     from lumen_harness.gpt import Partition, write
     from lumen_harness.rootfs import find_e2fsprogs
 
     mke2fs, _ = find_e2fsprogs()
-    first = UUID("11111111-2222-3333-4444-555555555555")
-    second = UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    first = UUID("01234567-89ab-cdef-0123-456789abcdef")
+    second = UUID("89abcdef-0123-4567-89ab-cdef01234567")
     disk = tmp_path / "gpt.img"
     parts = [Partition(2048, 34815, first, "first"), Partition(34816, 67583, second, "second")]
     write(disk, 69632, parts)
@@ -168,6 +171,9 @@ def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
             ],
             check=True,
         )
+    third = tmp_path / "third"
+    third.mkdir()
+    (third / "marker").write_text("third\n")
     other = tmp_path / "other.img"
     with other.open("wb") as f:
         f.truncate(16 << 20)
@@ -183,16 +189,16 @@ def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
             "-O",
             "^metadata_csum,^64bit,^orphan_file",
             "-d",
-            str(tmp_path / "first"),
+            str(third),
             str(other),
         ],
         check=True,
     )
 
-    def start(value, second_disk=other, **kwargs):
+    def start(value=None, second_disk=other, **kwargs):
         m = boot(
             "qemutest",
-            cmdline=f"lumen.qemu_exit lumen.root={value}",
+            cmdline="lumen.qemu_exit" + (f" lumen.root={value}" if value is not None else ""),
             devices=Devices(blk_image=disk, **kwargs),
             extra=[
                 "-drive",
@@ -210,11 +216,16 @@ def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
         assert m.wait_exit(10) == EXIT_SUCCESS
         m.close()
 
+    m = start()
+    assert "first" in run(m, "vfstest cat /marker")
+    assert "ERROR" not in m.output
+    assert "GPT entry" not in m.output
+    finish(m)
     m = start(f"PARTUUID={str(second).upper()}")
     assert "second" in run(m, "vfstest cat /marker")
     rows = run(m, "blk")
     assert "part" in rows and "p1" in rows and "p2" in rows
-    assert "protected" in run(m, "blk write 0 0 aa")
+    assert "is a GPT parent and is protected" in run(m, "blk write 0 0 aa")
     finish(m)
     m = start("PARTUUID=00000000-0000-0000-0000-000000000001")
     assert "ERROR vfs: lumen.root=PARTUUID=00000000-0000-0000-0000-000000000001: none" in m.output
@@ -234,11 +245,84 @@ def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
     assert "second" in run(m, "vfstest cat /marker")
     finish(m)
 
-    for bad in ("partuuid=" + str(second), "PARTUUID=aaaa", "typo"):
+    for bad in ("partuuid=" + str(second), "PARTUUID=aaaa", "typo", f"PARTUUID={second}0"):
         m = start(bad)
         assert f"ERROR vfs: lumen.root={bad}: bad value" in m.output
         assert "mounted / (tmpfs," in m.output
         finish(m)
+    # A valid backup is used after a primary signature failure. Read-only:
+    # OVMF's partition driver rewrites a bad primary from the backup before
+    # Lumen runs, so a writable disk would reach the kernel already repaired.
+    with disk.open("r+b") as f:
+        f.seek(512)
+        f.write(b"BAD PART")
+    m = start(f"PARTUUID={second}", blk_readonly=True)
+    assert disk.read_bytes()[512:520] == b"BAD PART"
+    assert "GPT primary header bad (Signature); using the backup" in m.output
+    assert "second" in run(m, "vfstest cat /marker")
+    finish(m)
+    with disk.open("r+b") as f:
+        f.seek(512)
+        f.write(b"EFI PART")
+
+    # Preserve ext4 magic but give it an invalid inode size: selection must
+    # report won't mount rather than silently selecting the other ext4 disk.
+    inode_at = parts[0].first * 512 + 1024 + 0x58
+    with disk.open("r+b") as f:
+        f.seek(inode_at)
+        inode_size = f.read(2)
+        f.seek(inode_at)
+        f.write(struct.pack("<H", 1025))
+    m = start(f"PARTUUID={first}")
+    assert f"ERROR vfs: lumen.root=PARTUUID={first}: won't mount" in m.output
+    assert "mounted / (tmpfs," in m.output
+    finish(m)
+    with disk.open("r+b") as f:
+        f.seek(inode_at)
+        f.write(inode_size)
+
+    # Format a store with the normal tool, then place the complete image at
+    # p1's offset in this temporary test disk (never an image under build/).
+    store = tmp_path / "store.img"
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools/mksnapstore.py"),
+            str(store),
+            "--size-mib",
+            "16",
+            "--audit-mib",
+            "1",
+        ],
+        check=True,
+    )
+    with disk.open("r+b") as f, store.open("rb") as source:
+        f.seek(parts[0].first * 512)
+        shutil.copyfileobj(source, f)
+    m = start(f"PARTUUID={second}")
+    assert "attached snapshot store blk1 to blk2" in m.output
+    assert "second" in run(m, "vfstest cat /marker")
+    assert "taken (label gpt-pair)" in run(m, "snap gpt-pair")
+    finish(m)
+    # Selecting the store itself is specifically not ext4.
+    m = start(f"PARTUUID={first}")
+    assert f"ERROR vfs: lumen.root=PARTUUID={first}: not ext4" in m.output
+    assert "mounted / (tmpfs," in m.output
+    finish(m)
+    # The snapshot marked the base. Move the same store to another physical
+    # disk: the marked base must become read-only.
+    with disk.open("r+b") as f, store.open("wb") as target:
+        f.seek(parts[0].first * 512)
+        target.write(f.read(16 << 20))
+        f.seek(parts[0].first * 512)
+        f.write(bytes(4096))
+    m = start(f"PARTUUID={second}", store)
+    assert "was snapshotted but its store is missing; mounted read-only" in m.output
+    assert "RoFs" in run(m, "vfstest write /refused.txt blocked")
+    assert "attached snapshot store" not in m.output
+    assert "attached clean snapshot store" not in m.output
+    assert "second" in run(m, "vfstest cat /marker")
+    finish(m)
     with disk.open("r+b") as f:
         f.seek(parts[0].first * 512 + 1024 + 0x38)
         f.write(b"\0\0")

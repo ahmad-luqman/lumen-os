@@ -249,6 +249,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   button per window, the `Clock` (the RTC polled without animating, `rtc::now_quiet`, its last reading kept
   on errors; `desktop tick` moves it a minute ahead), its `taskbar` owner thread
   (`lumen.taskbar_wake_delay_ms=` holds back a poke's handling, for the scenarios). `klog.rs`: logger (and the ring `dmesg` reads; ktest kernels: `hold_repeats`, a sweep's repeated lines kept off serial, summarized, #347). `rtc.rs`: the CMOS RTC (`date`, `now_quiet` for pollers; `arch/x86_64/cmos.rs` its ports). `symbols.rs`: symbol lookup.
+  `mm/dma.rs` (#719): `DmaRun`, `Attempt` probe accounting, completion/free/leak
+  policy, independent 256-run CpuOnly/virtio and native Device budgets.
+  `frame::alloc_contiguous_below` uses lumen-mm's bounded first-fit allocation.
   `mm/frame.rs`: physical frame allocator, its reservations, `OwnedFrame`,
   (#557: `mm/stack.rs::live_frames` counts live kernel-stack frames for leak
   diagnostics alongside `paging::heap_pt_frames`);
@@ -445,10 +448,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (ktests: restores a function's binding and command register on drop while
   leaving permanent BAR mappings recorded for the kernel's life, and asserts
   owned slots match before/after except newly added mappings, #517); `pci/msix.rs`: a claimed function's MSI-X
-  vector (`DeviceResources::msix`, `MsiVector`). `drivers.rs`: the driver table (`DRIVERS`) and
+  vector (`DeviceResources::msix`, `MsixVector`); #719 adds MSI sequencing
+  through `lumen-pci::msi::program`, `MsiVector`, `InterruptRecord`,
+  `interrupt_vectors`, MSI-X preference, and edu/megasas ktests. `drivers.rs`: the driver table (`DRIVERS`) and
   `probe_all` (declines, the MSI-X vector and readiness checks). `virtio.rs`: the adapter for
   `virtio-drivers` (the `Hal`: DMA runs from the frame allocator, bounce
-  buffers, probe attempts; #473 adds allocation-free sharing/unsharing of
+  buffers holding `mm::dma::DmaRun`s (#719), probe status; #473 adds allocation-free sharing/unsharing of
   subranges in recorded DMA runs: a counted live share makes `dma_dealloc`
   refuse until it is unshared (after completion or reset); 234 worst-case
   runs, 22 spare;
@@ -465,12 +470,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   same start. Stage 2 polls every 5 s for completion, missed interrupts and fault bits;
   deterministic clock/bell ktests start at nonzero uptime and cover those polls,
   completion during the index read, missed interrupts across stages, missing indices,
-  per-chunk sectors in read/write waiting, leak counts and retirement) and each device's
-  `BlockCache<Arc<dyn BlockDevice>>` (`devices`: the bound entries; `device`: one's driver;
+  per-chunk sectors in read/write waiting, leak counts and retirement).
+  #719: `virtio_blk.rs` retains four private slots and queues; `mod.rs` owns
+  the bus-independent registry (`RegisteredBlock`, `BlkEntry`, monotonic ids,
+  `devices`, `device`), `PartitionDevice`, GPT scanning before atomic publication,
+  and each mountable entry's `BlockCache<Arc<dyn BlockDevice>>` (GPT parents
+  and scan-I/O failures have no cache and refuse raw writes;
   `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
-  `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`; #663
+  the registered backing device, `store_full` flag for `TripCause::StoreFull`; #663
   `quota_epoch` exposes atomic seal/reset/layer-presence and lineage mirrors for admission;
   `seal` is the newest layer identity issued (advancing on undo too), while
   `reset` re-arms warnings only; lineage restores the accounting;
@@ -1589,6 +1598,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `layout_by_name`, `layout_by_name_const`, #697), and the shared automation
   key-name parser (`KeyName`, `KeyNameMods`, `NAMED_KEYS`, `parse_key_name`)
   (host-tested).
+- `crates/lumen-part` (#719): bounded GPT scanning and CRC-32, mixed-endian
+  GUID text, the `BlkAddr` sort key, silent unused slots and used-entry GUID
+  validation. The first-34-LBA fixture is real sgdisk 1.0.10 output.
+  `vfs::init` selects roots in `BlkAddr` order or by exact PARTUUID and pairs
+  selected roots only with snapshot stores on the same parent disk.
+
 - `crates/lumen-mm`: frame-allocator logic (bitmap), typed addresses, the
   page-table format and mapper (host-tested, incl. a model comparison), the
   window tokens that confine `paging::map` (`Window::join`), and the
@@ -2283,7 +2298,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ("Building and bundling"). `make lint` and `fmt` cover them. The kernels embed them
   (`app::BUNDLED`, `app::TEST_APPS`); the harness validates them in
   `wasmtime` and checks the app interface's shape.
-- `tools/harness/lumen_harness/`: `__init__.py` (`require_image`,
+- `tools/harness/lumen_harness/`: #719 `gpt.py` writes and validates primary
+  and backup GPT metadata; `tests/fixtures/gpt` retains real sgdisk 1.0.10
+  output and its recording command. `Devices`/`QemuOptions` select NVMe,
+  e1000e and USB through `LUMEN_HW_PROFILE=native`, independent of driver
+  availability.
+  `__init__.py` (`require_image`,
   `require_dev_rootfs`, `require_runtime_rootfs`, `require_heavy_shard` with
   the shared heavy shard-budget method), `qemu.py` (the only place QEMU command lines
   are built; virtio devices through `Devices`, including `Devices.snapstore`
@@ -3087,21 +3107,3 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
-
-- M12 native groundwork (#719): `crates/lumen-part` owns bounded GPT scanning,
-  CRC-32, mixed-endian GUID text, and the generic `BlkAddr` sort key.
-  `kernel/src/blk/mod.rs` owns the bus-independent registry, monotonic ids,
-  `RegisteredBlock`, `PartitionDevice`, cache publication and parent-write protection;
-  `blk/virtio_blk.rs` retains only its four private driver slots and queues.
-  `vfs::init` selects roots in `BlkAddr` order or by exact PARTUUID and confines
-  selected-root snapshot pairing to that parent disk.
-- M12 DMA/MSI (#719): `mm/dma.rs` owns `DmaRun`, probe `Attempt` accounting,
-  completion/free/leak policy; `frame::alloc_contiguous_below` uses lumen-mm's
-  bounded first-fit allocation. Virtio retains its bounce/share table.
-  `lumen-pci::msi::program` owns MSI register sequencing; `pci/msix.rs` owns
-  `MsiVector`, `InterruptRecord`, MSI-X preference and edu/megasas ktests.
-- M12 harness (#719): `lumen_harness.gpt` writes deterministic primary/backup
-  GPT metadata; `tests/fixtures/gpt` records a synthetic 34-LBA fixture and
-  the sgdisk re-recording command. `Devices`/`QemuOptions` carry block,
-  network and input model choices, with `LUMEN_HW_PROFILE=native` selecting
-  NVMe/e1000e/USB. Driver availability is independent of profile plumbing.

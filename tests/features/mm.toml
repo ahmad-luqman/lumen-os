@@ -373,3 +373,14 @@ milestone = "post-M11"
 tests = [
     "ktest:lumen_kernel::mm::heap::heap_refuse_from_is_thread_scoped",
 ]
+
+[[feature]]
+name = "Native DMA and single-message MSI groundwork (#719): low allocations, ownership, MSI register sequence and MSI-X preference"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::mm::dma::*",
+    "ktest:lumen_kernel::pci::*edu*",
+    "ktest:lumen_kernel::pci::*interrupt_prefers_msix*",
+    "ktest:lumen_kernel::shell::sysinfo::irqs_formats_msi_record",
+    "ktest:lumen_kernel::pci::dma_probe_stop_wins_bound_declined_and_restore_race",
+]

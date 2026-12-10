@@ -550,8 +550,10 @@ crate::ktest!(
         // the confirmed ring, not on time).
         const RING_WAIT_NS: u64 = 5_000_000_000;
         let addr = crate::rng::ktest_device().ok_or("no virtio-rng bound")?;
-        let v =
-            crate::pci::msix_vectors().into_iter().find(|r| r.pci == addr).ok_or("virtio-rng has no MSI-X vector")?;
+        let v = crate::pci::interrupt_vectors()
+            .into_iter()
+            .find(|r| r.pci == addr)
+            .ok_or("virtio-rng has no MSI-X vector")?;
         kassert_eq!(v.entry, 0);
         kassert_eq!(crate::rng::ktest_vectors(), Some((0, 0)));
         let (control, command) = crate::pci::ktest_control(addr).ok_or("no MSI-X capability")?;

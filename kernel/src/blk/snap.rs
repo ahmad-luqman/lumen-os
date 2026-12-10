@@ -1,7 +1,7 @@
 //! Kernel `BlockDevice` wrapper around [`lumen_snap::SnapEngine`] (M11 N1, #655).
 //!
-//! `SnapDevice` sits between `BlockCache` (Lock 7) and `VirtioBlkDevice`
-//! (Lock 8). Its internal `state` is Lock 7a (`SleepMutex`), which takes Lock 8
+//! `SnapDevice` sits between `BlockCache` (Lock 7) and the registered backing device
+//! (Lock 8, possibly through a PartitionDevice). Its internal `state` is Lock 7a (`SleepMutex`), which takes Lock 8
 //! of the base device and of the store device one at a time, never both.
 
 use crate::vfs::ext4::Ext4FileSystem;

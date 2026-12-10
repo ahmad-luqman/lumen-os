@@ -125,10 +125,12 @@ def write(
             f.write(data)
 
 
-def read(path: Path, *, sector_size: int = 512) -> list[Partition]:
-    """Decode and CRC-check the primary header and its array for fixture assertions."""
+def read(path: Path, *, sector_size: int = 512, backup: bool = False) -> list[Partition]:
+    """Decode and CRC-check either header and its array, including header locations."""
     with path.open("rb") as f:
-        f.seek(sector_size)
+        sectors = path.stat().st_size // sector_size
+        at = sectors - 1 if backup else 1
+        f.seek(at * sector_size)
         h = bytearray(f.read(sector_size))
         if h[:8] != b"EFI PART":
             raise ValueError("GPT signature")
@@ -141,6 +143,12 @@ def read(path: Path, *, sector_size: int = 512) -> list[Partition]:
         entries, count, stride, crc = struct.unpack_from("<QIII", h, 72)
         if stride not in (128, 256, 512) or count * stride > 1 << 20:
             raise ValueError("GPT array size")
+        my_lba, alternate = struct.unpack_from("<QQ", h, 24)
+        expected_entries = (
+            sectors - 1 - (count * stride + sector_size - 1) // sector_size if backup else 2
+        )
+        if (my_lba, alternate, entries) != (at, 1 if backup else sectors - 1, expected_entries):
+            raise ValueError("GPT header locations")
         f.seek(entries * sector_size)
         array = f.read(count * stride)
         if len(array) != count * stride or zlib.crc32(array) != crc:

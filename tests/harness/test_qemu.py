@@ -1012,6 +1012,9 @@ def test_qemu_services_require_enabled_networking():
 
 def test_native_profile_models_and_environment(tmp_path, monkeypatch):
     monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    for name in ("blk_model", "net_model", "input_model"):
+        with pytest.raises(ValueError, match=name):
+            Devices(**{name: "invalid"})
     models = Devices(
         tablet=True,
         keyboard=True,
@@ -1030,6 +1033,27 @@ def test_native_profile_models_and_environment(tmp_path, monkeypatch):
         "e1000e,id=lumen-nic,netdev=lumen-net,romfile=",
     ]:
         assert expected in args
+    controller = args.index("qemu-xhci,id=lumen-xhci")
+    assert controller < args.index("usb-kbd,id=lumen-keyboard,bus=lumen-xhci.0")
+    assert controller < args.index("usb-tablet,id=lumen-tablet,bus=lumen-xhci.0")
+    assert not any(
+        a.startswith(
+            (
+                "virtio-keyboard",
+                "virtio-tablet",
+                "virtio-mouse",
+                "virtio-input",
+                "virtio-blk",
+                "virtio-net",
+            )
+        )
+        for a in args
+    )
+    native_store = qemu.device_args(opts(blk_model="nvme", snapstore_image=Path("store.img")))
+    assert "nvme,serial=lumen-nvme1,id=lumen-snapstore,drive=lumen-snapstore-disk" in native_store
+    monkeypatch.setenv("LUMEN_HW_PROFILE", "invalid")
+    with pytest.raises(ValueError, match="LUMEN_HW_PROFILE"):
+        qemu.device_args(opts())
     monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
     baseline = Devices(tablet=True, keyboard=True, blk_mib=16, net=True)
     assert (

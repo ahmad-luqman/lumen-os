@@ -386,7 +386,7 @@ def user_network_probe_args(wire_fd: int, qmp_path: Path, devices: Devices) -> l
 
 
 def device_args(o: QemuOptions) -> list[str]:
-    """The virtio devices' part of the command line (ids from `DEVICE_IDS`)."""
+    """The selected device models' part of the command line (ids from `DEVICE_IDS`)."""
     ids = DEVICE_IDS
     args: list[str] = []
     profile = os.environ.get("LUMEN_HW_PROFILE", "")

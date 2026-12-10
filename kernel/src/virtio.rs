@@ -4,11 +4,12 @@
 //! gives the crate DMA memory, owned by the frame allocator (hard rule 2).
 //!
 //! - **DMA runs.** Every contiguous run handed to the crate (`dma_alloc`,
-//!   and each bounce buffer `share` makes) is an `OwnedRun` the table of
+//!   and each bounce buffer `share` makes) is a `DmaRun` the table of
 //!   outstanding runs owns until it comes back ([`RUNS`] entries, no heap,
-//!   its own lock, taken before the frame allocator's: a run is freed with
+//!   its own lock; TABLE precedes dma PROBE (leaf, released before RUNS),
+//!   then dma RUNS and the frame allocator: a run is freed with
 //!   the table's lock held). Each entry records its kind (a DMA buffer, or a
-//!   bounce buffer of a given length) and the probe attempt that made it.
+//!   bounce buffer of a given length). mm::dma records the probe attempt.
 //!   `dma_dealloc` and `unshare` free only a run recorded at that address
 //!   with that kind and length, so the table catches a wrong length or
 //!   kind, an address never handed out, and a free of a run not
@@ -101,11 +102,11 @@
 //!   rewrites `queue_select` before each queue access of its own).
 //!
 //! Locks: the probe lock, then the probe scope or ECAM (each taken last);
-//! the run table before the probe owner and the frame allocator.
+//! TABLE before dma PROBE (leaf, released before RUNS), RUNS, then frames.
 
 // Parts of the adapter (run counts, the status bits) are used only by the
 // ktests until more drivers use them.
-#![cfg_attr(not(feature = "ktest"), allow(dead_code))]
+#![cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "adapter diagnostics used by ktests and future drivers"))]
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -140,7 +141,7 @@ use lumen_mm::PhysFrame;
 /// 32 packet buffers + 4 queue runs for virtio-net: 234 worst case, leaving
 /// 22 spare entries (at least the required margin of 16). Direct shares
 /// increment a counter in the owning entry; they consume no extra runs.
-const RUNS: usize = 256;
+pub(crate) const RUNS: usize = 256;
 
 /// What a run in the table was handed out as: `dma_dealloc` frees only a
 /// `Dma` run of that many pages with no live shares. `unshare` decrements
@@ -154,7 +155,7 @@ enum Kind {
 /// An outstanding run: owned here until it comes back.
 #[derive(Debug)]
 struct Entry {
-    run: OwnedRun,
+    run: DmaRun,
     kind: Kind,
 }
 
@@ -295,8 +296,8 @@ fn latch(addr: PciAddr, e: VectorError) {
     }
 }
 
-use crate::mm::dma::DmaRun as OwnedRun;
 pub use crate::mm::dma::outstanding_runs;
+use crate::mm::dma::{DmaError, DmaRun};
 #[cfg(feature = "ktest")]
 pub use crate::mm::dma::{outstanding_runs_of, outstanding_runs_of_function};
 fn count(table: &Runs) -> usize {
@@ -305,7 +306,7 @@ fn count(table: &Runs) -> usize {
 
 /// Record `run` (the caller checked the table isn't full): its physical
 /// address.
-fn record(table: &mut Runs, run: OwnedRun, kind: Kind) -> u64 {
+fn record(table: &mut Runs, run: DmaRun, kind: Kind) -> u64 {
     let entry = table.iter_mut().find(|e| e.is_none()).expect("the table isn't full");
     entry.insert(Entry { run, kind }).run.phys()
 }
@@ -320,7 +321,7 @@ enum Miss {
 }
 
 /// Take out the run at `paddr` handed out as `kind`.
-fn take(table: &mut Runs, paddr: u64, kind: Kind) -> Result<OwnedRun, Miss> {
+fn take(table: &mut Runs, paddr: u64, kind: Kind) -> Result<DmaRun, Miss> {
     let entry =
         table.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.run.phys() == paddr)).ok_or(Miss::NotOutstanding)?;
     let recorded = entry.as_ref().expect("found").kind;
@@ -363,21 +364,16 @@ unsafe impl Hal for VirtioHal {
     fn dma_alloc(pages: usize, _direction: BufferDirection) -> (u64, NonNull<u8>) {
         let mut table = TABLE.lock();
         let outstanding = count(&table);
-        // (`OwnedRun::alloc` refuses 0 pages.)
-        let run = if outstanding < RUNS { OwnedRun::cpu_alloc(pages) } else { None };
-        let Some(run) = run else {
-            drop(table);
-            if pages == 0 {
-                warn!(target: "virtio", "dma_alloc of 0 pages refused");
-            } else if outstanding == RUNS {
-                warn!(target: "virtio", "dma_alloc of {pages} pages: the run table is full ({RUNS} outstanding)");
-            } else {
-                warn!(target: "virtio", "dma_alloc: no {pages} contiguous free frames ({outstanding} runs outstanding)");
+        // (`DmaRun::alloc` refuses 0 pages.)
+        let run = if outstanding < RUNS { DmaRun::cpu_alloc(pages) } else { Err(DmaError::TableFull) };
+        let run = match run {
+            Ok(run) => run,
+            Err(error) => {
+                drop(table);
+                warn!(target: "virtio", "dma_alloc of {pages} pages: {error:?} ({outstanding} runs outstanding)");
+                return (0, NonNull::dangling());
             }
-            return (0, NonNull::dangling());
         };
-        // SAFETY: a fresh run nothing else uses, in the HHDM.
-        unsafe { core::ptr::write_bytes(run.ptr(), 0, run.len()) };
         let ptr = NonNull::new(run.ptr()).expect("HHDM addresses aren't null");
         (record(&mut table, run, Kind::Dma { pages, shares: 0 }), ptr)
     }
@@ -394,14 +390,10 @@ unsafe impl Hal for VirtioHal {
         }
         let mut table = TABLE.lock();
         let taken = take(&mut table, paddr, Kind::Dma { pages, shares: 0 });
-        let freed = taken.map(|run| run.free());
+        let freed = taken.map(drop);
         drop(table);
         match freed {
-            Ok(Ok(())) => 0,
-            Ok(Err(e)) => {
-                error!(target: "virtio", "dma_dealloc({paddr:#x}, {pages} pages): the frame allocator refused: {e:?}");
-                -2
-            }
+            Ok(()) => 0,
             Err(Miss::NotOutstanding) => refused(format_args!("no run is outstanding there")),
             Err(Miss::Differs(Kind::Dma { pages: recorded, shares })) if recorded == pages && shares > 0 => {
                 refused(format_args!("{shares} live DMA shares"))
@@ -430,8 +422,8 @@ unsafe impl Hal for VirtioHal {
         if outstanding == RUNS {
             panic!("virtio: sharing a {len}-byte buffer: the run table is full ({RUNS} outstanding)");
         }
-        let run = OwnedRun::cpu_alloc(frames_for(len)).unwrap_or_else(|| {
-            panic!("virtio: out of frames bouncing a {len}-byte buffer ({outstanding} runs outstanding)")
+        let run = DmaRun::cpu_alloc(frames_for(len)).unwrap_or_else(|error| {
+            panic!("virtio: bouncing a {len}-byte buffer: {error:?} ({outstanding} runs outstanding)")
         });
         match direction {
             // SAFETY: the crate passes a buffer valid for reads of `len`
@@ -439,9 +431,8 @@ unsafe impl Hal for VirtioHal {
             BufferDirection::DriverToDevice => unsafe {
                 core::ptr::copy_nonoverlapping(buffer.as_ptr().cast::<u8>(), run.ptr(), len)
             },
-            // SAFETY: the run is fresh and at least `len` long. Zeroed, so
-            // stale memory never reaches the caller.
-            BufferDirection::DeviceToDriver => unsafe { core::ptr::write_bytes(run.ptr(), 0, len) },
+            // DmaRun already zeroed the whole run.
+            BufferDirection::DeviceToDriver => {}
             BufferDirection::Both => {
                 unreachable!("virtio: share with BufferDirection::Both, which the crate never asks for")
             }
@@ -466,8 +457,7 @@ unsafe impl Hal for VirtioHal {
             // of `len` bytes; the device has finished with the run.
             unsafe { core::ptr::copy_nonoverlapping(run.ptr(), buffer.as_ptr().cast::<u8>(), len) };
         }
-        let frames = run.count;
-        run.free().unwrap_or_else(|e| panic!("virtio: freeing the bounce run at {paddr:#x} ({frames} frames): {e:?}"));
+        drop(run);
     }
 }
 
@@ -649,7 +639,7 @@ enum Vectors {
     /// It couldn't be had, or the device refused it (latched for the
     /// probe, and kept here, in the transport's `Debug`, for when no probe
     /// was running): no more tries.
-    Failed(#[allow(dead_code)] VectorError),
+    Failed(#[allow(dead_code, reason = "retained failure diagnostic")] VectorError),
 }
 
 /// Ktests: make this function's transport map an entry 8 past its own for
@@ -1363,11 +1353,11 @@ crate::ktest!(
         let before = outstanding_runs();
         // Dirty a run and free it: the allocator hands the same frames out
         // next, so `dma_alloc` must zero them.
-        let dirty = OwnedRun::cpu_alloc(3).ok_or("no run")?;
+        let dirty = DmaRun::cpu_alloc(3).map_err(|_| "no run")?;
         // SAFETY: our fresh run, 3 frames.
         unsafe { core::ptr::write_bytes(dirty.ptr(), 0xa5, dirty.len()) };
         let dirty_phys = dirty.phys();
-        dirty.free().map_err(|_| "free")?;
+        drop(dirty);
         let (paddr, vaddr) = VirtioHal::dma_alloc(3, BufferDirection::DriverToDevice);
         kassert_eq!(paddr, dirty_phys);
         // Allocated from the allocator (owned by it, so not reserved: hard

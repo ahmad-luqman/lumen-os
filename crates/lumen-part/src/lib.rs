@@ -153,6 +153,7 @@ pub fn scan(
     }
     match header(sectors, 1, scratch, &mut read, &mut warn) {
         Ok(t) => Ok(Some(t)),
+        Err(Error::Io) => Err(Error::Io),
         Err(primary) => {
             let mut t = header(sectors, sectors - 1, scratch, &mut read, &mut warn)?;
             t.recovered = true;
@@ -245,14 +246,14 @@ fn header(
     for i in 0..n {
         let p = candidates[i];
         if p.type_guid == Guid::default() {
-            warn(Warning::Invalid(p.index));
             continue;
         }
         if p.guid == Guid::default() || p.first > p.last || p.first < first || p.last > last {
             warn(Warning::Invalid(p.index));
             continue;
         }
-        if candidates[..n].iter().filter(|other| other.guid == p.guid).count() > 1 {
+        if candidates[..n].iter().filter(|other| other.type_guid != Guid::default() && other.guid == p.guid).count() > 1
+        {
             warn(Warning::Duplicate(p.index));
             continue;
         }
@@ -337,7 +338,13 @@ mod tests {
         let g = Guid::parse(text).unwrap();
         assert_eq!(&g.0[..8], &[0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde]);
         assert_eq!(format!("{g}"), text.to_lowercase());
-        for bad in ["", &text[..35], "12345678_9abc-def0-1234-56789abcdef0", "12345678-9abc-def0-1234-56789abcdefg"] {
+        for bad in [
+            "",
+            "12345678-9abc-def0-1234-56789abcdef00",
+            &text[..35],
+            "12345678_9abc-def0-1234-56789abcdef0",
+            "12345678-9abc-def0-1234-56789abcdefg",
+        ] {
             assert!(Guid::parse(bad).is_none());
         }
     }
@@ -394,12 +401,14 @@ mod tests {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                let at = seed as usize % d.len();
+                let at = 1024 + (seed as usize % 128) * 128 + 32 + ((seed >> 16) as usize % 16);
                 d[at] ^= (seed >> 32) as u8;
             }
+            repair(&mut d);
             if let Ok(Some(t)) = parse(&d, 512) {
+                assert!(t.len <= 8);
                 for (i, p) in t.partitions[..t.len].iter().enumerate() {
-                    assert!(p.first >= 34 && p.first <= p.last && p.last < 255);
+                    assert!(p.first >= u64_at(&d, 552) && p.first <= p.last && p.last <= u64_at(&d, 560));
                     assert_ne!(p.type_guid, Guid::default());
                     assert_ne!(p.guid, Guid::default());
                     for q in &t.partitions[..i] {
@@ -435,13 +444,14 @@ mod tests {
                 out.copy_from_slice(bytes.get(at..at + 512).ok_or(Error::Io)?);
                 Ok(())
             },
-            |_| {},
+            |w| panic!("clean fixture warned: {w:?}"),
         )
         .unwrap()
         .unwrap();
         assert_eq!(t.len, 2);
         assert_eq!((t.partitions[1].index, t.partitions[1].first, t.partitions[1].last), (2, 8192, 14335));
-        assert_eq!(format!("{}", t.partitions[1].guid), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        // Asymmetric on purpose: a GUID read as plain big-endian bytes would print 98badcfe-5476-1032-...
+        assert_eq!(format!("{}", t.partitions[1].guid), "fedcba98-7654-3210-0123-456789abcdef");
     }
     fn primary_error(offset: usize, value: &[u8], expected: Error) {
         let mut d = disk(512);
@@ -483,7 +493,7 @@ mod tests {
     }
     #[test]
     fn rejects_header_lba_and_usable_bounds() {
-        for (at, n) in [(24, 2u64), (40, 1), (40, 255), (48, 256)] {
+        for (at, n) in [(24, 2u64), (40, 1), (40, 255), (48, 255), (48, 256)] {
             primary_error(at, &n.to_le_bytes(), Error::HeaderBounds);
         }
     }
@@ -495,21 +505,13 @@ mod tests {
     }
     #[test]
     fn rejects_u32_max_count_and_oversized_array() {
-        for n in [u32::MAX, 8193] {
+        for n in [0, u32::MAX, 8193] {
             primary_error(80, &n.to_le_bytes(), Error::ArrayBounds);
         }
     }
     #[test]
-    fn rejects_one_mib_plus_one_array() {
-        let mut d = disk(512);
-        d[592..596].copy_from_slice(&1048577u32.to_le_bytes());
-        d[596..600].copy_from_slice(&1u32.to_le_bytes());
-        repair(&mut d);
-        assert!(parse(&d, 512).is_err());
-    }
-    #[test]
     fn rejects_array_header_and_usable_overlap_and_overflow() {
-        for n in [0u64, 1, 34, 254, u64::MAX] {
+        for n in [0u64, 1, 34, 222, 254, u64::MAX] {
             primary_error(72, &n.to_le_bytes(), Error::ArrayBounds);
         }
     }
@@ -579,5 +581,139 @@ mod tests {
         assert_eq!(t.len, 8);
         d[end - 1] ^= 1;
         assert!(parse(&d, 512).unwrap().unwrap().recovered);
+    }
+    fn primary(d: &[u8], warnings: &mut Vec<Warning>) -> Result<Table, Error> {
+        header(
+            (d.len() / 512) as u64,
+            1,
+            &mut [0; 512],
+            &mut |lba, out| {
+                out.copy_from_slice(&d[lba as usize * 512..(lba as usize + 1) * 512]);
+                Ok(())
+            },
+            &mut |w| warnings.push(w),
+        )
+    }
+    fn extent(d: &mut [u8], index: usize, first: u64, last: u64) {
+        let at = 1024 + index * 128;
+        d[at] = 1;
+        d[at + 16] = index as u8 + 1;
+        d[at + 32..at + 40].copy_from_slice(&first.to_le_bytes());
+        d[at + 40..at + 48].copy_from_slice(&last.to_le_bytes());
+    }
+    #[test]
+    fn unused_stale_guid_does_not_duplicate_live_partition() {
+        let mut d = disk(512);
+        d[1024..1024 + 16384].fill(0);
+        extent(&mut d, 0, 34, 222);
+        d[1024 + 128 + 16] = 1;
+        repair(&mut d);
+        let mut warnings = Vec::new();
+        let t = primary(&d, &mut warnings).unwrap();
+        assert_eq!(t.len, 1);
+        assert!(warnings.is_empty());
+    }
+    #[test]
+    fn partition_extent_boundaries_and_overlap() {
+        for (first, last, valid) in
+            [(34, 222, true), (34, 34, true), (222, 222, true), (33, 34, false), (222, 223, false), (35, 34, false)]
+        {
+            let mut d = disk(512);
+            d[1024..1024 + 16384].fill(0);
+            extent(&mut d, 0, first, last);
+            repair(&mut d);
+            assert_eq!(primary(&d, &mut Vec::new()).unwrap().len, usize::from(valid));
+        }
+        for (start, count) in [(40, 1), (41, 2)] {
+            let mut d = disk(512);
+            d[1024..1024 + 16384].fill(0);
+            extent(&mut d, 0, 34, 40);
+            extent(&mut d, 1, start, 45);
+            repair(&mut d);
+            let mut warnings = Vec::new();
+            assert_eq!(primary(&d, &mut warnings).unwrap().len, count);
+            assert_eq!(warnings.contains(&Warning::Overlap(2)), count == 1);
+        }
+    }
+    #[test]
+    fn last_usable_header_size_and_entry_128_boundaries() {
+        let mut d = disk(512);
+        d[1024..1024 + 16384].fill(0);
+        extent(&mut d, 127, 34, 254);
+        d[560..568].copy_from_slice(&254u64.to_le_bytes());
+        repair(&mut d);
+        d[524..528].copy_from_slice(&512u32.to_le_bytes());
+        d[528..532].fill(0);
+        let crc = crc32(&d[512..1024]);
+        d[528..532].copy_from_slice(&crc.to_le_bytes());
+        let t = primary(&d, &mut Vec::new()).unwrap();
+        assert_eq!(t.len, 1);
+        assert_eq!(t.partitions[0].index, 128);
+        assert_eq!(t.partitions[0].last, 254);
+    }
+    #[test]
+    fn one_mib_array_boundary_is_checked_before_array_io() {
+        for count in [8192u32, 8193] {
+            let mut d = disk(512);
+            let h = &mut d[512..1024];
+            h[40..48].copy_from_slice(&4096u64.to_le_bytes());
+            h[48..56].copy_from_slice(&8192u64.to_le_bytes());
+            h[80..84].copy_from_slice(&count.to_le_bytes());
+            h[88..92].copy_from_slice(&crc32(&vec![0; count as usize * 128]).to_le_bytes());
+            h[16..20].fill(0);
+            let crc = crc32(&h[..92]);
+            h[16..20].copy_from_slice(&crc.to_le_bytes());
+            let mut reads = 0;
+            let result = header(
+                1 << 40,
+                1,
+                &mut [0; 512],
+                &mut |lba, out| {
+                    if lba == 1 {
+                        out.copy_from_slice(&d[512..1024]);
+                    } else {
+                        reads += 1;
+                        out.fill(0);
+                    }
+                    Ok(())
+                },
+                &mut |_| {},
+            );
+            if count == 8192 {
+                assert_eq!(result.unwrap().len, 0);
+                assert_eq!(reads, 2048);
+            } else {
+                assert_eq!(result.unwrap_err(), Error::ArrayBounds);
+                assert_eq!(reads, 0);
+            }
+        }
+    }
+    #[test]
+    fn alternate_and_ignored_warnings_are_reported() {
+        let mut d = disk(512);
+        d[544..552].copy_from_slice(&2u64.to_le_bytes());
+        repair(&mut d);
+        let mut warnings = Vec::new();
+        assert_eq!(primary(&d, &mut warnings).unwrap().len, 8);
+        assert_eq!(warnings, [Warning::AlternateLba, Warning::Ignored(2)]);
+    }
+    #[test]
+    fn io_failure_never_recovers_to_a_mountable_table() {
+        let d = disk(512);
+        for fail in [0, 1, 2] {
+            let result = scan(
+                256,
+                &mut [0; 512],
+                |lba, out| {
+                    if lba == fail {
+                        return Err(Error::Io);
+                    }
+                    out.copy_from_slice(&d[lba as usize * 512..(lba as usize + 1) * 512]);
+                    Ok(())
+                },
+                |_| {},
+            );
+            assert_eq!(result.unwrap_err(), Error::Io);
+        }
     }
 }

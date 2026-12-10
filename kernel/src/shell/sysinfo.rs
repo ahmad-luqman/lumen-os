@@ -519,18 +519,14 @@ fn vector_table() -> pipe::Table {
         Column::new("count", Kind::Int, Align::Left, 0),
     ];
     let inputs = crate::interrupts::inputs();
-    let msix: Vec<crate::pci::InterruptRecord> = crate::pci::msix_vectors();
+    let msix: Vec<crate::pci::InterruptRecord> = crate::pci::interrupt_vectors();
     let mut t = pipe::Table::new(&COLUMNS);
     for v in 32..=255u8 {
         let count = idt::vector_count(v);
         let routed = inputs.iter().any(|i| i.routed && i.entry.vector() == v);
         let device = msix.iter().find(|m| m.vector == v);
         if count > 0 || routed || device.is_some() {
-            let what = match device {
-                Some(m) if m.kind == crate::pci::InterruptKind::Msi => alloc::format!("msi {}", m.pci),
-                Some(m) => alloc::format!("msix {} #{}", m.pci, m.entry),
-                None => alloc::format!("{}", idt::vector_use(v)),
-            };
+            let what = interrupt_what(v, device);
             t.push(vec![int(v), Value::Text(what), int(count)]);
         }
     }
@@ -1155,6 +1151,22 @@ crate::ktest!(
             }
         }
         kassert!(table.rows().iter().filter(|r| matches!(&r[0], Value::Text(a) if a.ends_with(" stacks"))).count() > 0);
+        Ok(())
+    }
+);
+
+fn interrupt_what(vector: u8, device: Option<&crate::pci::InterruptRecord>) -> String {
+    match device {
+        Some(m) if m.kind == crate::pci::InterruptKind::Msi => alloc::format!("msi {}", m.pci),
+        Some(m) => alloc::format!("msix {} #{}", m.pci, m.entry),
+        None => alloc::format!("{}", idt::vector_use(vector)),
+    }
+}
+crate::ktest!(
+    fn irqs_formats_msi_record() {
+        let pci = lumen_pci::PciAddr::new(0, 0, 4, 0).ok_or("addr")?;
+        let record = crate::pci::InterruptRecord { kind: crate::pci::InterruptKind::Msi, pci, entry: 0, vector: 0x91 };
+        crate::kassert_eq!(interrupt_what(0x91, Some(&record)), "msi 0000:00:04.0");
         Ok(())
     }
 );

@@ -533,8 +533,8 @@ Lumen is a teaching OS, so most of its state can be read from the shell:
 | `cpus` | each CPU's scheduler, ticks, load and threads |
 | `threads`, `ps` | kernel threads; Linux processes |
 | `mem`, `heap` | physical frames, the heap and its free list, kernel stacks |
-| `irqs`, `ticks` | the I/O APIC's inputs and interrupts per vector; timer ticks |
-| `lspci`, `blk`, `net` | PCI devices and their drivers; block devices; the network device |
+| `irqs`, `ticks` | I/O APIC inputs and interrupt counts; MSI rows `msi <pci>` and MSI-X rows `msix <pci> #<entry>`; timer ticks |
+| `lspci`, `blk`, `net` | PCI devices and drivers; block devices with kind (`virtio`, `nvme`, `part`) and address (`n<ns>`, `p<n>`); the network device |
 | `top` | CPUs, interrupts, heap and threads once a second (`q` quits) |
 | `perf top` | the functions the CPUs spend their time in, sampled on the timer tick |
 | `trace [n]` | this CPU's last trace events; `trace xray <cpu>` one CPU's; `trace linux on [pid] \| off` toggles Linux workload tracing |
@@ -576,6 +576,7 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 
 | Flag | Effect |
 |---|---|
+| `lumen.root=PARTUUID=<guid>` | select exactly one GPT partition (case-insensitive GUID); bad value, no match, duplicate, not-ext4 or unmountable selections log an error and use tmpfs. Snapshot stores must share its parent disk. GPT parents refuse raw writes. |
 | `lumen.ansi` | full line editing on the serial shell |
 | `lumen.keymap=<name>` | keyboard layout: `us` (default), `uk`, `de`, `fr`, `no`, `se`, `jp`, `dvorak`, `colemak` |
 | `lumen.theme=<light\|dark>` | the desktop's theme at boot |
@@ -694,22 +695,3 @@ the volume as it was *before* step K ran, `all` restores before step 1, and no
 argument restores before the latest step (undoing only the last tool). Session
 numbers, sandbox ids and step mappings restart on each boot, so the persistent
 audit log's `agent` field is unique only within a boot.
-
-### Native-device groundwork (#719)
-
-`blk` lists each device's `kind` (`virtio`, `nvme`, or `part`) and address;
-partition addresses add `pN`, and namespaces add `nN`. A valid GPT disk has
-no parent cache and is not a root or snapshot-store candidate. Raw `blk write`
-to that parent is refused. Partitions inherit the disk's read-only status.
-
-Set `lumen.root=PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee` in the boot
-command line to select exactly one GPT partition (GUID text is case-insensitive).
-Malformed, missing, duplicate or unmountable selections log an error and use
-an empty tmpfs root; another ext4 disk is never substituted. Snapshot stores
-for a selected root must be on its parent disk.
-
-`irqs` prints MSI vectors as `msi <pci>`, alongside `msix <pci> #<entry>`.
-`LUMEN_HW_PROFILE=native` selects NVMe, e1000e and xHCI USB input in the harness.
-Individual `Devices` choices are `blk_model="nvme"`, `net_model="e1000e"`, and
-`input_model="usb"`; defaults remain virtio. This is harness plumbing; the
-native device drivers land in their own lanes.

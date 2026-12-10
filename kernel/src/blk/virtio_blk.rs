@@ -18,7 +18,7 @@ use crate::sync::{SleepMutex, SpinLock};
 use crate::virtio::{self, Doorbell, MissedRule, ProbeError, StatusHandle, VirtioHal, VirtioTransport, WaitError};
 
 /// Maximum number of bound `virtio-blk` devices (each holds one static MSI-X [`Doorbell`]).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "driver diagnostics exposed for ktests")]
 pub const MAX_BLK_DEVICES: usize = 4;
 
 /// Driver table row for [`crate::drivers::DRIVERS`].
@@ -252,7 +252,7 @@ struct Inner {
 /// Bound `virtio-blk` device implementing [`BlockDevice`].
 pub struct VirtioBlkDevice {
     slot: usize,
-    addr: PciAddr,
+    pub(super) addr: PciAddr,
     info: BlockInfo,
     status: StatusHandle,
     failed: AtomicBool,
@@ -269,9 +269,9 @@ pub struct VirtioBlkDevice {
 }
 
 impl VirtioBlkDevice {
-    /// Logical block device index (`0..MAX_BLK_DEVICES`).
-    #[allow(dead_code)]
-    pub fn id(&self) -> usize {
+    /// Private virtio driver slot (`0..MAX_BLK_DEVICES`), independent of registry ids.
+    #[allow(dead_code, reason = "private slot diagnostic accessor")]
+    pub fn slot(&self) -> usize {
         self.slot
     }
 
@@ -281,7 +281,7 @@ impl VirtioBlkDevice {
     }
 
     /// Completed request counters `(reads, writes, flushes)`.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "driver diagnostics exposed for ktests")]
     pub fn io_counts(&self) -> (u64, u64, u64) {
         (self.reads.load(Ordering::Relaxed), self.writes.load(Ordering::Relaxed), self.flushes.load(Ordering::Relaxed))
     }

@@ -1,7 +1,7 @@
 //! Owned contiguous DMA memory with explicit device completion and probe accounting.
 use super::frame;
 use crate::sync::SpinLock;
-use lumen_mm::{FRAME_SIZE, FreeError, PhysFrame};
+use lumen_mm::{FRAME_SIZE, PhysFrame};
 use lumen_pci::PciAddr;
 
 /// One probe of one function by one driver row (`drivers::probe_all`):
@@ -54,7 +54,11 @@ pub enum DmaError {
 }
 
 static PROBE: SpinLock<(u64, Option<Attempt>)> = SpinLock::new((0, None));
-static RUNS: SpinLock<[Option<Option<Attempt>>; 512]> = SpinLock::new([None; 512]);
+// Reserve independent budgets: leaked native buffers must never starve virtio.
+const CPU_RUNS: usize = crate::virtio::RUNS;
+const NATIVE_RUNS: usize = 256;
+static RUNS: SpinLock<[Option<Option<Attempt>>; CPU_RUNS + NATIVE_RUNS]> =
+    SpinLock::new([None; CPU_RUNS + NATIVE_RUNS]);
 pub fn begin_probe(addr: PciAddr) -> Attempt {
     let mut p = PROBE.lock();
     p.0 += 1;
@@ -78,9 +82,10 @@ pub fn outstanding_runs_of_function(addr: PciAddr) -> usize {
 
 /// A zeroed, page-aligned run; unfinished device ownership disables bus mastering before reuse.
 #[derive(Debug)]
+#[must_use = "dropping an unfinished Device run stops the device DMA"]
 pub struct DmaRun {
     first: PhysFrame,
-    pub(crate) count: usize,
+    count: usize,
     slot: usize,
     owner: DmaOwner,
     done: bool,
@@ -94,7 +99,11 @@ impl DmaRun {
         let attempt = PROBE.lock().1.filter(Attempt::charges_this_thread);
         let slot = {
             let mut table = RUNS.lock();
-            let slot = table.iter().position(Option::is_none).ok_or(DmaError::TableFull)?;
+            let range = match owner {
+                DmaOwner::CpuOnly => 0..CPU_RUNS,
+                DmaOwner::Device(_) => CPU_RUNS..CPU_RUNS + NATIVE_RUNS,
+            };
+            let slot = range.into_iter().find(|&i| table[i].is_none()).ok_or(DmaError::TableFull)?;
             table[slot] = Some(attempt);
             slot
         };
@@ -114,8 +123,12 @@ impl DmaRun {
         unsafe { core::ptr::write_bytes(run.as_mut_ptr(), 0, run.len()) };
         Ok(run)
     }
-    pub(crate) fn cpu_alloc(pages: usize) -> Option<Self> {
-        Self::alloc(pages, DmaLimit::Any, DmaOwner::CpuOnly).ok()
+    pub(crate) fn cpu_alloc(pages: usize) -> Result<Self, DmaError> {
+        Self::alloc(pages, DmaLimit::Any, DmaOwner::CpuOnly)
+    }
+    /// Number of owned contiguous pages.
+    pub fn pages(&self) -> usize {
+        self.count
     }
     pub fn phys(&self) -> u64 {
         self.first.as_u64()
@@ -127,7 +140,7 @@ impl DmaRun {
         self.as_mut_ptr()
     }
     pub(crate) fn len(&self) -> usize {
-        self.count * FRAME_SIZE as usize
+        self.pages() * FRAME_SIZE as usize
     }
     /// Assert that completion or a confirmed reset removed every device reference.
     pub fn device_done(&mut self) {
@@ -137,10 +150,6 @@ impl DmaRun {
         log::warn!(target: "dma", "leaking {} pages at {:#x}: {why}", self.count, self.phys());
         core::mem::forget(self);
     }
-    pub(crate) fn free(self) -> Result<(), FreeError> {
-        drop(self);
-        Ok(())
-    }
 }
 impl Drop for DmaRun {
     fn drop(&mut self) {
@@ -148,14 +157,17 @@ impl Drop for DmaRun {
             && let DmaOwner::Device(addr) = self.owner
         {
             log::warn!(target: "dma", "{addr}: unfinished DMA run dropped; disabling bus mastering");
-            if !crate::pci::stop_dma(addr) {
+            if !stop_dma(addr) {
                 log::warn!(target: "dma", "{addr}: bus mastering still on; leaking {} pages", self.count);
                 return;
             }
         }
         RUNS.lock()[self.slot] = None;
-        // SAFETY: this run owns the frames, and completion or read-back bus-master disable excludes device access.
-        unsafe { frame::free_contiguous(self.first, self.count) }.expect("owned DMA frames");
+        // SAFETY: this run owns the frames. Completion or read-back bus-master
+        // disable excludes device access; CpuOnly is unseen by devices or obeys
+        // virtio's completion/reset-before-free drop-order contract.
+        unsafe { frame::free_contiguous(self.first, self.count) }
+            .unwrap_or_else(|e| panic!("free DMA phys={:#x} count={}: {e:?}", self.phys(), self.count));
     }
 }
 
@@ -220,6 +232,77 @@ crate::ktest!(
             let run = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::CpuOnly).map_err(|_| "alloc")?;
             crate::kassert!(run.phys() != phys);
         }
+        Ok(())
+    }
+);
+
+// Only the fake test owner is overridden; real devices always use PCI readback.
+#[cfg(feature = "ktest")]
+static REFUSE_STOP: SpinLock<Option<PciAddr>> = SpinLock::new(None);
+fn stop_dma(addr: PciAddr) -> bool {
+    #[cfg(feature = "ktest")]
+    if *REFUSE_STOP.lock() == Some(addr) {
+        return false;
+    }
+    crate::pci::stop_dma(addr)
+}
+crate::ktest!(
+    fn dma_each_table_half_has_an_independent_budget() {
+        let addr = PciAddr::new(0, 0x80, 31, 6).ok_or("addr")?;
+        for owner in [DmaOwner::Device(addr), DmaOwner::CpuOnly] {
+            let before = outstanding_runs();
+            let range = if owner == DmaOwner::CpuOnly { 0..CPU_RUNS } else { CPU_RUNS..CPU_RUNS + NATIVE_RUNS };
+            let available = {
+                let table = RUNS.lock();
+                range.filter(|&i| table[i].is_none()).count()
+            };
+            let mut held = alloc::vec::Vec::with_capacity(available);
+            for _ in 0..available {
+                let mut run = DmaRun::alloc(1, DmaLimit::Any, owner).map_err(|_| "fill half")?;
+                run.device_done(); // Fake device never sees these addresses.
+                held.push(run);
+            }
+            crate::kassert_eq!(DmaRun::alloc(1, DmaLimit::Any, owner).unwrap_err(), DmaError::TableFull);
+            let other = if owner == DmaOwner::CpuOnly { DmaOwner::Device(addr) } else { DmaOwner::CpuOnly };
+            let mut independent = DmaRun::alloc(1, DmaLimit::Any, other).map_err(|_| "other half starved")?;
+            independent.device_done();
+            drop(independent);
+            drop(held);
+            crate::kassert_eq!(outstanding_runs(), before);
+        }
+        Ok(())
+    }
+);
+crate::ktest!(
+    fn dma_impossible_below_4g_releases_reserved_slot() {
+        let before = outstanding_runs();
+        crate::kassert_eq!(
+            DmaRun::alloc((1usize << 32) / FRAME_SIZE as usize + 1, DmaLimit::Below4G, DmaOwner::CpuOnly).unwrap_err(),
+            DmaError::NoMemoryBelowLimit
+        );
+        crate::kassert_eq!(outstanding_runs(), before);
+        Ok(())
+    }
+);
+crate::ktest!(
+    fn dma_failed_stop_keeps_frames_and_slot() {
+        let addr = PciAddr::new(0, 0x80, 31, 5).ok_or("addr")?;
+        let before = outstanding_runs();
+        let run = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).map_err(|_| "alloc")?;
+        let (first, slot) = (run.first, run.slot);
+        *REFUSE_STOP.lock() = Some(addr);
+        drop(run);
+        *REFUSE_STOP.lock() = None;
+        let kept_frame = frame::is_allocated(first);
+        let kept_slot = RUNS.lock()[slot].is_some();
+        let counted = outstanding_runs();
+        // Test-only reclamation: this fake owner never received the address.
+        if kept_frame && kept_slot {
+            drop(DmaRun { first, count: 1, slot, owner: DmaOwner::Device(addr), done: true });
+        }
+        crate::kassert!(kept_frame && kept_slot);
+        crate::kassert_eq!(counted, before + 1);
+        crate::kassert_eq!(outstanding_runs(), before);
         Ok(())
     }
 );

@@ -370,7 +370,12 @@ impl<'a> FrameAllocator<'a> {
         self.alloc_contiguous_below(count, align_frames, u64::MAX)
     }
 
-    /// Allocate the lowest aligned run whose end does not exceed `limit`.
+    /// Allocate the lowest aligned run whose exclusive end does not exceed `limit`.
+    /// Returns `None` when no such free run exists.
+    ///
+    /// # Panics
+    /// If `count` is zero or `align_frames` is not a power of two.
+    #[must_use = "dropping the address leaks the frames"]
     pub fn alloc_contiguous_below(&mut self, count: usize, align_frames: usize, limit: u64) -> Option<u64> {
         assert!(count > 0, "alloc_contiguous: count must be at least 1");
         assert!(align_frames.is_power_of_two(), "alloc_contiguous: alignment must be a power of two");

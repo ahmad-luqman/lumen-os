@@ -314,7 +314,7 @@ crate::ktest!(
             probe_with(&table);
             // The decline after a transport left no MSI-X vector behind (it is
             // allocated at the first queue set up).
-            kassert!(crate::pci::msix_vectors().iter().all(|r| r.pci != p9));
+            kassert!(crate::pci::interrupt_vectors().iter().all(|r| r.pci != p9));
             let why = "the device didn't answer in 0 ms (status 0x00) (1 DMA runs left outstanding)";
             kassert_eq!(pci::binding(p9), Some(Binding::Failed("ktest-9p", why.into())));
             kassert_eq!(
@@ -454,7 +454,7 @@ crate::ktest!(
             kassert_eq!(binding, Some(Binding::Failed("ktest-refuse", why.clone())));
             kassert_eq!(crate::shell::sysinfo::driver_text(d.addr), alloc::format!("ktest-refuse: failed: {why}"));
             kassert_eq!(virtio::outstanding_runs_of_function(d.addr), 0);
-            kassert!(crate::pci::msix_vectors().iter().any(|r| r.pci == d.addr));
+            kassert!(crate::pci::interrupt_vectors().iter().any(|r| r.pci == d.addr));
         }
         Ok(())
     }

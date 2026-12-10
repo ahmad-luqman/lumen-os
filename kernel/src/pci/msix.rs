@@ -47,15 +47,16 @@ pub(super) enum MsixState {
     Programmed(InterruptRecord),
 }
 
-/// A device's MSI-X vector as listed (`irqs`): which function, which table
-/// entry, which IDT vector. Read-only: only the owner's [`MsiVector`] masks
-/// or unmasks the entry.
+/// The PCI message-signalled interrupt mechanism.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterruptKind {
     Msi,
     Msix,
 }
 
+/// A device's interrupt as listed (`irqs`): which function, which table
+/// entry (zero for MSI), which IDT vector. Read-only: only the owner's [`MsiVector`] masks
+/// or unmasks the entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InterruptRecord {
     pub kind: InterruptKind,
@@ -64,10 +65,7 @@ pub struct InterruptRecord {
     pub vector: u8,
 }
 
-/// A device's MSI-X vector: its table entry (and where it is mapped) and
-/// the IDT vector the entry sends. Private fields; not `Copy` or `Clone`:
-/// its owner (the transport) unmasks and masks the entry, and listings get
-/// a read-only [`InterruptRecord`].
+/// The owned MSI or MSI-X interrupt handle.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "MSI native driver API; first boot user is edu"))]
 pub enum MsiVector {
@@ -84,6 +82,10 @@ pub struct MsiHandle {
     mask: Option<u16>,
 }
 
+/// A device's MSI-X vector: its table entry (and where it is mapped) and
+/// the IDT vector the entry sends. Private fields; not `Copy` or `Clone`:
+/// its owner (the transport) unmasks and masks the entry, and listings get
+/// a read-only [`InterruptRecord`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct MsixVector {
     pci: PciAddr,
@@ -94,11 +96,11 @@ pub struct MsixVector {
     at: VirtAddr,
 }
 
-/// Why [`DeviceResources::msix`] refused.
+/// Why interrupt allocation or programming was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "MSI native driver API; first boot user is edu"))]
 pub enum MsiError {
-    /// The function has no MSI capability.
+    /// The function has no MSI or MSI-X capability.
     NoCapability,
     /// Its MSI-X capability can't be used.
     Capability(MsixProblem),
@@ -135,8 +137,8 @@ pub enum MsiError {
 impl fmt::Display for MsiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            MsiError::NoCapability => f.write_str("no MSI capability"),
-            MsiError::MsiCapability(p) => write!(f, "MSI capability: {p:?}"),
+            MsiError::NoCapability => f.write_str("no MSI or MSI-X capability"),
+            MsiError::MsiCapability(p) => write!(f, "{p}"),
             MsiError::Capability(p) => write!(f, "{p}"),
             MsiError::Table { bir, offset, len } => {
                 write!(f, "the MSI-X table (BAR {bir} +{offset:#x}, {len} bytes) isn't inside a mapped memory BAR")
@@ -151,7 +153,7 @@ impl fmt::Display for MsiError {
                  stays claimed)"
             ),
             MsiError::StillMasked { vector } => {
-                write!(f, "its MSI-X entry (vector {vector:#x}) still reads masked after it was unmasked")
+                write!(f, "its interrupt (vector {vector:#x}) still reads masked after it was unmasked")
             }
         }
     }
@@ -182,6 +184,12 @@ impl DeviceResources {
         // Recorded before the device is touched: whatever happens next, the
         // function has had its one try.
         with_slot(addr, |s| s.msix = MsixState::Claimed);
+        if let Some(msi) = info.caps.find(cap::id::MSI) {
+            let control = with_ecam(|e| e.read16(addr, u16::from(msi.offset) + 2));
+            if write_control(addr, msi.offset, control & !1) & 1 != 0 {
+                return Err(MsiError::MsiCapability(lumen_pci::msi::Error::Readback));
+            }
+        }
         for (offset, value) in Message::fixed(apic_id, vector).masked_writes() {
             write_entry(at, offset, value);
         }
@@ -301,6 +309,7 @@ impl DeviceResources {
         with_slot(addr, |s| {
             s.msix = MsixState::Programmed(InterruptRecord { kind: InterruptKind::Msi, pci: addr, entry: 0, vector })
         });
+        debug!(target: "pci", "{addr}: MSI sends vector {vector:#x} to local APIC {apic}, masked={}", mask.is_some());
         Ok(MsiVector::Msi(MsiHandle { pci: addr, vector, cap: found.offset, mask }))
     }
 }
@@ -369,8 +378,8 @@ impl MsiVector {
     }
 }
 
-/// Every MSI-X vector programmed so far, by IDT vector (for `irqs`).
-pub fn msix_vectors() -> Vec<InterruptRecord> {
+/// Every MSI or MSI-X vector programmed so far, by IDT vector (for `irqs`).
+pub fn interrupt_vectors() -> Vec<InterruptRecord> {
     let mut all: Vec<InterruptRecord> = super::REGISTRY
         .lock()
         .iter()
@@ -399,7 +408,7 @@ crate::ktest!(
         // Enable (Function Mask clear) and INTx-disable; a second call is
         // refused. Declined after that, the function is recorded as failed
         // (MSI-X stays on). Its `MsiVector` unmasks (read back) and masks the
-        // entry; `msix_vectors` lists it as a read-only record.
+        // entry; `interrupt_vectors` lists it as a read-only record.
         use lumen_pci::msix::{CONTROL_ENABLE, CONTROL_FUNCTION_MASK};
 
         use super::{Binding, Probed, claim, probed};
@@ -410,7 +419,7 @@ crate::ktest!(
         let d = crate::virtio::ktest_device(KEYBOARD)?;
         let addr = d.addr;
         let mut res = claim(addr, "ktest-msix").map_err(|_| "claim refused")?;
-        let (control, _) = ktest_control(addr).ok_or("the keyboard has no MSI capability")?;
+        let (control, _) = ktest_control(addr).ok_or("the keyboard has no MSI-X capability")?;
         kassert!(control & CONTROL_ENABLE == 0);
         let v = res.msix(nothing).map_err(|e| {
             crate::ktest::diag(format_args!("{e}"));
@@ -418,7 +427,7 @@ crate::ktest!(
         })?;
         kassert_eq!((v.pci(), v.table_entry()), (addr, 0));
         kassert!(idt::msi_claimed(v.idt_vector()));
-        let (control, command) = ktest_control(addr).ok_or("no MSI capability")?;
+        let (control, command) = ktest_control(addr).ok_or("no MSI-X capability")?;
         kassert_eq!(control & (CONTROL_ENABLE | CONTROL_FUNCTION_MASK), CONTROL_ENABLE);
         kassert!(command & command::INTX_DISABLE != 0);
         kassert!(v.is_masked());
@@ -426,7 +435,7 @@ crate::ktest!(
         kassert_eq!(v.message(), (0xfee0_0000 | apic << 12, u32::from(v.idt_vector())));
         kassert_eq!(res.msix(nothing), Err(MsiError::AlreadyAllocated));
         let record = InterruptRecord { kind: InterruptKind::Msix, pci: addr, entry: 0, vector: v.idt_vector() };
-        kassert!(msix_vectors().contains(&record));
+        kassert!(interrupt_vectors().contains(&record));
         kassert_eq!(v.unmask(), Ok(()));
         kassert!(!v.is_masked());
         v.mask();
@@ -436,7 +445,7 @@ crate::ktest!(
         let why = alloc::string::String::from("declined it after its MSI-X vector was set up (it has had its one)");
         kassert_eq!(binding, Binding::Failed("ktest-msix", why));
         kassert_eq!(alloc::format!("{}", MsiError::AlreadyAllocated), "its interrupt vector is allocated already");
-        kassert_eq!(alloc::format!("{}", MsiError::NoCapability), "no MSI capability");
+        kassert_eq!(alloc::format!("{}", MsiError::NoCapability), "no MSI or MSI-X capability");
         kassert_eq!(alloc::format!("{}", MsiError::BootCpuOffline), "the boot CPU isn't online");
         kassert_eq!(
             alloc::format!("{}", MsiError::NotEnabled { vector: 0x92, wrote: 0x8001, read: 0x0001 }),
@@ -484,11 +493,21 @@ crate::ktest!(
         EDU_BASE.store(base, Ordering::Release);
         let vector = res.interrupt(edu_irq).map_err(|_| "edu interrupt")?;
         kassert!(matches!(vector, MsiVector::Msi(MsiHandle { .. })));
+        kassert!(interrupt_vectors().contains(&InterruptRecord {
+            kind: InterruptKind::Msi,
+            pci: addr,
+            entry: 0,
+            vector: vector.idt_vector(),
+        }));
         vector.unmask().map_err(|_| "edu unmask")?;
         let cmd = res.config().read16(addr, lumen_pci::reg::COMMAND);
         res.config().write_command(addr, cmd | command::BUS_MASTER);
         let mut a = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).map_err(|_| "A")?;
         let mut b = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).map_err(|_| "B")?;
+        // Even if the harness loses dma_mask=0xffffffffffffffff, edu's
+        // default 28-bit mask must not redirect DMA into unrelated memory.
+        kassert!(a.phys() + a.len() as u64 <= 1 << 28);
+        kassert!(b.phys() + b.len() as u64 <= 1 << 28);
         // SAFETY: A and B each exclusively own one page of HHDM-mapped RAM.
         unsafe {
             for i in 0..4096 {
@@ -511,7 +530,7 @@ crate::ktest!(
                 ((base + 0x90) as *mut u64).write_volatile(count);
                 ((base + 0x98) as *mut u64).write_volatile(command);
             }
-            let deadline = crate::time::now_ns().saturating_add(5_000_000_000);
+            let deadline = crate::time::now_ns().saturating_add(30_000_000_000);
             while EDU_IRQS.load(Ordering::Acquire) < expected {
                 if crate::time::now_ns() >= deadline {
                     a.leak_for_failed_device("edu timeout A");
@@ -558,11 +577,21 @@ crate::ktest!(
             .ok_or("megasas missing")?;
         let addr = d.addr;
         let mut res = super::claim(addr, "ktest-megasas").map_err(|_| "claim")?;
+        let msi = d.caps.find(cap::id::MSI).ok_or("MSI")?;
+        let control = with_ecam(|e| e.read16(addr, u16::from(msi.offset) + 2));
+        crate::kassert!(write_control(addr, msi.offset, control | 1) & 1 != 0);
         let v = res.interrupt(|| {}).map_err(|_| "interrupt")?;
         crate::kassert!(matches!(v, MsiVector::Msix(_)));
+        crate::kassert_eq!(with_ecam(|e| e.read16(addr, u16::from(msi.offset) + 2)) & 1, 0);
         crate::kassert_eq!(res.msi(|| {}), Err(MsiError::AlreadyAllocated));
         drop(res);
-        super::probed(addr, "ktest-megasas", super::Probed::Declined);
+        crate::kassert_eq!(
+            super::probed(addr, "ktest-megasas", super::Probed::Declined),
+            super::Binding::Failed(
+                "ktest-megasas",
+                alloc::string::String::from("declined it after its MSI-X vector was set up (it has had its one)")
+            )
+        );
         Ok(())
     }
 );

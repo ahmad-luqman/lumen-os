@@ -8,6 +8,16 @@ pub enum Error {
     Readback,
 }
 
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::NotMsi => "capability is not MSI",
+            Self::Bounds => "MSI capability exceeds configuration space bounds",
+            Self::Readback => "MSI register write did not read back",
+        })
+    }
+}
+
 /// Program one edge-triggered fixed-delivery message. Mask-capable devices
 /// remain masked; others can interrupt as soon as this function enables MSI.
 /// The caller must install its handler and reserve its vector before calling.
@@ -25,7 +35,7 @@ pub fn program(cs: &mut impl ConfigSpace, addr: PciAddr, offset: u8, message: Me
     let masked = control & (1 << 8) != 0;
     let data = at + if wide { 12 } else { 8 };
     let mask = data + 4;
-    if at < 0x40 || !at.is_multiple_of(4) || (if masked { mask + 8 } else { data + 4 }) > 256 {
+    if (if masked { mask + 8 } else { data + 4 }) > 256 {
         return Err(Error::Bounds);
     }
     let write_control = |cs: &mut _, value: u16| {
@@ -68,6 +78,7 @@ mod tests {
     struct Cs {
         regs: [u32; 64],
         events: Vec<(bool, u16, u32)>,
+        sticky: Option<(u16, u32, u32)>,
     }
     impl ConfigSpace for Cs {
         fn read(&mut self, _: PciAddr, at: u16) -> u32 {
@@ -77,14 +88,19 @@ mod tests {
         }
         fn write(&mut self, _: PciAddr, at: u16, v: u32) {
             self.events.push((true, at, v));
-            self.regs[at as usize / 4] = v;
+            self.regs[at as usize / 4] = match self.sticky {
+                Some((offset, mask, bits)) if offset == at => (v & !mask) | bits,
+                _ => v,
+            };
         }
     }
     fn check(wide: bool, masked: bool) {
-        let mut cs = Cs { regs: [0; 64], events: Vec::new() };
+        let mut cs = Cs { regs: [0; 64], events: Vec::new(), sticky: None };
         let ctl = 1 | 0x70 | if wide { 0x80 } else { 0 } | if masked { 0x100 } else { 0 };
         cs.regs[16] = (ctl << 16) | 5;
         cs.regs[1] = 0xffff0007;
+        cs.regs[if wide { 19 } else { 18 }] = 0xabcd0000;
+        cs.regs[if wide { 20 } else { 19 }] = 0x80000008;
         let addr = PciAddr::new(0, 0, 1, 0).unwrap();
         let mask = program(&mut cs, addr, 0x40, Message::fixed(3, 0x91)).unwrap();
         assert_eq!(mask, masked.then_some(if wide { 0x50 } else { 0x4c }));
@@ -96,20 +112,20 @@ mod tests {
         let mut expected =
             std::vec![(0x40, ((ctl & !1) << 16) | 5), (0x40, ((ctl & !0x71) << 16) | 5), (reg::COMMAND, 0x407)];
         if masked {
-            expected.push((if wide { 0x50 } else { 0x4c }, 1));
+            expected.push((if wide { 0x50 } else { 0x4c }, 0x80000009));
         }
         expected.push((0x44, 0xfee03000));
         if wide {
             expected.push((0x48, 0));
         }
-        expected.push((if wide { 0x4c } else { 0x48 }, 0x91));
+        expected.push((if wide { 0x4c } else { 0x48 }, 0xabcd0091));
         expected.push((0x40, (((ctl & !0x71) | 1) << 16) | 5));
         assert_eq!(writes, expected);
         assert_eq!(cs.regs[17], 0xfee03000);
         if wide {
             assert_eq!(cs.regs[18], 0);
         }
-        assert_eq!(cs.regs[if wide { 19 } else { 18 }], 0x91);
+        assert_eq!(cs.regs[if wide { 19 } else { 18 }], 0xabcd0091);
         if let Some(mask) = mask {
             assert_eq!(cs.regs[mask as usize / 4] & 1, 1);
         }
@@ -129,5 +145,37 @@ mod tests {
     fn msi_program_masked() {
         check(false, true);
         check(true, true);
+    }
+    #[test]
+    fn msi_rejects_kind_and_bounds_before_writing() {
+        let addr = PciAddr::new(0, 0, 1, 0).unwrap();
+        for (offset, header, error) in [
+            (0x40, 0, Error::NotMsi),
+            (0x3c, 5, Error::Bounds),
+            (0x41, 5, Error::Bounds),
+            (0xf0, 0x1800005, Error::Bounds),
+        ] {
+            let mut cs = Cs { regs: [0; 64], events: Vec::new(), sticky: None };
+            cs.regs[offset as usize / 4] = header;
+            assert_eq!(program(&mut cs, addr, offset, Message::fixed(3, 0x91)), Err(error));
+            assert!(cs.events.iter().all(|e| !e.0));
+        }
+    }
+    #[test]
+    fn msi_each_readback_failure_stops_writes() {
+        let addr = PciAddr::new(0, 0, 1, 0).unwrap();
+        // Enable cannot clear, MME cannot clear, mask cannot set, Enable cannot set.
+        for (sticky, header, writes) in [
+            ((0x40, 1 << 16, 1 << 16), 0x10005, 1),
+            ((0x40, 0x70 << 16, 0x70 << 16), 0x700005, 2),
+            ((0x4c, 1, 0), 0x1000005, 4),
+            ((0x40, 1 << 16, 0), 5, 6),
+        ] {
+            let mut cs = Cs { regs: [0; 64], events: Vec::new(), sticky: Some(sticky) };
+            cs.regs[16] = header;
+            assert_eq!(program(&mut cs, addr, 0x40, Message::fixed(3, 0x91)), Err(Error::Readback));
+            assert_eq!(cs.events.iter().filter(|e| e.0).count(), writes);
+            assert!(!cs.events.last().unwrap().0);
+        }
     }
 }
