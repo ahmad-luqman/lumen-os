@@ -552,7 +552,7 @@ crate::ktest!(
         let addr = crate::rng::ktest_device().ok_or("no virtio-rng bound")?;
         let v =
             crate::pci::msix_vectors().into_iter().find(|r| r.pci == addr).ok_or("virtio-rng has no MSI-X vector")?;
-        kassert_eq!(v.table_entry, 0);
+        kassert_eq!(v.entry, 0);
         kassert_eq!(crate::rng::ktest_vectors(), Some((0, 0)));
         let (control, command) = crate::pci::ktest_control(addr).ok_or("no MSI-X capability")?;
         kassert_eq!(
@@ -561,7 +561,7 @@ crate::ktest!(
         );
         kassert!(command & lumen_pci::command::INTX_DISABLE != 0);
         let before = crate::rng::stats();
-        let (count, rings) = (crate::arch::idt::vector_count(v.idt_vector), crate::rng::ktest_rings());
+        let (count, rings) = (crate::arch::idt::vector_count(v.vector), crate::rng::ktest_rings());
         let mut buf = [0u8; 64];
         crate::rng::fill(&mut buf).map_err(|_| "fill refused")?;
         let start = crate::time::now_ns();
@@ -572,7 +572,7 @@ crate::ktest!(
             crate::ktest::diag(format_args!(
                 "msix_vector_delivered: vec {:#x} count {count}->{after_count}, rings {rings}->{after_rings}, \
                  wake {wake:?}, waited {waited_ms} ms, virtio {virtio_on}, requests {}->{}, posts {}->{}, busy {}->{}",
-                v.idt_vector, before.requests, after.requests, before.posts, after.posts, before.busy, after.busy,
+                v.vector, before.requests, after.requests, before.posts, after.posts, before.busy, after.busy,
             ));
         };
         // `busy` unchanged: no caller collided with the device during the
@@ -582,7 +582,7 @@ crate::ktest!(
         // `sources().virtio` still on: the request didn't fail and lose the
         // device (a seeded pool would still let `fill` return Ok).
         if after.busy != before.busy || after.requests <= before.requests || after.posts <= before.posts || !virtio_on {
-            diag(None, 0, crate::arch::idt::vector_count(v.idt_vector), rings_at_return);
+            diag(None, 0, crate::arch::idt::vector_count(v.vector), rings_at_return);
         }
         kassert_eq!(after.busy, before.busy);
         kassert!(after.requests > before.requests);
@@ -610,7 +610,7 @@ crate::ktest!(
             core::hint::spin_loop();
         };
         let waited_ns = crate::time::now_ns().saturating_sub(start);
-        let after_count = crate::arch::idt::vector_count(v.idt_vector);
+        let after_count = crate::arch::idt::vector_count(v.vector);
         let after_rings = crate::rng::ktest_rings();
         // Seen locally and in a failed run's artifacts (CI keeps ktest.tap
         // only on failure); an upper bound (it includes the wake-up), and

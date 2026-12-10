@@ -46,6 +46,8 @@ def boot_ktests(boot, cmdline=None):
     at boot, for the blk, rng and net ktests."""
     extra = ["-smp", "4"]
     for device in (
+        "edu,dma_mask=0xffffffffffffffff",
+        "megasas",
         "virtio-balloon-pci",
         "virtio-serial-pci",
         "virtio-scsi-pci",

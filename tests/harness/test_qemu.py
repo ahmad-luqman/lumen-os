@@ -1008,3 +1008,90 @@ def test_qemu_services_require_enabled_networking():
     with pytest.raises(ValueError, match="net_services requires net_forwards"):
         opts(net_services=services)
     assert "guestfwd=tcp:" in qemu._user_netdev(opts(net_forwards={}, net_services=services))
+
+
+def test_native_profile_models_and_environment(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    models = Devices(
+        tablet=True,
+        keyboard=True,
+        blk_mib=16,
+        net=True,
+        blk_model="nvme",
+        net_model="e1000e",
+        input_model="usb",
+    )
+    args = qemu.device_args(Machine(Path("x.iso"), tmp_path, devices=models).options(Path("v.fd")))
+    for expected in [
+        "qemu-xhci,id=lumen-xhci",
+        "usb-kbd,id=lumen-keyboard,bus=lumen-xhci.0",
+        "usb-tablet,id=lumen-tablet,bus=lumen-xhci.0",
+        "nvme,serial=lumen-nvme0,id=lumen-blk,drive=lumen-disk",
+        "e1000e,id=lumen-nic,netdev=lumen-net,romfile=",
+    ]:
+        assert expected in args
+    monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
+    baseline = Devices(tablet=True, keyboard=True, blk_mib=16, net=True)
+    assert (
+        qemu.device_args(Machine(Path("x.iso"), tmp_path, devices=baseline).options(Path("v.fd")))
+        == args
+    )
+
+
+def test_native_profile_default_arguments_unchanged(monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    monkeypatch.setattr(qemu, "qemu_binary", lambda: "qemu-system-x86_64")
+    monkeypatch.setattr(qemu, "ovmf_code", lambda: Path("firmware.fd"))
+    assert qemu_args(opts()) == [
+        "qemu-system-x86_64",
+        "-machine",
+        "q35",
+        "-accel",
+        "tcg",
+        "-m",
+        "256M",
+        "-drive",
+        "if=pflash,format=raw,readonly=on,file=firmware.fd",
+        "-drive",
+        "if=pflash,format=raw,file=v.fd",
+        "-cdrom",
+        "x.iso",
+        "-boot",
+        "d",
+        "-serial",
+        "stdio",
+        "-device",
+        "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-no-reboot",
+        "-monitor",
+        "none",
+        "-display",
+        "none",
+        "-rtc",
+        "base=utc",
+    ]
+    # Recorded from device_args before #719, including the original order.
+    assert qemu.device_args(
+        opts(
+            virtio_tablet=True,
+            virtio_keyboard=True,
+            virtio_rng=True,
+            blk_image=Path("disk.img"),
+            net_forwards={},
+        )
+    ) == [
+        "-device",
+        "virtio-tablet-pci,id=lumen-tablet",
+        "-device",
+        "virtio-keyboard-pci,id=lumen-keyboard",
+        "-device",
+        "virtio-rng-pci,id=lumen-rng",
+        "-drive",
+        "if=none,id=lumen-disk,format=raw,file=disk.img",
+        "-device",
+        "virtio-blk-pci,id=lumen-blk,drive=lumen-disk",
+        "-netdev",
+        "user,id=lumen-net,restrict=on,ipv6=off",
+        "-device",
+        "virtio-net-pci,id=lumen-nic,netdev=lumen-net,romfile=",
+    ]

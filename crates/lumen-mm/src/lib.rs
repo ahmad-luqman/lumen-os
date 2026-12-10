@@ -367,13 +367,20 @@ impl<'a> FrameAllocator<'a> {
     /// kept distinct from running out of memory).
     #[must_use = "dropping the address leaks the frames"]
     pub fn alloc_contiguous(&mut self, count: usize, align_frames: usize) -> Option<u64> {
+        self.alloc_contiguous_below(count, align_frames, u64::MAX)
+    }
+
+    /// Allocate the lowest aligned run whose end does not exceed `limit`.
+    pub fn alloc_contiguous_below(&mut self, count: usize, align_frames: usize, limit: u64) -> Option<u64> {
         assert!(count > 0, "alloc_contiguous: count must be at least 1");
         assert!(align_frames.is_power_of_two(), "alloc_contiguous: alignment must be a power of two");
         let mut i = self.hint;
         loop {
             // Alignment is of the physical frame number, not the bitmap index.
             i = (align_up(self.base_frame + i as u64, align_frames as u64) - self.base_frame) as usize;
-            if i.checked_add(count)? > self.frames {
+            if i.checked_add(count)? > self.frames
+                || self.addr_of(i).checked_add((count as u64).checked_mul(FRAME_SIZE)?)? > limit
+            {
                 return None;
             }
             match (i..i + count).find(|&j| !bit(self.free, j)) {
@@ -910,5 +917,26 @@ mod tests {
             }
         }
         assert!(successes.iter().all(|&n| n > 100), "every operation was exercised: {successes:?}");
+    }
+}
+
+#[cfg(test)]
+mod dma_limit_tests {
+    extern crate std;
+    use super::*;
+    #[test]
+    fn alloc_contiguous_below_4g_uses_low_runs_only() {
+        let limit = 1u64 << 32;
+        let span = PhysRange::new(limit - 8 * FRAME_SIZE, limit + 8 * FRAME_SIZE);
+        let mut storage = std::vec![0; storage_words(span)];
+        let mut fa = FrameAllocator::new(span, &mut storage, [span]).unwrap();
+        assert_eq!(fa.alloc_contiguous_below(4, 4, limit), Some(limit - 8 * FRAME_SIZE));
+        assert_eq!(fa.alloc_contiguous_below(5, 1, limit), None);
+        assert_eq!(fa.alloc_contiguous_below(4, 4, limit), Some(limit - 4 * FRAME_SIZE));
+        assert_eq!(fa.alloc_contiguous_below(1, 1, limit), None);
+        assert_eq!(fa.alloc_contiguous(8, 1), Some(limit));
+        fa.free_contiguous(limit - 8 * FRAME_SIZE, 4).unwrap();
+        assert_eq!(fa.alloc_contiguous_below(4, 4, limit), Some(limit - 8 * FRAME_SIZE));
+        assert_eq!(fa.alloc_contiguous_below(usize::MAX, 1, limit), None);
     }
 }

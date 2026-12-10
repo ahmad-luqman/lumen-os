@@ -476,14 +476,35 @@ pub fn init() {
     page_cache::init_limits();
     let tmpfs_quota_bytes = page_cache::tmpfs_default_quota_bytes();
     let mut devs = crate::blk::devices();
-    devs.sort_by_key(|e| e.dev.addr());
+    devs.sort_by_key(|e| e.addr);
+    let root_arg = crate::cmdline::value("lumen.root");
+    let mut selected = None;
+    let mut root_error = None;
+    if let Some(value) = root_arg {
+        match value.strip_prefix("PARTUUID=").and_then(lumen_part::Guid::parse) {
+            None => root_error = Some(String::from("bad value")),
+            Some(guid) => {
+                let matches: Vec<_> = devs.iter().filter(|e| e.guid == Some(guid)).collect();
+                match matches.as_slice() {
+                    [] => root_error = Some(String::from("none")),
+                    [entry] => selected = Some((entry.id, entry.parent())),
+                    _ => {
+                        root_error = Some(format!(
+                            "on {}",
+                            matches.iter().map(|e| format!("blk{}", e.id)).collect::<Vec<_>>().join(", ")
+                        ))
+                    }
+                }
+            }
+        }
+    }
 
     // Pass 1: recognise snapshot store disks by magic without ever formatting
     // or mounting them (M11 N1, #655).
     let mut snap_stores: Vec<(usize, Arc<dyn BlockDevice>, lumen_snap::StoreHeader)> = Vec::new();
     let mut store_ids: Vec<usize> = Vec::new();
     for entry in &devs {
-        if entry.dev.is_failed() {
+        if entry.dev.is_failed() || !entry.mountable() {
             continue;
         }
         match lumen_snap::probe_header(&*entry.dev) {
@@ -508,17 +529,26 @@ pub fn init() {
 
     let mut mounted_ext4: Option<(usize, Arc<ext4::Ext4FileSystem>)> = None;
     let mut reported_stores: Vec<usize> = Vec::new();
-    for entry in devs {
-        if entry.dev.is_failed() || store_ids.contains(&entry.id) {
+    for entry in &devs {
+        if root_error.is_some() || (root_arg.is_some() && selected.is_none_or(|(id, _)| id != entry.id)) {
+            continue;
+        }
+        if root_arg.is_some() && store_ids.contains(&entry.id) {
+            root_error = Some(String::from("not ext4"));
+        }
+        if entry.dev.is_failed() || !entry.mountable() || store_ids.contains(&entry.id) {
             continue;
         }
         let hw_ro = entry.dev.info().read_only;
         let id = entry.id;
         let base_dev = entry.dev.clone();
-        let cache_raw = entry.into_cache();
+        let cache_raw = entry.clone().into_cache().expect("mountable entry");
         match has_ext4_magic(&*cache_raw) {
             Ok(true) => {}
             Ok(false) => {
+                if root_arg.is_some() {
+                    root_error = Some(String::from("not ext4"));
+                }
                 debug!(target: "vfs", "blk{}: no ext4 superblock", id);
                 continue;
             }
@@ -529,11 +559,18 @@ pub fn init() {
         }
 
         let marker_res = lumen_snap::read_base_marker(&*base_dev);
+        let paired_stores: Vec<_> = snap_stores
+            .iter()
+            .filter(|(store_id, _, _)| {
+                selected.is_none_or(|(_, parent)| devs.iter().any(|e| e.id == *store_id && e.parent() == parent))
+            })
+            .cloned()
+            .collect();
         let outcome = attach_store(
             id,
             base_dev.clone() as Arc<dyn BlockDevice>,
             marker_res,
-            &snap_stores,
+            &paired_stores,
             hw_ro,
             &mut reported_stores,
         );
@@ -569,6 +606,12 @@ pub fn init() {
                 warn!(target: "vfs", "blk{}: has an ext4 superblock but won't mount: {err:?}", id);
             }
         }
+    }
+
+    if let Some(value) = root_arg
+        && mounted_ext4.is_none()
+    {
+        error!(target: "vfs", "lumen.root={value}: {}", root_error.as_deref().unwrap_or("won't mount"));
     }
 
     for &(s_blk_id, _, ref hdr) in &snap_stores {

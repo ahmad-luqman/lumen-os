@@ -90,15 +90,17 @@ fn probe_with(drivers: &[Driver]) {
                 }
             };
             info!(target: "drivers", "probing {} on {}", driver.name, d.addr);
-            let attempt = crate::virtio::begin_probe(d.addr);
+            let attempt = crate::mm::dma::begin_probe(d.addr);
+            crate::virtio::begin_probe(attempt);
             let mut outcome = (driver.probe)(res);
             let brought_up = crate::virtio::end_probe();
+            crate::mm::dma::end_probe();
             if outcome.is_ok()
                 && let Some(b) = brought_up
             {
                 outcome = b.check();
             }
-            let leaked = crate::virtio::outstanding_runs_of(attempt);
+            let leaked = crate::mm::dma::outstanding_runs_of(attempt);
             let left =
                 if leaked == 0 { String::new() } else { alloc::format!(" ({leaked} DMA runs left outstanding)") };
             let probed = match outcome {

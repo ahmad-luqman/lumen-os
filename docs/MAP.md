@@ -3087,3 +3087,21 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
+
+- M12 native groundwork (#719): `crates/lumen-part` owns bounded GPT scanning,
+  CRC-32, mixed-endian GUID text, and the generic `BlkAddr` sort key.
+  `kernel/src/blk/mod.rs` owns the bus-independent registry, monotonic ids,
+  `RegisteredBlock`, `PartitionDevice`, cache publication and parent-write protection;
+  `blk/virtio_blk.rs` retains only its four private driver slots and queues.
+  `vfs::init` selects roots in `BlkAddr` order or by exact PARTUUID and confines
+  selected-root snapshot pairing to that parent disk.
+- M12 DMA/MSI (#719): `mm/dma.rs` owns `DmaRun`, probe `Attempt` accounting,
+  completion/free/leak policy; `frame::alloc_contiguous_below` uses lumen-mm's
+  bounded first-fit allocation. Virtio retains its bounce/share table.
+  `lumen-pci::msi::program` owns MSI register sequencing; `pci/msix.rs` owns
+  `MsiVector`, `InterruptRecord`, MSI-X preference and edu/megasas ktests.
+- M12 harness (#719): `lumen_harness.gpt` writes deterministic primary/backup
+  GPT metadata; `tests/fixtures/gpt` records a synthetic 34-LBA fixture and
+  the sgdisk re-recording command. `Devices`/`QemuOptions` carry block,
+  network and input model choices, with `LUMEN_HW_PROFILE=native` selecting
+  NVMe/e1000e/USB. Driver availability is independent of profile plumbing.

@@ -519,15 +519,16 @@ fn vector_table() -> pipe::Table {
         Column::new("count", Kind::Int, Align::Left, 0),
     ];
     let inputs = crate::interrupts::inputs();
-    let msix: Vec<crate::pci::MsixRecord> = crate::pci::msix_vectors();
+    let msix: Vec<crate::pci::InterruptRecord> = crate::pci::msix_vectors();
     let mut t = pipe::Table::new(&COLUMNS);
     for v in 32..=255u8 {
         let count = idt::vector_count(v);
         let routed = inputs.iter().any(|i| i.routed && i.entry.vector() == v);
-        let device = msix.iter().find(|m| m.idt_vector == v);
+        let device = msix.iter().find(|m| m.vector == v);
         if count > 0 || routed || device.is_some() {
             let what = match device {
-                Some(m) => alloc::format!("msix {} #{}", m.pci, m.table_entry),
+                Some(m) if m.kind == crate::pci::InterruptKind::Msi => alloc::format!("msi {}", m.pci),
+                Some(m) => alloc::format!("msix {} #{}", m.pci, m.entry),
                 None => alloc::format!("{}", idt::vector_use(v)),
             };
             t.push(vec![int(v), Value::Text(what), int(count)]);

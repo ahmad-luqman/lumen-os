@@ -694,3 +694,22 @@ the volume as it was *before* step K ran, `all` restores before step 1, and no
 argument restores before the latest step (undoing only the last tool). Session
 numbers, sandbox ids and step mappings restart on each boot, so the persistent
 audit log's `agent` field is unique only within a boot.
+
+### Native-device groundwork (#719)
+
+`blk` lists each device's `kind` (`virtio`, `nvme`, or `part`) and address;
+partition addresses add `pN`, and namespaces add `nN`. A valid GPT disk has
+no parent cache and is not a root or snapshot-store candidate. Raw `blk write`
+to that parent is refused. Partitions inherit the disk's read-only status.
+
+Set `lumen.root=PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee` in the boot
+command line to select exactly one GPT partition (GUID text is case-insensitive).
+Malformed, missing, duplicate or unmountable selections log an error and use
+an empty tmpfs root; another ext4 disk is never substituted. Snapshot stores
+for a selected root must be on its parent disk.
+
+`irqs` prints MSI vectors as `msi <pci>`, alongside `msix <pci> #<entry>`.
+`LUMEN_HW_PROFILE=native` selects NVMe, e1000e and xHCI USB input in the harness.
+Individual `Devices` choices are `blk_model="nvme"`, `net_model="e1000e"`, and
+`input_model="usb"`; defaults remain virtio. This is harness plumbing; the
+native device drivers land in their own lanes.

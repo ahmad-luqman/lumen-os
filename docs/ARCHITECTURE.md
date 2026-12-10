@@ -3735,6 +3735,11 @@ is tested by taking the device).
 
 ### Interrupts for devices: MSI-X (built, #96)
 
+M12 #719 adds single-message MSI beside this path. `MsiVector` covers both,
+`InterruptRecord` identifies the kind, and native drivers use
+`DeviceResources::interrupt` to prefer MSI-X. See "Native devices: shared
+groundwork" below for programming order and unmasked-MSI readiness rules.
+
 - **Vectors** `idt::MSI_BASE..=MSI_LAST` (0x90-0xef, 96; section 6) come
   from `idt::claim_msi_vector(handler)`, lowest free first, lock-free (one
   compare-and-swap per slot), with its own handler table
@@ -9796,7 +9801,10 @@ together with its credentials and its descriptors:
 - **The device.** The kernel wraps the root volume's device in a
   `SnapDevice`, which implements `BlockDevice` and sits between
   `BlockCache` and `VirtioBlkDevice`. `BlkEntry`'s cache becomes
-  `BlockCache<Arc<dyn BlockDevice>>`. `SnapDevice` splits multi-block and
+  `BlockCache<Arc<dyn BlockDevice>>`. Since #719 the backing device may be a
+  `PartitionDevice`; registry caches are replaced only after releasing the
+  registry lock, and PARTUUID-selected roots pair stores only on their parent disk.
+  `SnapDevice` splits multi-block and
   partial-block requests into its 4 KiB blocks.
 - **With no snapshot taken,** every read and write passes straight to the
   base device.
@@ -15382,7 +15390,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
   directory shows through and `shm_open(O_CREAT)` gets `EROFS` (read from
   the code: devfs's fixed namespace operations; not tested).
 - **Shell commands:**
-  - `blk`: lists bound block devices (PCI addr, capacity, read-only, flush
+  - `blk`: lists registered block devices (kind, `BlkAddr` with namespace/partition, capacity, read-only, flush
     support, `BlockCache` hit/miss/dirty stats).
   - `mount`: lists active mounts as records (target, fs, dev, mode `ro`/`rw`,
     or `ro,errors` for an `ext4` volume errored read-only (#349), which
@@ -19701,6 +19709,14 @@ Still planned:
       their own functions; by thread they show up by their thread's name.
 
 ## 15. Testing architecture (built)
+
+M12 #719: harness `Devices` and `QemuOptions` expose `blk_model` (virtio/nvme),
+`net_model` (virtio/e1000e), and `input_model` (virtio/usb).
+`LUMEN_HW_PROFILE=native` selects all three native models without changing
+which devices a test requests. Default arguments retain their existing order.
+The profile plumbing is host-tested; native-driver scenario coverage belongs
+to the subsequent driver lanes.
+
 
 | Layer | Tool | Where |
 |---|---|---|

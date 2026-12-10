@@ -593,3 +593,8 @@ tests = [
     "harness:test_qmp::test_qmp_non_object_reply_breaks_the_client[*]",
     "harness:test_qmp::test_qmp_connect_rejects_non_object_greetings[*]",
 ]
+
+[[feature]]
+name = "Native hardware profile and deterministic GPT fixture builder (#719)"
+milestone = "M12"
+tests = ["harness:test_gpt::*", "harness:test_qemu::test_native_profile_*"]

@@ -274,7 +274,18 @@ class QemuOptions:
     # (an empty mapping enables networking without any host forwards).
     net_services: tuple[tuple[int, Path], ...] = ()
 
+    blk_model: str = "virtio"
+    net_model: str = "virtio"
+    input_model: str = "virtio"
+
     def __post_init__(self) -> None:
+        for name, native in (
+            ("blk_model", "nvme"),
+            ("net_model", "e1000e"),
+            ("input_model", "usb"),
+        ):
+            if getattr(self, name) not in ("virtio", native):
+                raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
         if self.net_services and self.net_forwards is None:
             raise ValueError("net_services requires net_forwards (use {} for no host forwards)")
         if self.sound_wav and self.host_audio:
@@ -378,10 +389,26 @@ def device_args(o: QemuOptions) -> list[str]:
     """The virtio devices' part of the command line (ids from `DEVICE_IDS`)."""
     ids = DEVICE_IDS
     args: list[str] = []
+    profile = os.environ.get("LUMEN_HW_PROFILE", "")
+    if profile not in ("", "virtio", "native"):
+        raise ValueError(f"invalid LUMEN_HW_PROFILE: {profile!r}")
+    blk = "nvme" if profile == "native" else o.blk_model
+    net = "e1000e" if profile == "native" else o.net_model
+    inputs = "usb" if profile == "native" else o.input_model
+    if inputs == "usb" and (o.virtio_tablet or o.virtio_keyboard):
+        args += ["-device", "qemu-xhci,id=lumen-xhci"]
     if o.virtio_tablet:
-        args += ["-device", f"virtio-tablet-pci,id={ids['tablet']}"]
+        args += [
+            "-device",
+            f"{'usb-tablet' if inputs == 'usb' else 'virtio-tablet-pci'},id={ids['tablet']}"
+            + (",bus=lumen-xhci.0" if inputs == "usb" else ""),
+        ]
     if o.virtio_keyboard:
-        args += ["-device", f"virtio-keyboard-pci,id={ids['keyboard']}"]
+        args += [
+            "-device",
+            f"{'usb-kbd' if inputs == 'usb' else 'virtio-keyboard-pci'},id={ids['keyboard']}"
+            + (",bus=lumen-xhci.0" if inputs == "usb" else ""),
+        ]
     if o.virtio_rng or o.virtio_rng_rate or o.virtio_rng_no_msix:
         rate = o.virtio_rng_rate
         limit = f",max-bytes={rate[0]},period={rate[1]}" if rate else ""
@@ -413,19 +440,19 @@ def device_args(o: QemuOptions) -> list[str]:
         ro = ",readonly=on" if o.blk_readonly else ""
         args += [
             "-drive", f"if=none,id=lumen-disk,format=raw,file={_opt(o.blk_image)}{ro}",
-            "-device", f"virtio-blk-pci,id={ids['blk']},drive=lumen-disk",
+            "-device", (f"nvme,serial=lumen-nvme0,id={ids['blk']},drive=lumen-disk" if blk == "nvme" else f"virtio-blk-pci,id={ids['blk']},drive=lumen-disk"),
         ]  # fmt: skip
     if o.snapstore_image:
         args += [
             "-drive", f"if=none,id=lumen-snapstore-disk,format=raw,file={_opt(o.snapstore_image)}",
-            "-device", f"virtio-blk-pci,id={ids['snapstore']},drive=lumen-snapstore-disk",
+            "-device", (f"nvme,serial=lumen-nvme1,id={ids['snapstore']},drive=lumen-snapstore-disk" if blk == "nvme" else f"virtio-blk-pci,id={ids['snapstore']},drive=lumen-snapstore-disk"),
         ]  # fmt: skip
     if o.net_forwards is not None:
         # `romfile=` (empty): no iPXE option ROM is loaded; nothing here boots
         # from the network.
         args += [
             "-netdev", _user_netdev(o),
-            "-device", f"virtio-net-pci,id={ids['net']},netdev=lumen-net,romfile=",
+            "-device", f"{'e1000e' if net == 'e1000e' else 'virtio-net-pci'},id={ids['net']},netdev=lumen-net,romfile=",
         ]  # fmt: skip
     if o.share_dir:
         # security_model=none: no root needed on the host. Files are the QEMU
@@ -493,7 +520,18 @@ class Devices:
     # Each service implies net. Ports live at SERVICE_ADDRESS, not on the host.
     services: tuple[tuple[int, Path], ...] = ()
 
+    blk_model: str = "virtio"
+    net_model: str = "virtio"
+    input_model: str = "virtio"
+
     def __post_init__(self) -> None:
+        for name, native in (
+            ("blk_model", "nvme"),
+            ("net_model", "e1000e"),
+            ("input_model", "usb"),
+        ):
+            if getattr(self, name) not in ("virtio", native):
+                raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
         if self.blk_mib is not None and self.blk_image is not None:
             raise ValueError("blk_mib and blk_image: give one (a fresh image or an existing one)")
         if self.blk_mib is not None and not (_is_int(self.blk_mib) and self.blk_mib > 0):
@@ -944,6 +982,9 @@ class Machine:
             com1_irq=self.com1_irq,
             reboot=self.reboot,
             cpu=self.cpu,
+            blk_model=d.blk_model,
+            net_model=d.net_model,
+            input_model=d.input_model,
             virtio_tablet=d.tablet,
             virtio_keyboard=d.keyboard,
             virtio_rng=d.rng,

@@ -115,7 +115,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use log::{debug, error, warn};
-use lumen_mm::{FRAME_SIZE, FreeError, PhysAddr, PhysFrame};
+use lumen_mm::{FRAME_SIZE, PhysAddr};
 use lumen_pci::virtio::{self as caps, CapProblem, VirtioCap, common};
 use lumen_pci::{ConfigSpace, PciAddr, cap};
 use virtio_drivers::transport::pci::PciTransport;
@@ -123,10 +123,13 @@ use virtio_drivers::transport::pci::bus::{DeviceFunction, PciRoot};
 use virtio_drivers::transport::{DeviceStatus, DeviceType, InterruptStatus, Transport};
 use virtio_drivers::{BufferDirection, Hal};
 
+#[cfg(feature = "ktest")]
 use crate::mm::frame;
 use crate::pci::{BarMapping, DeviceInfo, DeviceResources, MsiError, MsiVector};
 use crate::sched::WaitQueue;
 use crate::sync::SpinLock;
+#[cfg(feature = "ktest")]
+use lumen_mm::PhysFrame;
 
 /// Entries in the table of outstanding DMA runs. From the counts in
 /// section 7: input 36 (32 posted events and its rings) plus sound 40 idle
@@ -153,62 +156,28 @@ enum Kind {
 struct Entry {
     run: OwnedRun,
     kind: Kind,
-    /// The probe attempt that was running when it was handed out.
-    owner: Option<Attempt>,
 }
 
 type Runs = [Option<Entry>; RUNS];
 
 static TABLE: SpinLock<Runs> = SpinLock::new([const { None }; RUNS]);
 
-/// One probe of one function by one driver row (`drivers::probe_all`):
-/// runs the probing thread, or a thread made during the attempt (one the
-/// probe spawned), hands out meanwhile are its, so a declined row's
-/// leftovers aren't charged to the next row. Runs older threads hand out
-/// meanwhile (a bound driver's thread re-posting its buffers, like the
-/// tablet's) aren't charged to it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Attempt {
-    pub addr: PciAddr,
-    id: u64,
-    /// The probing thread's id (`None` before this CPU's threads run).
-    thread: Option<u64>,
-    /// Threads with at least this id were made during the attempt.
-    watermark: u64,
-}
-
-impl Attempt {
-    /// Whether a run handed out now by this thread is the attempt's.
-    fn charges_this_thread(&self) -> bool {
-        let me = this_thread();
-        me == self.thread || me.is_some_and(|id| id >= self.watermark)
-    }
-}
-
-/// The running thread's id, lock-free (`None` before this CPU's threads
-/// are set up).
-fn this_thread() -> Option<u64> {
-    crate::sched::running_here().map(|(id, _)| id)
-}
-
+pub use crate::mm::dma::Attempt;
 /// The probe attempt running now, the last attempt's id, the status
 /// handle of the transport the running attempt brought up, and the first
 /// MSI-X vector problem its transport latched (`queue_set` returns `()`).
 struct Probe {
     attempt: Option<Attempt>,
-    last_id: u64,
     status: Option<StatusHandle>,
     vectors: Option<VectorError>,
 }
 
-static OWNER: SpinLock<Probe> = SpinLock::new(Probe { attempt: None, last_id: 0, status: None, vectors: None });
+static OWNER: SpinLock<Probe> = SpinLock::new(Probe { attempt: None, status: None, vectors: None });
 
 /// Start a probe attempt of `addr`: runs handed out until [`end_probe`]
 /// are recorded as its.
-pub fn begin_probe(addr: PciAddr) -> Attempt {
+pub fn begin_probe(attempt: Attempt) -> Attempt {
     let mut p = OWNER.lock();
-    p.last_id += 1;
-    let attempt = Attempt { addr, id: p.last_id, thread: this_thread(), watermark: crate::sched::next_thread_id() };
     p.attempt = Some(attempt);
     p.status = None;
     p.vectors = None;
@@ -289,6 +258,7 @@ pub enum VectorFor {
 impl fmt::Display for VectorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            VectorError::Msi(MsiError::NoCapability) => f.write_str("MSI-X: no MSI-X capability"),
             VectorError::Msi(e) => write!(f, "MSI-X: {e}"),
             VectorError::Refused(VectorFor::Queue(q)) => {
                 write!(f, "MSI-X: the device refused its vector for queue {q} (NO_VECTOR read back)")
@@ -325,83 +295,19 @@ fn latch(addr: PciAddr, e: VectorError) {
     }
 }
 
-/// How many runs `attempt` left outstanding.
-pub fn outstanding_runs_of(attempt: Attempt) -> usize {
-    TABLE.lock().iter().flatten().filter(|e| e.owner == Some(attempt)).count()
-}
-
-/// How many runs any probe of `addr` left outstanding.
-pub fn outstanding_runs_of_function(addr: PciAddr) -> usize {
-    TABLE.lock().iter().flatten().filter(|e| e.owner.is_some_and(|a| a.addr == addr)).count()
-}
-
-/// How many DMA runs are outstanding (handed to the crate, not yet freed).
-pub fn outstanding_runs() -> usize {
-    count(&TABLE.lock())
-}
-
+use crate::mm::dma::DmaRun as OwnedRun;
+pub use crate::mm::dma::outstanding_runs;
+#[cfg(feature = "ktest")]
+pub use crate::mm::dma::{outstanding_runs_of, outstanding_runs_of_function};
 fn count(table: &Runs) -> usize {
     table.iter().flatten().count()
-}
-
-/// Contiguous frames from the frame allocator, freed when dropped.
-#[derive(Debug)]
-#[must_use = "dropping a run frees it"]
-struct OwnedRun {
-    first: PhysFrame,
-    count: usize,
-}
-
-impl OwnedRun {
-    /// `count` contiguous frames, or `None` if no such run is free (or
-    /// `count` is 0).
-    fn alloc(count: usize) -> Option<OwnedRun> {
-        if count == 0 {
-            return None;
-        }
-        frame::alloc_contiguous(count, 1).map(|first| OwnedRun { first, count })
-    }
-
-    fn phys(&self) -> u64 {
-        self.first.as_u64()
-    }
-
-    fn len(&self) -> usize {
-        self.count * FRAME_SIZE as usize
-    }
-
-    /// The run through the HHDM (usable RAM, which the HHDM maps).
-    fn ptr(&self) -> *mut u8 {
-        crate::mm::phys_to_virt(self.first.start()).as_mut_ptr()
-    }
-
-    /// Free the run now, reporting a failure (a kernel bug) to the caller.
-    fn free(self) -> Result<(), FreeError> {
-        let run = core::mem::ManuallyDrop::new(self);
-        // SAFETY: as in `drop` (and `ManuallyDrop` keeps it from running).
-        unsafe { frame::free_contiguous(run.first, run.count) }
-    }
-}
-
-impl Drop for OwnedRun {
-    fn drop(&mut self) {
-        // SAFETY: a live `OwnedRun` owns its frames (from `alloc`). A device
-        // it was shared with has finished with it: only `dma_dealloc` and
-        // `unshare` take a recorded run out of the table, and the crate
-        // calls them once the device is done with the buffer or reset (the
-        // drop-order rule in the module doc).
-        unsafe { frame::free_contiguous(self.first, self.count) }.unwrap_or_else(|e| {
-            panic!("virtio: freeing the DMA run at {:#x} ({} frames): {e:?}", self.phys(), self.count)
-        });
-    }
 }
 
 /// Record `run` (the caller checked the table isn't full): its physical
 /// address.
 fn record(table: &mut Runs, run: OwnedRun, kind: Kind) -> u64 {
     let entry = table.iter_mut().find(|e| e.is_none()).expect("the table isn't full");
-    let owner = OWNER.lock().attempt.filter(Attempt::charges_this_thread);
-    entry.insert(Entry { run, kind, owner }).run.phys()
+    entry.insert(Entry { run, kind }).run.phys()
 }
 
 /// Why [`take`] found no run.
@@ -458,7 +364,7 @@ unsafe impl Hal for VirtioHal {
         let mut table = TABLE.lock();
         let outstanding = count(&table);
         // (`OwnedRun::alloc` refuses 0 pages.)
-        let run = if outstanding < RUNS { OwnedRun::alloc(pages) } else { None };
+        let run = if outstanding < RUNS { OwnedRun::cpu_alloc(pages) } else { None };
         let Some(run) = run else {
             drop(table);
             if pages == 0 {
@@ -524,7 +430,7 @@ unsafe impl Hal for VirtioHal {
         if outstanding == RUNS {
             panic!("virtio: sharing a {len}-byte buffer: the run table is full ({RUNS} outstanding)");
         }
-        let run = OwnedRun::alloc(frames_for(len)).unwrap_or_else(|| {
+        let run = OwnedRun::cpu_alloc(frames_for(len)).unwrap_or_else(|| {
             panic!("virtio: out of frames bouncing a {len}-byte buffer ({outstanding} runs outstanding)")
         });
         match direction {
@@ -1457,7 +1363,7 @@ crate::ktest!(
         let before = outstanding_runs();
         // Dirty a run and free it: the allocator hands the same frames out
         // next, so `dma_alloc` must zero them.
-        let dirty = OwnedRun::alloc(3).ok_or("no run")?;
+        let dirty = OwnedRun::cpu_alloc(3).ok_or("no run")?;
         // SAFETY: our fresh run, 3 frames.
         unsafe { core::ptr::write_bytes(dirty.ptr(), 0xa5, dirty.len()) };
         let dirty_phys = dirty.phys();
@@ -1537,11 +1443,13 @@ crate::ktest!(
         // A run handed out during a probe attempt is that attempt's (and its
         // function's), not the next attempt's.
         let owner = lumen_pci::PciAddr::new(0, 0x80, 31, 7).ok_or("addr")?; // no function there
-        let first = begin_probe(owner);
+        let first = begin_probe(crate::mm::dma::begin_probe(owner));
         let (p, v) = VirtioHal::dma_alloc(1, BufferDirection::DriverToDevice);
         kassert!(end_probe().is_none());
-        let second = begin_probe(owner);
+        crate::mm::dma::end_probe();
+        let second = begin_probe(crate::mm::dma::begin_probe(owner));
         end_probe();
+        crate::mm::dma::end_probe();
         kassert_eq!((outstanding_runs_of(first), outstanding_runs_of(second)), (1, 0));
         kassert_eq!(outstanding_runs_of_function(owner), 1);
         // SAFETY: the run this test allocated.
@@ -1577,7 +1485,7 @@ crate::ktest!(
         })
         .map_err(|_| "no thread")?;
         let owner = lumen_pci::PciAddr::new(0, 0x80, 31, 7).ok_or("addr")?; // no function there
-        let attempt = begin_probe(owner);
+        let attempt = begin_probe(crate::mm::dma::begin_probe(owner));
         // Everything that can fail runs before `end_probe`, which runs on
         // every path.
         let during = (|| {
@@ -1588,6 +1496,7 @@ crate::ktest!(
             Ok::<_, &'static str>(VirtioHal::dma_alloc(1, BufferDirection::DriverToDevice))
         })();
         end_probe();
+        crate::mm::dma::end_probe();
         let (mine, mine_v) = during?;
         kassert_eq!(outstanding_runs_of(attempt), 2);
         for p in [OLD_RUN.load(Ordering::Relaxed), NEW_RUN.load(Ordering::Relaxed)] {

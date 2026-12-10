@@ -128,3 +128,121 @@ def test_max_blk_devices_declines_fifth(boot, tmp_path):
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
     m.close()
+
+
+def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
+    import shutil
+    import subprocess
+    from uuid import UUID
+
+    from lumen_harness.gpt import Partition, write
+    from lumen_harness.rootfs import find_e2fsprogs
+
+    mke2fs, _ = find_e2fsprogs()
+    first = UUID("11111111-2222-3333-4444-555555555555")
+    second = UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    disk = tmp_path / "gpt.img"
+    parts = [Partition(2048, 34815, first, "first"), Partition(34816, 67583, second, "second")]
+    write(disk, 69632, parts)
+    for part in parts:
+        source = tmp_path / part.name
+        source.mkdir()
+        (source / "marker").write_text(part.name + "\n")
+        subprocess.run(
+            [
+                str(mke2fs),
+                "-q",
+                "-F",
+                "-t",
+                "ext4",
+                "-b",
+                "4096",
+                "-O",
+                "^metadata_csum,^64bit,^orphan_file",
+                "-d",
+                str(source),
+                "-E",
+                f"offset={part.first * 512}",
+                str(disk),
+                "4096",
+            ],
+            check=True,
+        )
+    other = tmp_path / "other.img"
+    with other.open("wb") as f:
+        f.truncate(16 << 20)
+    subprocess.run(
+        [
+            str(mke2fs),
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-O",
+            "^metadata_csum,^64bit,^orphan_file",
+            "-d",
+            str(tmp_path / "first"),
+            str(other),
+        ],
+        check=True,
+    )
+
+    def start(value, second_disk=other, **kwargs):
+        m = boot(
+            "qemutest",
+            cmdline=f"lumen.qemu_exit lumen.root={value}",
+            devices=Devices(blk_image=disk, **kwargs),
+            extra=[
+                "-drive",
+                f"if=none,id=other,format=raw,file={second_disk}",
+                "-device",
+                "virtio-blk-pci,drive=other",
+            ],
+        )
+        m.expect(SHELLS, 60)
+        m.expect(PROMPT, 60)
+        return m
+
+    def finish(m):
+        m.send_line("exit")
+        assert m.wait_exit(10) == EXIT_SUCCESS
+        m.close()
+
+    m = start(f"PARTUUID={str(second).upper()}")
+    assert "second" in run(m, "vfstest cat /marker")
+    rows = run(m, "blk")
+    assert "part" in rows and "p1" in rows and "p2" in rows
+    assert "protected" in run(m, "blk write 0 0 aa")
+    finish(m)
+    m = start("PARTUUID=00000000-0000-0000-0000-000000000001")
+    assert "ERROR vfs: lumen.root=PARTUUID=00000000-0000-0000-0000-000000000001: none" in m.output
+    assert "mounted / (tmpfs," in m.output
+    finish(m)
+    duplicate = tmp_path / "duplicate.img"
+    shutil.copyfile(disk, duplicate)
+    m = start(f"PARTUUID={second}", duplicate)
+    assert f"ERROR vfs: lumen.root=PARTUUID={second}: on blk" in m.output
+    assert "mounted / (tmpfs," in m.output
+    finish(m)
+    # A separate physical store must never receive this selected root's writes.
+    m = start(f"PARTUUID={second}", snapstore=True)
+    assert "found snapshot store on blk" in m.output
+    assert "attached snapshot store" not in m.output
+    assert "attached clean snapshot store" not in m.output
+    assert "second" in run(m, "vfstest cat /marker")
+    finish(m)
+
+    for bad in ("partuuid=" + str(second), "PARTUUID=aaaa", "typo"):
+        m = start(bad)
+        assert f"ERROR vfs: lumen.root={bad}: bad value" in m.output
+        assert "mounted / (tmpfs," in m.output
+        finish(m)
+    with disk.open("r+b") as f:
+        f.seek(parts[0].first * 512 + 1024 + 0x38)
+        f.write(b"\0\0")
+    m = start(f"PARTUUID={first}")
+    assert f"ERROR vfs: lumen.root=PARTUUID={first}: not ext4" in m.output
+    assert "mounted / (tmpfs," in m.output
+    finish(m)
