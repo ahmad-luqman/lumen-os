@@ -428,14 +428,41 @@ The two choices, made by the user on 2026-12-09:
 | W3: input. `wl_seat` with a keyboard (an xkb keymap per Lumen layout, one shared sealed memfd each) and a pointer; `ui invoke` `type`/`key` on a focused `surface` node | `scenario:test_wayland::test_seat_delivers_keys_and_pointer`, `cargo:lumen-wayland` |
 | W4: real apps. `wl_subcompositor`, `zxdg_decoration_manager_v1` (server-side), a `wl_data_device_manager` stub, `make rootfs-gui-apps` | `scenario:test_wayland::test_subsurfaces_composite`, `scenario:test_wayland::test_foot_runs_a_shell` (heavy), `scenario:test_wayland::test_gtk3_demo_opens_a_window` (heavy; if gtk3-demo needs more than a stub, this row moves to the issue W4 files) |
 
-- **Real hardware & product polish:** UEFI on a real x86-64 laptop, NVMe/AHCI,
-  USB HID (xHCI), `e1000e` NIC, installer & login (`argon2`, on M11's `setuid`
-  family), `uACPI` (if needed on target laptops), and a vDSO for
-  `clock_gettime`/`gettimeofday`/`time`/`getcpu` (Go and Node read the clock
-  constantly; designed per architecture, since M13 needs an ARM64 one). Exit:
-  the scenario suite on QEMU with `-device nvme`, `qemu-xhci`, `e1000e`, plus
-  a manual hardware checklist in the PR; the vDSO by
-  `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall`.
+### M12's second half: real hardware and the vDSO
+
+The user's go and choices, 2026-12-10:
+- **Three targets.** QEMU, which is automated, plus two real machines: the
+  Windows/WSL PC and a spare x86-64 laptop. Each real machine gets a manual
+  checklist in the PRs. Per hard rule 1, a real machine is never
+  "verified".
+- **Recon first** (#715). Each machine's `lspci`, `dmesg` and ACPI tables,
+  and a photo of today's ISO booting from USB, decide the driver list:
+  NVMe or AHCI, which NIC, PS/2 or I2C input, MSI or INTx, HPET, and
+  hardware-reduced ACPI. `uACPI` and AHCI come in only if the recon needs
+  them.
+- **The installer** writes to QEMU's NVMe and to external disks only,
+  never a machine's internal disk.
+
+**Two design PRs.** D1 (#DESIGN) covers what doesn't depend on the
+machines: the vDSO, and the shared groundwork for native drivers (a block
+registry for any bus, GPT partitions with `lumen.root=PARTUUID=`,
+`mm::dma`, MSI, and the harness's native device profile; ARCHITECTURE
+section 7, "Native devices: shared groundwork", and section 8, "The
+vDSO"). D2 follows the recon: NVMe, `e1000e`, xHCI with USB HID, the
+installer and login (`argon2`), the per-machine checklists, and the list of
+scenarios the native profile runs.
+
+**Lanes:**
+- wave 1: V (the vDSO) and P (the groundwork), after D1;
+- after D2: N (NVMe), E (`e1000e`) and X (xHCI and HID);
+- then L (installer and login) and H (bring-up on the real machines, with
+  fixes from what they show).
+
+| Feature | Exit criteria (tests) |
+|---|---|
+| V: the vDSO. `clock_gettime`, `gettimeofday`, `time`, `getcpu` and `clock_getres` in user mode, through a shared `vvar` page; `AT_SYSINFO_EHDR`; `[vdso]`/`[vvar]` mappings; an image checked by `make audit` | `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall`, `ktest:lumen_kernel::linux::*vdso*`, `cargo:lumen-time`, the audit's vDSO checks and their harness test |
+| P: the groundwork. The block registry for any bus, GPT partitions and `lumen.root=PARTUUID=`, `mm::dma`, MSI, the native profile's plumbing | `cargo:lumen-part`, `ktest:lumen_kernel::blk::*registry*`, `ktest:lumen_kernel::blk::*partition*`, `ktest:lumen_kernel::mm::dma::*`, the `edu` MSI+DMA ktest, `scenario:test_blk::test_gpt_partitions_and_partuuid_root`, the native profile's harness tests |
+| N, E, X, L, H | designed in D2 after #715. The exit is D2's native-profile scenario list on QEMU with `-device nvme`, `qemu-xhci` (`usb-kbd`, `usb-tablet`) and `e1000e`, plus each real machine's checklist in H's PR |
 
 ## M13: ARM64 port
 
