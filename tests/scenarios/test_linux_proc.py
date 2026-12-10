@@ -752,14 +752,17 @@ def test_pdeathsig_and_procfs(boot, tmp_path):
     assert m.wait_exit(10) == EXIT_SUCCESS
 
 
-@pytest.mark.parametrize("cpu,warp", [("qemu64", False), ("max", False), ("max", True)])
+@pytest.mark.parametrize(
+    "cpu,warp", [("qemu64", False), ("max", False), ("max", True), ("max", "ap")]
+)
 def test_vdso_clock_gettime_without_syscall(boot, tmp_path, cpu, warp):
     """Count all fast paths, or require clock syscalls after an injected TSC warp."""
+    ticks = -1000000000000000 if warp == "ap" else 1000000000000000
     m = boot_with_virtio_rng(
         boot,
         "qemutest",
         cpu=cpu,
-        cmdline="lumen.tsc_warp=1000000000000000" if warp else "",
+        cmdline=f"lumen.tsc_warp={ticks}" if warp else "",
         extra=["-smp", "2"],
         devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),
     )
@@ -768,6 +771,7 @@ def test_vdso_clock_gettime_without_syscall(boot, tmp_path, cpu, warp):
     clock = "off" if warp else "tsc"
     assert re.search(rf"INFO  vdso: clock {clock}, getcpu {expected}", m.output), m.output
     if warp:
+        assert f"INFO  vdso: lumen.tsc_warp={ticks} injected" in m.output, m.output
         assert "WARN  vdso: TSC warp of" in m.output, m.output
     confirmed_keys(m, ["alt", "f2"])
     expect_screen(m, r"\Alumen>\s*\Z")

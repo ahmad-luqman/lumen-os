@@ -199,6 +199,7 @@ you are changing first, and update it in the same PR. In short:
 - `vendor/ext4plus`: the ext4 crate with Lumen's fixes, each marked
   `Lumen (#n)`.
 - `apps/`: the WASM apps and their SDK, a separate cargo workspace.
+- `vdso/`: the Linux vDSO image, linker scripts and separate cargo workspace.
 - `tools/`: the test harness (`tools/harness/lumen_harness/`), rootfs and
   dependency scripts, the Linux test programs (`tools/linux-m7/`,
   `tools/linux-m8/`).

@@ -1642,7 +1642,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   layout (`USER_MIN`/`USER_MAX`, `PIE_BASE`, `MMAP_TOP`, the initial stack's
   `USER_STACK_TOP`/`USER_STACK_SIZE`/`USER_STACK_BOTTOM`, `StackLimit` and
   `StackSize::from_rlimit`/`arg_limit`, #381, #391), `Prot`, `Vma`s
-  anonymous (`Backing::Anonymous` private, `Backing::SharedAnon` with object identity and offset) or
+  anonymous (`Backing::Anonymous` private, `Backing::SharedAnon` with object identity and offset),
+  special (`Backing::Special { kind: Vvar|Vdso, offset }`, preserving split
+  offsets, never coalescing and enforcing protection/remap restrictions), or
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`; #656's `open_id`
   prevents distinct descriptions and their mounts merging across splits/remaps), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
@@ -1651,7 +1653,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `stack_growth_bytes` (#648), `check_expand`, `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`,
   `with_limit_and_data`, #598), and `maps`
   (`write_maps`: `/proc/<pid>/maps` lines, the heap split at the break's
-  edges, `[heap]`/`[stack]`, a file's device, inode and path (its bytes,
+  edges, `[heap]`/`[stack]`/`[vvar]`/`[vdso]`, a file's device, inode and path (its bytes,
   each newline as `\012`, #268), names padded as Linux's `seq_pad`; `ImageRange`, an ELF image's named pages:
   `from_segment`, `trim`) (host-tested).
 - `crates/lumen-bcache`: block storage (M7, ARCHITECTURE section 9): the

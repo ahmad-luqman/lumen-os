@@ -881,7 +881,7 @@ pub(crate) fn ktest_maps_line(fields: &str, name: &str) -> String {
 
 /// Whether `line` has the shape of a `/proc/<pid>/maps` line:
 /// `start-end perms offset major:minor inode`, then nothing or a name
-/// (`[heap]`, `[stack]` or an absolute path) after 73 characters, where Linux pads
+/// (`[heap]`, `[stack]`, `[vvar]`, `[vdso]` or an absolute path) after 73 characters, where Linux pads
 /// it (two spaces after the inode when the fields are wider). Addresses are
 /// 8 to 16 lowercase hex digits, as is the offset; the device numbers
 /// at least 2 each.

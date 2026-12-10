@@ -6415,7 +6415,7 @@ impl AddressSpace {
         let extra: u64 = inner
             .vmas
             .overlapping(start, end)
-            .filter(|v| !v.flags.contains(VmaFlags::LOCKED) && !matches!(v.backing, Backing::Special { .. }))
+            .filter(|v| !v.flags.contains(VmaFlags::LOCKED))
             .map(|v| v.end.min(end) - v.start.max(start))
             .sum();
         if locked && inner.vmas.locked_bytes().saturating_add(extra) > limit {
@@ -6449,10 +6449,7 @@ impl AddressSpace {
             return Err(errno::EPERM);
         }
         let mut inner = self.inner.lock();
-        if current
-            && inner.vmas.iter().filter(|v| !matches!(v.backing, Backing::Special { .. })).map(Vma::len).sum::<u64>()
-                > limit
-        {
+        if current && inner.vmas.iter().map(Vma::len).sum::<u64>() > limit {
             return Err(errno::ENOMEM);
         }
         if current {
@@ -6664,8 +6661,7 @@ impl AddressSpace {
             {
                 return Err(errno::EINVAL);
             }
-            if advice == general::MADV_DONTFORK
-                && matches!(vma.backing, Backing::Special { kind: SpecialKind::Vvar, .. })
+            if advice == general::MADV_DOFORK && matches!(vma.backing, Backing::Special { kind: SpecialKind::Vvar, .. })
             {
                 return Err(errno::EINVAL);
             }
@@ -9819,13 +9815,11 @@ pub(crate) fn test_vdso_mappings_and_lifetime() -> crate::ktest::TestResult {
         kassert_eq!(u64::from_le_bytes(aux[8..].try_into().unwrap()), VDSO_BASE);
         kassert!(crate::user::copy_to_user(VVAR_BASE, &[1]).is_err());
         kassert!(crate::user::copy_to_user(VDSO_BASE, &[1]).is_err());
-        kassert_eq!(
-            parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DONTFORK as i32),
-            Err(errno::EINVAL)
-        );
+        kassert_eq!(parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DOFORK as i32), Err(errno::EINVAL));
         // [vvar] and [vdso] only: the page below MMAP_TOP is unmapped, and mlock over a hole is ENOMEM.
         let special_len = VDSO_BASE + VDSO_PAGES as u64 * PAGE_SIZE - VVAR_BASE;
-        kassert_eq!(parent.mlock(VVAR_BASE, special_len, true, 1), Ok(()));
+        kassert_eq!(parent.mlock(VVAR_BASE, special_len, true, special_len - 1), Err(errno::ENOMEM));
+        kassert_eq!(parent.mlock(VVAR_BASE, special_len, true, special_len), Ok(()));
         kassert_eq!(parent.vm_status().locked_bytes, 0);
         let ordinary_bytes = parent
             .inner
@@ -9835,7 +9829,9 @@ pub(crate) fn test_vdso_mappings_and_lifetime() -> crate::ktest::TestResult {
             .filter(|v| !matches!(v.backing, Backing::Special { .. }))
             .map(Vma::len)
             .sum::<u64>();
-        kassert_eq!(parent.mlockall(true, false, ordinary_bytes), Ok(()));
+        kassert_eq!(parent.mlockall(true, false, ordinary_bytes), Err(errno::ENOMEM));
+        kassert_eq!(parent.vm_status().locked_bytes, 0);
+        kassert_eq!(parent.mlockall(true, false, ordinary_bytes + special_len), Ok(()));
         kassert_eq!(parent.vm_status().locked_bytes, ordinary_bytes);
         for addr in [VVAR_BASE, VDSO_BASE] {
             kassert!(!parent.inner.lock().vmas.find(addr).unwrap().flags.contains(VmaFlags::LOCKED));
@@ -9869,6 +9865,8 @@ pub(crate) fn test_vdso_mappings_and_lifetime() -> crate::ktest::TestResult {
         }
         child.teardown();
         drop(child);
+        kassert_eq!(parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DONTFORK as i32), Ok(()));
+        kassert_eq!(parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DOFORK as i32), Err(errno::EINVAL));
         kassert_eq!(parent.madvise(VDSO_BASE, VDSO_BASE + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
         kassert_eq!(frame::user_count(frames[1]), counts[1]);
         kassert!(parent.handle_page_fault(VDSO_BASE, 0).is_resolved());
@@ -9932,9 +9930,13 @@ crate::ktest!(
         let at = program.rsp - 2048;
         for bad in 0..3 {
             let mut bytes = [0xa5u8; 64 * 16];
-            for (i, key) in [AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE, AT_NULL].into_iter().enumerate() {
+            let keys: &[u64] = if bad == 0 {
+                &[AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE, AT_UID, AT_NULL]
+            } else {
+                &[AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE, AT_NULL]
+            };
+            for (i, &key) in keys.iter().enumerate() {
                 let key = match (bad, i) {
-                    (0, 1) => AT_UID,
                     (1, 4) => 0x1234,
                     (2, 5) => 0x1234,
                     _ => key,
@@ -9953,6 +9955,54 @@ crate::ktest!(
             }
             kassert_eq!(after, bytes);
         }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn vdso_refault_exhausted_budget_returns_enomem() {
+        use crate::{kassert, kassert_eq};
+        let budget = Arc::new(MemBudget::new(721, 1024));
+        let elf = build_relro_test_elf();
+        let plan = LoadedElf::parse(&elf).map_err(|_| "ELF")?;
+        let source = ImageSource::Bytes(alloc::borrow::Cow::Borrowed(&elf));
+        let (space, _) = AddressSpace::from_images_with_stack(
+            ElfImage { plan: &plan, source: &source, file: None },
+            None,
+            &[],
+            &[],
+            b"vdso-budget",
+            [0; 16],
+            lumen_vm::StackSize::DEFAULT,
+            u64::MAX,
+            Some(budget.clone()),
+            true,
+        )
+        .map_err(|_| "budgeted vDSO load")?;
+        // Model other users of the same sandbox budget holding all remaining pages.
+        let held = budget.try_charge(budget.limit_pages - budget.charged()).map_err(|_| "exhaust budget")?;
+        kassert_eq!(budget.charged(), budget.limit_pages);
+        kassert_eq!(space.madvise(VDSO_BASE, VDSO_BASE + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert!(file_vm_leaf(&space, VDSO_BASE).is_none());
+        // Discard refunds its leaf; another reservation consumes that credit before refault.
+        let refunded = budget.try_charge(budget.limit_pages - budget.charged()).map_err(|_| "consume refund")?;
+        let low_water = frame::LowWaterGuard::reset();
+        let before = frame::free_frames();
+        kassert_eq!(space.handle_page_fault(VDSO_BASE, 0), FaultResult::BudgetExceeded);
+        kassert_eq!(
+            space.madvise(VDSO_BASE, VDSO_BASE + PAGE_SIZE, general::MADV_POPULATE_READ as i32),
+            Err(errno::ENOMEM)
+        );
+        kassert_eq!(budget.charged(), budget.limit_pages);
+        kassert_eq!(frame::free_frames(), before);
+        kassert_eq!(frame::counts().min_free, before);
+        kassert!(file_vm_leaf(&space, VDSO_BASE).is_none());
+        drop(low_water);
+        drop(refunded);
+        drop(held);
+        kassert!(space.handle_page_fault(VDSO_BASE, 0).is_resolved());
+        space.teardown();
+        kassert_eq!(budget.charged(), 0);
         Ok(())
     }
 );

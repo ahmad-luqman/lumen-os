@@ -213,11 +213,11 @@ kernel.
 
 ## Linux programs
 
+Lumen runs unmodified x86-64 Linux binaries.
+
 Every Linux exec receives `[vvar]` and `[vdso]` mappings and `AT_SYSINFO_EHDR`.
 The boot line `INFO  vdso: clock <tsc|off>, getcpu <rdpid|rdtscp|syscall>`
 reports the enabled fast paths; unsupported operations use syscalls.
-
-Lumen runs unmodified x86-64 Linux binaries.
 
 **Without a disk**, two programs come built into the boot image:
 

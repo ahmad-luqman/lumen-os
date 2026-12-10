@@ -106,6 +106,7 @@ tests = [
     "ktest:lumen_kernel::linux::exec::vdso_mapping_auxv_permissions_refault_and_frame_lifetime",
     "ktest:lumen_kernel::time::realtime_anchor_precedes_vfs_init",
     "ktest:lumen_kernel::mm::user_vm::set_exec_ids_rejects_bad_auxv_without_writes",
+    "ktest:lumen_kernel::mm::user_vm::vdso_refault_exhausted_budget_returns_enomem",
     "scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall[*]",
     "scenario:test_linux_proc::test_vdso_dynamic_date",
     "audit:flags",

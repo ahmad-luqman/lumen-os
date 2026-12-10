@@ -1432,35 +1432,51 @@ def test_vdso_shipped_image(vdso_image):
 
 
 @pytest.mark.parametrize(
-    "change",
+    "change,message",
     [
-        "type",
-        "writable",
-        "load_count",
-        "hash",
-        "gnu_hash",
-        "version",
-        "version_hash",
-        "symbol_version",
-        "undefined",
-        "relocation",
-        "size",
-        "export",
-        "alias",
-        "rela_tag",
-        "object",
-        "notype",
-        "export_bounds",
-        "dynamic_note",
-        "load_vaddr",
-        "load_bounds",
-        "dynamic_bounds",
-        "versym",
-        "version_flags",
-        "nchain",
+        ("type", "not x86-64 ET_DYN"),
+        ("writable", "PT_LOAD must map headers at zero, R+X"),
+        ("load_vaddr", "PT_LOAD must map headers at zero, R+X"),
+        ("load_offset", "PT_LOAD must map headers at zero, R+X"),
+        ("load_count", "expected one PT_LOAD"),
+        ("hash", "missing hash/version/symbol dynamic tag"),
+        ("gnu_hash", "missing hash/version/symbol dynamic tag"),
+        ("version", "missing hash/version/symbol dynamic tag"),
+        ("versym", "missing hash/version/symbol dynamic tag"),
+        ("version_hash", "export version is not LINUX_2.6"),
+        ("symbol_version", "export version is not LINUX_2.6"),
+        ("version_flags", "export version is not LINUX_2.6"),
+        ("undefined", "undefined dynamic symbol"),
+        ("relocation", "relocation section"),
+        ("rel_section", "relocation section"),
+        ("size", "image exceeds two pages"),
+        ("export", "missing vDSO export"),
+        ("alias", "alias address differs"),
+        ("rela_tag", "dynamic relocation tag"),
+        ("rel_tag", "dynamic relocation tag"),
+        ("jmprel_tag", "dynamic relocation tag"),
+        ("textrel_tag", "dynamic relocation tag"),
+        ("relr_tag", "dynamic relocation tag"),
+        ("object", "export not a global/weak function"),
+        ("notype", "export not a global/weak function"),
+        ("local", "export not a global/weak function"),
+        ("export_bounds", "export outside load"),
+        ("export_zero", "export outside load"),
+        ("dynamic_note", "expected PT_DYNAMIC"),
+        ("load_bounds", "invalid PT_LOAD bounds"),
+        ("memsz", "invalid PT_LOAD bounds"),
+        ("filesz", "invalid PT_LOAD bounds"),
+        ("dynamic_bounds", "dynamic table outside load"),
+        ("nchain", "hash symbol count mismatch"),
+        ("symtab_tag", "dynamic symbol address mismatch"),
+        ("symtab_offset", "dynamic symbol address mismatch"),
+        ("symtab_entsize", "missing dynamic symbols"),
+        ("relasz", "dynamic relocations"),
+        ("verdef_version", "bad version definition"),
+        ("magic", "not little-endian ELF64"),
     ],
 )
-def test_vdso_rejects_bad_elf(vdso_image, change):
+def test_vdso_rejects_bad_elf(vdso_image, change, message):
     import struct
 
     data, dis = vdso_image
@@ -1472,17 +1488,49 @@ def test_vdso_rejects_bad_elf(vdso_image, change):
     sym = next(s for s in sections if s[1] == 11)
     dyn = next(s for s in sections if s[1] == 6)
     tags = dict(struct.unpack_from("<qQ", data, off) for off in range(dyn[4], dyn[4] + dyn[5], 16))
-    if change == "rela_tag":
+    if change in ("rela_tag", "rel_tag", "jmprel_tag", "textrel_tag", "relr_tag", "relasz"):
         off = next(
             off
             for off in range(dyn[4], dyn[4] + dyn[5], 16)
             if struct.unpack_from("<q", data, off)[0] == 0
         )
-        struct.pack_into("<qQ", data, off, 7, 1)
-    elif change in ("object", "notype"):
-        data[sym[4] + 24 + 4] = 0x10 | (1 if change == "object" else 0)
-    elif change == "export_bounds":
-        struct.pack_into("<Q", data, sym[4] + 24 + 8, len(data) + 1)
+        tag = {
+            "rela_tag": 7,
+            "rel_tag": 17,
+            "jmprel_tag": 23,
+            "textrel_tag": 22,
+            "relr_tag": 36,
+            "relasz": 8,
+        }[change]
+        struct.pack_into("<qQ", data, off, tag, 1)
+    elif change in ("object", "notype", "local"):
+        data[sym[4] + 24 + 4] = {"object": 0x11, "notype": 0x10, "local": 2}[change]
+    elif change in ("export_bounds", "export_zero"):
+        value = struct.unpack_from("<Q", data, sym[4] + 24 + 8)[0]
+        for off in range(sym[4], sym[4] + sym[5], 24):
+            if struct.unpack_from("<Q", data, off + 8)[0] == value:
+                struct.pack_into(
+                    "<Q", data, off + 8, len(data) + 1 if change == "export_bounds" else 0
+                )
+    elif change == "magic":
+        data[0] = 0
+    elif change == "load_offset":
+        struct.pack_into("<Q", data, phoff + 8, 1)
+    elif change == "memsz":
+        struct.pack_into("<Q", data, phoff + 40, 8193)
+    elif change == "filesz":
+        struct.pack_into("<Q", data, phoff + 32, len(data) + 1)
+        struct.pack_into("<Q", data, phoff + 40, len(data) + 1)
+    elif change == "symtab_tag":
+        for off in range(dyn[4], dyn[4] + dyn[5], 16):
+            if struct.unpack_from("<q", data, off)[0] == 6:
+                struct.pack_into("<Q", data, off + 8, tags[6] + 24)
+    elif change in ("symtab_entsize", "symtab_offset"):
+        i = sections.index(sym)
+        field, value = (56, 16) if change == "symtab_entsize" else (24, sym[4] + 24)
+        struct.pack_into("<Q", data, shoff + 64 * i + field, value)
+    elif change == "verdef_version":
+        struct.pack_into("<H", data, tags[0x6FFFFFFC], 2)
     elif change == "dynamic_note":
         struct.pack_into("<I", data, phoff + 56, 4)
     elif change == "load_vaddr":
@@ -1491,7 +1539,9 @@ def test_vdso_rejects_bad_elf(vdso_image, change):
         memsz = struct.unpack_from("<Q", data, phoff + 40)[0]
         struct.pack_into("<Q", data, phoff + 32, memsz + 1)
     elif change == "dynamic_bounds":
-        struct.pack_into("<Q", data, phoff + 56 + 8, len(data) + 1)
+        filesz = struct.unpack_from("<Q", data, phoff + 32)[0]
+        assert filesz < len(data)
+        struct.pack_into("<Q", data, phoff + 56 + 8, filesz)
     elif change == "nchain":
         struct.pack_into("<I", data, tags[4] + 4, sym[5] // 24 - 1)
     elif change == "version_flags":
@@ -1522,10 +1572,10 @@ def test_vdso_rejects_bad_elf(vdso_image, change):
         struct.pack_into("<I", data, off + 8, 0)
     elif change == "undefined":
         struct.pack_into("<H", data, sym[4] + 24 + 6, 0)
-    elif change == "relocation":
+    elif change in ("relocation", "rel_section"):
         # Turn the existing SysV hash section into a nonempty RELA section.
         i = next(i for i, s in enumerate(sections) if s[1] == 5)
-        struct.pack_into("<I", data, shoff + 64 * i + 4, 4)
+        struct.pack_into("<I", data, shoff + 64 * i + 4, 4 if change == "relocation" else 9)
     elif change == "size":
         data.extend(bytes(8193 - len(data)))
     else:
@@ -1548,7 +1598,8 @@ def test_vdso_rejects_bad_elf(vdso_image, change):
                 break
         else:
             pytest.fail("time alias missing from fixture")
-    assert any(f.check == "vdso-elf" for f in audit.check_vdso(bytes(data), dis)), change
+    findings = audit.check_vdso(bytes(data), dis)
+    assert any(f.check == "vdso-elf" and message in f.detail for f in findings), (change, findings)
 
 
 @pytest.mark.parametrize(
@@ -1574,10 +1625,21 @@ def test_vdso_accepts_fenced_reads_and_small_stack(vdso_image):
     assert any(f.check == "vdso-fence" for f in audit.check_vdso(data, separated))
 
 
-def test_vdso_rejects_wrong_vvar_reach(vdso_image):
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "leaq -0x2107(%rip), %rax # 0xffffffffffffe000",
+        "leaq 0x3000(%rip), %rax # 0x3100",
+        "movl -0x2107(%rip), %eax # 0xffffffffffffe000",
+        "leaq -0x1107(%rip), %rax",
+    ],
+)
+def test_vdso_rejects_wrong_vvar_reach(vdso_image, instruction):
     data, _ = vdso_image
-    assert any(
-        f.check == "vdso-vvar"
-        for f in audit.check_vdso(data, " 100: leaq -0x2107(%rip), %rax # 0xffffffffffffe000")
-    )
-    assert not audit.check_vdso(data, " 100: leaq -0x1107(%rip), %rax # 0xfffffffffffff000")
+    assert any(f.check == "vdso-vvar" for f in audit.check_vdso(data, f" 100: {instruction}"))
+
+
+@pytest.mark.parametrize("target", ["0xfffffffffffff000", "0x100"])
+def test_vdso_accepts_valid_rip_target(vdso_image, target):
+    data, _ = vdso_image
+    assert audit.check_vdso(data, f" 100: leaq -0x7(%rip), %rax # {target}") == []

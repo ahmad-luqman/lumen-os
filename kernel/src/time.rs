@@ -24,7 +24,7 @@
 //! handlers and the crash path may call them).
 
 use core::fmt;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use log::{info, warn};
 use lumen_mm::PhysAddr;
@@ -3121,12 +3121,13 @@ static WARP: [WarpRound; arch::percpu::MAX_CPUS] = [const {
         warp: AtomicU64::new(0),
     }
 }; arch::percpu::MAX_CPUS];
+static TSC_WARP: AtomicI64 = AtomicI64::new(0);
 const WARP_WAIT_NS: u64 = 10_000_000_000;
 
 fn warp_job() {
     let w = &WARP[arch::cpu_index()];
-    // Scenario seam: advance the AP-to-BSP sample to force a backwards comparison.
-    let injected = crate::cmdline::value("lumen.tsc_warp").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    // Signed scenario seam: positive tests the BSP comparison, negative the AP comparison.
+    let injected = TSC_WARP.load(Ordering::Acquire);
     for round in 1..=16 {
         let deadline = now_ns().saturating_add(WARP_WAIT_NS);
         while w.sent.load(Ordering::Acquire) != round {
@@ -3135,10 +3136,10 @@ fn warp_job() {
             }
             core::hint::spin_loop();
         }
-        let t = arch::rdtsc();
+        let t = arch::rdtsc().saturating_sub(if injected < 0 { injected.unsigned_abs() } else { 0 });
         let first = w.first.load(Ordering::Relaxed);
         w.warp.fetch_max(lumen_time::vvar::warp_ticks(first, t), Ordering::Relaxed);
-        w.second.store(arch::rdtsc().saturating_add(injected), Ordering::Relaxed);
+        w.second.store(arch::rdtsc().saturating_add(injected.max(0) as u64), Ordering::Relaxed);
         w.received.store(round, Ordering::Release);
     }
 }
@@ -3149,6 +3150,20 @@ fn warp_job() {
 /// another AP's check.
 pub fn finish_vdso() {
     use lumen_time::vvar::{CLOCK_OK, GETCPU_RDPID, GETCPU_RDTSCP};
+    let injected = match crate::cmdline::value("lumen.tsc_warp") {
+        Some(value) => match value.parse::<i64>() {
+            Ok(ticks) => ticks,
+            Err(_) => {
+                warn!(target: "vdso", "lumen.tsc_warp={value}: not a signed i64 number of ticks, ignored");
+                0
+            }
+        },
+        None => 0,
+    };
+    TSC_WARP.store(injected, Ordering::Release);
+    if injected != 0 {
+        info!(target: "vdso", "lumen.tsc_warp={injected} injected");
+    }
     let mut flags = CLOCK_OK | CPU_VDSO_FLAGS[0].load(Ordering::Acquire);
     let invariant = arch::cpuid(0x8000_0000).0 >= 0x8000_0007 && arch::cpuid(0x8000_0007).3 & (1 << 8) != 0;
     info!(target: "vdso", "invariant TSC {invariant}");

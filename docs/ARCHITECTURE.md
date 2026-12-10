@@ -542,7 +542,10 @@ terminal taken to be 80 columns wide; plain text without it, section 6,
 "Shell"), and `lumen.stall_tsc_windows=<end ppm>[,<start ppm>]` and
 `lumen.stall_timer_windows=...` (each boot calibration window's end, and
 start, stalled by a share of it, up to 10 windows' worth; a deliberate fault
-for scenarios, said at INFO, section 6, "Time"), `lumen.desktop` (start the
+for scenarios, said at INFO, section 6, "Time"),
+`lumen.tsc_warp=<signed i64 ticks>` (vDSO scenario seam: positive advances
+the AP second sample, negative subtracts from its first read; nonzero values
+are said at INFO, invalid values WARN and are ignored), `lumen.desktop` (start the
 desktop before the serial prompt; section 11),
 `lumen.desktop_cut_delay_ms=<ms>` (a deliberate delay for scenarios between
 the compositor's reads of the input rings and of the cut, said at INFO,
@@ -6633,8 +6636,8 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 | Syscall (nr) | Census / A4 | M10 behaviour | Issue |
 |---|---|---|---|
 | `mremap` (25) | cpp20, node; flags `0`, `MREMAP_MAYMOVE` | shrink, grow in place, move with `MREMAP_MAYMOVE`, `MREMAP_FIXED`; `MREMAP_DONTUNMAP` `-EINVAL` (unseen, by decision); special `[vvar]`/`[vdso]` sources return `-EINVAL` (Linux allows moving the vDSO) | B1 |
-| `madvise` (28) | go, node, rust: `MADV_DONTNEED` (4), `MADV_DONTFORK` (10), `MADV_NOHUGEPAGE` (15) | below; `MADV_DONTFORK` on `[vvar]` returns `-EINVAL`, as Linux VM_IO does | B1 |
-| `mlock` (149), `munlock` (150), `mlockall` (151), `munlockall` (152), `mlock2` (325) | A4 only | accounting (below); special `[vvar]`/`[vdso]` maps are skipped, never LOCKED or counted in VmLck/RLIMIT_MEMLOCK, as Linux VM_SPECIAL is | B1 |
+| `madvise` (28) | go, node, rust: `MADV_DONTNEED` (4), `MADV_DONTFORK` (10), `MADV_NOHUGEPAGE` (15) | below; `MADV_DONTFORK` on `[vvar]` succeeds; `MADV_DOFORK` returns `-EINVAL`, as Linux VM_IO does | B1 |
+| `mlock` (149), `munlock` (150), `mlockall` (151), `munlockall` (152), `mlock2` (325) | A4 only | accounting (below); special `[vvar]`/`[vdso]` maps are never LOCKED or counted in VmLck; RLIMIT_MEMLOCK request and total-VM limit checks include them, as Linux does | B1 |
 | `memfd_create` (319) | A4 only (ROADMAP) | an inode on an internal `tmpfs`; `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, `MFD_EXEC` (`MFD_NOEXEC_SEAL\|MFD_EXEC` and `MFD_HUGETLB` `-EINVAL`) | B2 |
 | `fcntl` `F_ADD_SEALS`, `F_GET_SEALS` | A4 | `F_SEAL_SEAL`, `SHRINK`, `GROW`, `WRITE`, `FUTURE_WRITE`, `EXEC` on memfds; a regular `tmpfs` file reports a preset `F_SEAL_SEAL` (`F_ADD_SEALS` `-EPERM`); other files `-EINVAL` | B2 |
 | `getrlimit` (97), `setrlimit` (160) | go: 437 `getrlimit` | `prlimit64` on the caller | B3 |
@@ -11115,12 +11118,15 @@ pub struct VvarData {
     rdtsc` and a `Release` store of `(round, tsc)`. The other spins with an
     `Acquire` load until it sees that round, then does `lfence; rdtsc`. Its
     value must not be smaller. This is Linux's `check_tsc_warp` ordering.
-  - **Why it can't false-alarm.** Both spins have deadlines (`now_ns` is
-    calibrated by then) and run with interrupts on. A host stall only makes
-    the second read later, so it can only pass.
+  - **Deadlines and host stalls.** Both spins have a 10 s deadline per round
+    (`now_ns` is calibrated by then) and run with interrupts on. A host stall
+    makes the second read later, but a stall beyond the deadline turns the
+    vDSO clock off.
   - **An AP that never takes the job** gets a `WARN` and clears
     `CLOCK_OK`. The boot CPU then calls `smp::withdraw(k)`, so a stale job
     can't run later beside the next AP's handshake.
+  - **A `run_on` failure** logs a WARN with the error and clears `CLOCK_OK`,
+    without withdrawing a job: none of ours remains queued.
   - **Before `sched::init`.** The check runs before `sched::init`, so no
     ready thread on an AP can delay its job past the deadline.
   - **On a warp:** `WARN  vdso: TSC warp of <n> ticks between CPU 0 and
@@ -11189,12 +11195,17 @@ Their behaviour:
 - **`mprotect` adding `PROT_WRITE`** to either, or `PROT_EXEC` to
   `[vvar]`, is `-EACCES`. On `[vvar]` that is Linux's own behaviour (no
   `VM_MAYWRITE` or `VM_MAYEXEC`).
-- **Deviations from Linux.** Each is recorded in its §8 syscall row (the
-  `mprotect` row and the `mremap` text), as other deviations are:
+- **Fork advice.** `MADV_DONTFORK` on `[vvar]` succeeds; `MADV_DOFORK`
+  returns `-EINVAL`, matching Linux VM_IO. A child without vvar faults
+  if it attempts a vDSO clock read.
+- **Deviations from Linux.** The syscall deviations are also recorded in
+  their §8 rows (`mprotect` and `mremap`):
   - `mprotect +W` on `[vdso]` is `-EACCES`: Linux would copy-on-write, for a
     debugger, and Lumen has no `ptrace` poke;
   - `mremap` of either is `-EINVAL`: Linux allows moving the vDSO, for
-    CRIU.
+    CRIU;
+  - no `PT_NOTE`, `.eh_frame` or `PT_GNU_EH_FRAME`: gdb, libunwind and perf
+    cannot unwind out of the vDSO; musl and Go need none of these.
 
   The census's `VDSO` tuple gains `clock_getres`, and its comment and
   footer say Lumen's vDSO answers them.
@@ -11213,8 +11224,10 @@ counted window calls those resolved pointers and libc's `clock_gettime`
 and `sched_getcpu` wrappers, checking libc discovery too.
 
 `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall[*]` is
-parametrized over `cpu` in `["qemu64", "max"]` with `-smp 2`, plus a `max`
-run with `lumen.tsc_warp=1000000000000000`. The injected run requires the
+parametrized over `cpu` in `["qemu64", "max"]` with `-smp 2`, plus `max`
+runs with `lumen.tsc_warp=1000000000000000` and `-1000000000000000`.
+These exercise the BSP-side and AP-side comparisons respectively. Each
+injected run requires the `INFO  vdso: lumen.tsc_warp=<n> injected` line,
 `TSC warp of` warning, `clock off`, and at least 1,000 entries for each
 clock syscall; the regular runs require the fast-path counts below:
 1. **Start.** The probe prints `vdso: pid=<n> ready` and waits for a line
@@ -11273,6 +11286,9 @@ The other tests:
   - the refused `mprotect`, `mremap` and `[vvar]` `MADV_DONTNEED`;
   - the vvar holds nothing past `VvarData`, and `[vdso]`'s last page is
     zero past the image's length.
+- `ktest:lumen_kernel::mm::user_vm::vdso_refault_exhausted_budget_returns_enomem`:
+  discarded vDSO leaves under an exhausted budget return `BudgetExceeded`,
+  and `MADV_POPULATE_READ` returns `ENOMEM`, without taking frames.
 - `ktest:lumen_kernel::time::*realtime_anchor*`: `vfs::init` records on
   entry whether the anchor was published, and the ktest asserts that flag.
 - `cargo:lumen-time`:
@@ -11295,9 +11311,10 @@ The other tests:
 - `getcpu`'s `RDTSCP` path under `max` (`RDPID` wins there);
 - the `GETCPU_*` AND over CPUs that differ;
 - a real TSC warp (the decision is host-tested and `lumen.tsc_warp=<ticks>`
-  adds ticks to the AP sample in a scenario that requires clock-off syscall fallback);
-- the AP-side warp direction, starting-AP branch and timeout/withdraw path;
+  adjusts either AP sample in scenarios that require clock-off syscall fallback);
+- the starting-AP branch, timeout/`!ok`/withdraw paths and `run_on` failure;
   waits are 10 seconds on both CPUs, still at risk from longer host stalls;
+- physical OOM during special-page refault (requires allocator failure injection);
 - the seqlock's memory ordering (review and the audit's `lfence` check).
 
 ### Processes and threads (designed in #336, M8)

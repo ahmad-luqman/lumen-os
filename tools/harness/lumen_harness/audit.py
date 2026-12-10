@@ -842,7 +842,7 @@ def check_vdso(data: bytes, disassembly: str) -> list[Finding]:
             all(t in tags for t in (4, 5, 6, 0x6FFFFEF5, 0x6FFFFFF0, 0x6FFFFFFC)),
             "missing hash/version/symbol dynamic tag",
         )
-        require(not any(t in tags for t in (7, 17, 22, 36)), "dynamic relocation tag")
+        require(not any(t in tags for t in (7, 17, 22, 23, 36)), "dynamic relocation tag")
         require(not any(tags.get(t, 0) for t in (2, 8, 18, 35)), "dynamic relocations")
         sections = [unpack("<IIQQQQIIQQ", shoff + i * shsize) for i in range(shnum)]
         require(not any(s[1] in (4, 9, 19) and s[5] for s in sections), "relocation section")
@@ -899,7 +899,7 @@ def check_vdso(data: bytes, disassembly: str) -> list[Finding]:
         _, mnemonic, operands = match.groups()
         if mnemonic in ("rdtsc", "rdtscp") and previous != "lfence":
             findings.append(Finding("vdso-fence", line.strip()))
-        if mnemonic in ("lea", "leaq") and "%rip" in operands:
+        if "(%rip)" in operands:
             target = re.search(r"#\s*(?:0x)?([0-9a-fA-F]+)", operands)
             if target is None or not (
                 0 <= int(target[1], 16) < load_memsz or int(target[1], 16) == 0xFFFFFFFFFFFFF000

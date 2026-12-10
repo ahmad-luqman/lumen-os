@@ -289,9 +289,10 @@ mod fallback_tests {
                 assert_eq!(clock_time(off, 25, id), None);
             }
         }
-        for id in [2, -42] {
-            assert!(!clock_available(value, id));
-            assert_eq!(clock_time(value, 25, id), None);
+        for id in (-3..=16).chain([i32::MIN, i32::MAX]) {
+            let served = [0, 1, 4, 5, 6, 7].contains(&id);
+            assert_eq!(clock_available(value, id), served, "clock {id}");
+            assert_eq!(clock_time(value, 25, id).is_some(), served, "clock {id}");
         }
     }
 }
