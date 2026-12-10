@@ -165,7 +165,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `syscall.rs` (`SyscallFrame`, `SyscallReturn`, `unwind_to_kernel`), `fpu.rs` (M6's `FpuMode`, `UserFpuState`; `install_signal`, `signal_xfeature_layout`, #384; `CR0_AM` set at boot on every CPU so ring-3 `RFLAGS.AC` raises `#AC`, #599),
   local and I/O APIC, 8259 and PIT registers, serial, IST stacks. `user.rs`: ring-3 entry/exit (`run_elf_process`, `spawn_elf_process`/`SpawnedElf` with `SpawnHooks` and retained `PidRef` (#652), `UserExit`/`UserExit::status`, `UserFault`), fault-safe copies (`copy_from_user`, `copy_to_user`, `copy_to_user_partial`, `copy_cstr_from_user`, `.lumen_fixup`), non-faulting futex atomics (`read_u32_nofault`, `cmpxchg_u32`, `fault_in_writable`, `.lumen_fixup_nofault`, #373, #383), `handle_user_exception` and `dispatch_syscall`. `crash.rs`: crash
   reporter. `ktest.rs`: test runner (`lumen.ktest=` runs only the tests with
-  given name prefixes); #459's `smoltcp_links_and_echoes_over_loopback`
+  given name prefixes); #702's `run_test` diagnoses and clears both heap
+  refusals after each test, checked by `heap_refusals_are_cleared_after_each_test`.
+  #459's `smoltcp_links_and_echoes_over_loopback`
   checks IPv4/IPv6 TCP handshakes and tagged replies, retained unconditionally
   for `make audit`. `audit.rs` (C1 dependency #659):
   `ktest:lumen_kernel::audit::sha256_matches_nist_vectors` checks abc and
@@ -260,7 +262,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mm/window.rs`: all-or-nothing mapping of fresh frames into a window
   (heap and stacks), through `paging::map` with a `Window` token.
   `mm/heap.rs`: the `#[global_allocator]`, growing in the heap window.
-  Its ktest `refuse_from(bytes)` refuses allocations at or above the threshold
+  Its ktest seam `refuse_from(bytes)` refuses allocations at or above the threshold
   only on the calling thread (`usize::MAX` disarms), like the countdown
   `refuse_after`; #702's `heap_refuse_from_is_thread_scoped` checks another
   thread can allocate while the caller is refused, size bounds, and disarming.

@@ -9936,7 +9936,7 @@ S stale inode(s)`.
     `ext4_corrupt_trip_after_store_full_escalates_and_refuses_undo`,
     `snap_engine_io_errors_trip_device_latch_and_store_full_allows_undo`);
   - pre-commit refusals and zero post-commit allocation: ENOMEM countdown,
-    pinned-block `EBUSY` before discard, zero allocation from step 4 to step 8
+    pinned-block `EBUSY` before discard, zero allocation on the undoing thread from step 4 to step 8
     (including detached mounts with cached inodes), step-7 read error fail-closed
     under `refuse_from(1)`, reclaim race on skipped unreferenced inodes, step-5
     failure boot recovery, and clean `has_journal` live undo

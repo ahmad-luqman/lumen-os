@@ -141,6 +141,18 @@ fn in_run_order(all: &[KTest]) -> impl Iterator<Item = &KTest> {
     first.into_iter().chain(all.iter().filter(|t| !FIRST.contains(&t.name)))
 }
 
+/// Run one test and clear its heap refusals before reporting its result.
+#[cfg(feature = "ktest")]
+fn run_test(t: &KTest, out: &mut impl Write) -> TestResult {
+    let result = (t.func)();
+    if crate::mm::heap::refusal_armed() {
+        let _ = writeln!(out, "# ktest: {} left a heap refusal armed", t.name);
+    }
+    crate::mm::heap::refuse_from(usize::MAX);
+    crate::mm::heap::refuse_after(usize::MAX);
+    result
+}
+
 /// Run every registered test, or only those `lumen.ktest=` selects (for a
 /// scenario that checks only some, so the rest don't run under conditions
 /// they don't claim to hold up in), [`FIRST`]'s first. Returns true if at
@@ -157,7 +169,7 @@ pub fn run_all() -> bool {
     let _ = writeln!(out, "1..{count}");
     let mut failed = 0;
     for (i, t) in tests().enumerate() {
-        match (t.func)() {
+        match run_test(t, &mut out) {
             Ok(()) => {
                 let _ = writeln!(out, "ok {} - {}", i + 1, t.name);
             }
@@ -181,6 +193,58 @@ pub fn run_all() -> bool {
     // A run that tests nothing checks nothing: a failure.
     count > 0 && failed == 0
 }
+
+crate::ktest!(
+    fn heap_refusals_are_cleared_after_each_test() {
+        use crate::mm::heap;
+
+        fn leaves_from() -> TestResult {
+            heap::refuse_from(1);
+            Ok(())
+        }
+
+        fn leaves_after() -> TestResult {
+            heap::refuse_after(0);
+            Err("test failure")
+        }
+
+        fn leaves_both() -> TestResult {
+            heap::refuse_from(1);
+            heap::refuse_after(0);
+            Ok(())
+        }
+
+        for (func, expected, leaked) in [
+            (leaves_from as fn() -> TestResult, Ok(()), true),
+            (leaves_after, Err("test failure"), true),
+            (leaves_both, Ok(()), true),
+            (|| Ok(()), Ok(()), false),
+        ] {
+            let mut out = Buf::new();
+            // The deliberately leaked refusals must not catch an interrupt
+            // allocation before the runner gets its chance to clear them.
+            let (result, still_armed, allocated) = {
+                let _irq = crate::arch::irq::push_off();
+                let result = run_test(&KTest { name: "heap-refusal-probe", func }, &mut out);
+                let still_armed = heap::refusal_armed();
+                let mut v = alloc::vec::Vec::<u8>::new();
+                let allocated = core::hint::black_box(&mut v).try_reserve_exact(32).is_ok();
+                // Restore even if the runner is broken, before assertions.
+                heap::refuse_from(usize::MAX);
+                heap::refuse_after(usize::MAX);
+                (result, still_armed, allocated)
+            };
+            kassert_eq!(result, expected);
+            kassert!(!still_armed);
+            kassert!(allocated);
+            kassert_eq!(
+                out.as_str(),
+                if leaked { "# ktest: heap-refusal-probe left a heap refusal armed\n" } else { "" }
+            );
+        }
+        Ok(())
+    }
+);
 
 crate::ktest!(
     fn ktest_registry_is_populated() {

@@ -38,6 +38,8 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::fmt::{self, Write};
 use core::ops::Range;
 use core::ptr::{self, NonNull};
+#[cfg(feature = "ktest")]
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use lumen_heap::{CheckError, FreeList, Stats};
@@ -156,14 +158,10 @@ unsafe impl GlobalAlloc for KernelAllocator {
         debug_assert!(!crate::term::drawing_here(), "allocation under the screen's lock");
         #[cfg(feature = "ktest")]
         {
-            if layout.size() >= REFUSE_FROM.load(Ordering::Relaxed)
-                && REFUSE_FROM_TID.load(Ordering::Relaxed) == crate::sched::current_thread_id()
-            {
+            if layout.size() >= REFUSE_FROM.load(Ordering::Relaxed) && on_armed_thread(&REFUSE_FROM_TID) {
                 return ptr::null_mut();
             }
-            if REFUSE_AFTER.load(Ordering::Relaxed) != usize::MAX
-                && REFUSE_AFTER_TID.load(Ordering::Relaxed) == crate::sched::current_thread_id()
-            {
+            if REFUSE_AFTER.load(Ordering::Relaxed) != usize::MAX && on_armed_thread(&REFUSE_AFTER_TID) {
                 let mut rem = REFUSE_AFTER.load(Ordering::Relaxed);
                 while rem != usize::MAX {
                     if rem == 0 {
@@ -272,41 +270,53 @@ impl From<window::WindowError> for GrowError {
 #[cfg(feature = "ktest")]
 static REFUSE_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[cfg(feature = "ktest")]
-static REFUSE_FROM_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+static REFUSE_FROM_TID: AtomicU64 = AtomicU64::new(0);
 
 /// ktest seam: allow the next N allocations on `REFUSE_AFTER_TID`, then refuse
 /// all further allocations on that thread (`usize::MAX`: disabled; #658).
 #[cfg(feature = "ktest")]
 static REFUSE_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[cfg(feature = "ktest")]
-static REFUSE_AFTER_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+static REFUSE_AFTER_TID: AtomicU64 = AtomicU64::new(0);
 
 /// Refuse allocations of at least `bytes` on the calling thread, returning
 /// null as on exhaustion; other threads' allocations are unaffected (#702).
-/// `usize::MAX` disarms the refusal. Like [`refuse_after`], this ktest seam
-/// targets one thread at a time.
+/// An interrupt handler running while the armed thread is current counts as
+/// that thread. Any thread may disarm with `usize::MAX`. Like [`refuse_after`],
+/// this ktest seam targets one thread at a time.
 #[cfg(feature = "ktest")]
 pub fn refuse_from(bytes: usize) {
-    if bytes == usize::MAX {
-        REFUSE_FROM.store(usize::MAX, Ordering::Relaxed);
-        REFUSE_FROM_TID.store(u64::MAX, Ordering::Relaxed);
-    } else {
-        REFUSE_FROM_TID.store(crate::sched::current_thread_id(), Ordering::Relaxed);
-        REFUSE_FROM.store(bytes, Ordering::Relaxed);
-    }
+    arm(&REFUSE_FROM, &REFUSE_FROM_TID, bytes);
 }
 
 /// Allow the next `n` allocations on the calling thread, then refuse further
 /// allocations on this thread (`usize::MAX`: disabled; #658).
 #[cfg(feature = "ktest")]
 pub fn refuse_after(n: usize) {
+    arm(&REFUSE_AFTER, &REFUSE_AFTER_TID, n);
+}
+
+#[cfg(feature = "ktest")]
+fn arm(limit: &AtomicUsize, tid: &AtomicU64, n: usize) {
     if n == usize::MAX {
-        REFUSE_AFTER.store(usize::MAX, Ordering::Relaxed);
-        REFUSE_AFTER_TID.store(u64::MAX, Ordering::Relaxed);
+        limit.store(usize::MAX, Ordering::Relaxed);
+        // Thread ids start at 1; no current thread is u64::MAX, never 0.
+        tid.store(0, Ordering::Relaxed);
     } else {
-        REFUSE_AFTER_TID.store(crate::sched::current_thread_id(), Ordering::Relaxed);
-        REFUSE_AFTER.store(n, Ordering::Relaxed);
+        tid.store(crate::sched::current_thread_id(), Ordering::Relaxed);
+        limit.store(n, Ordering::Relaxed);
     }
+}
+
+#[cfg(feature = "ktest")]
+fn on_armed_thread(tid: &AtomicU64) -> bool {
+    tid.load(Ordering::Relaxed) == crate::sched::current_thread_id()
+}
+
+/// Whether either heap refusal is armed, even for a different thread.
+#[cfg(feature = "ktest")]
+pub(crate) fn refusal_armed() -> bool {
+    REFUSE_FROM.load(Ordering::Relaxed) != usize::MAX || REFUSE_AFTER.load(Ordering::Relaxed) != usize::MAX
 }
 
 /// Raise [`PEAK`] to what is in use now (the heap's lock held).
@@ -515,24 +525,29 @@ crate::ktest!(
             while !other.0.load(Ordering::Acquire) {
                 sched::yield_now();
             }
-            let result = if can_allocate(32) { 1 } else { 2 };
+            let result = if can_allocate(64 * 1024) { 1 } else { 2 };
             other.1.store(result, Ordering::Release);
         })
         .map_err(|_| "spawn heap refusal probe")?;
 
-        refuse_from(1);
-        let refused_before = !can_allocate(32);
+        // Small interrupt or scheduler allocations on this thread remain
+        // available throughout the yield; only the large probes are refused.
+        refuse_from(64 * 1024);
+        let refused_before = !can_allocate(64 * 1024);
+        let small_allowed = can_allocate(32);
         state.0.store(true, Ordering::Release);
         // A wait queue or join could allocate on this thread: yield until
         // the fallible probe has completed while refusal is still armed.
         let finished = sched::yield_until(|| state.1.load(Ordering::Acquire) != 0);
-        let refused_after = !can_allocate(32);
+        let refused_after = !can_allocate(64 * 1024);
         refuse_from(usize::MAX);
         sched::join_bounded(worker)?;
         kassert!(finished);
-        kassert!(refused_before && refused_after);
+        kassert!(refused_before);
+        kassert!(refused_after);
+        kassert!(small_allowed);
         kassert!(state.1.load(Ordering::Acquire) == 1);
-        kassert!(can_allocate(32));
+        kassert!(can_allocate(64 * 1024));
 
         // Preserve the inclusive size threshold, and allow smaller requests.
         refuse_from(32);
