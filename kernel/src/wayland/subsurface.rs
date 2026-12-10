@@ -6,7 +6,6 @@ pub(super) struct Tree {
     // Zero denotes the parent's own layer, between its below/above children.
     pub(super) pending: Vec<u32>,
     active: Vec<u32>,
-    dirty: bool,
     pub(super) revision: u64,
     composed: Vec<Layer>,
 }
@@ -122,7 +121,6 @@ impl Client {
                     for pixel in copy.pixels.pixels_mut() {
                         *pixel |= 0xff00_0000;
                     }
-                    copy.key = mapped.copy_key;
                     p.copy = Some(copy);
                 }
                 p.tree.pending.push(sid);
@@ -149,11 +147,7 @@ impl Client {
             return Err(WireError::InvalidObject(id).into());
         };
         let sid = *sid;
-        // Destroying the wl_surface makes its role object inert except for destroy.
-        if self.surface_ref(sid).is_err() {
-            return if m.spec.name == "destroy" { self.delete(id) } else { Ok(()) };
-        }
-        let parent = self.surface_ref(sid)?.sub.as_ref().map(|s| s.parent);
+        let parent = self.surface_ref(sid)?.sub.as_ref().expect("live subsurface role").parent;
         match m.spec.name {
             "destroy" => {
                 self.detach_subsurface(sid)?;
@@ -167,7 +161,6 @@ impl Client {
             })?,
             "place_above" | "place_below" => {
                 let other = m.object(0)?.ok_or(WireError::InvalidObject(0))?;
-                let Some(parent) = parent else { return Ok(()) };
                 let sibling = self.surface_ref(other)?.sub.as_ref().is_some_and(|sub| sub.parent == parent);
                 if other == sid || (other != parent && !sibling) {
                     return Err(error(
@@ -187,12 +180,11 @@ impl Client {
             }
             "set_sync" | "set_desync" => {
                 self.with_surface(sid, |c, s| {
-                    if let Some(sub) = &mut s.sub {
-                        sub.sync = m.spec.name == "set_sync";
-                    }
-                    if !c.synchronized(s) {
-                        let committed = s.sub.as_ref().is_some_and(|sub| sub.cache.is_some());
-                        c.apply_cached(sid, s)?;
+                    let sub = s.sub.as_mut().expect("live subsurface role");
+                    let was_sync = sub.sync;
+                    sub.sync = m.spec.name == "set_sync";
+                    if was_sync && !c.synchronized(s) {
+                        let committed = c.apply_cached(sid, s)?;
                         c.apply_children(s, true, committed)?;
                     }
                     Ok(())
@@ -217,7 +209,7 @@ impl Client {
             if let Some(Some(a)) = cache.attach {
                 self.release_buffer(&a)?;
             }
-            s.callbacks.extend(cache.callbacks);
+            s.ready_callbacks.extend(cache.callbacks);
         }
         Ok(())
     }
@@ -275,8 +267,8 @@ impl Client {
         }
         Ok(())
     }
-    fn apply_cached(&mut self, sid: u32, s: &mut Surface) -> Result<()> {
-        let Some(mut cache) = s.sub.as_mut().and_then(|sub| sub.cache.take()) else { return Ok(()) };
+    fn apply_cached(&mut self, sid: u32, s: &mut Surface) -> Result<bool> {
+        let Some(mut cache) = s.sub.as_mut().and_then(|sub| sub.cache.take()) else { return Ok(false) };
         // A parent's commit must not consume the child's uncommitted requests.
         swap_pending(&mut cache, s);
         core::mem::swap(&mut cache.callbacks, &mut s.callbacks);
@@ -285,12 +277,14 @@ impl Client {
         // Applied callbacks await the root's present; uncommitted ones stay pending.
         s.ready_callbacks.append(&mut s.callbacks);
         s.callbacks = cache.callbacks;
-        result
+        result.map(|()| true)
     }
     fn apply_children(&mut self, parent: &mut Surface, inherited: bool, committed: bool) -> Result<()> {
-        parent.tree.active.clone_from(&parent.tree.pending);
+        if committed {
+            parent.tree.active.clone_from(&parent.tree.pending);
+        }
         let mut todo: Vec<_> =
-            parent.tree.pending.iter().copied().filter(|&id| id != 0).map(|id| (id, inherited, committed)).collect();
+            parent.tree.active.iter().copied().filter(|&id| id != 0).map(|id| (id, inherited, committed)).collect();
         while let Some((sid, inherited, committed)) = todo.pop() {
             self.with_surface(sid, |c, s| {
                 let Some(sub) = &mut s.sub else { return Ok(()) };
@@ -299,9 +293,11 @@ impl Client {
                 }
                 let sync = inherited || sub.sync;
                 if sync {
-                    c.apply_cached(sid, s)?;
-                    s.tree.active.clone_from(&s.tree.pending);
-                    todo.extend(s.tree.pending.iter().copied().filter(|&id| id != 0).map(|id| (id, true, true)));
+                    let applied = c.apply_cached(sid, s)?;
+                    if applied {
+                        s.tree.active.clone_from(&s.tree.pending);
+                    }
+                    todo.extend(s.tree.active.iter().copied().filter(|&id| id != 0).map(|id| (id, true, applied)));
                 }
                 Ok(())
             })?;
@@ -309,29 +305,30 @@ impl Client {
         Ok(())
     }
     fn new_copy(&self, w: u32, h: u32) -> Result<Copy> {
-        let mut surface = Surface::new();
-        self.ensure_copy(&mut surface, w, h)?;
-        surface.copy.take().ok_or_else(|| memory("surface copy missing"))
+        self.charge_copy(w, h, None)
+    }
+    fn charge_copy(&self, w: u32, h: u32, old: Option<&mut Copy>) -> Result<Copy> {
+        let bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| memory("surface size overflow"))?;
+        let old_bytes = old.as_ref().map_or(0, |c| c.bytes);
+        let reserved = bytes.max(old_bytes);
+        self.hub.charge(self.uid, &self.counters, Some(old_bytes), reserved).map_err(memory)?;
+        let Some(mut pixels) = lumen_gfx::Surface::with_stride(w, h, w as usize) else {
+            self.counters.memory.fetch_sub(reserved - old_bytes, Ordering::AcqRel);
+            return Err(memory("surface copy allocation"));
+        };
+        if let Some(old) = old {
+            pixels.blit(&old.pixels, old.pixels.bounds(), 0, 0);
+            old.bytes = 0; // Its charge was transferred to the replacement.
+        }
+        self.counters.memory.fetch_sub(reserved - bytes, Ordering::AcqRel);
+        Ok(Copy { pixels, key: None, counters: self.counters.clone(), bytes })
     }
     pub(super) fn ensure_copy<'a>(&self, s: &'a mut Surface, w: u32, h: u32) -> Result<&'a mut Copy> {
         if s.copy.as_ref().is_none_or(|c| (c.pixels.width(), c.pixels.height()) != (w, h)) {
-            let bytes = (w as usize)
-                .checked_mul(h as usize)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| memory("surface size overflow"))?;
-            let old_bytes = s.copy.as_ref().map_or(0, |c| c.bytes);
-            let reserved = bytes.max(old_bytes);
-            self.hub.charge(self.uid, &self.counters, Some(old_bytes), reserved).map_err(memory)?;
-            let Some(mut pixels) = lumen_gfx::Surface::with_stride(w, h, w as usize) else {
-                self.counters.memory.fetch_sub(reserved - old_bytes, Ordering::AcqRel);
-                return Err(memory("surface copy allocation"));
-            };
-            if let Some(old) = &mut s.copy {
-                pixels.blit(&old.pixels, old.pixels.bounds(), 0, 0);
-                old.bytes = 0; // Its charge was transferred to the replacement.
-            }
-            self.counters.memory.fetch_sub(reserved - bytes, Ordering::AcqRel);
-            s.copy = Some(Copy { pixels, key: None, counters: self.counters.clone(), bytes });
+            s.copy = Some(self.charge_copy(w, h, s.copy.as_mut())?);
         }
         s.copy.as_mut().ok_or_else(|| memory("surface copy missing"))
     }
@@ -355,7 +352,7 @@ impl Client {
             let transform = s.transform;
             if attaching {
                 let live = matches!(self.states.get(&a.id), Some(State::Buffer(b)) if Rc::ptr_eq(b, &a.buffer));
-                let copy = self.ensure_copy(s, geometry.width as u32, geometry.height as u32)?;
+                let copy = s.copy.as_mut().expect("copy ensured above");
                 copy_pixels(
                     true,
                     &a,
@@ -392,6 +389,9 @@ impl Client {
             if let Some(Some(a)) = s.pending_attach.take() {
                 self.release_buffer(&a)?;
             }
+            s.ready_callbacks.append(&mut s.callbacks);
+            s.damage.clear();
+            s.buffer_damage.clear();
         } else {
             self.commit(sid, s)?;
         }
@@ -415,6 +415,7 @@ impl Client {
                 while let Some(sid) = todo.pop() {
                     self.with_surface(sid, |c, s| {
                         todo.extend(s.tree.pending.iter().copied().filter(|&id| id != 0));
+                        drop_childless_copy(s);
                         for cb in s.ready_callbacks.drain(..) {
                             c.done(cb, crate::wayland::seat::now_ms())?;
                         }
@@ -466,34 +467,40 @@ impl Client {
                 let Some(mapped) = s.mapped.as_mut() else { return Ok(()) };
                 let target = mapped.handle.surface_mut();
                 let mut damage = Region::new((target.width() as i32, target.height() as i32));
-                // Changed layers include their old and new rectangles, so moves, removal,
-                // resize and restacking repaint the exposed pixels as well as new content.
-                for (previous, next) in
-                    [(s.tree.composed.as_slice(), layers.as_slice()), (layers.as_slice(), s.tree.composed.as_slice())]
-                {
-                    for (i, layer) in previous.iter().enumerate() {
-                        let at = next.iter().position(|other| other.node == layer.node);
-                        let changed = at.is_none_or(|j| next[j] != *layer);
-                        // Inserting/removing a layer does not dirty all the layers whose
-                        // indices shift. Only inversions among surviving layers restack.
-                        let restacked = layer.sid != root
-                            && at.is_some_and(|j| {
-                                previous.iter().enumerate().any(|(k, other)| {
-                                    next.iter().position(|n| n.node == other.node).is_some_and(|l| (k < i) != (l < j))
-                                })
-                            });
-                        if changed || restacked {
-                            damage.add(layer_rect(*layer, target.width(), target.height()));
+                let dirty = s.tree.composed != layers;
+                if dirty {
+                    // Changed layers include their old and new rectangles, so moves, removal,
+                    // resize and restacking repaint the exposed pixels as well as new content.
+                    for (previous, next) in [
+                        (s.tree.composed.as_slice(), layers.as_slice()),
+                        (layers.as_slice(), s.tree.composed.as_slice()),
+                    ] {
+                        for (i, layer) in previous.iter().enumerate() {
+                            let at = next.iter().position(|other| other.node == layer.node);
+                            let changed = at.is_none_or(|j| next[j] != *layer);
+                            // Inserting/removing a layer does not dirty all the layers whose
+                            // indices shift. Only inversions among surviving layers restack.
+                            let restacked = layer.sid != root
+                                && at.is_some_and(|j| {
+                                    previous.iter().enumerate().any(|(k, other)| {
+                                        next.iter()
+                                            .position(|n| n.node == other.node)
+                                            .is_some_and(|l| (k < i) != (l < j))
+                                    })
+                                });
+                            if changed || restacked {
+                                damage.add(layer_rect(*layer, target.width(), target.height()));
+                            }
                         }
                     }
                 }
-                s.tree.dirty |= s.tree.composed != layers;
                 let wants = !s.ready_callbacks.is_empty()
                     || members
                         .iter()
                         .filter(|&&sid| sid != root)
                         .any(|&sid| c.surface_ref(sid).is_ok_and(|child| !child.ready_callbacks.is_empty()));
-                if !core::mem::take(&mut s.tree.dirty) && !wants {
+                if !dirty && !wants {
+                    drop_childless_copy(s);
                     return Ok(());
                 }
                 for rect in damage.rectangles() {
@@ -533,16 +540,19 @@ impl Client {
                     mapped.handle.request_present();
                 }
                 s.tree.composed = layers;
-                if s.tree.pending.iter().all(|&id| id == 0) {
-                    s.copy = None;
-                    s.tree.pending.clear();
-                    s.tree.active.clear();
-                    s.tree.composed.clear();
-                }
+                drop_childless_copy(s);
                 Ok(())
             })?;
         }
         Ok(())
+    }
+}
+fn drop_childless_copy(s: &mut Surface) {
+    if s.sub.is_none() && s.tree.pending.iter().all(|&id| id == 0) {
+        s.copy = None;
+        s.tree.pending.clear();
+        s.tree.active.clear();
+        s.tree.composed.clear();
     }
 }
 fn swap_pending(cache: &mut Cached, s: &mut Surface) {

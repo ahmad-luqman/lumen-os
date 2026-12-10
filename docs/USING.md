@@ -462,7 +462,7 @@ The separate heavy apps image (#698) contains `foot`, DejaVu fonts and
 `gtk3-demo`, with pinned GTK startup caches:
 
 ```bash
-make deps-gui-apps rootfs-gui-apps
+make iso deps-gui-apps rootfs-gui-apps
 cp build/alpine-gui-apps.ext4 build/alpine-gui-apps-run.ext4
 PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness run \
     --iso build/lumen.iso --rootfs build/alpine-gui-apps-run.ext4
@@ -475,10 +475,11 @@ guest session leaves the reproducible master image intact.
 Start `desktop`, then `wayland start`, then
 `terminal linux /usr/bin/foot --title=foot /bin/sh` or
 `terminal linux /usr/bin/gtk3-demo`. The heavy scenarios measure their
-in-guest startup; GTK's supported needs remain subject to that measurement.
+in-guest startup; the GTK scenario fails on any protocol error.
 The bridge composites synchronized/desynchronized subsurfaces, negotiates
 server-side decorations, and accepts data-device objects without offering
-clipboard or drag-and-drop data. `wl_probe sub` is the deterministic blended
+clipboard or drag-and-drop data. Replaced selections are cancelled; refused
+drags are cancelled for v3 sources. `wl_probe sub` is the deterministic blended
 pixel probe in both GUI images.
 
 Wayland logs also distinguish accept failures (`WARN wayland: accept: errno N`),

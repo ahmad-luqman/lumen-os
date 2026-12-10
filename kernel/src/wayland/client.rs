@@ -1083,11 +1083,11 @@ impl Client {
                     _ => None,
                 })
                 .collect();
-            let Some(index) = self.hub.desktop.oldest_seat_window(&windows) else { break };
+            let Some((order, index)) = self.hub.desktop.oldest_seat_window(&windows) else { break };
             let sid = windows[index].0;
             self.with_surface(sid, |c, s| {
                 let drain_result: Result<()> = (|| {
-                    if let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
+                    if let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event_at(order)) {
                         let (gx, gy) = s.mapped.as_ref().map_or((0, 0), |m| m.geometry_origin);
                         let position = |x: i32, y: i32| (x.saturating_add(gx), y.saturating_add(gy));
                         match event {

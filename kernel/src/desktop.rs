@@ -781,8 +781,9 @@ impl State {
                 continue;
             }
             let mods = self.routed_mods;
+            let seat = self.window(d.window()).is_some_and(|w| w.seat);
             let _ = self.push_inner(d.window(), after, |inner| {
-                if matches!(d, lumen_wm::Delivery::FocusGained(_)) {
+                if !seat && matches!(d, lumen_wm::Delivery::FocusGained(_)) {
                     inner.focus_mods = mods;
                 }
                 lumen_wm::deliver(&mut inner.queue, d, mods.0, mods.1)
@@ -952,15 +953,10 @@ impl Desktop {
     }
 
     /// Select the oldest seat event while routing is excluded by the desktop lock.
-    /// Later producers can only append events newer than the selected event.
-    pub fn oldest_seat_window(&self, windows: &[(u32, &WindowHandle)]) -> Option<usize> {
+    /// The consumer must re-select if this order was replaced before it pops.
+    pub fn oldest_seat_window(&self, windows: &[(u32, &WindowHandle)]) -> Option<(u64, usize)> {
         let _routing = self.home.lock();
-        windows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (_, w))| w.next_seat_order().map(|order| (order, i)))
-            .min()
-            .map(|(_, i)| i)
+        windows.iter().enumerate().filter_map(|(i, (_, w))| w.next_seat_order().map(|order| (order, i))).min()
     }
 
     /// Open a window of `width` x `height` client pixels titled `title`,
@@ -1398,6 +1394,27 @@ impl WindowHandle {
     /// Ordering key for a seat event; themes precede the input stream.
     pub fn next_seat_order(&self) -> Option<u64> {
         if self.win.pending.theme_behind() { Some(0) } else { self.win.inner.lock().queue.next_order() }
+    }
+
+    /// Consume exactly the selected seat order; a replaced slot requires re-selection.
+    pub fn next_event_at(&mut self, order: u64) -> Option<WindowEvent> {
+        if order == 0 {
+            if self.win.pending.take_theme() {
+                self.theme = theme();
+                return Some(WindowEvent::Theme(self.theme));
+            }
+            return None;
+        }
+        if self.win.pending.theme_behind() {
+            return None;
+        }
+        let mut inner = self.win.inner.lock();
+        if let Some((_, name)) = crate::sched::running_here() {
+            inner.owner = name;
+        }
+        let next = inner.queue.next_event_at(order);
+        self.win.pending.set_queued(!inner.queue.is_idle());
+        next.map(|n| WindowEvent::from_queue(n, inner.focus_mods))
     }
 
     /// The next event without blocking: the pending theme, then the input queue.

@@ -128,14 +128,24 @@ jobs:
         run: make rootfs-gui
 
       # The W4 install-script allowlist is a PR-tier host test; fetch its closure here.
-      - name: Cache GUI apps packages for host tests
-        uses: actions/cache@v6
+      - name: Restore GUI apps packages for host tests
+        id: gui-apps-cache
+        uses: actions/cache/restore@v6
         with:
           path: build/deps/alpine-gui-apps
           key: alpine-gui-apps-${{ runner.os }}-${{ hashFiles('tools/alpine-gui-apps.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}
       - name: Verify GUI apps packages for host tests
+        id: gui-apps-fetch
         timeout-minutes: 15
+        env:
+          LUMEN_APK_MAX_TIME: 300
         run: make deps-gui-apps
+      - name: Save verified GUI apps packages for host tests
+        if: ${{ !cancelled() && steps.gui-apps-fetch.outcome == 'success' && steps.gui-apps-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: build/deps/alpine-gui-apps
+          key: ${{ steps.gui-apps-cache.outputs.cache-primary-key }}
 
       - name: Host tests (Rust crates and harness self-tests)
         id: host-tests

@@ -161,6 +161,15 @@ mod tests {
         }
     }
     #[test]
+    fn seat_focus_gain_keeps_shift_snapshot() {
+        // Mutant: deliver FocusGained passes Mods::NONE.
+        let mut q = Q::for_seat();
+        let mods = lumen_input::Mods::NONE.with_shift();
+        assert_eq!(deliver(&mut q, &Delivery::FocusGained(WindowId::first()), mods, 1), None);
+        assert_eq!(drain(&mut q), [Next::FocusState { gained: true, mods, logo: 1 }]);
+    }
+
+    #[test]
     fn seat_gap_queues_leave_without_a_drop_warning() {
         // Mutant: a pending Lost refuses PointerLeave (the Gap delivery pair).
         let mut q = Q::for_seat();

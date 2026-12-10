@@ -1431,6 +1431,8 @@ def cmd_ca_store(a: argparse.Namespace) -> int:
 
 def copy_gui_apps_caches(stage: Path, lock: Path, caches: Path) -> None:
     """Verify the pinned lock and every cache before copying into a fresh stage."""
+    if caches.is_symlink():
+        raise LockError("GUI cache directory must not be a symlink")
     manifest = (caches / "VERSIONS").read_text()
     if f"(sha256 {sha256_file(lock)})" not in manifest:
         raise LockError("GUI cache VERSIONS does not match the apps lock")

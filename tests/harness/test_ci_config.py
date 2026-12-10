@@ -388,12 +388,14 @@ def test_ci_workflow_runs_host_and_qemu_in_parallel():
     continue_lines = re.findall(r"^\s*continue-on-error:.*$", ci_text, re.MULTILINE)
     assert continue_lines == ["        continue-on-error: true"], continue_lines
     assert re.search(r"^\s*continue-on-error: true$", mirror_check, re.MULTILINE), mirror_check
-    # `ci` runs build and scenarios, and keeps cache saves on its side.
+    # `ci` runs build/scenarios and saves shared caches; host saves only GUI apps.
     assert "make fmt-check" not in jobs["ci"]
     assert "make lint" not in jobs["ci"]
     assert "make test-host" not in jobs["ci"]
     assert "actions/cache/save@" in jobs["ci"]
-    assert "actions/cache/save@" not in jobs["host"]
+    host_saves = [step for step in host_steps if "uses: actions/cache/save@" in step]
+    assert len(host_saves) == 1
+    assert re.search(r"^          path: build/deps/alpine-gui-apps$", host_saves[0], re.MULTILINE)
     # Every action used in ci.yml is pinned to one consistent ref across all jobs.
     actions = _workflow_actions(ci_text)
     assert all(len(pins) == 1 and "" not in pins for pins in actions.values()), actions
@@ -3778,3 +3780,27 @@ def test_host_job_fetches_gui_apps_before_allowlist_tests():
         in host
     )
     assert re.search(r"^        run: make deps-gui-apps$", host, re.MULTILINE)
+
+    # Mutants: remove any generic deps-cache exclusion, timeout, restore/save or save guard.
+    generic = [
+        step
+        for step in re.split(r"(?=^      - )", ci, flags=re.MULTILINE)
+        if "build/deps/*" in step and "uses: actions/cache" in step
+    ]
+    assert len(generic) == 4
+    for step in generic:
+        assert "!build/deps/alpine-gui-apps" in _upload_paths(step)
+    restore = ci_step("Restore GUI apps packages for host tests", job_id="host")
+    fetch = ci_step("Verify GUI apps packages for host tests", job_id="host")
+    save = ci_step("Save verified GUI apps packages for host tests", job_id="host")
+    assert "uses: actions/cache/restore@v6" in restore
+    assert "id: gui-apps-cache" in restore
+    assert "id: gui-apps-fetch" in fetch
+    assert "LUMEN_APK_MAX_TIME: 300" in fetch
+    assert "uses: actions/cache/save@v6" in save
+    assert "!cancelled()" in save
+    assert "steps.gui-apps-fetch.outcome == 'success'" in save
+    assert "steps.gui-apps-cache.outputs.cache-hit != 'true'" in save
+    assert "path: build/deps/alpine-gui-apps" in save
+    assert "key: ${{ steps.gui-apps-cache.outputs.cache-primary-key }}" in save
+    assert host.index(restore) < host.index(fetch) < host.index(save)

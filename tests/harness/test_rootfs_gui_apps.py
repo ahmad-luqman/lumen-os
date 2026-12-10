@@ -1,7 +1,9 @@
 """W4's pinned GTK cache staging and complete local install-script allowlist."""
 
+import io
 import os
 import shutil
+import tarfile
 
 import pytest
 from lumen_harness import REPO_ROOT
@@ -38,10 +40,17 @@ def test_gui_apps_install_scripts_are_pinned():
         pytest.skip("apps APKs not present locally")
     seen = set()
     seen_keys = set()
+    staged_paths = set()
     for pkg in lock.packages:
         path = apk_dir / pkg.filename
         assert al.sha256_file(path) == pkg.sha256
-        for script, digest in al.split_apk(path.read_bytes()).scripts:
+        apk = al.split_apk(path.read_bytes())
+        with tarfile.open(fileobj=io.BytesIO(apk.data), mode="r:gz") as archive:
+            for member in archive:
+                name = "/".join(al._safe_parts(member.name))
+                if not pkg.paths or name in pkg.paths:
+                    staged_paths.add(name)
+        for script, digest in apk.scripts:
             assert (pkg.name, script, digest) in al.HANDLED_SCRIPTS
             seen.add(pkg.name)
             seen_keys.add((pkg.name, script, digest))
@@ -55,6 +64,9 @@ def test_gui_apps_install_scripts_are_pinned():
         "pango",
         "shared-mime-info",
     } == seen
+    # Mutant: remove/widen ncurses-terminfo's paths= filter in the apps lock.
+    # Shared directory paths are identical; distinct spellings must never collide.
+    assert len({path.casefold() for path in staged_paths}) == len(staged_paths)
     names = {p.name for p in lock.packages}
     assert seen_keys == {key for key in al.HANDLED_SCRIPTS if key[0] in names}
 
@@ -73,7 +85,18 @@ def test_require_gui_apps_rootfs(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "mutant",
-    ["extra", "missing", "source-link", "target-link", "mode", "mtime", "generator", "malformed"],
+    [
+        "extra",
+        "missing",
+        "source-link",
+        "source-dir-link",
+        "cache-dir-link",
+        "target-link",
+        "mode",
+        "mtime",
+        "generator",
+        "malformed",
+    ],
 )
 def test_gui_apps_cache_manifest_guards(tmp_path, mutant):
     # One-line mutants: remove exact-list, source/target symlink, chmod, epoch,
@@ -96,6 +119,12 @@ def test_gui_apps_cache_manifest_guards(tmp_path, mutant):
         saved = tmp_path / "saved"
         source.rename(saved)
         source.symlink_to(saved)
+    elif mutant in {"source-dir-link", "cache-dir-link"}:
+        # Mutants: scan only the leaf, or omit the cache-root symlink check.
+        directory = source.parent if mutant == "source-dir-link" else caches
+        saved = tmp_path / "saved-directory"
+        directory.rename(saved)
+        directory.symlink_to(saved, target_is_directory=True)
     elif mutant == "target-link":
         saved = tmp_path / "saved"
         saved.write_bytes(b"untouched")
@@ -115,7 +144,12 @@ def test_gui_apps_cache_manifest_guards(tmp_path, mutant):
         )
     else:
         manifest.write_text(manifest.read_text() + "malformed\n")
-    with pytest.raises(al.LockError):
+    # Reject the source directory during path validation, before the exact-list check.
+    reason = {
+        "source-dir-link": "GUI cache hash mismatch",
+        "cache-dir-link": "GUI cache directory must not be a symlink",
+    }.get(mutant)
+    with pytest.raises(al.LockError, match=reason):
         al.copy_gui_apps_caches(stage, lock, caches)
     if mutant == "target-link":
         assert saved.read_bytes() == b"untouched"

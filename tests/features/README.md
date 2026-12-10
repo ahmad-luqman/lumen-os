@@ -90,6 +90,8 @@ The workflow's paths and detector include the Wayland bridge/codec, desktop,
 probe, apps lock, cache files, image script and GUI harness helpers, plus the
 new Make targets. APKs are cached by the lock/fetch/staging inputs; the image
 is rebuilt, so changes to committed GTK caches cannot reuse a stale image.
+The ci.yml host job also fetches/caches the APKs and checks their mirror so
+the install-script and case-collision tests run in the PR tier.
 The exact `wl_probe sub` pixel/error scenario stays in the PR tier.
 
 `PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status

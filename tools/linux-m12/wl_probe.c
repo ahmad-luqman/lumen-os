@@ -89,6 +89,7 @@
 #define WL_COMPOSITOR_CREATE_SURFACE 0U
 
 #define WL_SHM_CREATE_POOL 0U
+#define WL_SHM_FORMAT_ARGB8888 0U
 #define WL_SHM_FORMAT_XRGB8888 1U
 
 #define WL_SHM_POOL_CREATE_BUFFER 0U
@@ -1745,17 +1746,17 @@ static int run_sub(void) {
     memset(&opaque, 0, sizeof(opaque)); opaque.memfd = -1;
     memset(&alpha, 0, sizeof(alpha)); alpha.memfd = -1;
     if (!bind_subcompositor(&c) || !create_shm_buffer(&c, 32, 32, WL_SHM_FORMAT_XRGB8888, &opaque)
-        || !create_shm_buffer(&c, 32, 32, 0, &alpha)) goto out;
+        || !create_shm_buffer(&c, 48, 32, WL_SHM_FORMAT_ARGB8888, &alpha)) goto out;
     fill_solid(root.pixels, 64, 48, 0x000000ff);
     fill_solid(opaque.pixels, 32, 32, 0x00ff0000);
-    fill_solid(alpha.pixels, 32, 32, 0x80008000);
+    fill_solid(alpha.pixels, 48, 32, 0x80008000);
     uint32_t children[2] = {req_compositor_create_surface(&c), req_compositor_create_surface(&c)};
     for (int i = 0; i < 2; i++) {
         uint32_t sub = req_subsurface(&c, children[i], win.surf_id);
         struct msg_buf b;
-        msg_begin(&b); msg_put_i32(&b, i == 0 ? 8 : 40); msg_put_i32(&b, 8);
+        msg_begin(&b); msg_put_i32(&b, i == 0 ? 8 : 24); msg_put_i32(&b, 8);
         send_msg(&c, &b, sub, 1);
-        commit_buffer(&c, children[i], i == 0 ? opaque.buf_id : alpha.buf_id, 32, 32, false);
+        commit_buffer(&c, children[i], i == 0 ? opaque.buf_id : alpha.buf_id, i == 0 ? 32 : 48, 32, false);
     }
     c.auto_ack_configure = true;
     uint32_t cb = commit_buffer(&c, win.surf_id, root.buf_id, 64, 48, true);

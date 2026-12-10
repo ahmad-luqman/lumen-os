@@ -172,6 +172,10 @@ tests = [
     "ktest:lumen_kernel::wayland::client::tests::wayland_subsurface_parent_destroy_and_windowless_callbacks",
     "ktest:lumen_kernel::wayland::client::tests::wayland_subsurface_position_geometry_and_clipping",
     "ktest:lumen_kernel::wayland::client::tests::wayland_copy_resize_refunds_old_charge_and_hub_cap_refuses",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_synced_grandchild_order_waits_for_parent_commit",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_repeated_desync_does_not_flush_grandchildren",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_destroyed_subsurface_commits_release_and_answer_callbacks",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_bufferless_child_destroy_refunds_root_copy",
     "scenario:test_wayland::test_subsurfaces_composite",
 ]
 
@@ -182,6 +186,7 @@ tests = [
     "ktest:lumen_kernel::wayland::client::tests::wayland_decoration_configure_order_and_errors",
     "ktest:lumen_kernel::wayland::client::tests::wayland_decoration_late_configure_orphaned_and_invalid_mode",
     "ktest:lumen_kernel::wayland::client::tests::wayland_data_device_stub_never_offers",
+    "ktest:lumen_kernel::wayland::client::tests::wayland_drag_cancel_requires_source_v3",
 ]
 
 [[feature]]

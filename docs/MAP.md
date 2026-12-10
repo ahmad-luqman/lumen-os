@@ -2781,7 +2781,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   handles the twelve pinned install-script cases, and checks foot/GTK ELF
   closures. `require_gui_apps_rootfs` selects that heavy image; heavy.yml
   builds it on shard 4 and checks/caches its APK closure. Cache checks and
-  corruption tests live in `tests/harness/test_rootfs_gui_apps.py`.
+  corruption tests live in `tests/harness/test_rootfs_gui_apps.py`. The ci.yml
+  host job also fetches/caches the APKs and checks their mirror for the PR-tier
+  install-script and case-collision tests.
   `tests/harness/test_rootfs_gui.py` covers the file filter, transitive
   `DT_NEEDED` resolution, plumbing, `wl_probe` case table parity, and both
   fixture and built-image determinism tests;

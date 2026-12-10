@@ -13,7 +13,9 @@ impl Client {
             }
             ("wl_data_source", "offer" | "set_actions") => Ok(()),
             ("wl_data_device", "start_drag") => {
-                if let Some(source) = m.object(0)? {
+                if let Some(source) = m.object(0)?
+                    && self.decoder.objects().get(source).is_some_and(|o| o.version >= 3)
+                {
                     self.event(source, 2, vec![])?;
                 }
                 Ok(())

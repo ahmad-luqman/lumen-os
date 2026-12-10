@@ -684,7 +684,7 @@ def test_wl_probe_bad_cases_match_architecture_table():
         assert m is not None, line
         arch_cases.append(m[1])
 
-    # The XML value is pinned independently while the lead updates the design row.
+    # Pin the cycle error to wayland.xml independently of the case-table parity check.
     cycle = src.split("static int bad_cycle", 1)[1].split("static int bad_subsurfaces", 1)[0]
     assert "c->err_code != 1" in cycle
     assert probe_cases == arch_cases

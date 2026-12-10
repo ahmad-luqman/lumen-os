@@ -16620,7 +16620,12 @@ client area with, a window's first event and again after each switch).
   - A focus change is an ordered entry carrying the modifiers routed so far
     (`FocusState`), and every one is kept: a gain then a loss delivers
     both. Only when the queue is full does a focus change set `Lost` and
-    wait in one slot beside the queue, ordered after that `Lost`.
+    wait in one slot beside the queue, ordered after that `Lost`; a later
+    full-queue change replaces it only while nothing is ordered after it.
+    Before anything else is queued, the slot's snapshot moves into the
+    queue (its number is older than anything after it), so no
+    transition with events after it is lost.
+  - A theme change pending for the window sorts first (number 0).
   - `Lost` is an ordered entry that takes no slot; a second `Lost` right
     after one is folded into it. Events after it still queue: nothing is
     refused until the client reads it. `Lost` forgets presses as above.
@@ -16630,8 +16635,10 @@ client area with, a window's first event and again after each switch).
     releases and leaves may use all 64.
   - Button releases stay paired (strays are counted as above); only
     unpaired key releases are kept (W3).
-  - The queue holds at most 64 entries plus one `Lost` per entry plus one,
-    and is allocated at that size up front.
+  - The queue holds at most 64 entries plus a moved snapshot, one `Lost`
+    per entry plus one (2·64+3), and is allocated at that size up front.
+  - The client pops exactly the item whose number it chose, and chooses
+    again if a concurrent close or overflow re-stamped it.
 - **Held state never goes stale:** on `FocusLost` and `Lost` an owner
   treats every key and button as released. The grabbing window is always
   the focused one (a grab ends when its window loses the focus or closes,
@@ -17868,8 +17875,9 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
       `key <evdev> <state>`, `button <code> <state>`,
       `modifiers <depressed> <locked>`.
     - `wl_probe sub` (W4): a toplevel with two subsurfaces, one opaque and
-      one ARGB half-transparent over it, then prints `ready sub`. The
-      scenario checks the blended pixels exactly.
+      one ARGB half-transparent partly over it and overhanging the
+      window's right edge, then prints `ready sub`. The scenario checks
+      the blended pixels exactly and that the overhang is clipped.
 
   | Case | What it sends | Expected line |
   |---|---|---|
@@ -17892,7 +17900,7 @@ host test. Its buffers live on the heap: kernel stacks are 64 KiB.
   | `windows` | opens a fifth window | `error wl_display#1 2 ...` (`no_memory`) |
   | `fds` | 65 pools | `error wl_display#1 2 ...` (`no_memory`) |
   | `big` | a buffer one pixel wider than the screen, committed | `error wl_display#1 2 ...` (`no_memory`) |
-  | `cycle` (W4) | a subsurface made the parent of its own parent | `error wl_subcompositor#N 1 subsurface parent would create a cycle` (`bad_parent`, as wayland.xml numbers it; weston 14 posts 0, from before `bad_parent` existed) |
+  | `cycle` (W4) | a subsurface made the parent of its own parent | `error wl_subcompositor#N 1 subsurface parent would create a cycle` (`bad_parent`, as wayland.xml numbers it; weston 14 posts 0) |
   | `subsurfaces` (W4) | a 17th subsurface | `error wl_display#1 2 too many subsurfaces` (`no_memory`) |
 
   The table's `...` parts are fixed by W2 (W4 for its rows) against
@@ -18269,7 +18277,7 @@ read outside its pool, or block another client or the compositor.
 | Keyboards, pointers | 4 each per client (W3) | `get_keyboard`, `get_pointer` | `no_memory` |
 | Keymaps sent | 16 per connection (each a sealed memfd's rights, charged to the sender) (W3) | `get_keyboard` | `no_memory` |
 | `type` text | 256 characters (W3) | the `surface` node's `type` | `Failed` |
-| Subsurfaces | 16 per tree, depth 4, counted over the whole tree (W4) | `get_subsurface` and `set_parent`-like changes | `no_memory` |
+| Subsurfaces | 16 per tree, depth 4 edges, counted over the whole tree (W4) | `get_subsurface` | `no_memory` |
 | Log lines | each rate-limited `WARN` kind (refusal, backlog, accept, error event) at most once per second, with its own limiter; client text in a log line cut to 256 bytes with control characters escaped, and `comm` printed as a `ThreadName` | their log sites | dropped |
 
 **Automation.**
@@ -18322,7 +18330,7 @@ read outside its pool, or block another client or the compositor.
   `stopped`, `not reading`, `oversized message`, `too many descriptors`,
   `encoder bug`, or `protocol error on <iface>#<id>: <code> <message>`.
 - `DEBUG wayland: client pid P bound <iface> vN` (W4 runs gtk3-demo with
-  `lumen.log=wayland=debug` to see them)
+  `lumen.log=debug` to see them)
 - `WARN  wayland: refusing client pid P: <why>`
 - `WARN  wayland: client pid P is not reading: dropped`
 - `WARN  wayland: accept: errno N` (rate-limited; the loop goes on)
@@ -18529,8 +18537,20 @@ libwayland would post on the dead object, which the encoder refuses).
   - At most 16 subsurfaces per tree and a depth of 4 edges below the
     root, counted over the whole tree at `get_subsurface` (a detached tree
     counts too, so it can't be grown and attached later).
-  - `place_*` and `set_position` after the parent is destroyed are
-    ignored (weston posts `bad_surface`).
+  - Destroying the parent makes its children's `wl_subsurface`s inert,
+    as destroying the child does: every request but `destroy` is ignored,
+    and the children are unmapped (weston 14 would dereference the null
+    parent). Leniency: such a child may take a new `wl_subsurface` while
+    the inert one still exists (the XML says `bad_surface`).
+  - Synced state, stacking included, takes effect only when the
+    surface's own cached state is applied: a grandchild restacked or
+    added under a synced child waits for that child's commit, and
+    `set_desync` flushes only on a real sync-to-desync change.
+  - A surface whose `wl_subsurface` is gone is roleless again: its
+    commits release the buffer, and its frame callbacks are answered at
+    once.
+  - With a root copy, a frame callback committed with a null attach is
+    answered at once (W2 holds it for the next map).
   - `place_above`/`place_below` and `set_position` follow the protocol.
   - The window's size is the toplevel's buffer size (or its window
     geometry). Subsurfaces are clipped to it.
@@ -18671,8 +18691,19 @@ never a time bound. Features go in `tests/features/wayland.toml`.
 - **W3 host tests:** `cargo:lumen-wayland`'s keymap and character-table
   tests (every layout, every code, every character against its keymap).
 - **W4, PR tier:** `scenario:test_wayland::test_subsurfaces_composite`:
-  `wl_probe sub`'s blended pixels exactly, and the `cycle` and
-  `subsurfaces` cases.
+  `wl_probe sub`'s blended pixels exactly, the clipping at the window's
+  right edge, and the `cycle` and `subsurfaces` cases.
+- **W4 ktests** (`kernel/src/wayland/tests.rs`, each named in
+  `tests/features/wayland.toml`): sync/desync caching, stacking, position
+  and alpha; the role, sibling, cycle and limit errors; teardown (parent
+  and child, inert roles across id reuse, cached commits, refunds); the
+  direct ARGB path and the first child's seed; batch composition and
+  per-root callbacks; decorations (order, late configure, all four
+  errors); the data-device stub's cancels; and #706's seat order across
+  surfaces with focus snapshots.
+- **W4 host tests:** `cargo:lumen-wm`'s seat-queue tests (order, `Lost`,
+  snapshots, rations, pairing, `kill`) and `cargo:lumen-wayland`'s
+  `check_link` and `over()` tests.
 - **W4:** `scenario:test_wayland::test_foot_runs_a_shell` (heavy).
   1. `foot` opens a window titled `foot`.
   2. `ui invoke <surface> focus`.
@@ -18680,7 +18711,10 @@ never a time bound. Features go in `tests/features/wayland.toml`.
   4. Poll until `linux /bin/cat /tmp/foot-ok` prints `ok`.
 - **W4:** `scenario:test_wayland::test_gtk3_demo_opens_a_window` (heavy).
   `terminal linux /usr/bin/gtk3-demo` starts it; polling `ui tree` finds a
-  window whose `surface` value has `commits ≥ 1`.
+  window whose `surface` value has `commits ≥ 1`. With
+  `lumen.log=debug`, serial shows it bound `xdg_wm_base` and no
+  protocol-error disconnect, and after `wayland stop` its disconnect
+  reason is `stopped`.
 
 ## 12. The Claude service (M11 builds the sandboxed agent, C; the rest planned)
 
