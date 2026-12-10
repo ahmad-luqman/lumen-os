@@ -652,7 +652,7 @@ def test_transitive_dt_needed_check_catches_dropped_library(tmp_path, capsys):
 
 
 def test_wl_probe_bad_cases_match_architecture_table():
-    """wl_probe.c's BAD_CASES table equals ARCHITECTURE.md's non-W4 rows."""
+    """wl_probe.c's BAD_CASES table equals ARCHITECTURE.md's rows, including W4."""
     src = WL_PROBE_SRC.read_text()
     block = re.search(
         r"static\s+const\s+struct\s+bad_case\s+BAD_CASES\[\]\s*=\s*\{(.*?)\};",
@@ -682,10 +682,11 @@ def test_wl_probe_bad_cases_match_architecture_table():
     for line in section[1].splitlines():
         m = re.match(r"\s*\|\s*`([^`]+)`([^|]*)\|", line)
         assert m is not None, line
-        if "(W4)" in m[2]:
-            continue
         arch_cases.append(m[1])
 
+    # Pin the cycle error to wayland.xml independently of the case-table parity check.
+    cycle = src.split("static int bad_cycle", 1)[1].split("static int bad_subsurfaces", 1)[0]
+    assert "c->err_code != 1" in cycle
     assert probe_cases == arch_cases
 
 

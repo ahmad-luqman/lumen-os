@@ -14,6 +14,7 @@
 
 extern crate alloc;
 
+pub mod composition;
 pub mod damage;
 pub mod error;
 pub mod keymap;

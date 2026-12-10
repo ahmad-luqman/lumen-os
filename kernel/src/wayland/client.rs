@@ -25,6 +25,13 @@ use lumen_wayland::{
     tables as t, transform,
 };
 
+#[path = "data_device.rs"]
+mod data_device;
+#[path = "decoration.rs"]
+mod decoration;
+#[path = "subsurface.rs"]
+mod subsurface;
+
 pub(super) type Result<T> = core::result::Result<T, Fault>;
 #[derive(Debug)]
 pub(super) enum Fault {
@@ -129,6 +136,11 @@ impl Drop for Mapped {
 pub(super) struct Surface {
     pub(super) xdg: Option<u32>,
     top: Option<u32>,
+    decoration: Option<u32>,
+    pub(super) sub_role: bool,
+    sub: Option<subsurface::Subsurface>,
+    tree: subsurface::Tree,
+    copy: Option<subsurface::Copy>,
     popup: Option<u32>,
     pub(super) cursor: bool,
     title: String,
@@ -149,6 +161,7 @@ pub(super) struct Surface {
     configure_pending: bool,
     pub(super) focused: bool,
     callbacks: Vec<u32>,
+    ready_callbacks: Vec<u32>,
     /// Frame callbacks paired with the commit sequence they await.
     waiting: Vec<(u32, u64)>,
     /// Cursor-surface callbacks paired with `(callback, target_surface_id, target_window_id, commit_seq)`.
@@ -163,6 +176,11 @@ impl Surface {
         Self {
             xdg: None,
             top: None,
+            decoration: None,
+            sub_role: false,
+            sub: None,
+            tree: subsurface::Tree::default(),
+            copy: None,
             popup: None,
             cursor: false,
             title: String::new(),
@@ -181,6 +199,7 @@ impl Surface {
             configure_pending: false,
             focused: false,
             callbacks: Vec::new(),
+            ready_callbacks: Vec::new(),
             waiting: Vec::new(),
             cursor_waiting: Vec::new(),
             map_epoch: 0,
@@ -215,12 +234,22 @@ pub(super) enum State {
     Xdg(u32),
     Top(u32),
     Popup(u32),
+    Decoration(u32),
+    Subsurface(u32),
     Region(Region),
     Other,
 }
 
-const GLOBALS: [(&Interface, u32); 5] =
-    [(&t::WL_COMPOSITOR, 4), (&t::WL_SHM, 1), (&t::XDG_WM_BASE, 5), (&t::WL_OUTPUT, 4), (&t::WL_SEAT, 5)];
+const GLOBALS: [(&Interface, u32); 8] = [
+    (&t::WL_COMPOSITOR, 4),
+    (&t::WL_SHM, 1),
+    (&t::XDG_WM_BASE, 5),
+    (&t::WL_OUTPUT, 4),
+    (&t::WL_SEAT, 5),
+    (&t::WL_SUBCOMPOSITOR, 1),
+    (&t::WL_DATA_DEVICE_MANAGER, 3),
+    (&t::ZXDG_DECORATION_MANAGER_V1, 1),
+];
 pub(super) struct Client {
     pub(super) hub: Arc<Hub>,
     socket: Arc<dyn SockOps>,
@@ -229,6 +258,7 @@ pub(super) struct Client {
     uid: u32,
     accepted_keys: u64,
     opens: usize,
+    selection: Option<u32>,
     #[cfg(feature = "ktest")]
     stop_after_dispatch: bool,
     pub(super) decoder: Decoder<Rc<Received>>,
@@ -262,6 +292,7 @@ impl Client {
             uid,
             accepted_keys,
             opens: 0,
+            selection: None,
             #[cfg(feature = "ktest")]
             stop_after_dispatch: false,
             decoder: Decoder::new(),
@@ -360,7 +391,7 @@ impl Client {
             }
             self.counters.objects.store(self.decoder.objects().len(), Ordering::Release);
         }
-        Ok(())
+        self.refresh_trees()
     }
     pub(super) fn flush(&mut self) -> Result<()> {
         let (bytes, rights) = self.encoder.batch();
@@ -452,7 +483,7 @@ impl Client {
                 let sid = m.object(1)?.ok_or(WireError::InvalidObject(0))?;
                 let xdg = m.new_id(0)?;
                 self.with_surface(sid, |c, s| {
-                    if s.xdg.is_some() || s.cursor {
+                    if s.xdg.is_some() || s.cursor || s.sub_role {
                         return Err(error(
                             "xdg_wm_base",
                             id,
@@ -494,12 +525,20 @@ impl Client {
                     subtract(region, cut);
                 }
             }
+            ("wl_subcompositor", _) | ("wl_subsurface", _) => self.subsurface_request(&m)?,
+            ("zxdg_decoration_manager_v1", _) | ("zxdg_toplevel_decoration_v1", _) => self.decoration_request(&m)?,
+            ("wl_data_device_manager", _) | ("wl_data_source", _) | ("wl_data_device", _) => {
+                self.data_device_request(&m)?
+            }
             ("wl_seat", _) | ("wl_keyboard", _) | ("wl_pointer", _) => self.seat_request(&m)?,
             (_, "destroy" | "release") => {
                 self.delete(id)?;
             }
             ("xdg_positioner", _) | ("xdg_wm_base", "pong") => {}
-            _ => return Err(WireError::InvalidMethod { object: m.object, opcode: m.opcode }.into()),
+            _ => {
+                log::debug!(target: "wayland", "client pid {} unhandled {}#{}.{}", self.pid, m.object.interface.name, id, m.spec.name);
+                return Err(WireError::InvalidMethod { object: m.object, opcode: m.opcode }.into());
+            }
         }
         Ok(())
     }
@@ -600,11 +639,13 @@ impl Client {
                         "surface destroyed before its role object",
                     ));
                 }
+                self.destroy_surface_tree(id, s)?;
                 self.seat_keyboard_leave(id)?;
                 self.seat_pointer_leave(id)?;
                 for callback in s
                     .callbacks
                     .drain(..)
+                    .chain(s.ready_callbacks.drain(..))
                     .chain(s.waiting.drain(..).map(|(id, _)| id))
                     .chain(s.cursor_waiting.drain(..).map(|(id, _, _, _)| id))
                 {
@@ -641,7 +682,7 @@ impl Client {
             "set_opaque_region" | "set_input_region" => {
                 let _ = m.object(0)?;
             }
-            "commit" => self.commit(id, s)?,
+            "commit" => self.commit_tree(id, s)?,
             _ => return Err(WireError::InvalidMethod { object: m.object, opcode: m.opcode }.into()),
         }
         Ok(())
@@ -732,6 +773,14 @@ impl Client {
             }
             (_, "destroy") => {
                 if s.top == Some(id) {
+                    if let Some(decoration) = s.decoration {
+                        return Err(error(
+                            "zxdg_toplevel_decoration_v1",
+                            decoration,
+                            t::ZxdgToplevelDecorationV1Error::Orphaned as u32,
+                            "toplevel destroyed before decoration",
+                        ));
+                    }
                     s.top = None;
                     self.unmap(sid, s)?;
                     s.current = None;
@@ -769,6 +818,7 @@ impl Client {
         // Reassign callbacks to the next window's first commit, whose sequence starts afresh.
         s.callbacks.extend(s.waiting.drain(..).map(|(id, _)| id));
         s.mapped = None;
+        s.copy = None;
         s.focused = false;
         s.configured = false;
         s.acked = false;
@@ -806,6 +856,9 @@ impl Client {
             self.event(popup, 0, vec![A::Int(0), A::Int(0), A::Int(1), A::Int(1)])?;
         } else {
             return Ok(());
+        }
+        if let Some(decoration) = s.decoration {
+            self.event(decoration, 0, vec![A::Uint(t::ZxdgToplevelDecorationV1Mode::ServerSide as u32)])?;
         }
         let serial = self.serial.next_serial();
         self.event(xdg, 0, vec![A::Uint(serial)])?;
@@ -937,45 +990,30 @@ impl Client {
             self.counters.memory.fetch_sub(reserved - bytes, Ordering::AcqRel);
             mapped.bytes = bytes;
         }
+        if !s.tree.pending.is_empty() || s.copy.is_some() {
+            self.ensure_copy(s, w, h)?;
+        }
+        let full_copy = s.mapped.as_ref().is_none_or(|m| m.copy_key != Some(copy_key));
+        let mut damage = damage_for(sid, s, s.mapped.as_ref().and_then(|m| m.copy_key), copy_key)?;
         let mapped = s.mapped.as_mut().ok_or_else(|| memory("window missing"))?;
         mapped.geometry_origin = (geometry.x, geometry.y);
-        let full_copy = mapped.copy_key != Some(copy_key);
-        let mut damage = Region::new((w as i32, h as i32));
-        if full_copy {
-            damage.add(Rect::new(0, 0, w as i32, h as i32));
-        } else {
-            for r in s.damage.rectangles() {
-                damage.add(Rect::new(
-                    r.x.saturating_sub(geometry.x),
-                    r.y.saturating_sub(geometry.y),
-                    r.width,
-                    r.height,
-                ));
-            }
-            for r in s.buffer_damage.rectangles() {
-                let r = transform::to_surface(*r, s.transform, s.scale, size).map_err(|e| e.protocol_error(sid))?;
-                damage.add(Rect::new(
-                    r.x.saturating_sub(geometry.x),
-                    r.y.saturating_sub(geometry.y),
-                    r.width,
-                    r.height,
-                ));
-            }
-        }
-        bound_damage(&mut damage, w, h);
         if attaching {
             let live =
                 matches!(self.states.get(&attached.id), Some(State::Buffer(b)) if Rc::ptr_eq(b, &attached.buffer));
             copy_pixels(
+                s.copy.is_some(),
                 &attached,
                 geometry,
                 s.scale,
                 s.transform,
                 damage.rectangles(),
-                mapped.handle.surface_mut(),
+                s.copy.as_mut().map_or_else(|| mapped.handle.surface_mut(), |copy| &mut copy.pixels),
                 &self.hub.stop,
             )
             .map_err(|e| buffer_copy_fault(e, live))?;
+            if !damage.rectangles().is_empty() {
+                s.tree.revision = s.tree.revision.wrapping_add(1);
+            }
             if full_copy {
                 mapped.copy_key = Some(copy_key);
             }
@@ -987,10 +1025,14 @@ impl Client {
             .iter()
             .map(|r| lumen_gfx::Rect::new(r.x, r.y, r.width as u32, r.height as u32))
             .collect();
-        let sequence = mapped.handle.commit(&rects);
-        s.waiting.extend(s.callbacks.drain(..).map(|id| (id, sequence)));
-        if !s.waiting.is_empty() {
-            mapped.handle.request_present();
+        if s.copy.is_some() {
+            s.ready_callbacks.append(&mut s.callbacks);
+        } else {
+            let sequence = mapped.handle.commit(&rects);
+            s.waiting.extend(s.callbacks.drain(..).map(|id| (id, sequence)));
+            if !s.waiting.is_empty() {
+                mapped.handle.request_present();
+            }
         }
         s.damage.clear();
         s.buffer_damage.clear();
@@ -1032,11 +1074,20 @@ impl Client {
     fn service(&mut self) -> Result<()> {
         let surfaces: Vec<_> =
             self.states.iter().filter_map(|(&id, s)| matches!(s, State::Surface(_)).then_some(id)).collect();
-        for sid in surfaces {
+        let mut focused_requests = Vec::new();
+        loop {
+            let windows: Vec<_> = surfaces
+                .iter()
+                .filter_map(|sid| match self.states.get(sid) {
+                    Some(State::Surface(s)) => s.mapped.as_ref().map(|m| (*sid, &m.handle)),
+                    _ => None,
+                })
+                .collect();
+            let Some((order, index)) = self.hub.desktop.oldest_seat_window(&windows) else { break };
+            let sid = windows[index].0;
             self.with_surface(sid, |c, s| {
-                let mut focused_requests = Vec::new();
                 let drain_result: Result<()> = (|| {
-                    while let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event()) {
+                    if let Some(event) = s.mapped.as_mut().and_then(|m| m.handle.next_event_at(order)) {
                         let (gx, gy) = s.mapped.as_ref().map_or((0, 0), |m| m.geometry_origin);
                         let position = |x: i32, y: i32| (x.saturating_add(gx), y.saturating_add(gy));
                         match event {
@@ -1097,8 +1148,8 @@ impl Client {
                                                     c.hub.desktop.focus(mapped.handle.id());
                                                 }
                                                 // Answer after draining the resulting FocusGained event.
-                                                focused_requests.push(started);
-                                                continue;
+                                                focused_requests.push((sid, started));
+                                                return Ok(());
                                             }
                                             Action::Type(text) => c.surface_type(sid, s, text),
                                             Action::Key(name) => c.surface_key(sid, s, name),
@@ -1122,16 +1173,24 @@ impl Client {
                     Ok(())
                 })();
                 if let Err(fault) = drain_result {
-                    for request in focused_requests {
+                    for (_, request) in focused_requests.drain(..) {
                         request.finish(disconnected_answer());
                     }
                     return Err(fault);
                 }
                 s.publish(c.pid);
-                for request in focused_requests {
-                    let served = super::seat::surface_row(s);
-                    request.finish(crate::ui::Answer::Ran(served));
-                }
+                Ok(())
+            })?;
+        }
+        for (sid, request) in focused_requests {
+            let served = match self.states.get(&sid) {
+                Some(State::Surface(s)) => super::seat::surface_row(s),
+                _ => lumen_ui::Served::Failed(String::from("surface destroyed")),
+            };
+            request.finish(crate::ui::Answer::Ran(served));
+        }
+        for sid in surfaces {
+            self.with_surface(sid, |c, s| {
                 if s.configure_pending {
                     c.configure(s)?;
                 }
@@ -1323,6 +1382,27 @@ fn socket_fault(e: u32) -> Fault {
     if matches!(e, errno::EPIPE | errno::ECONNRESET) { Fault::Closed("hangup") } else { Fault::Socket(e) }
 }
 
+/// The shared root/child damage pipeline, in the copy's geometry coordinates.
+fn damage_for(sid: u32, s: &Surface, previous: Option<CopyKey>, key: CopyKey) -> Result<Region> {
+    let geometry = key.geometry;
+    let mut damage = Region::new((geometry.width, geometry.height));
+    if previous != Some(key) {
+        damage.add(Rect::new(0, 0, geometry.width, geometry.height));
+    } else {
+        let mut add = |r: Rect| {
+            damage.add(Rect::new(r.x.saturating_sub(geometry.x), r.y.saturating_sub(geometry.y), r.width, r.height));
+        };
+        for &r in s.damage.rectangles() {
+            add(r);
+        }
+        for &r in s.buffer_damage.rectangles() {
+            add(transform::to_surface(r, s.transform, s.scale, key.buffer_size).map_err(|e| e.protocol_error(sid))?);
+        }
+    }
+    bound_damage(&mut damage, geometry.width as u32, geometry.height as u32);
+    Ok(damage)
+}
+
 /// Bound repeated overlapping damage independently of the protocol Region cap.
 fn bound_damage(damage: &mut Region, w: u32, h: u32) {
     let area: u64 = damage.rectangles().iter().map(|r| r.width as u64 * r.height as u64).sum();
@@ -1343,6 +1423,7 @@ fn bound_damage(damage: &mut Region, w: u32, h: u32) {
 /// Scratch space is bounded by the source pixel row (never its stride padding).
 #[allow(clippy::too_many_arguments, reason = "copy geometry, destination and cancellation are independent")]
 fn copy_pixels(
+    alpha: bool,
     a: &Attached,
     geometry: Rect,
     scale: i32,
@@ -1406,7 +1487,16 @@ fn copy_pixels(
                 let (bx, _) = source(dx, dy);
                 let pixel = if valid && bx >= left && bx < right {
                     let at = (bx - left) as usize * 4;
-                    u32::from_le_bytes(row[at..at + 4].try_into().unwrap()) & 0xff_ffff
+                    {
+                        let pixel = u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+                        if !alpha {
+                            pixel & 0xff_ffff
+                        } else if layout.format() == t::WlShmFormat::Xrgb8888 as u32 {
+                            pixel | 0xff00_0000
+                        } else {
+                            pixel
+                        }
+                    }
                 } else {
                     0
                 };

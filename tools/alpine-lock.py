@@ -978,6 +978,66 @@ HANDLED_SCRIPTS: dict[tuple[str, str, str], str] = {
         ".pre-deinstall",
         "c704907faf0ff83d5e6625bb8b1adbc7334eee9f0e78f76dd482aa7104507fa6",
     ): "no package is removed from the fresh image (#652)",
+    (
+        "fontconfig",
+        ".trigger",
+        "672cb2670f1085f515f5710e01c5a747830f14acc5fa20ded1fb7d46b282719d",
+    ): "fontconfig caches copied from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
+    (
+        "gdk-pixbuf",
+        ".pre-deinstall",
+        "fd84902f4a5b022ae744959f225edd0b63eed37b59510b4d34b39f282edb304a",
+    ): "no packages are removed from the fresh image; loaders.cache copied from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
+    (
+        "gdk-pixbuf",
+        ".trigger",
+        "2fd3cd1475ccecc0dfc532ff8e8d18ec8e453d89d4d90c0065fe4bd685080c3a",
+    ): "loaders.cache copied from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
+    (
+        "glib",
+        ".trigger",
+        "47a959a0b09988b921da0d5880e8f3cabe709890091337943a5a01702caa8567",
+    ): "gschemas.compiled copied from tools/gui-apps-caches by mkrootfs-gui-apps.sh; gio modules not reproduced (empty directory) (#698)",
+    (
+        "gtk+3.0",
+        ".post-deinstall",
+        "f4878050feb35cde3f2b4ac30f3e052017a4a0fddae442ba2a273947761490dd",
+    ): "no packages are removed from the fresh image; immodules.cache copied from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
+    (
+        "gtk+3.0",
+        ".trigger",
+        "edc121ec3060526ab1570f09a54dea67d1c4b67d7d3e49f65534c87c2f101f64",
+    ): "immodules.cache copied from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
+    (
+        "gtk-update-icon-cache",
+        ".trigger",
+        "725f88f6562dfe1672fb26c24f87ab6272fae5af3e607aa2c4a0079b4fbdd421",
+    ): "icon cache not reproduced; GTK scans the theme (#698)",
+    (
+        "mkfontscale",
+        ".trigger",
+        "7d6b49d96c7e0a5dee3882cd19f96c39194bdda1bbdee11e2efeb71deb443cd0",
+    ): "mkfontscale not reproduced; X core fonts are unused (#698)",
+    (
+        "pango",
+        ".pre-deinstall",
+        "6fe4326d584998b025079e6dd9dda062c5e7c575192ffd81905b901305da247e",
+    ): "no packages are removed from the fresh image; pango modules not reproduced; none in 1.54 (#698)",
+    (
+        "pango",
+        ".trigger",
+        "51f357708846c111f2d070f3ecb9f92d0cb66d93f4d654ee568b7f3658a5c355",
+    ): "pango modules not reproduced; none in 1.54 (#698)",
+    (
+        "shared-mime-info",
+        ".post-deinstall",
+        "ff4d2b3e67576e02cc06ace8a16113f2839b656ebe1ffceea8f76b33c97140ea",
+    ): "no packages are removed from the fresh image; shared-mime-info indexes copied (per-type description XML not reproduced) from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
+    (
+        "shared-mime-info",
+        ".trigger",
+        "b68b78c1a662082c7c321649979c3884cbc8d89c7bf07e2dbc723c3d33bce723",
+    ): "shared-mime-info indexes copied (per-type description XML not reproduced) from tools/gui-apps-caches by mkrootfs-gui-apps.sh (#698)",
 }
 
 
@@ -1338,6 +1398,7 @@ def cmd_lock(a: argparse.Namespace) -> int:
 _DEPS_TARGETS = {
     "alpine-runtimes.lock": "deps-runtimes",
     "alpine-gui.lock": "deps-gui",
+    "alpine-gui-apps.lock": "deps-gui-apps",
 }
 
 
@@ -1365,6 +1426,63 @@ def cmd_openssl(a: argparse.Namespace) -> int:
 
 def cmd_ca_store(a: argparse.Namespace) -> int:
     ca_store(a.stage, parse_lock(a.lock.read_text()), find_openssl())
+    return 0
+
+
+def copy_gui_apps_caches(stage: Path, lock: Path, caches: Path) -> None:
+    """Verify the pinned lock and every cache before copying into a fresh stage."""
+    if caches.is_symlink():
+        raise LockError("GUI cache directory must not be a symlink")
+    manifest = (caches / "VERSIONS").read_text()
+    if f"(sha256 {sha256_file(lock)})" not in manifest:
+        raise LockError("GUI cache VERSIONS does not match the apps lock")
+    epoch = re.search(
+        r"^FIXED_EPOCH=(\d+)$", (ROOT / "tools/ext4-image.sh").read_text(), re.MULTILINE
+    )
+    if epoch is None or f"font directories at mtime {epoch[1]}." not in manifest:
+        raise LockError("GUI cache VERSIONS mtime does not match FIXED_EPOCH")
+    generator = "tools/gen-gtk-caches.sh"
+    if (
+        f"# generator {generator} sha256 {sha256_file(ROOT / generator)}"
+        not in manifest.splitlines()
+    ):
+        raise LockError("GUI cache VERSIONS does not match the generator")
+    files = []
+    for line in manifest.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("  ", 1)
+        if len(fields) != 2:
+            raise LockError(f"malformed GUI cache VERSIONS line: {line}")
+        digest, name = fields
+        parts = _safe_parts(name)
+        source = caches.joinpath(*parts)
+        if (
+            not _SHA256.fullmatch(digest)
+            or not source.is_file()
+            or any(caches.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1))
+            or sha256_file(source) != digest
+        ):
+            raise LockError(f"GUI cache hash mismatch: {name}")
+        files.append((source, parts))
+    actual = {
+        p.relative_to(caches).as_posix()
+        for p in caches.rglob("*")
+        if p.is_file() and p.name != "VERSIONS"
+    }
+    if actual != {"/".join(parts) for _, parts in files}:
+        raise LockError("GUI cache VERSIONS must list every cache exactly")
+    for source, parts in files:
+        target = _real_parent(stage, parts) / parts[-1]
+        if target.is_symlink():
+            raise LockError(f"GUI cache destination is a symlink: {target}")
+        shutil.copyfile(source, target)
+        target.chmod(0o644)
+    # ext4-image.sh normalizes all staged timestamps to the verified FIXED_EPOCH.
+
+
+def cmd_gui_apps_caches(a: argparse.Namespace) -> int:
+    copy_gui_apps_caches(a.stage, a.lock, ROOT / "tools/gui-apps-caches")
     return 0
 
 
@@ -1404,6 +1522,10 @@ def main(argv: list[str] | None = None) -> int:
     ca.add_argument("--lock", type=Path, required=True)
     ca.add_argument("stage", type=Path)
     ca.set_defaults(fn=cmd_ca_store)
+    gc = sub.add_parser("gui-apps-caches", help="verify and copy the pinned GTK caches")
+    gc.add_argument("--lock", type=Path, required=True)
+    gc.add_argument("stage", type=Path)
+    gc.set_defaults(fn=cmd_gui_apps_caches)
     sz = sub.add_parser(
         "size", help="print size_mib=, inodes=, content= and inodes_used= lines for STAGE"
     )

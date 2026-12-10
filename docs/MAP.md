@@ -1425,7 +1425,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   presented to a span at a time (a surface; the desktop's front buffer,
   `term::ScreenCanvas`) (host-tested, incl. randomized coverage and
   every-edge clipping).
-- `kernel/src/wayland/` (M12 W2 #696, W3 #697, #704): `mod.rs` owns the
+- `kernel/src/wayland/` (M12 W2 #696, W3 #697, #704, W4 #698, #706): `mod.rs` owns the
   `wayland start|stop|status` lifecycle, `/tmp/wayland-0` listener, shared
   sealed boot-layout keymap memfd, per-uid/global admission and surface-memory
   accounting, nonblocking client shutdown and joins. `client.rs` owns each
@@ -1447,11 +1447,24 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   envp include the Wayland socket location. `test_wayland.py` exercises real
   weston-simple-shm, exact probe pixels/damage, errors, callbacks, restart, and
   `wl_seat` keyboard/pointer/hover/typing delivery.
+  W4 (#698)'s `subsurface.rs` owns detached-tree caps (16 children, four edges),
+  buffer caches, charged copies, iterative premultiplied composition and
+  parent-buffered stacking/position. `decoration.rs` orders server-side
+  decoration configures; `data_device.rs` accepts sources/devices without
+  offers. `client.rs` integrates their lifetimes and presents. Composition runs
+  once per receive batch for dirty roots, repainting the union of changed layer
+  rectangles; callbacks keep their root's composite sequence. #706's seat queues
+  in `lumen-wm/queue.rs` retain ordered focus/modifier snapshots and Lost entries.
+  `Desktop::oldest_seat_window` and `Client::service` merge the per-window
+  streams without reordering input. The W4 ktests and probe check these
+  paths; heavy scenarios measure foot's shell and GTK's first committed buffer.
 - `crates/lumen-wayland`: M12 W1's bounded `no_std` Wayland codec (#694) and
-  W3's keymap/input tables (#697):
+  W3's keymap/input tables (#697), and W4's decoration XML/tables (#698):
   `protocol` and generated `tables` describe core Wayland 1.23.1 and xdg-shell
-  1.38 (vendored MIT XML in `protocols/`; `tools/wayland-tables.py` regenerates
-  the metadata and typed enum/error values). `lumen_wayland::{Decoder, Encoder}`
+  1.38 and xdg-decoration v1. `composition` checks detached-tree links without
+  allocation and blends premultiplied ARGB, with host boundary/model tests
+  (#698). The protocols have vendored MIT XML in `protocols/`; `tools/wayland-tables.py` regenerates
+  the metadata and typed enum/error values. `lumen_wayland::{Decoder, Encoder}`
   owns partial frames and FIFO descriptor tokens, checks requests in libwayland's
   order, gates event versions/deprecations, and bounds messages (4096 bytes),
   queued decoder and unsent encoder rights (64 each, at most 28 per frame and
@@ -2761,6 +2774,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `weston-simple-shm`'s transitive `DT_NEEDED` closure at build time via
   `lumen_harness.rootfs.check_transitive_dt_needed`; `lumen_harness` adds
   `require_gui_rootfs()` and `rootfs.copy_gui_rootfs()`;
+  `mkrootfs-gui-apps.sh` (#698, `deps-gui-apps`/`rootfs-gui-apps`) builds
+  `alpine-gui-apps.ext4` with UUID `4c756d65-6e2d-3132-8000-000000000002`.
+  `tools/alpine-gui-apps.{txt,lock}` pins the closure; `tools/gen-gtk-caches.sh`
+  generates the committed `tools/gui-apps-caches/`. It verifies/copies them through `alpine-lock.py gui-apps-caches`,
+  handles the twelve pinned install-script cases, and checks foot/GTK ELF
+  closures. `require_gui_apps_rootfs` selects that heavy image; heavy.yml
+  builds it on shard 4 and checks/caches its APK closure. Cache checks and
+  corruption tests live in `tests/harness/test_rootfs_gui_apps.py`. The ci.yml
+  host job also fetches/caches the APKs and checks their mirror for the PR-tier
+  install-script and case-collision tests.
   `tests/harness/test_rootfs_gui.py` covers the file filter, transitive
   `DT_NEEDED` resolution, plumbing, `wl_probe` case table parity, and both
   fixture and built-image determinism tests;
@@ -2859,7 +2882,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   quadrant damage commit), `seat` (#697: paints and prints `wl_seat` keyboard
   and pointer events), `frames N` (waits for frame callback and
   `wl_buffer.release`), and `bad <case>` (all 19 wave-1/W2 protocol-error and
-  remap cases).
+  remap cases), plus W4's `sub`, `bad cycle`, and `bad subsurfaces` (#698).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

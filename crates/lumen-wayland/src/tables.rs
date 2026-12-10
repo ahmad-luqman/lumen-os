@@ -1708,6 +1708,98 @@ pub static WL_SUBSURFACE: Interface = Interface {
     requests: WL_SUBSURFACE_REQUESTS, events: WL_SUBSURFACE_EVENTS, enums: WL_SUBSURFACE_ENUMS,
 };
 
+pub static ZXDG_DECORATION_MANAGER_V1_REQUESTS: &[MessageSpec] = &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
+    ] },
+    MessageSpec { name: "get_toplevel_decoration", signature: "no", since: 1, deprecated_since: None, destructor: false, args: &[
+        ArgSpec { name: "id", kind: ArgType::NewId, nullable: false, interface: Some("zxdg_toplevel_decoration_v1"), enumeration: None },
+        ArgSpec { name: "toplevel", kind: ArgType::Object, nullable: false, interface: Some("xdg_toplevel"), enumeration: None },
+    ] },
+];
+
+pub static ZXDG_DECORATION_MANAGER_V1_EVENTS: &[MessageSpec] = &[
+];
+
+pub static ZXDG_DECORATION_MANAGER_V1_ENUMS: &[EnumSpec] = &[
+];
+
+pub static ZXDG_DECORATION_MANAGER_V1: Interface = Interface {
+    name: "zxdg_decoration_manager_v1", version: 1,
+    requests: ZXDG_DECORATION_MANAGER_V1_REQUESTS, events: ZXDG_DECORATION_MANAGER_V1_EVENTS, enums: ZXDG_DECORATION_MANAGER_V1_ENUMS,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ZxdgToplevelDecorationV1Error {
+    UnconfiguredBuffer = 0,
+    AlreadyConstructed = 1,
+    Orphaned = 2,
+    InvalidMode = 3,
+}
+
+impl ZxdgToplevelDecorationV1Error {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::UnconfiguredBuffer),
+            1 => Some(Self::AlreadyConstructed),
+            2 => Some(Self::Orphaned),
+            3 => Some(Self::InvalidMode),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ZxdgToplevelDecorationV1Mode {
+    ClientSide = 1,
+    ServerSide = 2,
+}
+
+impl ZxdgToplevelDecorationV1Mode {
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(Self::ClientSide),
+            2 => Some(Self::ServerSide),
+            _ => None,
+        }
+    }
+}
+
+pub static ZXDG_TOPLEVEL_DECORATION_V1_REQUESTS: &[MessageSpec] = &[
+    MessageSpec { name: "destroy", signature: "", since: 1, deprecated_since: None, destructor: true, args: &[
+    ] },
+    MessageSpec { name: "set_mode", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
+        ArgSpec { name: "mode", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("zxdg_toplevel_decoration_v1.mode") },
+    ] },
+    MessageSpec { name: "unset_mode", signature: "", since: 1, deprecated_since: None, destructor: false, args: &[
+    ] },
+];
+
+pub static ZXDG_TOPLEVEL_DECORATION_V1_EVENTS: &[MessageSpec] = &[
+    MessageSpec { name: "configure", signature: "u", since: 1, deprecated_since: None, destructor: false, args: &[
+        ArgSpec { name: "mode", kind: ArgType::Uint, nullable: false, interface: None, enumeration: Some("zxdg_toplevel_decoration_v1.mode") },
+    ] },
+];
+
+pub static ZXDG_TOPLEVEL_DECORATION_V1_ENUMS: &[EnumSpec] = &[
+    EnumSpec { name: "zxdg_toplevel_decoration_v1.error", since: 1, bitfield: false, entries: &[
+        EnumEntry { name: "unconfigured_buffer", value: 0, since: 1 },
+        EnumEntry { name: "already_constructed", value: 1, since: 1 },
+        EnumEntry { name: "orphaned", value: 2, since: 1 },
+        EnumEntry { name: "invalid_mode", value: 3, since: 1 },
+    ] },
+    EnumSpec { name: "zxdg_toplevel_decoration_v1.mode", since: 1, bitfield: false, entries: &[
+        EnumEntry { name: "client_side", value: 1, since: 1 },
+        EnumEntry { name: "server_side", value: 2, since: 1 },
+    ] },
+];
+
+pub static ZXDG_TOPLEVEL_DECORATION_V1: Interface = Interface {
+    name: "zxdg_toplevel_decoration_v1", version: 1,
+    requests: ZXDG_TOPLEVEL_DECORATION_V1_REQUESTS, events: ZXDG_TOPLEVEL_DECORATION_V1_EVENTS, enums: ZXDG_TOPLEVEL_DECORATION_V1_ENUMS,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum XdgWmBaseError {
@@ -2297,6 +2389,8 @@ pub static INTERFACES: &[&Interface] = &[
     &WL_REGION,
     &WL_SUBCOMPOSITOR,
     &WL_SUBSURFACE,
+    &ZXDG_DECORATION_MANAGER_V1,
+    &ZXDG_TOPLEVEL_DECORATION_V1,
     &XDG_WM_BASE,
     &XDG_POSITIONER,
     &XDG_SURFACE,

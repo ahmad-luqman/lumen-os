@@ -42,7 +42,12 @@ pub enum PointerEntry {
 /// (what the push did is returned), a focus change, a loss or a close
 /// sets that flag (`None`).
 #[must_use = "a dropped event is reported here (`Pushed::Dropped`), for the burst's WARN"]
-pub fn deliver<K: KeyLike, R>(q: &mut EventQueue<K, R>, d: &Delivery) -> Option<Pushed> {
+pub fn deliver<K: KeyLike, R>(
+    q: &mut EventQueue<K, R>,
+    d: &Delivery,
+    mods: lumen_input::Mods,
+    logo: u8,
+) -> Option<Pushed> {
     let entry = match *d {
         Delivery::PointerEnter { x, y, .. } => PointerEntry::Enter { x, y },
         Delivery::PointerLeave(_) => PointerEntry::Leave,
@@ -50,11 +55,11 @@ pub fn deliver<K: KeyLike, R>(q: &mut EventQueue<K, R>, d: &Delivery) -> Option<
         Delivery::PointerMove { x, y, buttons, .. } => PointerEntry::Move { x, y, buttons },
         Delivery::PointerUp { x, y, button, buttons, .. } => PointerEntry::Up { x, y, button, buttons },
         Delivery::FocusGained(_) => {
-            q.set_focus(true);
+            q.set_focus_state(true, mods, logo);
             return None;
         }
         Delivery::FocusLost(_) => {
-            q.set_focus(false);
+            q.set_focus_state(false, mods, logo);
             return None;
         }
         Delivery::Lost(_) => {
@@ -90,7 +95,10 @@ mod tests {
     type Q = EventQueue<NoKey, ()>;
 
     fn drain(q: &mut Q) -> alloc::vec::Vec<Next<Entry<NoKey, ()>>> {
-        core::iter::from_fn(|| q.next_event()).collect()
+        let events: alloc::vec::Vec<_> =
+            core::iter::from_fn(|| q.next_event()).take(2 * crate::queue::CAPACITY + 4).collect();
+        assert!(q.is_idle(), "drain must terminate within the queue bound");
+        events
     }
 
     #[test]
@@ -104,11 +112,11 @@ mod tests {
         let mv = Delivery::PointerMove { window: w, x: -2, y: 9, buttons: lr };
         let up = Delivery::PointerUp { window: w, x: 5, y: 6, button: l, buttons: Buttons::RIGHT };
         let leave = Delivery::PointerLeave(w);
-        assert_eq!(deliver(&mut q, &enter), Some(Pushed::Queued));
-        assert_eq!(deliver(&mut q, &down), Some(Pushed::Queued));
-        assert_eq!(deliver(&mut q, &mv), Some(Pushed::Queued));
-        assert_eq!(deliver(&mut q, &up), Some(Pushed::Queued));
-        assert_eq!(deliver(&mut q, &leave), Some(Pushed::Queued));
+        assert_eq!(deliver(&mut q, &enter, lumen_input::Mods::NONE, 0), Some(Pushed::Queued));
+        assert_eq!(deliver(&mut q, &down, lumen_input::Mods::NONE, 0), Some(Pushed::Queued));
+        assert_eq!(deliver(&mut q, &mv, lumen_input::Mods::NONE, 0), Some(Pushed::Queued));
+        assert_eq!(deliver(&mut q, &up, lumen_input::Mods::NONE, 0), Some(Pushed::Queued));
+        assert_eq!(deliver(&mut q, &leave, lumen_input::Mods::NONE, 0), Some(Pushed::Queued));
         assert_eq!(
             drain(&mut q),
             [
@@ -126,13 +134,13 @@ mod tests {
             (Delivery::Lost(w), Next::Lost),
             (Delivery::Close(w), Next::Close),
         ] {
-            assert_eq!(deliver(&mut q, &d), None, "{d:?}");
+            assert_eq!(deliver(&mut q, &d, lumen_input::Mods::NONE, 0), None, "{d:?}");
             assert!(q.is_empty(), "{d:?} pushed an entry");
             assert_eq!(drain(&mut q), [want], "{d:?}");
         }
         // What a push did comes back.
         let _ = q.kill();
-        assert_eq!(deliver(&mut q, &mv), Some(Pushed::Dead));
+        assert_eq!(deliver(&mut q, &mv, lumen_input::Mods::NONE, 0), Some(Pushed::Dead));
     }
 
     #[test]
@@ -151,5 +159,24 @@ mod tests {
         ] {
             assert_eq!(d.window(), w, "{d:?}");
         }
+    }
+    #[test]
+    fn seat_focus_gain_keeps_shift_snapshot() {
+        // Mutant: deliver FocusGained passes Mods::NONE.
+        let mut q = Q::for_seat();
+        let mods = lumen_input::Mods::NONE.with_shift();
+        assert_eq!(deliver(&mut q, &Delivery::FocusGained(WindowId::first()), mods, 1), None);
+        assert_eq!(drain(&mut q), [Next::FocusState { gained: true, mods, logo: 1 }]);
+    }
+
+    #[test]
+    fn seat_gap_queues_leave_without_a_drop_warning() {
+        // Mutant: a pending Lost refuses PointerLeave (the Gap delivery pair).
+        let mut q = Q::for_seat();
+        let w = WindowId::first();
+        assert_eq!(deliver(&mut q, &Delivery::Lost(w), lumen_input::Mods::NONE, 0), None);
+        assert_eq!(deliver(&mut q, &Delivery::PointerLeave(w), lumen_input::Mods::NONE, 0), Some(Pushed::Queued));
+        assert_eq!(drain(&mut q), [Next::Lost, Next::Event(Entry::Pointer(PointerEntry::Leave))]);
+        assert_eq!(q.counts(), crate::queue::QueueCounts::default());
     }
 }

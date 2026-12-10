@@ -29,6 +29,14 @@ def runtime_lock():
     return al.parse_lock(LOCK.read_text())
 
 
+def gui_package_names():
+    return {
+        p.name
+        for name in ("alpine-gui.lock", "alpine-gui-apps.lock")
+        for p in al.parse_lock((REPO_ROOT / "tools" / name).read_text()).packages
+    }
+
+
 def test_runtime_lock_pins_every_package():
     lock = runtime_lock()
     names = {p.name for p in lock.packages}
@@ -46,7 +54,8 @@ def test_runtime_lock_pins_every_package():
     assert "the closure of tools/alpine-runtimes.txt less the" in text
     assert al.format_lock(lock) == text
     dev = al.parse_lock((REPO_ROOT / "tools/alpine-packages.lock").read_text())
-    runtime_only_scripts = {k[0] for k in al.HANDLED_SCRIPTS} - {p.name for p in dev.packages}
+    other_names = {p.name for p in dev.packages} | gui_package_names()
+    runtime_only_scripts = {k[0] for k in al.HANDLED_SCRIPTS} - other_names
     assert runtime_only_scripts <= names
 
 
@@ -64,10 +73,14 @@ def test_runtime_apks_match_the_lock():
 
 
 def test_handled_scripts_name_only_locked_packages():
-    """HANDLED_SCRIPTS is shared by the developer and runtime locks: an entry
-    for a package neither lock holds is stale."""
+    """HANDLED_SCRIPTS is shared by the developer, runtime, GUI and GUI apps locks:
+    an entry absent from all four locks is stale."""
     dev = al.parse_lock((REPO_ROOT / "tools/alpine-packages.lock").read_text())
-    names = {p.name for p in dev.packages} | {p.name for p in runtime_lock().packages}
+    names = (
+        {p.name for p in dev.packages}
+        | {p.name for p in runtime_lock().packages}
+        | gui_package_names()
+    )
     assert {k[0] for k in al.HANDLED_SCRIPTS} <= names
 
 

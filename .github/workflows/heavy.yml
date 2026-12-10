@@ -41,6 +41,18 @@ on:
       - 'kernel/src/termwin.rs'
       - 'kernel/src/vfs/devpts.rs'
       - 'crates/lumen-term/**'
+      # M12 W4 (#698): Wayland real apps and their separate image.
+      - 'kernel/src/wayland/**'
+      - 'kernel/src/desktop.rs'
+      - 'crates/lumen-wayland/**'
+      - 'crates/lumen-wm/**'
+      - 'tools/linux-m12/**'
+      - 'tools/alpine-gui-apps.*'
+      - 'tools/mkrootfs-gui-apps.sh'
+      - 'tools/gui-apps-caches/**'
+      - 'tools/gen-gtk-caches.sh'
+      - 'tools/harness/lumen_harness/__init__.py'
+      - 'tools/harness/lumen_harness/gui.py'
       # M11 C2 (#661): the SDK agent, mock API and control protocol.
       - 'tools/lumen-agent/**'
       - 'tools/harness/lumen_harness/mock_claude.py'
@@ -94,7 +106,10 @@ jobs:
                   if line and not line[0].isspace() and not line.startswith("#"):
                       selected = bool(re.match(
                           r"(?:test-heavy|status|status-check|deps-runtimes|rootfs-runtimes"
-                          r"|deps-agent|rootfs-agent"
+                          r"|deps-agent|rootfs-agent|deps-gui-apps|rootfs-gui-apps"
+                          r"|\$\(BUILD\)/alpine-gui-apps\.ext4"
+                          r"|\$\(BUILD\)/deps/alpine-gui-apps/\.lock"
+                          r"|\$\(BUILD\)/gui/wl_probe"
                           r"|\$\(BUILD\)/alpine-agent\.ext4"
                           r"|\$\(BUILD\)/deps/agent/\.lock"
                           r"|gvisor(?:-mm)?-tests|rootfs-gvisor(?:-mm)?"
@@ -156,12 +171,26 @@ jobs:
                   "tools/harness/lumen_harness/shell.py",
                   "kernel/src/termwin.rs",
                   "kernel/src/vfs/devpts.rs",
+                  # M12 W4: Wayland and the GUI apps image.
+                  "kernel/src/desktop.rs",
+                  "tests/scenarios/test_wayland.py",
+                  "tools/alpine-gui-apps.lock",
+                  "tools/alpine-gui-apps.txt",
+                  "tools/mkrootfs-gui-apps.sh",
+                  "tools/gen-gtk-caches.sh",
+                  "tools/harness/lumen_harness/__init__.py",
+                  "tools/harness/lumen_harness/gui.py",
               }
               needed = bool(whole_files.intersection(paths)) or any(
                   p.startswith((
                       "tools/runtimes/",
                       "tools/lumen-agent/",
                       "crates/lumen-term/",
+                      "crates/lumen-wayland/",
+                      "crates/lumen-wm/",
+                      "kernel/src/wayland/",
+                      "tools/linux-m12/",
+                      "tools/gui-apps-caches/",
                   ))
                   for p in paths
               )
@@ -416,6 +445,31 @@ jobs:
       - name: Build the M11 agent image
         if: matrix.shard == 4
         run: make rootfs-agent
+      # W4 runs on shard 4, after the M11 agent gate; no GUI apps image in other shards.
+      - name: Check the pinned GUI apps mirror
+        if: matrix.shard == 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock
+      - name: Restore GUI apps packages
+        if: matrix.shard == 4
+        id: gui-apps-packages
+        uses: actions/cache/restore@v6
+        with:
+          path: build/deps/alpine-gui-apps
+          key: alpine-gui-apps-${{ runner.os }}-${{ hashFiles('tools/alpine-gui-apps.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}
+      - name: Verify pinned GUI apps packages
+        if: matrix.shard == 4
+        run: make deps-gui-apps
+      - name: Save verified GUI apps packages
+        if: matrix.shard == 4 && steps.gui-apps-packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/deps/alpine-gui-apps
+          key: ${{ steps.gui-apps-packages.outputs.cache-primary-key }}
+      - name: Build the GUI apps image
+        if: matrix.shard == 4
+        run: make rootfs-gui-apps
       - name: Heavy QEMU scenarios
         id: scenarios
         env:

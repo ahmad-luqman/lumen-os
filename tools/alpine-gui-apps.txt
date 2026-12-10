@@ -1,0 +1,17 @@
+# The Alpine 3.21 GUI apps image's top-level packages (#698, M12 W4): one per
+# line, with their full closure (heavy scenarios only). Re-run
+# tools/alpine-lock.py after editing this file.
+font-dejavu
+gtk+3.0-demo
+# foot depends on all of ncurses-terminfo, but needs only its own entries (the
+# full package also has case-distinct paths a macOS stage can't hold). So both
+# are filtered, and foot's libraries (its so: dependencies) are named here.
+foot:usr/bin/foot,etc/xdg/foot/foot.ini
+ncurses-terminfo:usr/share/terminfo/f/foot,usr/share/terminfo/f/foot+base,usr/share/terminfo/f/foot-direct
+fcft
+fontconfig
+pixman
+utf8proc
+wayland-libs-client
+wayland-libs-cursor
+libxkbcommon

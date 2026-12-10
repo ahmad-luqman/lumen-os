@@ -388,12 +388,14 @@ def test_ci_workflow_runs_host_and_qemu_in_parallel():
     continue_lines = re.findall(r"^\s*continue-on-error:.*$", ci_text, re.MULTILINE)
     assert continue_lines == ["        continue-on-error: true"], continue_lines
     assert re.search(r"^\s*continue-on-error: true$", mirror_check, re.MULTILINE), mirror_check
-    # `ci` runs build and scenarios, and keeps cache saves on its side.
+    # `ci` runs build/scenarios and saves shared caches; host saves only GUI apps.
     assert "make fmt-check" not in jobs["ci"]
     assert "make lint" not in jobs["ci"]
     assert "make test-host" not in jobs["ci"]
     assert "actions/cache/save@" in jobs["ci"]
-    assert "actions/cache/save@" not in jobs["host"]
+    host_saves = [step for step in host_steps if "uses: actions/cache/save@" in step]
+    assert len(host_saves) == 1
+    assert re.search(r"^          path: build/deps/alpine-gui-apps$", host_saves[0], re.MULTILINE)
     # Every action used in ci.yml is pinned to one consistent ref across all jobs.
     actions = _workflow_actions(ci_text)
     assert all(len(pins) == 1 and "" not in pins for pins in actions.values()), actions
@@ -776,6 +778,17 @@ def assert_heavy_workflow(workflow):
         "kernel/src/shell/commands.rs",
         "crates/lumen-shell/src/agent.rs",
         "crates/lumen-net/src/namespace.rs",
+        "kernel/src/wayland/**",
+        "kernel/src/desktop.rs",
+        "crates/lumen-wayland/**",
+        "crates/lumen-wm/**",
+        "tools/linux-m12/**",
+        "tools/alpine-gui-apps.*",
+        "tools/mkrootfs-gui-apps.sh",
+        "tools/gui-apps-caches/**",
+        "tools/gen-gtk-caches.sh",
+        "tools/harness/lumen_harness/__init__.py",
+        "tools/harness/lumen_harness/gui.py",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
@@ -868,6 +881,45 @@ def assert_heavy_workflow(workflow):
     assert "path: build/deps/agent" in agent_save
     assert "key: ${{ steps.agent-sdk.outputs.cache-primary-key }}" in agent_save
     assert re.search(r"^        run: make rootfs-agent$", agent_build, re.MULTILINE)
+    # Mutants: remove/mask the W4 mirror, dependency, image or allowlist step;
+    # move it off shard 4, omit cache inputs, or upload no harness evidence.
+    gui_names = [
+        "Check the pinned GUI apps mirror",
+        "Restore GUI apps packages",
+        "Verify pinned GUI apps packages",
+        "Save verified GUI apps packages",
+        "Build the GUI apps image",
+    ]
+    gui_steps = [next(step for step in steps if f"name: {name}\n" in step) for name in gui_names]
+    assert steps.index(agent_build) < steps.index(gui_steps[0])
+    assert [steps.index(step) for step in gui_steps] == sorted(
+        steps.index(step) for step in gui_steps
+    )
+    assert steps.index(gui_steps[-1]) < steps.index(scenarios)
+    for step in gui_steps:
+        assert re.search(
+            r"^        if: (?:always\(\) && )?matrix.shard == 4(?:$| && steps.gui-apps-packages.outputs.cache-hit != 'true'$)",
+            step,
+            re.MULTILINE,
+        )
+    mirror, restore, fetch, save, build = gui_steps
+    for step, command in [
+        (mirror, "tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock"),
+        (fetch, "make deps-gui-apps"),
+        (build, "make rootfs-gui-apps"),
+    ]:
+        assert re.search(rf"^        run: {re.escape(command)}$", step, re.MULTILINE)
+    assert "id: gui-apps-packages" in restore
+    assert "uses: actions/cache/restore@v6" in restore
+    assert "path: build/deps/alpine-gui-apps" in restore
+    assert (
+        "key: alpine-gui-apps-${{ runner.os }}-${{ hashFiles('tools/alpine-gui-apps.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}"
+        in restore
+    )
+    assert "uses: actions/cache/save@v6" in save
+    assert "path: build/deps/alpine-gui-apps" in save
+    assert "if: matrix.shard == 4 && steps.gui-apps-packages.outputs.cache-hit != 'true'" in save
+    assert "key: ${{ steps.gui-apps-packages.outputs.cache-primary-key }}" in save
     assert kvm.index("udevadm trigger") < kvm.index("udevadm settle") < kvm.index("test -c")
     assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
     assert "exit 1" in kvm
@@ -1696,6 +1748,15 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
 @pytest.mark.parametrize(
     ("before", "after"),
     [
+        ("run: make rootfs-gui-apps", "run: make rootfs-gui-apps || true"),
+        ("run: make deps-gui-apps", "run: make deps-gui-apps || true"),
+        ("run: tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock", "run: true"),
+        (
+            "run: tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock",
+            "run: tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock || true",
+        ),
+        ("      - 'tools/gui-apps-caches/**'\n", ""),
+        ("      - 'tools/gen-gtk-caches.sh'\n", ""),
         ("run: make test-heavy", "run: make test-heavy || true"),
         ("run: make deps-runtimes", "run: make deps-runtimes || true"),
         ("run: make rootfs-runtimes", "run: make rootfs-runtimes || true"),
@@ -2028,7 +2089,20 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
             False,
         ),
         ("kernel/src/tty.rs", "+// change\n", False),
-        ("crates/lumen-wm/src/wm.rs", "+// change\n", False),
+        ("crates/lumen-wm/src/wm.rs", "+// change\n", True),
+        ("kernel/src/wayland/subsurface.rs", "+// change\n", True),
+        ("kernel/src/desktop.rs", "+// change\n", True),
+        ("crates/lumen-wayland/src/composition.rs", "+// change\n", True),
+        ("tools/linux-m12/wl_probe.c", "+// change\n", True),
+        ("tools/alpine-gui-apps.lock", "+pkg\n", True),
+        ("tools/mkrootfs-gui-apps.sh", "+echo changed\n", True),
+        ("tools/gui-apps-caches/VERSIONS", "+hash\n", True),
+        ("tools/alpine-gui-apps.txt", "+foot\n", True),
+        ("tools/gen-gtk-caches.sh", "+echo stale\n", True),
+        ("tools/harness/lumen_harness/__init__.py", "+pass\n", True),
+        ("tools/harness/lumen_harness/gui.py", "+pass\n", True),
+        ("crates/lumen-wayland/src/object.rs", "+// changed\n", True),
+        ("tests/scenarios/test_wayland.py", "+    pass\n", True),
         ("pyproject.toml", "+line-length = 99\n", False),
         ("tests/scenarios/test_net.py", " @pytest.mark.heavy\n+    pass\n", False),
     ],
@@ -2058,6 +2132,11 @@ def test_heavy_pr_filter_selects_only_relevant_changes(
         "rootfs-runtimes",
         "$(BUILD)/deps/alpine-runtimes/.lock",
         "$(BUILD)/alpine-runtimes.ext4",
+        "deps-gui-apps",
+        "rootfs-gui-apps",
+        "$(BUILD)/deps/alpine-gui-apps/.lock",
+        "$(BUILD)/alpine-gui-apps.ext4",
+        "$(BUILD)/gui/wl_probe",
         "deps-agent",
         "rootfs-agent",
         "$(BUILD)/deps/agent/.lock",
@@ -2085,6 +2164,11 @@ def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
         "rootfs-runtimes:\n\trootfs\n"
         "$(BUILD)/deps/alpine-runtimes/.lock:\n\tlock\n"
         "$(BUILD)/alpine-runtimes.ext4:\n\timage\n"
+        "deps-gui-apps:\n\tdeps\n"
+        "rootfs-gui-apps:\n\trootfs\n"
+        "$(BUILD)/deps/alpine-gui-apps/.lock:\n\tlock\n"
+        "$(BUILD)/alpine-gui-apps.ext4:\n\timage\n"
+        "$(BUILD)/gui/wl_probe:\n\tprobe\n"
         "deps-agent:\n\tdeps\n"
         "rootfs-agent:\n\trootfs\n"
         "$(BUILD)/deps/agent/.lock:\n\tlock\n"
@@ -2719,7 +2803,7 @@ def test_heavy_gate_slots_are_pinned():
     """Changing a non-runtime gate's slot requires revisiting the shared budget comment."""
     trees = {
         name: ast.parse((REPO_ROOT / f"tests/scenarios/{name}.py").read_text())
-        for name in ("test_linux_vm", "test_gui", "test_agent", "test_mm_scale")
+        for name in ("test_linux_vm", "test_gui", "test_agent", "test_mm_scale", "test_wayland")
     }
     [agent_gate] = [
         node
@@ -2731,6 +2815,20 @@ def test_heavy_gate_slots_are_pinned():
         and node.args[0].value == "agent-heavy"
     ]
     assert len(agent_gate.args) == 2 and not agent_gate.keywords
+    apps = [
+        node
+        for node in ast.walk(trees["test_wayland"])
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "require_heavy_shard"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "Wayland real apps"
+    ]
+    assert len(apps) == 2
+    assert all(
+        len(node.args) == 2 and not node.keywords and ast.literal_eval(node.args[1]) == 4
+        for node in apps
+    )
     slots = {
         "test_page_cache_reclaim_under_memory_pressure": ast.literal_eval(
             _assigned_value(trees["test_linux_vm"], "_RECLAIM_HEAVY_SHARD")
@@ -3669,3 +3767,40 @@ def test_ci_mirrors_caches_and_builds_gui_rootfs():
 
     audit_deps = ci_step("boot and userspace dependencies", job_id="audit")
     assert "!build/deps/alpine-gui" in _upload_paths(audit_deps)
+
+
+def test_host_job_fetches_gui_apps_before_allowlist_tests():
+    # Mutants: omit the host deps/cache/mirror inputs so the PR-tier test skips.
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    host = ci.split("      - name: Host tests (", 1)[0]
+    assert "tools/mirror-alpine-packages.sh check tools/alpine-gui-apps.lock" in host
+    assert "path: build/deps/alpine-gui-apps" in host
+    assert (
+        "key: alpine-gui-apps-${{ runner.os }}-${{ hashFiles('tools/alpine-gui-apps.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}"
+        in host
+    )
+    assert re.search(r"^        run: make deps-gui-apps$", host, re.MULTILINE)
+
+    # Mutants: remove any generic deps-cache exclusion, timeout, restore/save or save guard.
+    generic = [
+        step
+        for step in re.split(r"(?=^      - )", ci, flags=re.MULTILINE)
+        if "build/deps/*" in step and "uses: actions/cache" in step
+    ]
+    assert len(generic) == 4
+    for step in generic:
+        assert "!build/deps/alpine-gui-apps" in _upload_paths(step)
+    restore = ci_step("Restore GUI apps packages for host tests", job_id="host")
+    fetch = ci_step("Verify GUI apps packages for host tests", job_id="host")
+    save = ci_step("Save verified GUI apps packages for host tests", job_id="host")
+    assert "uses: actions/cache/restore@v6" in restore
+    assert "id: gui-apps-cache" in restore
+    assert "id: gui-apps-fetch" in fetch
+    assert "LUMEN_APK_MAX_TIME: 300" in fetch
+    assert "uses: actions/cache/save@v6" in save
+    assert "!cancelled()" in save
+    assert "steps.gui-apps-fetch.outcome == 'success'" in save
+    assert "steps.gui-apps-cache.outputs.cache-hit != 'true'" in save
+    assert "path: build/deps/alpine-gui-apps" in save
+    assert "key: ${{ steps.gui-apps-cache.outputs.cache-primary-key }}" in save
+    assert host.index(restore) < host.index(fetch) < host.index(save)

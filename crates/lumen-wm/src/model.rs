@@ -711,7 +711,7 @@ impl Owners {
     /// window's queue.
     fn deliver(&mut self, out: &Outcome) {
         for d in &out.deliveries {
-            let _ = deliver(self.queues.entry(d.window()).or_default(), d);
+            let _ = deliver(self.queues.entry(d.window()).or_default(), d, lumen_input::Mods::NONE, 0);
         }
     }
 
@@ -746,6 +746,7 @@ impl Owners {
                         }
                     }
                     Next::Focus(true) | Next::Close => {}
+                    Next::FocusState { .. } => unreachable!("ordinary model queues"),
                     Next::Event(Entry::Key(_) | Entry::Request(())) => unreachable!("no keys or requests here"),
                 }
             }

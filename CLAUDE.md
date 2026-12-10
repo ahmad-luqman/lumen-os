@@ -19,6 +19,8 @@ make deps-agent      # pinned official Anthropic SDK into build/deps/agent (sha2
 make rootfs-agent    # deterministic runtime + agent image (build/alpine-agent.ext4)
 make rootfs-dev      # deterministic Alpine M8/M9 developer image (build/alpine-dev.ext4: gcc, g++, make, git, sqlite3, vim, curl, python3, ruby)
 make rootfs-gui      # deterministic Alpine M12 GUI image (build/alpine-gui.ext4: weston-simple-shm, wl_probe)
+make deps-gui-apps   # pinned Alpine GUI apps packages (tools/alpine-gui-apps.lock, sha256-checked)
+make rootfs-gui-apps # deterministic Alpine GUI apps image (build/alpine-gui-apps.ext4: foot, DejaVu, gtk3-demo)
 make deps-zig        # pinned zig C cross-compiler for host-built Linux test binaries (sha256-checked)
 make libc-test       # fetch musl libc-test (pinned commit) and build it with zig into build/libc-test/
 make gvisor-tests    # fetch pinned gVisor/gtest/Abseil and cross-build static syscall tests with zig

@@ -444,3 +444,18 @@ $(BUILD)/alpine-gui.ext4: tools/mkrootfs-gui.sh tools/alpine-image-lib.sh tools/
 	tools/mkrootfs-gui.sh $@
 
 rootfs-gui: $(BUILD)/alpine-gui.ext4 ## Build the deterministic Alpine GUI image (weston-simple-shm, wl_probe) for M12
+
+# M12 W4 (#698), heavy-only real GUI apps.
+.PHONY: deps-gui-apps rootfs-gui-apps
+$(BUILD)/deps/alpine-gui-apps/.lock: tools/alpine-gui-apps.lock tools/fetch-alpine-packages.sh tools/alpine-lock.py
+	tools/fetch-alpine-packages.sh tools/alpine-gui-apps.lock $(BUILD)/deps/alpine-gui-apps
+	cp tools/alpine-gui-apps.lock $@
+
+deps-gui-apps: ## Download the Alpine GUI apps image's pinned packages (tools/alpine-gui-apps.lock, sha256-checked)
+	tools/fetch-alpine-packages.sh tools/alpine-gui-apps.lock $(BUILD)/deps/alpine-gui-apps
+	@cmp -s tools/alpine-gui-apps.lock $(BUILD)/deps/alpine-gui-apps/.lock || cp tools/alpine-gui-apps.lock $(BUILD)/deps/alpine-gui-apps/.lock
+
+$(BUILD)/alpine-gui-apps.ext4: tools/mkrootfs-gui-apps.sh tools/gen-gtk-caches.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-gui-apps/.lock $(BUILD)/deps/alpine-minirootfs/.version $(BUILD)/gui/wl_probe $(shell find tools/gui-apps-caches -type f)
+	tools/mkrootfs-gui-apps.sh $@
+
+rootfs-gui-apps: $(BUILD)/alpine-gui-apps.ext4 ## Build the deterministic Alpine GUI apps image (foot, font-dejavu, gtk3-demo, wl_probe) for M12
