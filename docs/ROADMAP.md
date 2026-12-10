@@ -443,7 +443,7 @@ The user's go and choices, 2026-12-10:
 - **The installer** writes to QEMU's NVMe and to external disks only,
   never a machine's internal disk.
 
-**Two design PRs.** D1 (#DESIGN) covers what doesn't depend on the
+**Two design PRs.** D1 (#716) covers what doesn't depend on the
 machines: the vDSO, and the shared groundwork for native drivers (a block
 registry for any bus, GPT partitions with `lumen.root=PARTUUID=`,
 `mm::dma`, MSI, and the harness's native device profile; ARCHITECTURE

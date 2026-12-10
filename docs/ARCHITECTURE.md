@@ -5363,7 +5363,7 @@ timers, allocation bounds and readiness wakes using made-up time.
 QEMU; real-hardware drivers (NVMe, AHCI, xHCI HID, a common NIC) in M12
 behind the same traits.
 
-### Native devices: shared groundwork (M12 hardware half, designed in #DESIGN)
+### Native devices: shared groundwork (M12 hardware half, designed in #716)
 
 M12's hardware half brings the first drivers that aren't virtio: NVMe, the
 `e1000e` NIC and xHCI with USB HID (designed in the second design PR, D2,
@@ -10721,7 +10721,7 @@ Each lane keeps its own lines in section 9 current.
     redirections (`dup`/`dup2`), and pipelines landed in M8 (#393,
     `test_alpine::test_ash_scripts_and_pipelines`; see the M8 table).
 
-### The vDSO (M12 hardware half, designed in #DESIGN)
+### The vDSO (M12 hardware half, designed in #716)
 
 Go and Node read the clock constantly, and today every read is a `syscall`.
 Every Linux process now gets a vDSO: a small shared object the kernel maps,
