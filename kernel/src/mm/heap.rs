@@ -301,6 +301,7 @@ fn arm(limit: &AtomicUsize, tid: &AtomicU64, n: usize) {
     if n == usize::MAX {
         limit.store(usize::MAX, Ordering::Relaxed);
         // Thread ids start at 1; no current thread is u64::MAX, never 0.
+        // (defensive: the usize::MAX limit already disarms)
         tid.store(0, Ordering::Relaxed);
     } else {
         tid.store(crate::sched::current_thread_id(), Ordering::Relaxed);
@@ -536,8 +537,8 @@ crate::ktest!(
         let refused_before = !can_allocate(64 * 1024);
         let small_allowed = can_allocate(32);
         state.0.store(true, Ordering::Release);
-        // A wait queue or join could allocate on this thread: yield until
-        // the fallible probe has completed while refusal is still armed.
+        // Yield until the worker's probe has run, so it ran while this
+        // thread's refusal was armed.
         let finished = sched::yield_until(|| state.1.load(Ordering::Acquire) != 0);
         let refused_after = !can_allocate(64 * 1024);
         refuse_from(usize::MAX);
@@ -550,11 +551,15 @@ crate::ktest!(
         kassert!(can_allocate(64 * 1024));
 
         // Preserve the inclusive size threshold, and allow smaller requests.
-        refuse_from(32);
-        let below = can_allocate(31);
-        let at = can_allocate(32);
-        let above = can_allocate(33);
-        refuse_from(usize::MAX);
+        let (below, at, above) = {
+            let _irq = crate::arch::irq::push_off();
+            refuse_from(32);
+            let below = can_allocate(31);
+            let at = can_allocate(32);
+            let above = can_allocate(33);
+            refuse_from(usize::MAX);
+            (below, at, above)
+        };
         kassert!(below && !at && !above);
         kassert!(can_allocate(33));
         Ok(())

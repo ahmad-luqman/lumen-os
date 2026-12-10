@@ -142,11 +142,16 @@ fn in_run_order(all: &[KTest]) -> impl Iterator<Item = &KTest> {
 }
 
 /// Run one test and clear its heap refusals before reporting its result.
+/// A leaked refusal emits `# ktest: <name> left a heap refusal armed` and
+/// fails an otherwise successful test, preserving an existing failure.
 #[cfg(feature = "ktest")]
 fn run_test(t: &KTest, out: &mut impl Write) -> TestResult {
-    let result = (t.func)();
+    let mut result = (t.func)();
     if crate::mm::heap::refusal_armed() {
         let _ = writeln!(out, "# ktest: {} left a heap refusal armed", t.name);
+        if result.is_ok() {
+            result = Err("left a heap refusal armed");
+        }
     }
     crate::mm::heap::refuse_from(usize::MAX);
     crate::mm::heap::refuse_after(usize::MAX);
@@ -215,9 +220,9 @@ crate::ktest!(
         }
 
         for (func, expected, leaked) in [
-            (leaves_from as fn() -> TestResult, Ok(()), true),
+            (leaves_from as fn() -> TestResult, Err("left a heap refusal armed"), true),
             (leaves_after, Err("test failure"), true),
-            (leaves_both, Ok(()), true),
+            (leaves_both, Err("left a heap refusal armed"), true),
             (|| Ok(()), Ok(()), false),
         ] {
             let mut out = Buf::new();

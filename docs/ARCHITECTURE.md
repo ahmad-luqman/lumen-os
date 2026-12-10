@@ -550,6 +550,9 @@ desktop's theme, said at INFO; a name that isn't a theme is warned about
 and ignored; section 11) and, in the test kernel,
 `lumen.ktest=<prefix>[,<prefix>...]` (run only the ktests whose names start
 with one of them, said in a TAP comment; none selected fails the run).
+After each ktest the runner disarms both heap refusals (`heap::refuse_from`/
+`refuse_after`) and fails a test that left one armed, with a
+`# ktest: <name> left a heap refusal armed` TAP comment (#702).
 
 ## 5. Memory layout
 

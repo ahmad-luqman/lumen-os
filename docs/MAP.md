@@ -166,7 +166,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   local and I/O APIC, 8259 and PIT registers, serial, IST stacks. `user.rs`: ring-3 entry/exit (`run_elf_process`, `spawn_elf_process`/`SpawnedElf` with `SpawnHooks` and retained `PidRef` (#652), `UserExit`/`UserExit::status`, `UserFault`), fault-safe copies (`copy_from_user`, `copy_to_user`, `copy_to_user_partial`, `copy_cstr_from_user`, `.lumen_fixup`), non-faulting futex atomics (`read_u32_nofault`, `cmpxchg_u32`, `fault_in_writable`, `.lumen_fixup_nofault`, #373, #383), `handle_user_exception` and `dispatch_syscall`. `crash.rs`: crash
   reporter. `ktest.rs`: test runner (`lumen.ktest=` runs only the tests with
   given name prefixes); #702's `run_test` diagnoses and clears both heap
-  refusals after each test, checked by `heap_refusals_are_cleared_after_each_test`.
+  refusals after each test, failing a test that left one armed, checked by
+  `heap_refusals_are_cleared_after_each_test`.
   #459's `smoltcp_links_and_echoes_over_loopback`
   checks IPv4/IPv6 TCP handshakes and tagged replies, retained unconditionally
   for `make audit`. `audit.rs` (C1 dependency #659):
