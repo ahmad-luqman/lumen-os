@@ -62,7 +62,7 @@ impl VmaMap {
     ) -> Result<Vma, VmError> {
         validate_user_range(dest, new_len)?;
         let source = *self.find(old_start).ok_or(VmError::InvalidRange)?;
-        if stack.uncommitted(&source, old_start) {
+        if matches!(source.backing, crate::Backing::Special { .. }) || stack.uncommitted(&source, old_start) {
             return Err(VmError::InvalidRange);
         }
         let delta = old_start.checked_sub(source.start).ok_or(VmError::InvalidRange)?;

@@ -182,7 +182,6 @@ struct PreparedExec {
     name: crate::sched::TaskName,
     credential_facts: lumen_cred::ExecFile,
     aux_start: u64,
-    has_base: bool,
 }
 
 fn prepare_exec(
@@ -196,7 +195,6 @@ fn prepare_exec(
     let exe_location = file.source.location();
     let exec = crate::linux::exec::Exec::from_file(file, open_exec).map_err(|e| e.to_errno())?;
     let credential_facts = exec.credential_facts().map_err(|e| e.to_errno())?;
-    let has_base = exec.has_interp();
     let argc = argv.refs()?.len();
     let envc = envp.refs()?.len();
     let rlimit_as = current_process().vm_limits().rlimit_as;
@@ -221,7 +219,6 @@ fn prepare_exec(
             name,
             credential_facts,
             aux_start: program.aux_start(argc, envc),
-            has_base,
         },
         program,
     ))
@@ -255,7 +252,7 @@ fn commit_exec(prepared: PreparedExec) {
     if result.clear_pdeathsig {
         p.clear_pdeath_signals();
     }
-    prepared.space.set_exec_ids(prepared.aux_start, prepared.has_base, &result).expect("fresh initial stack");
+    prepared.space.set_exec_ids(prepared.aux_start, &result).expect("fresh initial stack");
     process::commit_unshare(prepared.files);
     process::finish_exec();
     current_process().complete_vfork();
@@ -801,13 +798,14 @@ crate::ktest!(
                     if case == 4 {
                         kassert_eq!(c.caps().permitted, 1 << CAP_SETUID);
                     }
-                    let mut word = [0; 8];
-                    // argc=1, no env; five fixed entries precede UID/EUID/GID/EGID/SECURE.
-                    for (slot, expected) in
-                        [(5, c.uids().real as u64), (6, c.uids().effective as u64), (9, u64::from(secure))]
-                    {
-                        crate::user::copy_from_user(&mut word, program.rsp + 32 + slot * 16 + 8).map_err(|_| "auxv")?;
-                        kassert_eq!(u64::from_ne_bytes(word), expected);
+                    // Found by key: AT_SYSINFO_EHDR and AT_BASE shift every position.
+                    let auxv = crate::linux::exec::read_test_auxv(program.rsp)?;
+                    for (key, expected) in [
+                        (lumen_elf::stack::AT_UID, c.uids().real as u64),
+                        (lumen_elf::stack::AT_EUID, c.uids().effective as u64),
+                        (lumen_elf::stack::AT_SECURE, u64::from(secure)),
+                    ] {
+                        kassert_eq!(auxv.iter().find(|(k, _)| *k == key).map(|(_, v)| *v), Some(expected));
                     }
                     Ok(())
                 });

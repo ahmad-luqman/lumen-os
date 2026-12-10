@@ -542,7 +542,10 @@ terminal taken to be 80 columns wide; plain text without it, section 6,
 "Shell"), and `lumen.stall_tsc_windows=<end ppm>[,<start ppm>]` and
 `lumen.stall_timer_windows=...` (each boot calibration window's end, and
 start, stalled by a share of it, up to 10 windows' worth; a deliberate fault
-for scenarios, said at INFO, section 6, "Time"), `lumen.desktop` (start the
+for scenarios, said at INFO, section 6, "Time"),
+`lumen.tsc_warp=<signed i64 ticks>` (vDSO scenario seam: positive advances
+the AP second sample, negative subtracts from its first read; nonzero values
+are said at INFO, invalid values WARN and are ignored), `lumen.desktop` (start the
 desktop before the serial prompt; section 11),
 `lumen.desktop_cut_delay_ms=<ms>` (a deliberate delay for scenarios between
 the compositor's reads of the input rings and of the cut, said at INFO,
@@ -2769,7 +2772,7 @@ pipelines, `pipe.rs`; the deliberate faults, `crash.rs`; `trace runq` and
   name is there twice, and the layout), `echo` (its words joined by
   single spaces), `int3`, `crash <kind> [cpu|thread]` (the thread is
   `shell-crash`), `trace [n]` (this CPU's main ring), `trace runq [park <n> | spin <n> | spin stop]`,
-  `trace xray <cpu> [since]` and `trace linux <on [pid] | off>` (section 14, X-ray and Linux rings), `heap`, `ticks`, `kbd`, `term [text [window]]`
+  `trace xray <cpu> [since]` and `trace linux <on [pid] | off | counts pid>` (section 14, X-ray and Linux rings), `heap`, `ticks`, `kbd`, `term [text [window]]`
   (a terminal window's rows with its id, #155), `terminal` (section 11),
   `clear`, `vt [n]` (the virtual terminals: above), `colors`, `seq`, `sleep`, `random [bytes | --stats]`
   (section 7, "Randomness"), `uptime`, `clocks`, `exit` (kmon's;
@@ -5832,7 +5835,7 @@ Lumen runs two kinds of user code:
 | 3 | `close(fd)` | closes an open entry in the process's FD table; `-EBADF` if absent |
 | 5 | `fstat(fd, statbuf)` | minimal character-device `stat` for fd 0/1/2 (so `musl` stdio and `busybox ash` detect a terminal); `-EBADF` otherwise |
 | 9 | `mmap(addr, len, prot, flags, fd, off)` | `MAP_ANONYMOUS` with `MAP_PRIVATE` or `MAP_SHARED` (rejecting `MAP_ANONYMOUS` without either, and rejecting `len == 0`, with `-EINVAL`; ignoring `fd` and `off`); supports `MAP_FIXED`, `MAP_FIXED_NOREPLACE` (`-EEXIST`), and `PROT_NONE` guard VMAs; demand-paged via `lumen-vm` (section 5); file-backed `mmap` arrives in M7 |
-| 10 | `mprotect(addr, len, prot)` | updates VMA rights (splitting sub-VMAs when needed) and mapped PTEs (preserving `PROT_NONE` frames, section 5); returns `0` on `len == 0` (page-aligned `addr`), `-ENOMEM` on any unmapped hole; local `invlpg` in M6–M7, cross-CPU shootdown in M8 |
+| 10 | `mprotect(addr, len, prot)` | updates VMA rights (splitting sub-VMAs when needed) and mapped PTEs (preserving `PROT_NONE` frames, section 5); returns `0` on `len == 0` (page-aligned `addr`), `-ENOMEM` on any unmapped hole; local `invlpg` in M6–M7, cross-CPU shootdown in M8; `+W` on `[vdso]` and `+W`/`+X` on `[vvar]` return `-EACCES` (Linux allows copy-on-write for `[vdso]`) |
 | 11 | `munmap(addr, len)` | unmaps pages, frees frames, splits/removes VMAs; ignores unmapped holes, returns `-EINVAL` on `len == 0` or misaligned `addr` |
 | 12 | `brk(addr)` | tracks a byte-granular heap cursor (backing VMAs page-aligned); returns current `brk` on `addr == 0`, exact requested `addr` on success, and unchanged current `brk` on any failure (`addr < initial_brk`, VMA overlap, OOM)—never `-ENOMEM` |
 | 13 | `rt_sigaction(sig, act, oldact, sigsetsize)` | requires `sigsetsize == 8` (`-EINVAL` otherwise); rejects non-null `act` for `SIGKILL`/`SIGSTOP` (`-EINVAL`); stores a per-process 64-entry `sigaction` table so `oldact` preserves prior handlers/`SIG_IGN`; real signal dispatch landed in M8 (#384; see the M8 table below) |
@@ -6632,9 +6635,9 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 
 | Syscall (nr) | Census / A4 | M10 behaviour | Issue |
 |---|---|---|---|
-| `mremap` (25) | cpp20, node; flags `0`, `MREMAP_MAYMOVE` | shrink, grow in place, move with `MREMAP_MAYMOVE`, `MREMAP_FIXED`; `MREMAP_DONTUNMAP` `-EINVAL` (unseen, by decision) | B1 |
-| `madvise` (28) | go, node, rust: `MADV_DONTNEED` (4), `MADV_DONTFORK` (10), `MADV_NOHUGEPAGE` (15) | below | B1 |
-| `mlock` (149), `munlock` (150), `mlockall` (151), `munlockall` (152), `mlock2` (325) | A4 only | accounting (below) | B1 |
+| `mremap` (25) | cpp20, node; flags `0`, `MREMAP_MAYMOVE` | shrink, grow in place, move with `MREMAP_MAYMOVE`, `MREMAP_FIXED`; `MREMAP_DONTUNMAP` `-EINVAL` (unseen, by decision); special `[vvar]`/`[vdso]` sources return `-EINVAL` (Linux allows moving the vDSO) | B1 |
+| `madvise` (28) | go, node, rust: `MADV_DONTNEED` (4), `MADV_DONTFORK` (10), `MADV_NOHUGEPAGE` (15) | below; `MADV_DONTFORK` on `[vvar]` succeeds; `MADV_DOFORK` returns `-EINVAL`, as Linux VM_IO does | B1 |
+| `mlock` (149), `munlock` (150), `mlockall` (151), `munlockall` (152), `mlock2` (325) | A4 only | accounting (below); special `[vvar]`/`[vdso]` maps are never LOCKED or counted in VmLck; RLIMIT_MEMLOCK request and total-VM limit checks include them, as Linux does | B1 |
 | `memfd_create` (319) | A4 only (ROADMAP) | an inode on an internal `tmpfs`; `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, `MFD_EXEC` (`MFD_NOEXEC_SEAL\|MFD_EXEC` and `MFD_HUGETLB` `-EINVAL`) | B2 |
 | `fcntl` `F_ADD_SEALS`, `F_GET_SEALS` | A4 | `F_SEAL_SEAL`, `SHRINK`, `GROW`, `WRITE`, `FUTURE_WRITE`, `EXEC` on memfds; a regular `tmpfs` file reports a preset `F_SEAL_SEAL` (`F_ADD_SEALS` `-EPERM`); other files `-EINVAL` | B2 |
 | `getrlimit` (97), `setrlimit` (160) | go: 437 `getrlimit` | `prlimit64` on the caller | B3 |
@@ -11115,12 +11118,15 @@ pub struct VvarData {
     rdtsc` and a `Release` store of `(round, tsc)`. The other spins with an
     `Acquire` load until it sees that round, then does `lfence; rdtsc`. Its
     value must not be smaller. This is Linux's `check_tsc_warp` ordering.
-  - **Why it can't false-alarm.** Both spins have deadlines (`now_ns` is
-    calibrated by then) and run with interrupts on. A host stall only makes
-    the second read later, so it can only pass.
+  - **Deadlines and host stalls.** Both spins have a 10 s deadline per round
+    (`now_ns` is calibrated by then) and run with interrupts on. A host stall
+    makes the second read later, but a stall beyond the deadline turns the
+    vDSO clock off.
   - **An AP that never takes the job** gets a `WARN` and clears
     `CLOCK_OK`. The boot CPU then calls `smp::withdraw(k)`, so a stale job
     can't run later beside the next AP's handshake.
+  - **A `run_on` failure** logs a WARN with the error and clears `CLOCK_OK`,
+    without withdrawing a job: none of ours remains queued.
   - **Before `sched::init`.** The check runs before `sched::init`, so no
     ready thread on an AP can delay its job past the deadline.
   - **On a warp:** `WARN  vdso: TSC warp of <n> ticks between CPU 0 and
@@ -11189,12 +11195,17 @@ Their behaviour:
 - **`mprotect` adding `PROT_WRITE`** to either, or `PROT_EXEC` to
   `[vvar]`, is `-EACCES`. On `[vvar]` that is Linux's own behaviour (no
   `VM_MAYWRITE` or `VM_MAYEXEC`).
-- **Deviations from Linux.** Each is recorded in its §8 syscall row (the
-  `mprotect` row and the `mremap` text), as other deviations are:
+- **Fork advice.** `MADV_DONTFORK` on `[vvar]` succeeds; `MADV_DOFORK`
+  returns `-EINVAL`, matching Linux VM_IO. A child without vvar faults
+  if it attempts a vDSO clock read.
+- **Deviations from Linux.** The syscall deviations are also recorded in
+  their §8 rows (`mprotect` and `mremap`):
   - `mprotect +W` on `[vdso]` is `-EACCES`: Linux would copy-on-write, for a
     debugger, and Lumen has no `ptrace` poke;
   - `mremap` of either is `-EINVAL`: Linux allows moving the vDSO, for
-    CRIU.
+    CRIU;
+  - no `PT_NOTE`, `.eh_frame` or `PT_GNU_EH_FRAME`: gdb, libunwind and perf
+    cannot unwind out of the vDSO; musl and Go need none of these.
 
   The census's `VDSO` tuple gains `clock_getres`, and its comment and
   footer say Lumen's vDSO answers them.
@@ -11209,19 +11220,25 @@ in `alpine-rootfs.ext4`, unlike `wl_probe`). It resolves each of the ten
 exports itself from `AT_SYSINFO_EHDR`: musl's `DT_HASH` walk plus Go's
 `DT_GNU_HASH` walk (`vdso_linux.go`). It asserts each unprefixed alias, and
 each name's two lookups, give the same address as the `__vdso_` name. The
-counted window calls those resolved pointers, not libc's wrappers (musl's
-`time` would never reach syscall 201).
+counted window calls those resolved pointers and libc's `clock_gettime`
+and `sched_getcpu` wrappers, checking libc discovery too.
 
 `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall[*]` is
-parametrized over `cpu` in `["qemu64", "max"]` with `-smp 2`:
+parametrized over `cpu` in `["qemu64", "max"]` with `-smp 2`, plus `max`
+runs with `lumen.tsc_warp=1000000000000000` and `-1000000000000000`.
+These exercise the BSP-side and AP-side comparisons respectively. Each
+injected run requires the `INFO  vdso: lumen.tsc_warp=<n> injected` line,
+`TSC warp of` warning, `clock off`, and at least 1,000 entries for each
+clock syscall; the regular runs require the fast-path counts below:
 1. **Start.** The probe prints `vdso: pid=<n> ready` and waits for a line
    (as `signal-hold` does). The test runs `trace linux on <n>` and sends the
    line.
 2. **The counted window.** The probe makes, in order:
    - 1,000 raw `getppid` calls (the positive control);
    - 100,000 calls of the vDSO `clock_gettime(MONOTONIC)`;
-   - 1,000 each of `clock_gettime(REALTIME)`, `gettimeofday`, `time`,
-     `clock_getres(MONOTONIC)` and, under `max`, `getcpu`.
+   - 1,000 each of `clock_gettime` and `clock_getres` for all six served clocks,
+     libc `clock_gettime(MONOTONIC)`, `gettimeofday`, `time` and, under `max`,
+     both resolved `getcpu` and libc `sched_getcpu`.
 
    It prints `vdso: counted` and waits again.
 3. **The counts.** The test reads `trace linux counts <n>`, a new line V
@@ -11235,10 +11252,13 @@ parametrized over `cpu` in `["qemu64", "max"]` with `-smp 2`:
    It then releases the probe. Counts, never timings.
 4. **After the window,** the probe checks:
    - vDSO and raw-syscall readings of `MONOTONIC` and `REALTIME`, pinned to
-     one CPU, alternate without ever decreasing;
+     each CPU in turn, alternate without ever decreasing, retaining the last
+     reading of each of the six clocks across migration;
    - bracketed realtime: `a = cgt(REALTIME)` (vDSO), then `time()`, then
      `gettimeofday()`, then `b` = the raw syscall. It asserts
-     `a.sec <= t <= b.sec`, and the same for `gettimeofday`;
+     `a.sec <= t <= b.sec`; `gettimeofday` has microseconds in `[0, 1000000)`
+     and lies between the raw reads (the probe first crosses a microsecond
+     boundary so truncation cannot precede the lower bound);
    - `getcpu`: pinned to each online CPU in turn. It waits until the
      syscall `getcpu` returns that CPU (an effect confirmed before the next
      step), then asserts the vDSO's answer equals it;
@@ -11266,6 +11286,9 @@ The other tests:
   - the refused `mprotect`, `mremap` and `[vvar]` `MADV_DONTNEED`;
   - the vvar holds nothing past `VvarData`, and `[vdso]`'s last page is
     zero past the image's length.
+- `ktest:lumen_kernel::mm::user_vm::vdso_refault_exhausted_budget_returns_enomem`:
+  discarded vDSO leaves under an exhausted budget return `BudgetExceeded`,
+  and `MADV_POPULATE_READ` returns `ENOMEM`, without taking frames.
 - `ktest:lumen_kernel::time::*realtime_anchor*`: `vfs::init` records on
   entry whether the anchor was published, and the ktest asserts that flag.
 - `cargo:lumen-time`:
@@ -11287,7 +11310,11 @@ The other tests:
 **Not tested** (V's PR repeats this list):
 - `getcpu`'s `RDTSCP` path under `max` (`RDPID` wins there);
 - the `GETCPU_*` AND over CPUs that differ;
-- a real TSC warp (only the decision is host-tested);
+- a real TSC warp (the decision is host-tested and `lumen.tsc_warp=<ticks>`
+  adjusts either AP sample in scenarios that require clock-off syscall fallback);
+- the starting-AP branch, timeout/`!ok`/withdraw paths and `run_on` failure;
+  waits are 10 seconds on both CPUs, still at risk from longer host stalls;
+- physical OOM during special-page refault (requires allocator failure injection);
 - the seqlock's memory ordering (review and the audit's `lfence` check).
 
 ### Processes and threads (designed in #336, M8)
@@ -19620,7 +19647,8 @@ Still planned:
   branch per trace point when off. Exact per-process atomic counters live
   on `Process` beside the lossy rings (inline `AtomicU64` totals/faults/futex,
   and a lazily allocated 512-entry saturating `AtomicU32` syscall array
-  outside all locks) and are read via `trace_linux_counts`.
+  outside all locks) and are read via `trace_linux_counts` or the shell
+  `trace linux counts <pid>` (nonzero `<number> <name> <count>` rows).
 
   Which ring each kind goes to (numbers, layouts and `stream_of` in
   `lumen_trace::kind`, shared with apps and host-tested; `pid` is 0 for
@@ -19671,7 +19699,8 @@ Still planned:
   runq spin stop` joins them, one set in the slot at a time, for
   `scenario:test_xray::test_xray_matches_the_scheduler` and
   `test_xray_pause_stops_its_reads` (#208); `trace linux on [pid] | off`
-  toggles the global Linux workload trace filter (#654).
+  toggles the global Linux workload trace filter (#654); `trace linux counts <pid>`
+  reads the process's nonzero syscall counters.
 - **Boot timeline:** boot phases emit trace events, printed as a timeline at
   boot complete (section 4). The fast-boot target is under 1 s from kernel
   entry to the shell, measured in the guest from TSC timestamps (never by
@@ -21306,6 +21335,7 @@ tools/             fetch-deps.sh, mkiso.sh, ext4-image.sh (shared deterministic 
 vendor/            patched copies of crates.io dependencies, via [patch.crates-io] (ext4plus, #313)
 tests/             scenarios/, harness/, golden/, features/*.toml
 docs/              ARCHITECTURE.md, ROADMAP.md, STATUS.md (generated)
+vdso/              separate no_std staticlib workspace for the Linux vDSO; output in target/vdso/, linked image in build/vdso/
 apps/              the WASM apps (M5): their own cargo workspace, no_std cdylibs for wasm32-unknown-unknown, built by `make build` into build/apps/<name>.wasm (the runtime's test apps, test-<name>, into build/apps/tests/<name>.wasm; testkit, the library they share)
 ```
 

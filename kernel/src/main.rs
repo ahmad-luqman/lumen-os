@@ -190,6 +190,7 @@ fn install_stacks() -> StackRange {
 extern "C" fn kmain_on_kernel_stack() -> ! {
     arch::fpu::init_cpu();
     arch::syscall::init_cpu();
+    time::init_tsc_aux();
     acpi::init();
     ktrace!(Kind::BootPhase, BootPhase::Acpi);
     // Sizing a BAR turns its device's decoding off for a moment: this runs
@@ -204,6 +205,7 @@ extern "C" fn kmain_on_kernel_stack() -> ! {
     let started = smp::start_all();
     ktrace!(Kind::BootPhase, BootPhase::Interrupts);
     time::init();
+    time::init_realtime();
     arch::irq::enable();
     info!(target: "irq", "interrupts on");
     time::sleep(10_000_000);
@@ -221,6 +223,7 @@ extern "C" fn kmain_on_kernel_stack() -> ! {
     }
     ktrace!(Kind::BootPhase, BootPhase::Time);
     smp::wait_online(started);
+    time::finish_vdso();
     sched::init();
     ktrace!(Kind::BootPhase, BootPhase::Smp);
     match boot::FRAMEBUFFER.get_response().and_then(|r| r.framebuffers().next()) {

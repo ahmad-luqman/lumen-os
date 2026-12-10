@@ -413,6 +413,7 @@ extern "C" fn ap_main() -> ! {
     arch::paging::check_pat();
     arch::fpu::init_cpu();
     arch::syscall::init_cpu();
+    time::init_tsc_aux();
     let lapic = arch::apic::lapic_id();
     assert_eq!(
         lapic,

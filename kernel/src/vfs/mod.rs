@@ -473,6 +473,8 @@ pub(crate) fn mount_ext4_with_outcome(
 /// the mounts that succeeded. `/dev/pts` and `/dev/shm` are devfs's fixed
 /// directories, present wherever `/dev` is mounted, on a read-only root too.
 pub fn init() {
+    #[cfg(feature = "ktest")]
+    REALTIME_ANCHOR_AT_INIT.store(crate::time::realtime_anchor_ready(), core::sync::atomic::Ordering::Relaxed);
     page_cache::init_limits();
     let tmpfs_quota_bytes = page_cache::tmpfs_default_quota_bytes();
     let mut devs = crate::blk::devices();
@@ -879,7 +881,7 @@ pub(crate) fn ktest_maps_line(fields: &str, name: &str) -> String {
 
 /// Whether `line` has the shape of a `/proc/<pid>/maps` line:
 /// `start-end perms offset major:minor inode`, then nothing or a name
-/// (`[heap]`, `[stack]` or an absolute path) after 73 characters, where Linux pads
+/// (`[heap]`, `[stack]`, `[vvar]`, `[vdso]` or an absolute path) after 73 characters, where Linux pads
 /// it (two spaces after the inode when the fields are wider). Addresses are
 /// 8 to 16 lowercase hex digits, as is the offset; the device numbers
 /// at least 2 each.
@@ -892,7 +894,7 @@ fn is_maps_line(line: &str) -> bool {
         None => (line, None),
     };
     if let Some(label) = label {
-        let named = matches!(label, "[heap]" | "[stack]") || label.starts_with('/');
+        let named = matches!(label, "[heap]" | "[stack]" | "[vvar]" | "[vdso]") || label.starts_with('/');
         if !named || line.len() - label.len() != fields.len().max(lumen_vm::maps::NAME_PAD - 1) + 2 {
             return false;
         }
@@ -2354,3 +2356,7 @@ pub(crate) enum WritePos {
     Append,
     Extend { start: u64, end: u64 },
 }
+
+/// Whether the realtime anchor was published when VFS initialization began.
+#[cfg(feature = "ktest")]
+pub(crate) static REALTIME_ANCHOR_AT_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

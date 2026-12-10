@@ -753,6 +753,13 @@ def run_audit(kernels: list[Path]) -> int:
         status = "ok" if not found else f"{len(found)} finding(s)"
         print(f"audit: {k}: {n_insns} instructions scanned, {status}")
         total += found
+    vdso = BUILD_DIR / "vdso" / "lumen-vdso.so"
+    dis = subprocess.check_output(
+        [objdump, "-d", "--no-show-raw-insn", "--x86-asm-syntax=att", str(vdso)], text=True
+    )
+    vdso_findings = check_vdso(vdso.read_bytes(), dis)
+    print(f"audit: {vdso}: {len(vdso_findings)} finding(s)")
+    total += vdso_findings
     crates = emit_kernel_ir()
     ir_result = check_crate_irs(crates, expected_kernels=len(KERNEL_BUILDS), nm=nm)
     ir_status = "ok" if not ir_result.findings else f"{len(ir_result.findings)} finding(s)"
@@ -777,3 +784,135 @@ def run_audit(kernels: list[Path]) -> int:
         return 1
     print(f"audit: passed ({platform.system()})")
     return 0
+
+
+VDSO_EXPORTS = tuple(
+    prefix + name
+    for name in ("clock_gettime", "gettimeofday", "time", "getcpu", "clock_getres")
+    for prefix in ("__vdso_", "")
+)
+
+
+def check_vdso(data: bytes, disassembly: str) -> list[Finding]:
+    """Validate the shipped ELF and instruction stream, including libc discovery data."""
+    import struct
+
+    findings = scan_disassembly(disassembly)
+    load_memsz = 0
+
+    def require(ok, message):
+        if not ok:
+            raise ValueError(message)
+
+    def unpack(fmt, offset):
+        require(0 <= offset <= len(data) - struct.calcsize(fmt), "truncated ELF structure")
+        return struct.unpack_from(fmt, data, offset)
+
+    def string(offset):
+        require(0 <= offset < len(data), "string outside ELF")
+        end = data.find(b"\0", offset)
+        require(end >= 0, "unterminated ELF string")
+        return data[offset:end].decode("ascii")
+
+    try:
+        require(len(data) <= 8192, "image exceeds two pages")
+        require(data[:7] == b"\x7fELF\x02\x01\x01", "not little-endian ELF64")
+        typ, machine, version, _, phoff, shoff, _, ehsize, phsize, phnum, shsize, shnum, _ = unpack(
+            "<HHIQQQIHHHHHH", 16
+        )
+        require(
+            (typ, machine, version, ehsize, phsize, shsize) == (3, 62, 1, 64, 56, 64),
+            "not x86-64 ET_DYN",
+        )
+        phdrs = [unpack("<IIQQQQQQ", phoff + i * phsize) for i in range(phnum)]
+        loads = [p for p in phdrs if p[0] == 1]
+        require(len(loads) == 1, "expected one PT_LOAD")
+        load = loads[0]
+        load_memsz = load[6]
+        require(
+            load[1] == 5 and load[2] == 0 and load[3] == 0, "PT_LOAD must map headers at zero, R+X"
+        )
+        require(load[5] <= load[6] <= 8192 and load[5] <= len(data), "invalid PT_LOAD bounds")
+        dynamic = [p for p in phdrs if p[0] == 2]
+        require(len(dynamic) == 1, "expected PT_DYNAMIC")
+        dyn = dynamic[0]
+        require(dyn[2] + dyn[5] <= load[5], "dynamic table outside load")
+        tags = dict(unpack("<qQ", off) for off in range(dyn[2], dyn[2] + dyn[5], 16))
+        require(
+            all(t in tags for t in (4, 5, 6, 0x6FFFFEF5, 0x6FFFFFF0, 0x6FFFFFFC)),
+            "missing hash/version/symbol dynamic tag",
+        )
+        require(not any(t in tags for t in (7, 17, 22, 23, 36)), "dynamic relocation tag")
+        require(not any(tags.get(t, 0) for t in (2, 8, 18, 35)), "dynamic relocations")
+        sections = [unpack("<IIQQQQIIQQ", shoff + i * shsize) for i in range(shnum)]
+        require(not any(s[1] in (4, 9, 19) and s[5] for s in sections), "relocation section")
+        symbols = [s for s in sections if s[1] == 11]
+        require(len(symbols) == 1 and symbols[0][9] == 24, "missing dynamic symbols")
+        sym = symbols[0]
+        require(unpack("<II", tags[4])[1] == sym[5] // 24, "hash symbol count mismatch")
+        require(sym[4] == tags[6], "dynamic symbol address mismatch")
+        versions = {}
+        offset = tags[0x6FFFFFFC]
+        seen = set()
+        while offset not in seen:
+            seen.add(offset)
+            ver, flags, index, _, hash_value, aux, next_def = unpack("<HHHHIII", offset)
+            require(ver == 1, "bad version definition")
+            name, _ = unpack("<II", offset + aux)
+            versions[index] = (string(tags[5] + name), hash_value, flags)
+            if not next_def:
+                break
+            offset += next_def
+        exports = {}
+        for i in range(1, sym[5] // 24):
+            name, info, _, section, value, _ = unpack("<IBBHQQ", sym[4] + i * 24)
+            require(section != 0, "undefined dynamic symbol")
+            name = string(tags[5] + name)
+            versym = unpack("<H", tags[0x6FFFFFF0] + 2 * i)[0]
+            if name in VDSO_EXPORTS:
+                require(info >> 4 in (1, 2) and info & 15 == 2, "export not a global/weak function")
+                require(
+                    versions.get(versym) == ("LINUX_2.6", 0x03AE75F6, 0),
+                    "export version is not LINUX_2.6",
+                )
+                require(0 < value < load[5], "export outside load")
+                exports[name] = value
+        require(set(exports) == set(VDSO_EXPORTS), "missing vDSO export")
+        require(
+            all(
+                exports[n] == exports["__vdso_" + n] for n in VDSO_EXPORTS if not n.startswith("__")
+            ),
+            "alias address differs",
+        )
+    except (ValueError, UnicodeError, struct.error) as error:
+        findings.append(Finding("vdso-elf", str(error)))
+
+    previous = None
+    instructions = 0
+    for line in disassembly.splitlines():
+        if line.endswith(">:"):
+            previous = None
+        match = INSN.match(line)
+        if not match:
+            continue
+        instructions += 1
+        _, mnemonic, operands = match.groups()
+        if mnemonic in ("rdtsc", "rdtscp") and previous != "lfence":
+            findings.append(Finding("vdso-fence", line.strip()))
+        if "(%rip)" in operands:
+            target = re.search(r"#\s*(?:0x)?([0-9a-fA-F]+)", operands)
+            if target is None or not (
+                0 <= int(target[1], 16) < load_memsz or int(target[1], 16) == 0xFFFFFFFFFFFFF000
+            ):
+                findings.append(Finding("vdso-vvar", line.strip()))
+        adjustment = re.search(r"\$(0x[0-9a-fA-F]+|\d+),\s*%rsp", operands)
+        if (
+            mnemonic in ("subq", "addq", "sub", "add")
+            and adjustment
+            and int(adjustment[1], 0) > 256
+        ):
+            findings.append(Finding("vdso-stack", line.strip()))
+        previous = mnemonic
+    if not instructions:
+        findings.append(Finding("vdso-code", "no instructions"))
+    return findings

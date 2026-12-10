@@ -24,8 +24,8 @@ pub use lumen_trace::kind::Resolution;
 use lumen_vfs::{AccessMode, DevId, Ino, OpenFile, OpenGuard, VfsError, VfsInode, VfsLock};
 use lumen_vm::maps::ImageRange;
 use lumen_vm::{
-    Backing, Brk, FileMapping, MMAP_TOP, MapPlace, PAGE_SIZE, Prot, StackBounds, USER_MAX, USER_MIN, USER_STACK_TOP,
-    VmError, VmLimits, Vma, VmaFlags, VmaMap, is_data_vma, vma_charged_len,
+    Backing, Brk, FileMapping, MMAP_TOP, MapPlace, PAGE_SIZE, Prot, SpecialKind, StackBounds, USER_MAX, USER_MIN,
+    USER_STACK_TOP, VmError, VmLimits, Vma, VmaFlags, VmaMap, is_data_vma, vma_charged_len,
 };
 
 const _: () = assert!(lumen_elf::stack::USER_STACK_TOP == lumen_vm::USER_STACK_TOP);
@@ -196,6 +196,8 @@ pub enum LayoutClash {
     InterpNotBelowStack,
     /// The main image and its interpreter overlap.
     ImagesOverlap,
+    /// An image overlaps the reserved vDSO range.
+    VdsoOverlap,
 }
 
 impl fmt::Display for LayoutClash {
@@ -203,6 +205,7 @@ impl fmt::Display for LayoutClash {
         f.write_str(match self {
             LayoutClash::MainOnStack => "the binary reaches the user stack or its guard page",
             LayoutClash::InterpNotBelowStack => "the interpreter is not below the user stack's guard page",
+            LayoutClash::VdsoOverlap => "the image overlaps the vDSO",
             LayoutClash::ImagesOverlap => "the binary and its interpreter overlap",
         })
     }
@@ -696,7 +699,9 @@ fn set_all_locked(inner: &mut AddressSpaceInner, locked: bool) {
     let mut cursor = USER_MIN;
     while let Some(vma) = next_vma(&inner.vmas, cursor, USER_MAX) {
         cursor = vma.end;
-        inner.vmas.set_flag(vma.start, vma.len(), VmaFlags::LOCKED, locked).expect("existing VMA");
+        if !matches!(vma.backing, Backing::Special { .. }) {
+            inner.vmas.set_flag(vma.start, vma.len(), VmaFlags::LOCKED, locked).expect("existing VMA");
+        }
     }
     sync_writable_vmas(inner);
 }
@@ -1594,6 +1599,7 @@ impl AddressSpace {
             lumen_vm::StackSize::DEFAULT,
             u64::MAX,
             None,
+            false,
         )
     }
 
@@ -1611,9 +1617,10 @@ impl AddressSpace {
         stack_size: lumen_vm::StackSize,
         rlimit_as: u64,
         budget: Option<Arc<MemBudget>>,
+        vdso: bool,
     ) -> Result<(Self, LoadedProgram), UserVmError> {
         // Validate the initial stack before allocating any page-table root.
-        let stack = StackPages::build(main, interp, argv, envp, execfn, random, stack_size)?;
+        let stack = StackPages::build(main, interp, argv, envp, execfn, random, stack_size, vdso)?;
         let space = Self::new_with_budget(budget)?;
         let prog = space.commit_loaded_elf(main, interp, &stack, rlimit_as)?;
         Ok((space, prog))
@@ -1861,7 +1868,7 @@ impl AddressSpace {
         let plan = LoadedElf::parse(image).map_err(UserVmError::from)?;
         let main =
             ElfImage { plan: &plan, source: &ImageSource::Bytes(alloc::borrow::Cow::Borrowed(image)), file: None };
-        let stack = StackPages::build(main, None, argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT)?;
+        let stack = StackPages::build(main, None, argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT, false)?;
         self.commit_loaded_elf(main, None, &stack, u64::MAX)
     }
 
@@ -1888,12 +1895,26 @@ impl AddressSpace {
 
         let main_ranges = main.plan.mapped_ranges();
         let interp_ranges = interp.map(|i| i.plan.mapped_ranges()).unwrap_or_default();
-        check_layout(&main_ranges, &interp_ranges, stack.bottom)?;
+        check_layout(&main_ranges, &interp_ranges, stack.bottom, stack.vdso)?;
         let mapped_ranges: alloc::vec::Vec<MappedRange> = main_ranges.into_iter().chain(interp_ranges).collect();
 
         let mut new_vmas = VmaMap::new();
         for range in &mapped_ranges {
             new_vmas.map_fixed_noreplace(range.start, range.end - range.start, perm_to_prot(range.perm))?;
+        }
+        if stack.vdso {
+            new_vmas.map(
+                MapPlace::FixedNoReplace(VVAR_BASE),
+                PAGE_SIZE,
+                Prot::READ,
+                Backing::Special { kind: SpecialKind::Vvar, offset: 0 },
+            )?;
+            new_vmas.map(
+                MapPlace::FixedNoReplace(VDSO_BASE),
+                VDSO_PAGES as u64 * PAGE_SIZE,
+                Prot::READ | Prot::EXEC,
+                Backing::Special { kind: SpecialKind::Vdso, offset: 0 },
+            )?;
         }
         new_vmas.map_stack(stack.bottom, USER_STACK_TOP - stack.bottom, Prot::READ | Prot::WRITE)?;
 
@@ -1960,6 +1981,15 @@ impl AddressSpace {
                 va_addr += PAGE_SIZE;
             }
             self.write_mapped_bytes_locked(stack_eager_start, stack_buf)?;
+            if stack.vdso {
+                for vma in new_vmas.iter().filter(|v| matches!(v.backing, Backing::Special { .. })) {
+                    let mut addr = vma.start;
+                    while addr < vma.end {
+                        self.map_special(vma, VirtAddr::new(addr).expect("user address"))?;
+                        addr += PAGE_SIZE;
+                    }
+                }
+            }
             Ok(())
         })();
 
@@ -1969,6 +1999,9 @@ impl AddressSpace {
                 self.unmap_range_locked(&mut inner, range.start, range.end);
             }
             self.unmap_range_locked(&mut inner, stack_eager_start, USER_STACK_TOP);
+            if stack.vdso {
+                self.unmap_range_locked(&mut inner, VVAR_BASE, MMAP_TOP);
+            }
             return Err(err);
         }
 
@@ -2776,7 +2809,7 @@ impl AddressSpace {
             Backing::SharedAnon { object_id, offset } => {
                 FutexKey::SharedAnon { object_id, offset: offset + addr - vma.start }
             }
-            Backing::Anonymous => anon,
+            Backing::Anonymous | Backing::Special { .. } => anon,
         };
         Ok(KeyResolution::Key(key))
     }
@@ -2980,6 +3013,15 @@ impl AddressSpace {
             }
         }
 
+        if matches!(vma.backing, Backing::Special { .. }) {
+            return match self.map_special(&vma, page_va) {
+                // Anon is the trace category for non-file refaults, including special frames.
+                Ok(()) => FaultResult::Resolved(Resolution::Anon),
+                Err(UserVmError::OutOfMemory) => FaultResult::OutOfMemory,
+                Err(UserVmError::Vm(VmError::NoMem)) => FaultResult::BudgetExceeded,
+                Err(_) => FaultResult::Invalid,
+            };
+        }
         if let Backing::File(fm) = vma.backing {
             let Some(_gate) = try_enter_file_gate(inner, fm.file_id, wait_gate) else {
                 return FaultResult::Retry;
@@ -3544,28 +3586,67 @@ impl AddressSpace {
     }
 
     /// Fill credential auxv values on a fresh, unpublished initial stack.
-    /// lumen-elf emits PHDR, PHENT, PHNUM, PAGESZ, ENTRY, optional BASE,
-    /// then UID, EUID, GID, EGID, SECURE. Keep these slots in that order.
-    pub(crate) fn set_exec_ids(
-        &self,
-        aux_start: u64,
-        has_base: bool,
-        result: &lumen_cred::ExecResult,
-    ) -> Result<(), UserVmError> {
+    /// Each of `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID` and `AT_SECURE` is
+    /// found by its key, never by position (the vector's layout changes:
+    /// `AT_SYSINFO_EHDR` and `AT_BASE` are optional), and must be present
+    /// exactly once before `AT_NULL`, or the call fails without writing.
+    pub(crate) fn set_exec_ids(&self, aux_start: u64, result: &lumen_cred::ExecResult) -> Result<(), UserVmError> {
+        use lumen_elf::stack::{AT_EGID, AT_EUID, AT_GID, AT_NULL, AT_SECURE, AT_UID};
+        /// More pairs than lumen-elf ever emits: a missing `AT_NULL` is an error.
+        const MAX_PAIRS: u64 = 64;
         let _inner = self.inner.lock();
         let c = &result.creds;
         let ids = [
-            c.visible_id(c.uids().real) as u64,
-            c.visible_id(c.uids().effective) as u64,
-            c.visible_id(c.gids().real) as u64,
-            c.visible_id(c.gids().effective) as u64,
-            u64::from(result.secure),
+            (AT_UID, c.visible_id(c.uids().real) as u64),
+            (AT_EUID, c.visible_id(c.uids().effective) as u64),
+            (AT_GID, c.visible_id(c.gids().real) as u64),
+            (AT_EGID, c.visible_id(c.gids().effective) as u64),
+            (AT_SECURE, u64::from(result.secure)),
         ];
-        for (i, id) in ids.iter().enumerate() {
-            self.write_mapped_bytes_locked(
-                aux_start + ((5 + usize::from(has_base) + i) * 16 + 8) as u64,
-                &id.to_ne_bytes(),
-            )?;
+        let mut slots = [None::<u64>; 5];
+        let mut terminated = false;
+        for pair in 0..MAX_PAIRS {
+            let at = aux_start + pair * 16;
+            let mut key = [0u8; 8];
+            self.read_mapped_bytes_locked(at, &mut key)?;
+            let key = u64::from_ne_bytes(key);
+            if key == AT_NULL {
+                terminated = true;
+                break;
+            }
+            if let Some(i) = ids.iter().position(|&(k, _)| k == key)
+                && slots[i].replace(at + 8).is_some()
+            {
+                return Err(UserVmError::InvalidArg);
+            }
+        }
+        if !terminated || slots.iter().any(Option::is_none) {
+            return Err(UserVmError::InvalidArg);
+        }
+        for (slot, &(_, id)) in slots.iter().zip(ids.iter()) {
+            self.write_mapped_bytes_locked(slot.expect("checked above"), &id.to_ne_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Copy already-mapped user bytes at `va` out of `self.root` via the HHDM.
+    fn read_mapped_bytes_locked(&self, mut va: u64, mut out: &mut [u8]) -> Result<(), UserVmError> {
+        while !out.is_empty() {
+            let page_start = lumen_vm::align_down_page(va);
+            let off = (va - page_start) as usize;
+            let chunk = (PAGE_SIZE as usize - off).min(out.len());
+            let page_va = VirtAddr::new(page_start).ok_or(UserVmError::InvalidArg)?;
+            let phys = match paging::walk_user(self.root, page_va).end() {
+                WalkEnd::Mapped(m) | WalkEnd::ProtNone(m) => m.phys,
+                _ => return Err(UserVmError::InvalidArg),
+            };
+            let src = super::phys_to_virt(phys.start()).as_ptr::<u8>();
+            let (head, tail) = out.split_at_mut(chunk);
+            // SAFETY: callers hold Lock 1; `phys` is a mapped user frame the
+            // HHDM maps readable, and off + chunk <= PAGE_SIZE.
+            unsafe { core::ptr::copy_nonoverlapping(src.add(off), head.as_mut_ptr(), chunk) };
+            out = tail;
+            va += chunk as u64;
         }
         Ok(())
     }
@@ -4041,6 +4122,7 @@ impl Drop for AddressSpace {
 /// bytes and `auxv`), built before any page table or frame is allocated.
 struct StackPages {
     bottom: u64,
+    vdso: bool,
     buf: alloc::vec::Vec<u8>,
     initial: InitialStack,
 }
@@ -4049,6 +4131,7 @@ impl StackPages {
     /// The stack for `main` and its interpreter: `AT_BASE` is the
     /// interpreter's load bias when there is one; `InvalidArg` unless an
     /// interpreter is given exactly when `main` names one.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         main: ElfImage<'_>,
         interp: Option<ElfImage<'_>>,
@@ -4057,12 +4140,14 @@ impl StackPages {
         execfn: &[u8],
         random: [u8; 16],
         stack_size: lumen_vm::StackSize,
+        vdso: bool,
     ) -> Result<Self, UserVmError> {
-        let auxv = match (main.plan.has_interp(), interp) {
+        let mut auxv = match (main.plan.has_interp(), interp) {
             (false, None) => AuxvInfo::from_loaded(main.plan),
             (true, Some(interp)) => AuxvInfo::from_loaded_with_interp(main.plan, interp.plan.load_bias),
             _ => return Err(UserVmError::InvalidArg),
         };
+        auxv.sysinfo_ehdr = vdso.then_some(VDSO_BASE);
         // Probe required initial stack bytes (and validate no interior NULs) without allocating.
         let required = match build_initial_stack(&mut [], USER_STACK_TOP, argv, envp, execfn, random, &auxv) {
             Err(StackBuildError::BufferTooSmall { required, .. }) => required,
@@ -4081,7 +4166,7 @@ impl StackPages {
         buf.resize(buf_len, 0);
         let initial = build_initial_stack(&mut buf, USER_STACK_TOP, argv, envp, execfn, random, &auxv)
             .map_err(UserVmError::Stack)?;
-        Ok(Self { buf, initial, bottom: stack_size.bottom() })
+        Ok(Self { buf, initial, bottom: stack_size.bottom(), vdso })
     }
 }
 
@@ -4089,7 +4174,15 @@ impl StackPages {
 /// page, the interpreter is not wholly below the guard page (ARCHITECTURE
 /// section 8), or the two overlap (each is already disjoint within itself),
 /// before anything is mapped.
-fn check_layout(main: &[MappedRange], interp: &[MappedRange], stack_bottom: u64) -> Result<(), UserVmError> {
+fn check_layout(
+    main: &[MappedRange],
+    interp: &[MappedRange],
+    stack_bottom: u64,
+    vdso: bool,
+) -> Result<(), UserVmError> {
+    if vdso && main.iter().chain(interp).any(|r| r.start < MMAP_TOP && VVAR_BASE < r.end) {
+        return Err(UserVmError::Layout(LayoutClash::VdsoOverlap));
+    }
     let stack_guard_bottom = stack_bottom - PAGE_SIZE;
     if main.iter().any(|a| a.end > stack_guard_bottom && a.start < USER_STACK_TOP) {
         return Err(UserVmError::Layout(LayoutClash::MainOnStack));
@@ -6328,9 +6421,23 @@ impl AddressSpace {
         if locked && inner.vmas.locked_bytes().saturating_add(extra) > limit {
             return Err(errno::ENOMEM);
         }
-        inner.vmas.set_flag(start, end - start, VmaFlags::LOCKED, locked).map_err(|_| errno::ENOMEM)?;
+        let mut cursor = start;
+        while let Some(vma) = next_vma(&inner.vmas, cursor, end) {
+            cursor = vma.end;
+            if !matches!(vma.backing, Backing::Special { .. }) {
+                let a = start.max(vma.start);
+                let b = end.min(vma.end);
+                inner.vmas.set_flag(a, b - a, VmaFlags::LOCKED, locked).map_err(|_| errno::ENOMEM)?;
+            }
+        }
         sync_writable_vmas(&mut inner);
-        if locked && !onfault && inner.vmas.overlapping(start, end).any(|v| v.prot.is_none()) {
+        if locked
+            && !onfault
+            && inner
+                .vmas
+                .overlapping(start, end)
+                .any(|v| v.prot.is_none() && !matches!(v.backing, Backing::Special { .. }))
+        {
             return Err(errno::ENOMEM);
         }
         Ok(())
@@ -6401,7 +6508,7 @@ impl AddressSpace {
                     return Err(errno::EINVAL);
                 }
                 match vma.backing {
-                    Backing::Anonymous => return Err(errno::EINVAL),
+                    Backing::Anonymous | Backing::Special { .. } => return Err(errno::EINVAL),
                     _ if !vma.backing.is_shared() || !vma.prot.write() => return Err(errno::EACCES),
                     Backing::SharedAnon { object_id, offset } => {
                         let offset = offset + cursor - vma.start;
@@ -6554,12 +6661,19 @@ impl AddressSpace {
             {
                 return Err(errno::EINVAL);
             }
+            if advice == general::MADV_DOFORK && matches!(vma.backing, Backing::Special { kind: SpecialKind::Vvar, .. })
+            {
+                return Err(errno::EINVAL);
+            }
             match advice {
                 general::MADV_DONTFORK | general::MADV_DOFORK => inner
                     .vmas
                     .set_flag(a, b - a, VmaFlags::DONTFORK, advice == general::MADV_DONTFORK)
                     .expect("mapped portion"),
                 general::MADV_DONTNEED | general::MADV_DONTNEED_LOCKED => {
+                    if matches!(vma.backing, Backing::Special { kind: SpecialKind::Vvar, .. }) {
+                        return Err(errno::EINVAL);
+                    }
                     // ELF file bytes were copied into anonymous pages; images
                     // only names them, so a refault would silently zero them.
                     // Keep those pages, including dirty data and partial BSS
@@ -6690,6 +6804,9 @@ impl AddressSpace {
         // zero charge into a full one and dodge RLIMIT_AS on moves that don't
         // grow (the growth check runs only when `new_len > old_len`).
         let mut source = *inner.vmas.find(old).ok_or(errno::EFAULT)?;
+        if matches!(source.backing, Backing::Special { .. }) {
+            return Err(errno::EINVAL);
+        }
         if inner.stack_bounds().uncommitted(&source, old) {
             return Err(errno::EFAULT);
         }
@@ -9574,6 +9691,316 @@ crate::ktest!(
             kassert_eq!(file_vm_leaf(&space, a + i * PAGE_SIZE).ok_or("source")?.phys, old[i as usize]);
             kassert!(file_vm_leaf(&space, b + i * PAGE_SIZE).is_none());
         }
+        space.teardown();
+        kassert_eq!(budget.charged(), 0);
+        Ok(())
+    }
+);
+
+/// The image and its read-only data page share permanent counted frames (#718).
+pub(crate) static VDSO_IMAGE: &[u8] = include_bytes!(env!("LUMEN_VDSO"));
+pub(crate) const VDSO_PAGES: usize = VDSO_IMAGE.len().div_ceil(PAGE_SIZE as usize);
+pub(crate) const VDSO_BASE: u64 = MMAP_TOP - (1 + VDSO_PAGES as u64) * PAGE_SIZE;
+pub(crate) const VVAR_BASE: u64 = VDSO_BASE - PAGE_SIZE;
+static SPECIAL_FRAMES: SpinLock<[Option<frame::UserFrame>; 3]> = SpinLock::new([const { None }; 3]);
+static VVAR_PTR: AtomicU64 = AtomicU64::new(0);
+
+/// Allocate the permanent, zero-padded image and data pages once at boot.
+pub(crate) fn init_vdso() {
+    const { assert!(VDSO_PAGES > 0 && VDSO_PAGES <= 2) };
+    let mut frames = SPECIAL_FRAMES.lock();
+    assert!(frames[0].is_none());
+    let pages = if cfg!(feature = "ktest") { 2 } else { VDSO_PAGES };
+    for i in 0..=pages {
+        let page = frame::alloc_user().expect("vDSO frame");
+        let ptr = super::phys_to_virt(page.frame().start()).as_mut_ptr::<u8>();
+        if i == 0 {
+            // SAFETY: this freshly zeroed frame is exclusively owned here,
+            // aligned for VvarData, and its counted reference is kept forever.
+            unsafe {
+                ptr.cast::<lumen_time::VvarData>().write(lumen_time::VvarData::new());
+            }
+            VVAR_PTR.store(ptr as u64, Ordering::Release);
+        } else if (i - 1) * (PAGE_SIZE as usize) < VDSO_IMAGE.len() {
+            let start = (i - 1) * PAGE_SIZE as usize;
+            let bytes = &VDSO_IMAGE[start..VDSO_IMAGE.len().min(start + PAGE_SIZE as usize)];
+            // SAFETY: the new frame is exclusively owned, the copy is bounded
+            // to one page, and the embedded image does not overlap it.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            }
+        }
+        frames[i] = Some(page);
+    }
+}
+
+/// The permanent data page, initialized before clock publication.
+pub(crate) fn vvar() -> &'static lumen_time::VvarData {
+    let ptr = VVAR_PTR.load(Ordering::Acquire);
+    assert_ne!(ptr, 0, "vvar before initialization");
+    // SAFETY: init_vdso published an initialized structure in a permanent frame;
+    // all subsequent accesses to its fields are atomic.
+    unsafe { &*(ptr as *const lumen_time::VvarData) }
+}
+
+impl AddressSpace {
+    /// Map one special leaf under Lock 1, taking a counted reference.
+    fn map_special(&self, vma: &Vma, va: VirtAddr) -> Result<(), UserVmError> {
+        let Backing::Special { kind, offset } = vma.backing else {
+            return Err(UserVmError::InvalidArg);
+        };
+        let index = ((va.as_u64() - vma.start + offset) / PAGE_SIZE) as usize + usize::from(kind == SpecialKind::Vdso);
+        let page = {
+            let frames = SPECIAL_FRAMES.lock();
+            let frame = frames.get(index).and_then(Option::as_ref).ok_or(UserVmError::InvalidArg)?;
+            // SAFETY: the permanent reference is protected by the frames lock.
+            // Special VMAs can never be writable.
+            unsafe { frame::UserFrame::share_leaf(frame.frame()) }.ok_or(UserVmError::InvalidArg)?
+        };
+        let mut reservation = self.reserve(1).map_err(map_error_vm)?;
+        // SAFETY: caller holds Lock 1, the leaf is absent, and the counted
+        // reference owns immutable special storage with the VMA's permissions.
+        unsafe { map_user_frame(self, va, page, prot_to_attrs(vma.prot), &mut reservation) }.map_err(map_error_vm)
+    }
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn test_vdso_mappings_and_lifetime() -> crate::ktest::TestResult {
+    use crate::user::copy_from_user;
+    use crate::{kassert, kassert_eq};
+    let clash = [MappedRange { start: VVAR_BASE, end: MMAP_TOP, perm: Perm::RX }];
+    kassert_eq!(check_layout(&clash, &[], USER_STACK_BOTTOM, true), Err(UserVmError::Layout(LayoutClash::VdsoOverlap)));
+    kassert_eq!(check_layout(&[], &clash, USER_STACK_BOTTOM, true), Err(UserVmError::Layout(LayoutClash::VdsoOverlap)));
+    kassert_eq!(check_layout(&clash, &[], USER_STACK_BOTTOM, false), Ok(()));
+    let clash = [MappedRange { start: VDSO_BASE, end: VDSO_BASE + PAGE_SIZE, perm: Perm::RX }];
+    kassert_eq!(check_layout(&clash, &[], USER_STACK_BOTTOM, true), Err(UserVmError::Layout(LayoutClash::VdsoOverlap)));
+    kassert_eq!(check_layout(&[], &clash, USER_STACK_BOTTOM, true), Err(UserVmError::Layout(LayoutClash::VdsoOverlap)));
+    let frames = {
+        let storage = SPECIAL_FRAMES.lock();
+        core::array::from_fn::<_, 3, _>(|i| storage[i].as_ref().unwrap().frame())
+    };
+    let counts = frames.map(frame::user_count);
+    let bytes = frames.map(|f| {
+        // SAFETY: the permanent frames remain live, and only atomic fields of
+        // vvar were written during boot, before any ktest starts.
+        unsafe { core::slice::from_raw_parts(super::phys_to_virt(f.start()).as_ptr::<u8>(), PAGE_SIZE as usize) }
+            .to_vec()
+    });
+    kassert!(bytes[0][core::mem::size_of::<lumen_time::VvarData>()..].iter().all(|&b| b == 0));
+    let last = VDSO_PAGES;
+    let used = VDSO_IMAGE.len() - (last - 1) * PAGE_SIZE as usize;
+    kassert!(bytes[last][used..].iter().all(|&b| b == 0));
+    let elf = build_relro_test_elf();
+    let plan = LoadedElf::parse(&elf).map_err(|_| "ELF")?;
+    let source = ImageSource::Bytes(alloc::borrow::Cow::Borrowed(&elf));
+    let (space, prog) = AddressSpace::from_images_with_stack(
+        ElfImage { plan: &plan, source: &source, file: None },
+        None,
+        &[],
+        &[],
+        b"vdso",
+        [0; 16],
+        lumen_vm::StackSize::DEFAULT,
+        u64::MAX,
+        None,
+        true,
+    )
+    .map_err(|_| "vDSO load")?;
+    let parent = Arc::new(space);
+    {
+        let _active = crate::sched::UserSpaceGuard::enter(parent.clone());
+        let mut aux = [0u8; 16];
+        kassert_eq!(copy_from_user(&mut aux, prog.aux_start(0, 0)), Ok(()));
+        kassert_eq!(u64::from_le_bytes(aux[..8].try_into().unwrap()), lumen_elf::stack::AT_SYSINFO_EHDR);
+        kassert_eq!(u64::from_le_bytes(aux[8..].try_into().unwrap()), VDSO_BASE);
+        kassert!(crate::user::copy_to_user(VVAR_BASE, &[1]).is_err());
+        kassert!(crate::user::copy_to_user(VDSO_BASE, &[1]).is_err());
+        kassert_eq!(parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DOFORK as i32), Err(errno::EINVAL));
+        // [vvar] and [vdso] only: the page below MMAP_TOP is unmapped, and mlock over a hole is ENOMEM.
+        let special_len = VDSO_BASE + VDSO_PAGES as u64 * PAGE_SIZE - VVAR_BASE;
+        kassert_eq!(parent.mlock(VVAR_BASE, special_len, true, special_len - 1), Err(errno::ENOMEM));
+        kassert_eq!(parent.mlock(VVAR_BASE, special_len, true, special_len), Ok(()));
+        kassert_eq!(parent.vm_status().locked_bytes, 0);
+        let ordinary_bytes = parent
+            .inner
+            .lock()
+            .vmas
+            .iter()
+            .filter(|v| !matches!(v.backing, Backing::Special { .. }))
+            .map(Vma::len)
+            .sum::<u64>();
+        kassert_eq!(parent.mlockall(true, false, ordinary_bytes), Err(errno::ENOMEM));
+        kassert_eq!(parent.vm_status().locked_bytes, 0);
+        kassert_eq!(parent.mlockall(true, false, ordinary_bytes + special_len), Ok(()));
+        kassert_eq!(parent.vm_status().locked_bytes, ordinary_bytes);
+        for addr in [VVAR_BASE, VDSO_BASE] {
+            kassert!(!parent.inner.lock().vmas.find(addr).unwrap().flags.contains(VmaFlags::LOCKED));
+        }
+        kassert_eq!(parent.madvise(VDSO_BASE, VDSO_BASE + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert!(parent.handle_page_fault(VDSO_BASE, 0).is_resolved());
+        parent.munlockall();
+        let maps = parent.format_maps_text();
+        kassert!(maps.lines().any(|l| l.contains("r-xp") && l.ends_with("[vdso]")));
+        kassert!(maps.lines().any(|l| l.contains("r--p") && l.ends_with("[vvar]")));
+        for (addr, attrs) in [(VVAR_BASE, (false, false)), (VDSO_BASE, (false, true))] {
+            let WalkEnd::Mapped(m) = paging::walk_user(parent.root, VirtAddr::new(addr).unwrap()).end() else {
+                return Err("missing special leaf");
+            };
+            kassert!(m.user && !m.shared);
+            kassert_eq!((m.writable, m.executable), attrs);
+            kassert_eq!(parent.mprotect(addr, PAGE_SIZE, Prot::WRITE), Err(UserVmError::Vm(VmError::Access)));
+            kassert_eq!(
+                parent.mremap(addr, PAGE_SIZE, PAGE_SIZE, 0, 0, u64::MAX, VmLimits::UNLIMITED),
+                Err(errno::EINVAL)
+            );
+        }
+        kassert_eq!(parent.mprotect(VVAR_BASE, PAGE_SIZE, Prot::EXEC), Err(UserVmError::Vm(VmError::Access)));
+        kassert_eq!(
+            parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DONTNEED as i32),
+            Err(errno::EINVAL)
+        );
+        let child = parent.fork_copy().map_err(|_| "fork")?;
+        for i in 0..=VDSO_PAGES {
+            kassert_eq!(frame::user_count(frames[i]), counts[i] + 2);
+        }
+        child.teardown();
+        drop(child);
+        kassert_eq!(parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DONTFORK as i32), Ok(()));
+        kassert_eq!(parent.madvise(VVAR_BASE, VVAR_BASE + PAGE_SIZE, general::MADV_DOFORK as i32), Err(errno::EINVAL));
+        kassert_eq!(parent.madvise(VDSO_BASE, VDSO_BASE + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert_eq!(frame::user_count(frames[1]), counts[1]);
+        kassert!(parent.handle_page_fault(VDSO_BASE, 0).is_resolved());
+        let mut header = [0u8; 4];
+        kassert_eq!(copy_from_user(&mut header, VDSO_BASE), Ok(()));
+        kassert_eq!(&header, b"\x7fELF");
+        // A synthetic two-page special VMA exercises split offsets even when
+        // the optimized production image fits on a single page. The ktest
+        // build reserves an additional zero frame for this case only.
+        const SYNTH: u64 = 0x6600_0000;
+        {
+            let mut inner = parent.inner.lock();
+            inner
+                .vmas
+                .map(
+                    MapPlace::FixedNoReplace(SYNTH),
+                    2 * PAGE_SIZE,
+                    Prot::READ,
+                    Backing::Special { kind: SpecialKind::Vdso, offset: 0 },
+                )
+                .map_err(|_| "synthetic mapping")?;
+        }
+        kassert!(parent.handle_page_fault(SYNTH + PAGE_SIZE, 0).is_resolved());
+        parent.munmap(SYNTH, PAGE_SIZE).map_err(|_| "split")?;
+        parent
+            .madvise(SYNTH + PAGE_SIZE, SYNTH + 2 * PAGE_SIZE, general::MADV_DONTNEED as i32)
+            .map_err(|_| "discard split")?;
+        kassert!(parent.handle_page_fault(SYNTH + PAGE_SIZE, 0).is_resolved());
+        let WalkEnd::Mapped(m) = paging::walk_user(parent.root, VirtAddr::new(SYNTH + PAGE_SIZE).unwrap()).end() else {
+            return Err("refault split");
+        };
+        kassert_eq!(m.phys, frames[2]);
+        parent.munmap(SYNTH + PAGE_SIZE, PAGE_SIZE).map_err(|_| "unmap split")?;
+        parent.munmap(VDSO_BASE, VDSO_PAGES as u64 * PAGE_SIZE).map_err(|_| "unmap image")?;
+    }
+    parent.teardown();
+    drop(parent);
+    for i in 0..3 {
+        kassert_eq!(frame::user_count(frames[i]), counts[i]);
+        // SAFETY: permanent frames, no writer after boot, as for the snapshot above.
+        let after = unsafe {
+            core::slice::from_raw_parts(super::phys_to_virt(frames[i].start()).as_ptr::<u8>(), PAGE_SIZE as usize)
+        };
+        kassert_eq!(after, bytes[i].as_slice());
+    }
+    Ok(())
+}
+
+crate::ktest!(
+    fn set_exec_ids_rejects_bad_auxv_without_writes() {
+        use crate::kassert_eq;
+        use lumen_elf::stack::{AT_EGID, AT_EUID, AT_GID, AT_NULL, AT_SECURE, AT_UID};
+        let elf = build_relro_test_elf();
+        let (space, program) = AddressSpace::from_elf(&elf, &[], &[], b"auxv", [0; 16]).map_err(|_| "ELF")?;
+        let result = lumen_cred::ExecResult {
+            creds: lumen_cred::Creds::root(),
+            secure: true,
+            dumpable: true,
+            clear_pdeathsig: false,
+        };
+        let at = program.rsp - 2048;
+        for bad in 0..3 {
+            let mut bytes = [0xa5u8; 64 * 16];
+            let keys: &[u64] = if bad == 0 {
+                &[AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE, AT_UID, AT_NULL]
+            } else {
+                &[AT_UID, AT_EUID, AT_GID, AT_EGID, AT_SECURE, AT_NULL]
+            };
+            for (i, &key) in keys.iter().enumerate() {
+                let key = match (bad, i) {
+                    (1, 4) => 0x1234,
+                    (2, 5) => 0x1234,
+                    _ => key,
+                };
+                bytes[i * 16..i * 16 + 8].copy_from_slice(&key.to_ne_bytes());
+            }
+            {
+                let _inner = space.inner.lock();
+                space.write_mapped_bytes_locked(at, &bytes).map_err(|_| "write auxv")?;
+            }
+            kassert_eq!(space.set_exec_ids(at, &result), Err(UserVmError::InvalidArg));
+            let mut after = [0u8; 64 * 16];
+            {
+                let _inner = space.inner.lock();
+                space.read_mapped_bytes_locked(at, &mut after).map_err(|_| "read auxv")?;
+            }
+            kassert_eq!(after, bytes);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn vdso_refault_exhausted_budget_returns_enomem() {
+        use crate::{kassert, kassert_eq};
+        let budget = Arc::new(MemBudget::new(721, 1024));
+        let elf = build_relro_test_elf();
+        let plan = LoadedElf::parse(&elf).map_err(|_| "ELF")?;
+        let source = ImageSource::Bytes(alloc::borrow::Cow::Borrowed(&elf));
+        let (space, _) = AddressSpace::from_images_with_stack(
+            ElfImage { plan: &plan, source: &source, file: None },
+            None,
+            &[],
+            &[],
+            b"vdso-budget",
+            [0; 16],
+            lumen_vm::StackSize::DEFAULT,
+            u64::MAX,
+            Some(budget.clone()),
+            true,
+        )
+        .map_err(|_| "budgeted vDSO load")?;
+        // Model other users of the same sandbox budget holding all remaining pages.
+        let held = budget.try_charge(budget.limit_pages - budget.charged()).map_err(|_| "exhaust budget")?;
+        kassert_eq!(budget.charged(), budget.limit_pages);
+        kassert_eq!(space.madvise(VDSO_BASE, VDSO_BASE + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert!(file_vm_leaf(&space, VDSO_BASE).is_none());
+        // Discard refunds its leaf; another reservation consumes that credit before refault.
+        let refunded = budget.try_charge(budget.limit_pages - budget.charged()).map_err(|_| "consume refund")?;
+        let low_water = frame::LowWaterGuard::reset();
+        let before = frame::free_frames();
+        kassert_eq!(space.handle_page_fault(VDSO_BASE, 0), FaultResult::BudgetExceeded);
+        kassert_eq!(
+            space.madvise(VDSO_BASE, VDSO_BASE + PAGE_SIZE, general::MADV_POPULATE_READ as i32),
+            Err(errno::ENOMEM)
+        );
+        kassert_eq!(budget.charged(), budget.limit_pages);
+        kassert_eq!(frame::free_frames(), before);
+        kassert_eq!(frame::counts().min_free, before);
+        kassert!(file_vm_leaf(&space, VDSO_BASE).is_none());
+        drop(low_water);
+        drop(refunded);
+        drop(held);
+        kassert!(space.handle_page_fault(VDSO_BASE, 0).is_resolved());
         space.teardown();
         kassert_eq!(budget.charged(), 0);
         Ok(())
