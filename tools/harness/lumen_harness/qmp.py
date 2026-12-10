@@ -134,7 +134,9 @@ class QmpClient:
         Events before the greeting are kept on `events`; waiting for the
         greeting shares the connect deadline, with a per-read floor of
         min(timeout, 1 second). A connected socket always gets one greeting
-        read, even if connecting used up the deadline.
+        read, even if connecting used up the deadline: a late connect leaves
+        the greeting at least that floor. The capabilities handshake then
+        gets `timeout` per read.
 
         If `stop` is given, it is checked only between failed connect attempts
         (`FileNotFoundError` or `ConnectionRefusedError`); when it returns true,

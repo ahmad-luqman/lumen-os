@@ -936,8 +936,9 @@ pub fn write_recent(w: &mut dyn fmt::Write, n: u64, indent: &str) -> fmt::Result
     write_recent_until(w, ring, n, indent, ring.written())
 }
 
-/// Print a ring's newest `n` events with `indent`, then the count line using
-/// counts captured before any output. `written` and `dropped` are read back
+/// Print a capacity note first if `n` exceeds the ring's capacity, then the
+/// newest `n` events as of that snapshot with `indent`, then the count line.
+/// The snapshot is captured before any output: `written` and `dropped` are read back
 /// to back, not atomically. Later claims cannot extend the printed range or
 /// the summary; overwritten or unfinished slots still produce gap lines.
 /// Lock-free and allocation-free, including on the crash path.
@@ -1047,7 +1048,7 @@ crate::ktest!(
     fn events_recorded_in_order() {
         use crate::{kassert, kassert_eq};
         let ring = ring();
-        let start = ring.written();
+        let (start, dropped) = (ring.written(), ring.dropped());
         for i in 0..3u64 {
             crate::ktrace!(Kind::Test, 0x7e57, i, i * 2);
         }
@@ -1065,7 +1066,7 @@ crate::ktest!(
             found += 1;
         }
         kassert_eq!(found, 3);
-        kassert_eq!(ring.dropped(), 0);
+        kassert_eq!(ring.dropped(), dropped);
         Ok(())
     }
 );
@@ -1279,8 +1280,8 @@ crate::ktest!(
         unsafe { core::arch::asm!("int3") };
         log::info!(target: "tracetst", "a log line for the trace test");
         let mut events = (start..ring.written()).filter_map(|seq| ring.read(seq));
-        let exception = events.clone().find(|e| e.kind == Kind::Exception as u16).ok_or("no exception event")?;
-        kassert_eq!(exception.args[0], 3);
+        let exception =
+            events.clone().find(|e| e.kind == Kind::Exception as u16 && e.args[0] == 3).ok_or("no exception event")?;
         let log = events.find(|e| e.kind == Kind::Log as u16 && e.args[1] == u64::from_le_bytes(*b"tracetst"));
         let log = log.ok_or("no log event")?;
         kassert_eq!(log.args[0], log::Level::Info as u64);
@@ -1655,13 +1656,14 @@ crate::ktest!(
         // ring's new events are of the old kinds, none dropped; the boot
         // timeline reads the same text as before (if it was complete: once
         // the main ring has wrapped since boot it is unavailable either
-        // way, and only that is compared); and the crash report's view of
-        // this CPU's ring (`write_recent_until`) still reaches back to a marker
+        // way, and only that is compared); and the script's view of
+        // this CPU's ring (`write_recent`) still reaches back to a marker
         // recorded before the load.
         use core::fmt::Write;
 
         use crate::{kassert, kassert_eq};
         const MARK: u64 = 0x5a7a;
+        const SLACK: u64 = 64;
         let mut out = ring_buffer();
         let text_of = |t: &Timeline| {
             let mut b = alloc::string::String::new();
@@ -1708,20 +1710,42 @@ crate::ktest!(
             crate::ktest::diag(format_args!("the boot timeline was already unavailable: {before}"));
             kassert!(!after.is_complete());
         }
-        // The crash report prints the newest events; ask for all since the
-        // marker (still well inside the ring) and find it first.
+        // Leave room for preemption between measuring the window and
+        // write_recent taking its own snapshot. Older lines must be events,
+        // not gaps; using an X-ray ring or another CPU's ring loses the marker.
         let head = RINGS[me].written();
         let since_mark = head - mark;
-        kassert!(since_mark < EVENTS as u64);
+        kassert!(since_mark + SLACK < EVENTS as u64);
         let mut text = alloc::string::String::new();
-        write_recent_until(&mut text, &RINGS[me], since_mark, "", head).map_err(|_| "write_recent_until failed")?;
-        let first = text.lines().next().unwrap_or("");
+        write_recent(&mut text, since_mark + SLACK, "").map_err(|_| "write_recent failed")?;
         let mut want = alloc::string::String::new();
         let _ = write!(want, "#{mark:<6}");
-        if !(first.starts_with(want.as_str()) && first.contains("test") && first.contains("0x5a7a")) {
-            crate::ktest::diag(format_args!("first of {since_mark}: {first:?}"));
-            return Err("the crash report's events don't reach back to the marker");
+        let mut found = false;
+        for line in text.lines() {
+            kassert!(line.contains(" tsc="));
+            if line.starts_with(want.as_str()) && line.contains("test") && line.contains("0x5a7a") {
+                found = true;
+                break;
+            }
+            let seq = line.strip_prefix('#').and_then(|s| s.split_whitespace().next()).ok_or("no sequence")?;
+            let seq = seq.parse::<u64>().map_err(|_| "bad sequence")?;
+            kassert!(seq < mark);
         }
+        kassert!(found);
+
+        // Pin the newest event too: the old marker alone cannot detect a
+        // head one event behind. Interrupts off keep this CPU's head fixed;
+        // Buf formats one event without allocation or blocking.
+        let (newest, last) = {
+            let _off = arch::irq::push_off();
+            let newest = RINGS[me].written() - 1;
+            let mut last = crate::ktest::Buf::new();
+            write_recent(&mut last, 1, "").map_err(|_| "write_recent failed")?;
+            (newest, last)
+        };
+        let mut want = crate::ktest::Buf::new();
+        let _ = write!(want, "#{newest:<6} tsc=");
+        kassert!(last.as_str().starts_with(want.as_str()));
         Ok(())
     }
 );

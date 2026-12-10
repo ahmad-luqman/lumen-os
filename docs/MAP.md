@@ -413,7 +413,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `write_report` (#709: `shell/commands.rs` and `crash.rs`'s event lists and
   claimed/dropped summaries share counts captured before output, with the
   crash events indented; `write_recent_until` bounds the list,
-  `write_recent` keeps the script interface;
+  `write_recent` keeps the script interface, covered by
+  `xray_events_leave_the_main_ring_alone`'s marker and newest-event checks;
   `trace_claimed_count_matches_printed_events` records from the output sink), the boot timeline
   (`Timeline`), X-ray's rings (#198: one per CPU; typed recorders for run-queue
   changes, handled device interrupts and `SpinLock`s that waited; `read`: any ring
@@ -2305,9 +2306,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `qmp.py` (`QmpClient.connect`'s `stop` abort hook for early-exit probes, #533;
   #710: events before the greeting and during capabilities retained; greeting
   reads share the original connect deadline with a min(timeout, 1 second)
-  floor, including one read after a late connect; other greetings rejected,
-  non-object replies break the client; socketpair regressions in
-  `tests/harness/test_qmp.py`), `tap.py`, `image.py`,
+  floor, including one read after a late connect; capabilities then gets
+  `timeout` per read; other greetings rejected, non-object replies break the
+  client; socketpair regressions in `tests/harness/test_qmp.py`, including
+  sub-second and post-event floors with a module-local fake clock, mapped in
+  `tests/features/harness.toml`), `tap.py`, `image.py`,
   `audit.py` (also checks `.lumen_fixup_nofault`, #373, requires smoltcp
   crate-root definitions in each ELF and crate IR through
   `check_smoltcp_symbols`/`check_smoltcp_ir`, #459, and emits and checks LLVM

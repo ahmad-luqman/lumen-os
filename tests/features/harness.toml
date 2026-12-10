@@ -574,3 +574,17 @@ tests = [
     "harness:test_ci_config::test_scenario_shard_checker_reports_input_errors[*]",
     "harness:test_ci_config::test_empty_scenario_shard_exits_five[*]",
 ]
+
+[[feature]]
+name = "Harness: QMP connect keeps events before the greeting and during capabilities, rejects other greetings and non-object replies, and reads the greeting within one deadline with a min(timeout, 1 s) floor (#710)"
+milestone = "M2"
+tests = [
+    "harness:test_qmp::test_qmp_connect_skips_events_before_the_greeting",
+    "harness:test_qmp::test_qmp_connect_rejects_junk_before_the_greeting[*]",
+    "harness:test_qmp::test_qmp_connect_greeting_uses_one_deadline",
+    "harness:test_qmp::test_qmp_connect_reads_a_queued_greeting_after_the_deadline[*]",
+    "harness:test_qmp::test_qmp_connect_greeting_keeps_the_read_floor_after_an_event",
+    "harness:test_qmp::test_qmp_connect_silent_greeting_times_out",
+    "harness:test_qmp::test_qmp_non_object_reply_breaks_the_client[*]",
+    "harness:test_qmp::test_qmp_connect_rejects_non_object_greetings[*]",
+]

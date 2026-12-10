@@ -8,6 +8,7 @@ import tempfile
 import time
 from itertools import chain, repeat
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
@@ -245,25 +246,62 @@ def test_qmp_connect_greeting_uses_one_deadline(connecting_socket, monkeypatch):
     # still stop reading it; no wall-clock sleeps or timing tolerances.
     times = chain([0.0, 1.0, 3.0, 5.0], repeat(99.0))
     with monkeypatch.context() as clock:
-        clock.setattr("lumen_harness.qmp.time.monotonic", lambda: next(times))
+        clock.setattr(
+            "lumen_harness.qmp.time",
+            SimpleNamespace(monotonic=lambda: next(times), sleep=time.sleep),
+        )
         with pytest.raises(QmpTimeout, match="QMP greeting timed out"):
             QmpClient.connect(Path("fake.sock"), timeout=5)
     assert sock.settimeout.call_args_list == [call(5), call(4.0), call(2.0)]
     sock.close.assert_called_once()
 
 
-@pytest.mark.parametrize("now", [5.0, 5.1])
+@pytest.mark.parametrize(
+    "timeout, now, expected",
+    [
+        (5, 5.0, [call(5), call(1.0), call(5)]),
+        (5, 5.1, [call(5), call(1.0), call(5)]),
+        (0.5, 0.5, [call(0.5)] * 3),
+    ],
+)
 def test_qmp_connect_reads_a_queued_greeting_after_the_deadline(
-    connecting_socket, monkeypatch, now
+    connecting_socket, monkeypatch, timeout, now, expected
 ):
     sock, qemu = connecting_socket
     qemu.sendall(b'{"QMP": {"capabilities": []}}\n{"return": {}}\n')
     times = chain([0.0, now], repeat(99.0))
     with monkeypatch.context() as clock:
-        clock.setattr("lumen_harness.qmp.time.monotonic", lambda: next(times))
+        clock.setattr(
+            "lumen_harness.qmp.time",
+            SimpleNamespace(monotonic=lambda: next(times), sleep=time.sleep),
+        )
+        client = QmpClient.connect(Path("fake.sock"), timeout=timeout)
+    try:
+        # The short timeout kills an unconditional one-second floor.
+        assert sock.settimeout.call_args_list == expected
+        assert json.loads(_sent(qemu)) == {"execute": "qmp_capabilities"}
+    finally:
+        client.close()
+
+
+def test_qmp_connect_greeting_keeps_the_read_floor_after_an_event(connecting_socket, monkeypatch):
+    sock, qemu = connecting_socket
+    qemu.sendall(
+        b'{"event": "RESUME"}\n{"QMP": {"capabilities": []}}\n{"event": "RESUME"}\n{"return": {}}\n'
+    )
+    # The first event leaves 0.1 s for the greeting, which must get the
+    # one-second floor. The second event arrives during capabilities.
+    times = chain([0.0, 1.0, 4.9, 5.0], repeat(99.0))
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "lumen_harness.qmp.time",
+            SimpleNamespace(monotonic=lambda: next(times), sleep=time.sleep),
+        )
         client = QmpClient.connect(Path("fake.sock"), timeout=5)
     try:
-        assert sock.settimeout.call_args_list == [call(5), call(1.0), call(5)]
+        # Kills a floor applied only to the first greeting read.
+        assert sock.settimeout.call_args_list == [call(5), call(4.0), call(1.0), call(5)]
+        assert client.events == [{"event": "RESUME"}, {"event": "RESUME"}]
         assert json.loads(_sent(qemu)) == {"execute": "qmp_capabilities"}
     finally:
         client.close()
