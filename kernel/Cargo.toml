@@ -39,6 +39,7 @@ lumen-input.workspace = true
 lumen-mm.workspace = true
 lumen-net = { path = "../crates/lumen-net" }
 lumen-pci.workspace = true
+lumen-part = { path = "../crates/lumen-part" }
 lumen-perf.workspace = true
 lumen-pipe.workspace = true
 lumen-png.workspace = true

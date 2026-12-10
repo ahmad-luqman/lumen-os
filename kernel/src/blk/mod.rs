@@ -4,12 +4,15 @@
 pub mod snap;
 mod virtio_blk;
 
+use crate::sync::{SleepMutex, SpinLock};
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use lumen_bcache::{BlockCache, BlockCacheStats, BlockError, BlockInfo, DEFAULT_CAPACITY};
+use lumen_pci::PciAddr;
 
 use lumen_bcache::{BlockDevice, SECTOR_SIZE};
 use lumen_shell::pipe::{self, Align, Column, Kind, Value};
@@ -17,24 +20,196 @@ use lumen_shell::pipe::{self, Align, Column, Kind, Value};
 use crate::shell::{Ctx, sysinfo, write_in_chunks};
 
 pub use snap::SnapDevice;
-#[allow(unused_imports, reason = "public block subsystem API for VFS (#253)")]
-pub use virtio_blk::{BlkEntry, MAX_BLK_DEVICES, VirtioBlkDevice};
-pub use virtio_blk::{DRIVER, device, devices, replace_cache};
+pub use virtio_blk::DRIVER;
 
-/// Devices isolated from raw `blk write`: snapshot stores and any snapshotted
-/// volume's base device (#655).
-static WRITE_PROTECTED: [AtomicBool; MAX_BLK_DEVICES] = [const { AtomicBool::new(false) }; MAX_BLK_DEVICES];
-
-/// Mark or unmark logical device `id` as isolated from `blk write`.
-pub fn set_write_protected(id: usize, protected: bool) {
-    if let Some(slot) = WRITE_PROTECTED.get(id) {
-        slot.store(protected, Ordering::Release);
-    }
+/// A live block device, including failure reporting independent of its bus.
+pub trait RegisteredBlock: BlockDevice {
+    fn is_failed(&self) -> bool;
 }
 
-/// Whether `blk write` must refuse logical device `id`.
+/// Device transport or the parent and GPT index of a partition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlkKind {
+    Virtio,
+    #[allow(dead_code, reason = "native NVMe driver follows groundwork")]
+    Nvme,
+    Partition {
+        parent: usize,
+        index: u32,
+    },
+}
+
+pub type BlkAddr = lumen_part::BlkAddr<PciAddr>;
+
+type Cache = Arc<SleepMutex<BlockCache<Arc<dyn BlockDevice>>>>;
+
+/// Registered disk or partition with a stable id and optional independent cache.
+#[derive(Clone)]
+pub struct BlkEntry {
+    pub id: usize,
+    pub kind: BlkKind,
+    pub addr: BlkAddr,
+    pub dev: Arc<dyn RegisteredBlock>,
+    pub guid: Option<lumen_part::Guid>,
+    /// #349 cache seam: expose only stats or ownership transfer, so VFS mounts
+    /// the cache behind the volume's LatchedCache seam without bypassing it.
+    cache: Option<Cache>,
+    protected: bool,
+    scan_failed: bool,
+}
+impl BlkEntry {
+    pub fn stats(&self) -> Option<BlockCacheStats> {
+        self.cache.as_ref().map(|c| c.lock().stats())
+    }
+    pub fn into_cache(self) -> Option<Cache> {
+        self.cache
+    }
+    pub fn mountable(&self) -> bool {
+        self.cache.is_some()
+    }
+    pub fn parent(&self) -> usize {
+        match self.kind {
+            BlkKind::Partition { parent, .. } => parent,
+            _ => self.id,
+        }
+    }
+}
+static REGISTRY: SpinLock<Vec<BlkEntry>> = SpinLock::new(Vec::new());
+
+pub fn devices() -> Vec<BlkEntry> {
+    REGISTRY.lock().clone()
+}
+pub fn device(id: usize) -> Option<Arc<dyn RegisteredBlock>> {
+    REGISTRY.lock().get(id).map(|e| e.dev.clone())
+}
+pub fn replace_cache(id: usize, cache: Cache) {
+    let mut incoming = Some(cache);
+    let old = { REGISTRY.lock().get_mut(id).and_then(|e| core::mem::replace(&mut e.cache, incoming.take())) };
+    drop(old);
+    drop(incoming);
+}
+pub fn set_write_protected(id: usize, protected: bool) {
+    if let Some(e) = REGISTRY.lock().get_mut(id) {
+        e.protected = protected;
+    }
+}
 pub fn is_write_protected(id: usize) -> bool {
-    WRITE_PROTECTED.get(id).is_some_and(|slot| slot.load(Ordering::Acquire))
+    REGISTRY.lock().get(id).is_some_and(|e| e.protected)
+}
+
+/// Scan outside the registry lock, then publish the disk and all children atomically.
+pub fn register(kind: BlkKind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock>) -> Result<usize, BlockError> {
+    let info = dev.info();
+    let mut sector = vec![0; info.sector_size as usize];
+    let mut warnings = Vec::new();
+    let scan = lumen_part::scan(
+        info.sector_count,
+        &mut sector,
+        |lba, buf| dev.read_sectors(lba, buf).map_err(|_| lumen_part::Error::Io),
+        |w| warnings.push(w),
+    );
+    let scan_error = scan.as_ref().err().copied();
+    let io_failed = scan_error == Some(lumen_part::Error::Io);
+    let table = scan.ok().flatten();
+    let make_cache = |d: Arc<dyn RegisteredBlock>| -> Result<Cache, BlockError> {
+        Ok(Arc::new(SleepMutex::new(BlockCache::new(d as Arc<dyn BlockDevice>, DEFAULT_CAPACITY)?)))
+    };
+    let cache = if table.is_none() && !io_failed { Some(make_cache(dev.clone())?) } else { None };
+    let mut children = Vec::new();
+    if let Some(t) = &table {
+        for p in &t.partitions[..t.len] {
+            let child: Arc<dyn RegisteredBlock> =
+                Arc::new(PartitionDevice { parent: dev.clone(), start: p.first, len: p.last - p.first + 1 });
+            let cache = make_cache(child.clone())?;
+            children.push((*p, child, cache));
+        }
+    }
+    let id = {
+        let mut registry = REGISTRY.lock();
+        let id = registry.len();
+        registry.push(BlkEntry { id, kind, addr, dev, guid: None, cache, protected: false, scan_failed: io_failed });
+        for (p, dev, cache) in children {
+            let child_id = registry.len();
+            registry.push(BlkEntry {
+                id: child_id,
+                kind: BlkKind::Partition { parent: id, index: p.index },
+                addr: BlkAddr { partition: p.index, ..addr },
+                dev,
+                guid: Some(p.guid),
+                cache: Some(cache),
+                protected: false,
+                scan_failed: false,
+            });
+        }
+        id
+    };
+    if let Some(error) = scan_error {
+        if io_failed {
+            log::warn!(target: "blk", "blk{id}: GPT read failed ({error:?}); disk protected, no cache");
+        } else {
+            log::warn!(target: "blk", "blk{id}: GPT rejected ({error:?}); using whole disk");
+        }
+    }
+    if let Some(t) = table
+        && let Some(error) = t.primary_error
+    {
+        log::warn!(target: "blk", "blk{id}: GPT primary header bad ({error:?}); using the backup");
+    }
+    for warning in warnings {
+        use lumen_part::Warning;
+        match warning {
+            Warning::Invalid(n) => log::warn!(target: "blk", "blk{id}: GPT entry {n} skipped (invalid extent or GUID)"),
+            Warning::Duplicate(n) => log::warn!(target: "blk", "blk{id}: GPT entry {n} skipped (duplicate GUID)"),
+            Warning::Overlap(n) => log::warn!(target: "blk", "blk{id}: GPT entry {n} skipped (overlap)"),
+            Warning::Ignored(k) => log::warn!(target: "blk", "blk{id}: {k} partitions past the first 8 ignored"),
+            Warning::AlternateLba => {
+                log::warn!(target: "blk", "blk{id}: GPT alternate LBA differs from the expected header")
+            }
+            Warning::EntriesBeyond128 => log::warn!(target: "blk", "blk{id}: GPT entries past 128 are not parsed"),
+        }
+    }
+    Ok(id)
+}
+
+/// A checked sector view of a parent device; it never acquires a parent's cache.
+pub struct PartitionDevice {
+    parent: Arc<dyn RegisteredBlock>,
+    start: u64,
+    len: u64,
+}
+impl PartitionDevice {
+    fn offset(&self, lba: u64, bytes: usize) -> Result<u64, BlockError> {
+        let size = self.parent.info().sector_size as usize;
+        if bytes == 0 || size == 0 || !bytes.is_multiple_of(size) {
+            return Err(BlockError::Unaligned);
+        }
+        if lba.checked_add((bytes / size) as u64).is_none_or(|end| end > self.len) {
+            return Err(BlockError::OutOfRange);
+        }
+        self.start.checked_add(lba).ok_or(BlockError::OutOfRange)
+    }
+}
+impl BlockDevice for PartitionDevice {
+    fn info(&self) -> BlockInfo {
+        BlockInfo { sector_count: self.len, ..self.parent.info() }
+    }
+    fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        self.parent.read_sectors(self.offset(lba, buf.len())?, buf)
+    }
+    fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        if self.info().read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        self.parent.write_sectors(self.offset(lba, buf.len())?, buf)
+    }
+    fn flush(&self) -> Result<(), BlockError> {
+        self.parent.flush()
+    }
+}
+impl RegisteredBlock for PartitionDevice {
+    fn is_failed(&self) -> bool {
+        self.parent.is_failed()
+    }
 }
 
 /// Usage string for the `blk` shell command (matching `Command::usage`).
@@ -57,10 +232,11 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-/// `blk`'s records table: one row per bound block device.
+/// `blk`'s records table: one row per registered whole disk or partition, including cacheless GPT parents.
 pub fn table() -> pipe::Table {
-    const COLUMNS: [Column; 9] = [
+    const COLUMNS: [Column; 10] = [
         Column::new("id", Kind::Int, Align::Right, 2),
+        Column::new("kind", Kind::Text, Align::Left, 6),
         Column::new("addr", Kind::Text, Align::Left, 12),
         Column::new("sectors", Kind::Int, Align::Right, 7),
         Column::new("size", Kind::Text, Align::Right, 8),
@@ -84,14 +260,19 @@ pub fn table() -> pipe::Table {
         };
         t.push(vec![
             sysinfo::int(entry.id),
-            Value::Text(format!("{}", entry.dev.addr())),
+            sysinfo::text(match entry.kind {
+                BlkKind::Virtio => "virtio",
+                BlkKind::Nvme => "nvme",
+                BlkKind::Partition { .. } => "part",
+            }),
+            Value::Text(format!("{}", entry.addr)),
             sysinfo::int(info.sector_count),
             Value::Text(format_size(bytes)),
             sysinfo::text(mode),
             sysinfo::text(if info.flush_supported { "yes" } else { "no" }),
-            sysinfo::int(stats.hits),
-            sysinfo::int(stats.misses),
-            sysinfo::int(stats.dirty),
+            stats.map_or(sysinfo::DASH, |s| sysinfo::int(s.hits)),
+            stats.map_or(sysinfo::DASH, |s| sysinfo::int(s.misses)),
+            stats.map_or(sysinfo::DASH, |s| sysinfo::int(s.dirty)),
         ]);
     }
     t
@@ -188,6 +369,19 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let Some(dev) = device(id) else {
                 return ctx.fail(format_args!("blk write: no device {id}"));
             };
+            let refusal = {
+                let registry = REGISTRY.lock();
+                registry.get(id).filter(|e| e.cache.is_none()).map(|e| {
+                    if e.scan_failed {
+                        "was unreadable at registration and is protected"
+                    } else {
+                        "is a GPT parent and is protected"
+                    }
+                })
+            };
+            if let Some(why) = refusal {
+                return ctx.fail(format_args!("blk write: blk{id} {why}"));
+            }
             if is_write_protected(id) {
                 return ctx.fail(format_args!("blk write: blk{id} is protected by the snapshot store"));
             }
@@ -291,7 +485,7 @@ crate::ktest!(
         kassert_eq!(&got[..], &payload[..]);
 
         // The registry's entry for the bound device reports its cache.
-        kassert!(devices().iter().any(|e| e.id == 0 && e.stats().capacity > 0));
+        kassert!(devices().iter().any(|e| e.id == 0 && e.stats().is_some_and(|s| s.capacity > 0)));
 
         kassert_eq!(crate::virtio::outstanding_runs(), before_runs);
         Ok(())
@@ -353,7 +547,8 @@ crate::ktest!(
         use crate::shell::Captured;
         use crate::{kassert, kassert_eq};
 
-        let dev = device(0).ok_or("no bound virtio-blk device 0")?;
+        let dev = virtio_blk::device(0).ok_or("no bound virtio-blk device 0")?;
+        kassert_eq!(devices().first().ok_or("registry 0")?.addr.pci, dev.addr);
         let was_protected = is_write_protected(0);
         let writes_before = dev.io_counts().1;
 
@@ -366,6 +561,181 @@ crate::ktest!(
 
         kassert!(console.text.contains("protected by the snapshot store"));
         kassert_eq!(dev.io_counts().1, writes_before);
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+impl RegisteredBlock for lumen_bcache::MemBlockDevice {
+    fn is_failed(&self) -> bool {
+        false
+    }
+}
+crate::ktest!(
+    fn partition_bounds_offset_and_read_only() {
+        use crate::{kassert, kassert_eq};
+        let parent = Arc::new(lumen_bcache::MemBlockDevice::new(512, 64));
+        parent.seed(12 * 512, &[0x7a; 512]);
+        let p = PartitionDevice { parent: parent.clone(), start: 10, len: 3 };
+        kassert_eq!(p.info().sector_count, 3);
+        kassert!(!p.is_failed());
+        let mut buf = [0; 512];
+        p.read_sectors(2, &mut buf).map_err(|_| "last LBA")?;
+        kassert_eq!(buf, [0x7a; 512]);
+        for (lba, len) in [(3, 512), (2, 1024), (u64::MAX - 1, 1024)] {
+            kassert_eq!(p.read_sectors(lba, &mut vec![0; len]), Err(BlockError::OutOfRange));
+            kassert_eq!(p.write_sectors(lba, &vec![0; len]), Err(BlockError::OutOfRange));
+        }
+        p.write_sectors(1, &[0x42; 512]).map_err(|_| "offset write")?;
+        parent.read_sectors(11, &mut buf).map_err(|_| "parent read")?;
+        kassert_eq!(buf, [0x42; 512]);
+        p.flush().map_err(|_| "flush")?;
+        kassert_eq!(&parent.durable_snapshot()[11 * 512..12 * 512], &buf);
+        let ro = PartitionDevice {
+            parent: Arc::new(lumen_bcache::MemBlockDevice::with_options(512, 64, true, true)),
+            start: 10,
+            len: 3,
+        };
+        kassert!(ro.info().read_only);
+        kassert_eq!(ro.write_sectors(0, &buf), Err(BlockError::ReadOnly));
+        Ok(())
+    }
+);
+crate::ktest!(
+    fn registry_ids_follow_bringup_without_reusing_slots() {
+        let before = devices().len();
+        // Only this test's appended tail is removed, even on an assertion failure.
+        struct Cleanup(usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                loop {
+                    let old = {
+                        let mut r = REGISTRY.lock();
+                        if r.len() > self.0 { r.pop() } else { None }
+                    };
+                    if old.is_none() {
+                        break;
+                    }
+                    drop(old);
+                }
+            }
+        }
+        let _cleanup = Cleanup(before);
+        let addr = BlkAddr { pci: PciAddr::new(0, 0x80, 31, 7).ok_or("addr")?, namespace: 0, partition: 0 };
+        let dev = Arc::new(lumen_bcache::MemBlockDevice::new(512, 64));
+        let id = register(BlkKind::Virtio, addr, dev).map_err(|_| "register")?;
+        crate::kassert_eq!(id, before);
+        crate::kassert_eq!(devices().len(), before + 1);
+        crate::kassert!(device(id).is_some());
+        // Simulate the GPT-parent cache decision on the one unmounted fake entry.
+        let old = { REGISTRY.lock()[id].cache.take() };
+        crate::kassert!(!is_write_protected(id)); // Only the explicit parent guard refuses it.
+        let dev = device(id).ok_or("fake device")?;
+        let mut console = crate::shell::Captured::default();
+        let history = lumen_shell::History::new(0);
+        command(
+            &mut Ctx::new(&mut console, false, &history),
+            &[String::from("write"), format!("{id}"), String::from("0"), String::from("aa")],
+        );
+        let mut bytes = [0; 512];
+        dev.read_sectors(0, &mut bytes).map_err(|_| "fake read")?;
+        let replaced = { core::mem::replace(&mut REGISTRY.lock()[id].cache, old) };
+        drop(replaced);
+        crate::kassert!(console.text.contains("is a GPT parent and is protected"));
+        crate::kassert_eq!(bytes, [0; 512]);
+        crate::kassert!(devices().last().is_some_and(|e| e.id == id && e.mountable()));
+        let next = register(
+            BlkKind::Virtio,
+            BlkAddr { namespace: 1, ..addr },
+            Arc::new(lumen_bcache::MemBlockDevice::new(512, 2)),
+        )
+        .map_err(|_| "second register")?;
+        crate::kassert_eq!(next, id + 1);
+        crate::kassert_eq!(devices()[id].id, id);
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+struct ScanDevice {
+    sectors: u64,
+    reads: core::sync::atomic::AtomicUsize,
+}
+#[cfg(feature = "ktest")]
+impl BlockDevice for ScanDevice {
+    fn info(&self) -> BlockInfo {
+        BlockInfo { sector_size: 512, sector_count: self.sectors, read_only: false, flush_supported: true }
+    }
+    fn read_sectors(&self, _: u64, _: &mut [u8]) -> Result<(), BlockError> {
+        self.reads.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Err(BlockError::OutOfRange)
+    }
+    fn write_sectors(&self, _: u64, _: &[u8]) -> Result<(), BlockError> {
+        Err(BlockError::ReadOnly)
+    }
+    fn flush(&self) -> Result<(), BlockError> {
+        Ok(())
+    }
+}
+#[cfg(feature = "ktest")]
+impl RegisteredBlock for ScanDevice {
+    fn is_failed(&self) -> bool {
+        true
+    }
+}
+crate::ktest!(
+    fn partition_forwards_failed_parent() {
+        let parent = Arc::new(ScanDevice { sectors: 64, reads: core::sync::atomic::AtomicUsize::new(0) });
+        let p = PartitionDevice { parent, start: 10, len: 3 };
+        crate::kassert!(p.is_failed());
+        crate::kassert_eq!(p.info().sector_count, 3);
+        Ok(())
+    }
+);
+crate::ktest!(
+    fn registry_scan_io_is_protected_and_tiny_disks_skip_scan() {
+        for sectors in [1, 2, 64] {
+            let dev = Arc::new(ScanDevice { sectors, reads: core::sync::atomic::AtomicUsize::new(0) });
+            let addr = BlkAddr { pci: PciAddr::new(0, 0x80, 31, 4).ok_or("addr")?, namespace: 0, partition: 0 };
+            let id = register(BlkKind::Virtio, addr, dev.clone()).map_err(|_| "register")?;
+            let mut console = crate::shell::Captured::default();
+            if sectors >= 3 {
+                let history = lumen_shell::History::new(0);
+                command(
+                    &mut Ctx::new(&mut console, false, &history),
+                    &[String::from("write"), format!("{id}"), String::from("0"), String::from("aa")],
+                );
+            }
+            let entry = { REGISTRY.lock().pop().ok_or("entry")? };
+            if sectors >= 3 {
+                crate::kassert!(
+                    console
+                        .text
+                        .contains(&format!("blk write: blk{id} was unreadable at registration and is protected"))
+                );
+            }
+            crate::kassert_eq!(entry.id, id);
+            crate::kassert_eq!(entry.mountable(), sectors < 3);
+            crate::kassert_eq!(dev.reads.load(core::sync::atomic::Ordering::Relaxed), usize::from(sectors >= 3));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn registry_rejected_gpt_uses_whole_disk() {
+        let before = devices().len();
+        let dev = Arc::new(lumen_bcache::MemBlockDevice::new(512, 64));
+        dev.seed(510, &[0x55, 0xaa]);
+        dev.seed(450, &[0xee]);
+        let addr = BlkAddr { pci: PciAddr::new(0, 0x80, 31, 4).ok_or("addr")?, namespace: 0, partition: 0 };
+        let id = register(BlkKind::Virtio, addr, dev).map_err(|_| "register")?;
+        let count = devices().len();
+        let entry = { REGISTRY.lock().pop().ok_or("entry")? };
+        crate::kassert_eq!(count, before + 1); // No partition children.
+        crate::kassert_eq!(entry.id, id);
+        crate::kassert_eq!(entry.kind, BlkKind::Virtio);
+        crate::kassert!(entry.mountable());
         Ok(())
     }
 );

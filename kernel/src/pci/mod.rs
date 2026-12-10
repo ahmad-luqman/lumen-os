@@ -49,7 +49,7 @@ mod msix;
 
 #[cfg(feature = "ktest")]
 pub use msix::ktest_control;
-pub use msix::{MsiError, MsiVector, MsixRecord, msix_vectors};
+pub use msix::{InterruptKind, InterruptRecord, MsiError, MsiVector, interrupt_vectors};
 
 use crate::acpi::{self, Failure};
 use crate::mm::paging::{self, MmioError};
@@ -274,6 +274,7 @@ fn discover() -> (Vec<DeviceInfo>, Status) {
             bars,
             state: SlotState::Free { declined_by: None },
             resources_live: false,
+            dma_stopped: false,
             msix: msix::MsixState::None,
         });
     }
@@ -343,6 +344,7 @@ struct Slot {
     bars: [Option<BarEntry>; 6],
     state: SlotState,
     resources_live: bool,
+    dma_stopped: bool,
     msix: msix::MsixState,
 }
 
@@ -621,11 +623,11 @@ fn set_command(addr: PciAddr, value: u16, what: &str) -> u16 {
 /// driver takes).
 pub fn claim(addr: PciAddr, driver: &'static str) -> Result<DeviceResources, ClaimError> {
     let Some(info) = device(addr) else { return Err(ClaimError::NoSuchFunction) };
-    // Read before taking the slot (ECAM isn't taken under the registry's
-    // lock): only the claim that takes the slot writes it afterwards.
+    // Snapshot firmware state before claiming. The final command write and
+    // stopped check share REGISTRY, which may nest ECAM (section 9).
     let before = with_ecam(|e| e.read16(addr, lumen_pci::reg::COMMAND));
     with_slot(addr, |slot| match slot.state {
-        SlotState::Free { .. } => {
+        SlotState::Free { .. } if !slot.dma_stopped => {
             slot.state = SlotState::Probing { driver, restore: before };
             Ok(())
         }
@@ -650,16 +652,25 @@ pub fn claim(addr: PciAddr, driver: &'static str) -> Result<DeviceResources, Cla
         }
     }
     let wrote = (before | CLAIM_ON) & !CLAIM_OFF;
-    let read = with_ecam(|ecam| {
-        ecam.write_command(addr, wrote);
-        ecam.read16(addr, lumen_pci::reg::COMMAND)
-    });
-    debug!(target: "pci", "{addr}: claimed by {driver}, command {before:#06x} -> {read:#06x}");
-    if read & (CLAIM_ON | CLAIM_OFF) != CLAIM_ON {
-        set_command(addr, before, "restoring it after a refused claim");
-        return refuse(ClaimError::Command { wrote, read });
-    }
-    with_slot(addr, |slot| slot.resources_live = true);
+    with_slot(addr, |slot| {
+        if slot.dma_stopped {
+            return Err(ClaimError::Taken(slot.state.binding()));
+        }
+        let read = with_ecam(|ecam| {
+            ecam.write_command(addr, wrote);
+            ecam.read16(addr, lumen_pci::reg::COMMAND)
+        });
+        debug!(target: "pci", "{addr}: claimed by {driver}, command {before:#06x} -> {read:#06x}");
+        if read & (CLAIM_ON | CLAIM_OFF) != CLAIM_ON {
+            set_command(addr, before, "restoring it after a refused claim");
+            let error = ClaimError::Command { wrote, read };
+            slot.state = SlotState::NotProbed(driver, error.to_string());
+            return Err(error);
+        }
+        slot.resources_live = true;
+        Ok(())
+    })
+    .expect("claimed function")?;
     Ok(DeviceResources { info })
 }
 
@@ -675,7 +686,7 @@ pub enum Probed {
     /// class without its axes): the function is free again, its command
     /// register as before the claim, for the next driver row. Refused (a
     /// failure) if the driver kept its `DeviceResources`, or set up its
-    /// MSI-X vector (`DeviceResources::msix`: once per function).
+    /// MSI/MSI-X vector (once per function), or DMA forced bus mastering off.
     Declined,
 }
 
@@ -699,29 +710,62 @@ pub fn probed(addr: PciAddr, driver: &'static str, outcome: Probed) -> Binding {
             bus_master_off(addr, "bus mastering off after a failed probe");
             SlotState::Failed(driver, why)
         }
+        // Early exit preserves the DMA diagnosis even when a vector was also claimed.
+        Probed::Declined if with_slot(addr, |s| s.dma_stopped).unwrap_or(true) => {
+            warn!(target: "pci", "{addr}: {driver} declined after DMA forced bus mastering off: recorded as failed");
+            SlotState::Failed(driver, String::from("declined after DMA forced bus mastering off"))
+        }
         Probed::Declined if live => {
             warn!(target: "pci", "{addr}: {driver} declined it but kept its resources: recorded as failed");
             bus_master_off(addr, "bus mastering off after a failed probe");
             SlotState::Failed(driver, String::from("declined the device but kept its resources"))
         }
         Probed::Declined if msix => {
-            // MSI-X stays enabled (and the vector claimed): the function has
-            // had its one vector, so the next driver couldn't get one, nor
-            // use INTx.
-            warn!(target: "pci", "{addr}: {driver} declined it after its MSI-X vector was set up: recorded as failed");
+            let kind = with_slot(addr, |s| match s.msix {
+                msix::MsixState::Claimed(InterruptKind::Msi) => "MSI",
+                msix::MsixState::Programmed(r) if r.kind == InterruptKind::Msi => "MSI",
+                _ => "MSI-X",
+            })
+            .expect("claimed function");
+            warn!(target: "pci", "{addr}: {driver} declined it after its {kind} vector was set up: recorded as failed");
             bus_master_off(addr, "bus mastering off after a failed probe");
             SlotState::Failed(
                 driver,
-                String::from("declined it after its MSI-X vector was set up (it has had its one)"),
+                alloc::format!("declined it after its {kind} vector was set up (it has had its one)"),
             )
         }
-        Probed::Declined => {
-            set_command(addr, restore, "restoring it after a decline");
-            SlotState::Free { declined_by: Some(driver) }
-        }
+        Probed::Declined => SlotState::Free { declined_by: Some(driver) },
     };
-    let binding = state.binding();
-    with_slot(addr, |slot| slot.state = state);
+    finish_probe(addr, driver, state, restore)
+}
+
+fn finish_probe(addr: PciAddr, driver: &'static str, state: SlotState, restore: u16) -> Binding {
+    let mut warning = None;
+    let binding = with_slot(addr, |slot| {
+        // Serialize the final restore decision with stop_dma's flag publication.
+        // Keep command restoration in this hold too: stop_dma cannot free
+        // frames and then have firmware bus mastering transiently restored.
+        slot.state = if slot.dma_stopped && matches!(state, SlotState::Free { .. } | SlotState::Bound(_)) {
+            bus_master_off(addr, "DMA stopped during probe completion");
+            let why = if matches!(state, SlotState::Bound(_)) {
+                "bound after DMA forced bus mastering off"
+            } else {
+                "declined after DMA forced bus mastering off"
+            };
+            warning = Some(why);
+            SlotState::Failed(driver, String::from(why))
+        } else {
+            if matches!(state, SlotState::Free { .. }) {
+                set_command(addr, restore, "restoring it after a decline");
+            }
+            state
+        };
+        slot.state.binding()
+    })
+    .expect("claimed function");
+    if let Some(why) = warning {
+        warn!(target: "pci", "{addr}: {driver} {why}: recorded as failed");
+    }
     binding
 }
 
@@ -750,6 +794,21 @@ pub fn failed_after_bind(addr: PciAddr, driver: &'static str, why: String) -> bo
 fn bus_master_off(addr: PciAddr, what: &str) {
     let now = with_ecam(|ecam| ecam.read16(addr, lumen_pci::reg::COMMAND));
     set_command(addr, now & !command::BUS_MASTER, what);
+}
+
+/// Disable DMA and prevent a declined probe from restoring firmware bus mastering.
+pub(crate) fn stop_dma(addr: PciAddr) -> bool {
+    with_slot(addr, |s| {
+        s.dma_stopped = true;
+        if let SlotState::Free { declined_by } = s.state {
+            s.state = SlotState::Failed(
+                declined_by.unwrap_or("-"),
+                String::from("DMA forced bus mastering off after its probe"),
+            );
+        }
+    });
+    bus_master_off(addr, "unfinished DMA run");
+    with_ecam(|e| e.read16(addr, lumen_pci::reg::COMMAND)) & command::BUS_MASTER == 0
 }
 
 /// A claimed function's resources, and nothing else: its `DeviceInfo`, its
@@ -903,13 +962,15 @@ pub fn ktest_command(addr: PciAddr, set: Option<u16>) -> u16 {
 /// test is reset back to the saved state by design once its `DeviceResources`
 /// have dropped.
 ///
-/// **MSI-X exception:** ktests that program a permanent MSI-X vector on their
+/// **MSI/MSI-X exception:** ktests that program a permanent MSI-X vector on their
 /// dedicated virtio-input devices (`pci::msix::msix_is_programmed_masked_once_per_function`,
 /// `drivers::a_refused_vector_fails_the_probe`, and
 /// `drivers::a_probe_failing_otherwise_keeps_the_vector_problem_in_its_reason`)
 /// cannot use this guard because IDT MSI vectors and MSI-X enablement are
 /// permanent; those functions remain `Failed` by design and are excluded by the
-/// registry test's `not_virtio` filter.
+/// registry test's free-state filter. The dedicated edu and megasas tests
+/// (`edu_dma_roundtrip_and_unfinished_drop_stops_bus_mastering` and
+/// `interrupt_prefers_msix_on_megasas`) also leave their functions Failed.
 ///
 /// [`save`](Self::save) checks under `REGISTRY`'s lock and refuses (`Err`) a
 /// function that already has live `DeviceResources`, programmed MSI-X, or a
@@ -924,6 +985,7 @@ pub struct KtestSlotGuard {
     addr: PciAddr,
     command: u16,
     state: SlotState,
+    dma_stopped: bool,
 }
 
 #[cfg(feature = "ktest")]
@@ -933,7 +995,7 @@ impl KtestSlotGuard {
     /// programmed MSI-X, or `Bound`/`Probing` state before touching any
     /// hardware or registry state.
     pub fn save(addr: PciAddr) -> Result<Self, &'static str> {
-        let state = with_slot(addr, |s| {
+        let (state, dma_stopped) = with_slot(addr, |s| {
             if s.resources_live {
                 return Err("PCI function has live DeviceResources");
             }
@@ -943,11 +1005,11 @@ impl KtestSlotGuard {
             if matches!(s.state, SlotState::Bound(_) | SlotState::Probing { .. }) {
                 return Err("PCI function is already bound or probing");
             }
-            Ok(s.state.clone())
+            Ok((s.state.clone(), s.dma_stopped))
         })
         .ok_or("no such PCI function")??;
         let command = ktest_command(addr, None);
-        Ok(Self { addr, command, state })
+        Ok(Self { addr, command, state, dma_stopped })
     }
 }
 
@@ -962,6 +1024,7 @@ impl Drop for KtestSlotGuard {
                 return Err("had MSI-X programmed");
             }
             s.state = self.state.clone();
+            s.dma_stopped = self.dma_stopped;
             Ok(())
         }) {
             None => Some("vanished from registry"),
@@ -1195,6 +1258,92 @@ crate::ktest!(
         kassert_eq!(show(Some(no_mcfg), 0), " (no PCI: no MCFG table)");
         kassert!(Status { missing: None, skipped: 0 }.is_clean());
         kassert!(!Status { missing: None, skipped: 1 }.is_clean());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn dma_probe_stop_wins_bound_declined_and_restore_race() {
+        let addr = crate::virtio::ktest_device(16)?.addr;
+        let _restore = KtestSlotGuard::save(addr)?;
+        for outcome in [Probed::Bound, Probed::Declined] {
+            with_slot(addr, |s| {
+                s.state = SlotState::Free { declined_by: None };
+                s.dma_stopped = false;
+            });
+            let res = claim(addr, "ktest-dma-probe").map_err(|_| "claim")?;
+            crate::kassert_eq!(with_slot(addr, |s| s.dma_stopped), Some(false));
+            drop(res);
+            crate::kassert!(stop_dma(addr));
+            crate::kassert!(matches!(probed(addr, "ktest-dma-probe", outcome), Binding::Failed(..)));
+        }
+        for declined_by in [None, Some("prior-driver")] {
+            with_slot(addr, |s| {
+                s.state = SlotState::Free { declined_by };
+                s.dma_stopped = false;
+            });
+            set_command(addr, CLAIM_ON, "ktest stale DMA");
+            crate::kassert!(stop_dma(addr));
+            crate::kassert_eq!(
+                claim(addr, "next-driver").unwrap_err(),
+                ClaimError::Taken(Binding::Failed(
+                    declined_by.unwrap_or("-"),
+                    String::from("DMA forced bus mastering off after its probe")
+                ))
+            );
+            crate::kassert_eq!(with_ecam(|e| e.read16(addr, lumen_pci::reg::COMMAND)) & command::BUS_MASTER, 0);
+        }
+        // Even a Free state cannot bypass the sticky stopped flag.
+        with_slot(addr, |s| s.state = SlotState::Free { declined_by: None });
+        crate::kassert!(matches!(claim(addr, "stopped-free"), Err(ClaimError::Taken(_))));
+        crate::kassert_eq!(with_ecam(|e| e.read16(addr, lumen_pci::reg::COMMAND)) & command::BUS_MASTER, 0);
+        // Model stop_dma winning after the initial Declined check, followed by
+        // the old command restore. The final registry hold must disable it again.
+        set_command(addr, command::BUS_MASTER | command::MEMORY_SPACE, "ktest raced restore");
+        crate::kassert_eq!(
+            finish_probe(
+                addr,
+                "ktest-dma-probe",
+                SlotState::Free { declined_by: Some("ktest-dma-probe") },
+                command::BUS_MASTER
+            ),
+            Binding::Failed("ktest-dma-probe", String::from("declined after DMA forced bus mastering off"))
+        );
+        crate::kassert_eq!(with_ecam(|e| e.read16(addr, lumen_pci::reg::COMMAND)) & command::BUS_MASTER, 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn msi_decline_names_claimed_and_programmed_kind() {
+        let addr = crate::virtio::ktest_device(16)?.addr;
+        let _restore = KtestSlotGuard::save(addr)?;
+        for state in [
+            msix::MsixState::Claimed(InterruptKind::Msi),
+            msix::MsixState::Programmed(InterruptRecord {
+                kind: InterruptKind::Msi,
+                pci: addr,
+                entry: 0,
+                vector: 0x90,
+            }),
+        ] {
+            with_slot(addr, |s| {
+                s.state = SlotState::Probing { driver: "ktest-msi-decline", restore: 0 };
+                s.resources_live = false;
+                s.dma_stopped = false;
+                s.msix = state;
+            });
+            crate::kassert_eq!(
+                probed(addr, "ktest-msi-decline", Probed::Declined),
+                Binding::Failed(
+                    "ktest-msi-decline",
+                    String::from("declined it after its MSI vector was set up (it has had its one)")
+                )
+            );
+        }
+        // The states above are made up (no vector was taken or programmed);
+        // clear them so the guard restores the shared ktest device.
+        with_slot(addr, |s| s.msix = msix::MsixState::None);
         Ok(())
     }
 );

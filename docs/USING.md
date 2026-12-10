@@ -533,8 +533,8 @@ Lumen is a teaching OS, so most of its state can be read from the shell:
 | `cpus` | each CPU's scheduler, ticks, load and threads |
 | `threads`, `ps` | kernel threads; Linux processes |
 | `mem`, `heap` | physical frames, the heap and its free list, kernel stacks |
-| `irqs`, `ticks` | the I/O APIC's inputs and interrupts per vector; timer ticks |
-| `lspci`, `blk`, `net` | PCI devices and their drivers; block devices; the network device |
+| `irqs`, `ticks` | I/O APIC inputs and interrupt counts; MSI rows `msi <pci>` and MSI-X rows `msix <pci> #<entry>`; timer ticks |
+| `lspci`, `blk`, `net` | PCI devices and drivers; block devices with kind (`virtio`, `nvme`, `part`) and address (`n<ns>`, `p<n>`); the network device |
 | `top` | CPUs, interrupts, heap and threads once a second (`q` quits) |
 | `perf top` | the functions the CPUs spend their time in, sampled on the timer tick |
 | `trace [n]` | this CPU's last trace events; `trace xray <cpu>` one CPU's; `trace linux on [pid] \| off` toggles Linux workload tracing |
@@ -576,6 +576,7 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 
 | Flag | Effect |
 |---|---|
+| `lumen.root=PARTUUID=<guid>` | select exactly one GPT partition (case-insensitive GUID); bad value, no match, duplicate, not-ext4 or unmountable selections log an error and use tmpfs. Snapshot stores must share its parent disk. GPT parents and disks unreadable at registration refuse raw writes, with distinct protection messages. |
 | `lumen.ansi` | full line editing on the serial shell |
 | `lumen.keymap=<name>` | keyboard layout: `us` (default), `uk`, `de`, `fr`, `no`, `se`, `jp`, `dvorak`, `colemak` |
 | `lumen.theme=<light\|dark>` | the desktop's theme at boot |

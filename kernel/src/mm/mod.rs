@@ -3,6 +3,7 @@
 //! memory is reached through the higher-half direct map (HHDM), which Limine
 //! sets up and [`paging`] rebuilds at the same address.
 
+pub mod dma;
 pub mod frame;
 pub mod heap;
 pub mod membarrier;

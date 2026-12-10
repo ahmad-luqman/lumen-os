@@ -90,15 +90,17 @@ fn probe_with(drivers: &[Driver]) {
                 }
             };
             info!(target: "drivers", "probing {} on {}", driver.name, d.addr);
-            let attempt = crate::virtio::begin_probe(d.addr);
+            let attempt = crate::mm::dma::begin_probe(d.addr);
+            crate::virtio::begin_probe(attempt);
             let mut outcome = (driver.probe)(res);
             let brought_up = crate::virtio::end_probe();
+            crate::mm::dma::end_probe();
             if outcome.is_ok()
                 && let Some(b) = brought_up
             {
                 outcome = b.check();
             }
-            let leaked = crate::virtio::outstanding_runs_of(attempt);
+            let leaked = crate::mm::dma::outstanding_runs_of(attempt);
             let left =
                 if leaked == 0 { String::new() } else { alloc::format!(" ({leaked} DMA runs left outstanding)") };
             let probed = match outcome {
@@ -312,7 +314,7 @@ crate::ktest!(
             probe_with(&table);
             // The decline after a transport left no MSI-X vector behind (it is
             // allocated at the first queue set up).
-            kassert!(crate::pci::msix_vectors().iter().all(|r| r.pci != p9));
+            kassert!(crate::pci::interrupt_vectors().iter().all(|r| r.pci != p9));
             let why = "the device didn't answer in 0 ms (status 0x00) (1 DMA runs left outstanding)";
             kassert_eq!(pci::binding(p9), Some(Binding::Failed("ktest-9p", why.into())));
             kassert_eq!(
@@ -452,7 +454,7 @@ crate::ktest!(
             kassert_eq!(binding, Some(Binding::Failed("ktest-refuse", why.clone())));
             kassert_eq!(crate::shell::sysinfo::driver_text(d.addr), alloc::format!("ktest-refuse: failed: {why}"));
             kassert_eq!(virtio::outstanding_runs_of_function(d.addr), 0);
-            kassert!(crate::pci::msix_vectors().iter().any(|r| r.pci == d.addr));
+            kassert!(crate::pci::interrupt_vectors().iter().any(|r| r.pci == d.addr));
         }
         Ok(())
     }

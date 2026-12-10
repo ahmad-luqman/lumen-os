@@ -18,6 +18,7 @@
 mod bar;
 pub mod cap;
 mod device;
+pub mod msi;
 pub mod msix;
 pub mod names;
 mod problem;

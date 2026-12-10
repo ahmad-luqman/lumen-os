@@ -2814,10 +2814,10 @@ pipelines, `pipe.rs`; the deliberate faults, `crash.rs`; `trace runq` and
     polarity, destination, masked; an input no driver routed is shown only
     as masked; `no I/O APIC` without any, not tested), then the interrupts
     taken on each vector that took any, has a routed input or is a
-    device's MSI-X vector (`idt::vector_count`: `lumen_exception_dispatch`
+    device's MSI or MSI-X vector (`idt::vector_count`: `lumen_exception_dispatch`
     counts every vector, all CPUs together), with what the vector map uses
     it for, or for a device's MSI-X vector `msix <pci address> #<table
-    entry>` (`pci::msix_vectors`), listed with a count of 0 before it
+    entry>`, or `msi <pci address>` for MSI (`pci::interrupt_vectors`), listed with a count of 0 before it
     fires.
   - `lspci`: the PCI functions found at boot (`pci::devices`: address,
     vendor and device ids, class and device names, and the driver that
@@ -3477,14 +3477,14 @@ doesn't re-export them. Lumen supplies the transport and the `Hal`.
     `PciTransport::new`; the lookup panics outside that scope or outside
     that device's BARs, naming it (made unreachable by the check before
     it). It never maps anything.
-  - **Contiguous runs** are an `OwnedRun { first, count }` (frames from
-    `frame::alloc_contiguous`; `Drop` frees them). Every run handed out
+  - **Contiguous runs** are a `mm::dma::DmaRun` (zeroed frames from
+    the frame allocator; `CpuOnly` follows virtio completion/reset drop order). Every run handed out
     stays owned by a fixed table of outstanding runs until it comes back:
     no heap, `RUNS = 256` entries, with its own lock, taken before the
-    probe owner's and the frame allocator's (a run is freed with the
-    table's lock held). Each
-    entry records its kind (a DMA buffer, or a bounce buffer of a given
-    length) and the function whose probe handed it out. A run comes back
+    dma `PROBE` leaf (released before `RUNS`) and `RUNS`, then the frame
+    allocator (a run is freed with the table's lock held). Each entry
+    records its kind (a DMA buffer, or a bounce buffer of a given length);
+    mm::dma's separate run table records the probe attempt. A run comes back
     only at its address with its kind and length, so the table catches a
     wrong length or kind, an address never handed out and a free of a run
     not outstanding (not a stale free after the frames were handed out
@@ -3493,7 +3493,7 @@ doesn't re-export them. Lumen supplies the transport and the `Hal`.
     queue) plus rng about 3 is about 79 at boot; up to about 178 with
     sound's whole tx queue in flight (96 runs, 3 a period) and 3 for a
     control request; Lumen keeps 8 periods (24 runs): about 106.
-  - `dma_alloc`: an `OwnedRun`, zeroed through the HHDM, returned as
+  - `dma_alloc`: a `DmaRun`, zeroed through the HHDM, returned as
     (physical, HHDM address); 0 pages, a full table (checked before
     allocating) or no contiguous run free returns `(0,
     NonNull::dangling())` with a warning, which the crate turns into
@@ -3512,7 +3512,7 @@ doesn't re-export them. Lumen supplies the transport and the `Hal`.
     contiguous, but the heap and the stacks are windows mapped on fresh
     frames one page at a time: a buffer that crosses a page there is in
     general not contiguous, and the HHDM is the only contiguous view of
-    RAM. So `share` takes an `OwnedRun` of `ceil(len / 4096)` frames (one
+    RAM. So `share` takes a `DmaRun` of `ceil(len / 4096)` frames (one
     for an empty buffer), records it, and copies the buffer in
     (`DriverToDevice`) or zeroes it (`DeviceToDriver`, so stale memory
     never reaches the caller); `BufferDirection::Both` never reaches
@@ -3735,6 +3735,11 @@ is tested by taking the device).
 
 ### Interrupts for devices: MSI-X (built, #96)
 
+M12 #719 adds single-message MSI beside this path. `MsiVector` covers both,
+`InterruptRecord` identifies the kind, and native drivers use
+`DeviceResources::interrupt` to prefer MSI-X. See "Native devices: shared
+groundwork" below for programming order and unmasked-MSI readiness rules.
+
 - **Vectors** `idt::MSI_BASE..=MSI_LAST` (0x90-0xef, 96; section 6) come
   from `idt::claim_msi_vector(handler)`, lowest free first, lock-free (one
   compare-and-swap per slot), with its own handler table
@@ -3753,7 +3758,8 @@ is tested by taking the device).
   the entry and Message Control encodings) and reaches it through the
   claimed BAR's mapping in the registry (no new `map_mmio`; a table outside
   a mapped memory BAR is `MsiError::Table`). It claims an IDT vector with
-  the handler, programs table entry 0 **masked** (Vector Control first,
+  the handler, first clears any leftover MSI Enable and reads it back
+  (`MsiError::MsiCapability(Readback)` on failure), then programs table entry 0 **masked** (Vector Control first,
   then the message: fixed delivery, physical destination, the boot CPU's
   local APIC id in the address, edge triggered, the vector in the data),
   sets MSI-X Enable with Function Mask clear in Message Control (read,
@@ -3764,12 +3770,12 @@ is tested by taking the device).
   Other errors: no capability (or not MSI-X), a reserved BAR indicator,
   every vector taken, the boot CPU offline or its APIC id too large for a
   message (x2APIC ids past 255). Only `MsiVector::unmask` unmasks the
-  entry. `MsiVector` has private fields `{ pci, entry, vector, at }` (`at`:
+  entry. `MsixVector` has private fields `{ pci, entry, vector, at }` (`at`:
   where the entry is mapped, so unmasking takes no lock) with
   `table_entry()` and `idt_vector()`, and is neither `Copy` nor `Clone`:
   one owner, the transport. Listings (`irqs`) get a read-only
-  `MsixRecord { pci, table_entry, idt_vector }` from
-  `pci::msix_vectors()`. One vector per device (its configuration changes and all its
+  `InterruptRecord { kind, pci, entry, vector }` from
+  `pci::interrupt_vectors()`. One vector per device (its configuration changes and all its
   queues), to the boot CPU. A probe that fails after `msix` keeps its
   vector and handler; its bus mastering is off, so it can't send the
   message (a memory write).
@@ -5392,7 +5398,7 @@ in lane P, so the driver lanes don't stack on each other.
   a disk holds can use up another disk's room.
   `WRITE_PROTECTED` moves into the entries.
 - **An entry** is
-  `{ id, kind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock>, cache: Option<Arc<SleepMutex<BlockCache<..>>>> }`:
+  `{ id, kind, addr: BlkAddr, dev: Arc<dyn RegisteredBlock>, guid: Option<Guid>, protected: bool, scan_failed: bool, cache: Option<Arc<SleepMutex<BlockCache<..>>>> }`:
   - `kind` is `Virtio`, `Nvme` or `Partition { parent, index }`, with
     `index` the 1-based GPT table index (Linux's `sdaN`). `blk` prints
     these as `virtio`, `nvme` and `part`;
@@ -5412,7 +5418,8 @@ in lane P, so the driver lanes don't stack on each other.
 - **Registering.** `register` scans the disk for a GPT *before* publishing
   anything, outside the lock. It then publishes the disk and its
   partitions under one hold of the lock, so nothing sees a disk whose
-  partitions or cache decision are still pending.
+  partitions or cache decision are still pending. A disk failing the post-probe
+  recheck stays registered; callers observe its `is_failed()` state.
 - **The `blk` command.** `blk` gains a `kind` column. Its address column
   prints the PCI address, then `n<ns>` for an NVMe namespace and `p<n>`
   for a partition (e.g. `00:04.0 p2`).
@@ -5433,7 +5440,7 @@ byte 4096). What is read:
   - `my_lba < first_usable <= last_usable < last LBA`;
   - `size_of_entry` 128, 256 or 512 (128·2^n; only an entry's first 128
     bytes are read);
-  - the array, `n * size` bytes computed in `u64`, is at most 1 MiB (else
+  - the array, `n * size` bytes computed in `u64`, is nonzero and at most 1 MiB (else
     the table is rejected), and `entries_lba + sectors` is a checked add. It lies on the disk, outside the usable range
     and clear of both headers;
   - the array's CRC, over all `n * size` bytes, streamed one sector at a
@@ -5447,9 +5454,10 @@ byte 4096). What is read:
   fails. The parse returns `recovered: true` then, and the kernel prints a
   `WARN  blk: blk<id>: GPT primary header bad (<why>); using the backup`.
 - **What makes an entry valid,** in two passes:
-  1. Every entry with a zero type GUID, a zero unique GUID, `first > last`,
-     or an end outside the usable range is invalid. Then every unique GUID
-     that appears more than once makes *all* its entries invalid.
+  1. A zero type GUID marks an unused entry, skipped silently. Used entries
+     with a zero unique GUID, `first > last`, or an end outside the usable
+     range are invalid. Count duplicate unique GUIDs only among used entries:
+     a GUID appearing more than once makes *all* its used entries invalid.
   2. Among the rest, in table order, an entry overlapping an earlier valid
      one is invalid.
 
@@ -5462,8 +5470,14 @@ byte 4096). What is read:
   GUIDs; see below).
 - **Partition devices.**
   - **When the scan runs.** `blk::register` runs it for each whole disk,
-    after registering the disk, outside the registry lock. It is charged to
-    the probe that called `register`.
+    before publishing the disk, outside the registry lock. It is charged to
+    the probe that called `register`. Disks under three sectors skip the scan
+    silently. Any read error aborts the scan (including primary I/O failure,
+    without backup recovery): publish the disk with no cache, protected and
+    not mountable, with a WARN naming `blk<id>`. Other rejected GPTs warn as
+    `blk<id>: GPT rejected (<why>); using whole disk` after publication, preserving
+    the primary error if the backup is also invalid. A backup I/O error still
+    protects the disk.
   - **What a partition is.** Each valid entry is a `PartitionDevice` that
     wraps the parent's `RegisteredBlock`, not its cache. It offsets every
     LBA by the start, with `lba.checked_add(count) <= len` and
@@ -5477,7 +5491,9 @@ byte 4096). What is read:
     only its partitions.
   - **Writes to the parent.** `blk write` to a disk that has registered
     partitions is refused, so a protected partition (#655) can't be written
-    through its parent.
+    through its parent. A disk unreadable at registration also refuses writes,
+    with `blk<id> was unreadable at registration and is protected`; GPT parents
+    retain `blk<id> is a GPT parent and is protected` (including empty valid GPTs).
 - **Choosing the root.** The rule is today's first-ext4-in-order, plus
   `lumen.root=PARTUUID=<guid>` on the command line.
   - **Matching.** The GUID text must be exactly the 36-character
@@ -5509,12 +5525,13 @@ pub enum DmaOwner { Device(PciAddr), CpuOnly }
 impl DmaRun {
     pub fn alloc(pages: usize, limit: DmaLimit, owner: DmaOwner) -> Result<DmaRun, DmaError>; // zeroed, contiguous, page-aligned
     pub fn phys(&self) -> u64;
+    pub fn pages(&self) -> usize;
     pub fn as_mut_ptr(&self) -> *mut u8;            // valid for pages * 4096 bytes
     pub fn device_done(&mut self);                  // the device holds no reference: Drop frees
     pub fn leak_for_failed_device(self, why: &str); // reserved for the boot, with a WARN
 }
-pub enum DmaLimit { Any, Below4G }   // Below4G: devices that can't address 64 bits (xHCI without AC64)
-pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
+pub enum DmaLimit { Any, Below4G, Below(u64) }   // Below4G: devices that can't address 64 bits (xHCI without AC64)
+pub enum DmaError { ZeroPages, NoMemory, NoMemoryBelowLimit, TableFull }
 ```
 
 - **The owner is chosen at allocation, so safety isn't opt-in.**
@@ -5531,23 +5548,31 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
   return after its address was programmed) is a bug or a failure.
   1. A `WARN` is printed, and the owner's bus mastering is turned off (read
      back).
-  2. mm::dma records the function. `pci::probed` then turns that attempt's
-     `Declined` into `Failed` and never restores the claim-time command
+  2. mm::dma records the function. A stopped Free slot becomes Failed
+     (`DMA forced bus mastering off after its probe`), attributed to its prior
+     driver or `-`. Claims refuse stopped slots and serialize their command
+     write and stopped check under PCI REGISTRY; the flag is never reset;
+     `pci::probed` records both `Declined` and `Bound` as `Failed` with a WARN
+     if DMA stopped, rechecking and restoring commands under its final registry hold so a racing
+     stop cannot restore DMA after frames are freed. It never restores the claim-time command
      register (firmware often leaves `BUS_MASTER` on).
   3. The frames are freed. If bus mastering won't go off, they leak instead.
 
   So memory a device may write is never handed to anyone else (hard
   rule 2). Drivers still declare runs after the device handle.
 - **Where a `Device` run may be dropped.** One without `device_done` is
-  never dropped under a 10f or 10i lock, or in IRQ context, because the
-  failure path takes ECAM. After `device_done`, a drop only frees (an IRQ
+  never dropped under PCI REGISTRY, ECAM, dma RUNS, a 10f or 10i lock,
+  or in IRQ context, because the
+  failure path takes the PCI REGISTRY lock via `stop_dma`, then ECAM. After `device_done`, a drop only frees (an IRQ
   handler should still defer frees to its thread, as the frame
   allocator's lock is 10i).
-- **Limits.** `Below4G` uses a new
+- **Limits.** Zero pages returns `ZeroPages`. `Below(limit)` constrains the
+  exclusive end of the run (edu uses `1 << 28`). `Below4G` uses a new
   `frame::alloc_contiguous_below(count, align, limit)` (first-fit from the
   bottom, so it fails only when no low run exists).
 - **Accounting.** mm::dma keeps a fixed table of live runs, `RUNS` (256,
-  virtio's) plus 256 for native drivers. Each run is tagged with the probe
+  virtio's, reserved for `CpuOnly`) plus 256 reserved for native `Device`
+  drivers, so leaked native runs cannot starve virtio. Each run is tagged with the probe
   `Attempt` that made it, so `drivers::probe_with`'s "outstanding runs"
   warning counts native runs too.
   - **What moves.** `Attempt`, `begin_probe`, `end_probe` and the counts
@@ -5559,13 +5584,14 @@ pub enum DmaError { NoMemory, NoMemoryBelowLimit, TableFull }
     `virtio::begin_probe(attempt)`, which resets those and keeps the
     attempt for `latch`. At the end it calls `virtio::end_probe`, then
     `dma::end_probe`.
-- **Lock order (§9, at 10f).** `VirtioHal::TABLE` → the dma table → the
-  frame allocator. The dma table is fixed-size and never allocates.
+- **Lock order (§9, at 10f).** `VirtioHal::TABLE` → dma `PROBE` (leaf, released before `RUNS`)
+  → dma `RUNS` → the frame allocator (with `RUNS` released). The dma table is fixed-size and never allocates.
 - **Coherence and isolation.** x86 DMA is cache-coherent on write-back
   memory, so there's no flush API. There is no IOMMU either, as in M3: a
   device can still write any physical memory (see "Resources" above).
 
-**4. MSI, beside MSI-X.** `DeviceResources::msi(handler)` programs a
+**4. MSI, beside MSI-X.** The private MSI-only helper
+`DeviceResources::msi(handler)` (called through `interrupt`) programs a
 single-message MSI capability: 32- or 64-bit address, the boot CPU's APIC,
 edge, fixed delivery.
 - **Programming order.** Claim the vector and its handler. Clear MSI
@@ -5582,12 +5608,12 @@ edge, fixed delivery.
 - **With per-vector masking,** it is programmed masked, and the vector's
   `unmask` clears the mask bit, as MSI-X's table entry does.
 - **The vector type.** `MsiVector` becomes an enum over the two kinds, and
-  `MsixRecord` becomes `InterruptRecord { kind, vector, entry }`.
+  the listing is `InterruptRecord { kind, pci, entry, vector }`.
 - **Rules shared with MSI-X:** one vector per function, claimed before any
   write; a second call (`msi` or `msix`) is `AlreadyAllocated`; declining
   after it records the function as failed.
 - **Choosing.** `DeviceResources::interrupt(handler)` takes MSI-X when the
-  function has it, else MSI, else `MsiError::NoCapability` (the existing
+  function has it (clearing and reading back any leftover MSI Enable first), else MSI, else `MsiError::NoCapability` (the existing
   error, whose messages stop saying only "MSI-X"). Every native driver
   calls `interrupt`.
 - **Native drivers use one vector:** NVMe points every queue at vector 0,
@@ -5626,7 +5652,7 @@ preference test.
 
 **How P is tested:**
 - `cargo:lumen-part`, with each check above as its own case (including
-  `n = u32::MAX`, an array of 1 MiB + 1, and a valid backup without a
+  `n = u32::MAX`, an exact 1 MiB array and an 8193 × 128-byte array, and a valid backup without a
   protective MBR):
   - the backup fallback and `recovered`;
   - mixed-endian GUID text;
@@ -5640,7 +5666,8 @@ preference test.
     unique GUID);
   - the `BlkAddr` sort (a pure function);
 - `ktest:lumen_kernel::blk::*registry*`: ids after bring-up, never reused.
-  It uses one fake entry at most, never mounted;
+  It appends unmounted fake entries, checks consecutive ids independent of
+  virtio slots, and removes its test-only tail afterwards;
 - `ktest:lumen_kernel::blk::*partition*`, over an in-memory parent that is
   never registered: the last LBA reads; last+1, a straddling read and
   `lba = u64::MAX - 1` are `OutOfRange`; read-only is inherited;
@@ -9795,8 +9822,11 @@ together with its credentials and its descriptors:
   holds the format and the logic.
 - **The device.** The kernel wraps the root volume's device in a
   `SnapDevice`, which implements `BlockDevice` and sits between
-  `BlockCache` and `VirtioBlkDevice`. `BlkEntry`'s cache becomes
-  `BlockCache<Arc<dyn BlockDevice>>`. `SnapDevice` splits multi-block and
+  `BlockCache` and the registered backing device. `BlkEntry`'s cache becomes
+  `BlockCache<Arc<dyn BlockDevice>>`. Since #719 the backing device may be a
+  `PartitionDevice`; registry caches are swapped under the registry lock
+  and the old cache is dropped after releasing it, and PARTUUID-selected roots pair stores only on their parent disk.
+  `SnapDevice` splits multi-block and
   partial-block requests into its 4 KiB blocks.
 - **With no snapshot taken,** every read and write passes straight to the
   base device.
@@ -15382,7 +15412,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
   directory shows through and `shm_open(O_CREAT)` gets `EROFS` (read from
   the code: devfs's fixed namespace operations; not tested).
 - **Shell commands:**
-  - `blk`: lists bound block devices (PCI addr, capacity, read-only, flush
+  - `blk`: lists registered block devices (kind, `BlkAddr` with namespace/partition, capacity, read-only, flush
     support, `BlockCache` hit/miss/dirty stats).
   - `mount`: lists active mounts as records (target, fs, dev, mode `ro`/`rw`,
     or `ro,errors` for an `ext4` volume errored read-only (#349), which
@@ -15623,7 +15653,12 @@ charges with atomics and drops retired snapshots after both guards.
        worker moves expired entries out of TIMERS before it takes a
        counter), the one nesting among these (section 10); from M12 (#716):
        the block registry (entries cloned out; replaced entries and caches
-       dropped after release; no I/O under it; it allocates on push)
+       dropped after release; no I/O under it; it allocates on push).
+       PCI `REGISTRY` is also at this level, above 10i and ECAM; it may nest
+       heap, page-table/frame allocation and ECAM accesses. Never take it
+       under 10f, 10i, ECAM or dma RUNS. Never drop an unfinished `Device`
+       run under it: `stop_dma` would reacquire it. `stop_dma` takes REGISTRY
+       and ECAM sequentially, without nesting
     d. a futex bucket (a leaf, except that one other bucket may be nested
        under it in ascending index order; nothing allocates or frees
        under it: lumen-futex's rule)
@@ -15635,9 +15670,11 @@ charges with atomics and drops retired snapshots after both guards.
        still takes the legacy holder and notifies its subscribers.
        `rng::SEED_WAIT` is also a leaf holder, held only to clone or install
        the head, never with POOL, DEVICE or TOKEN; notify runs with none held
-    f. VirtioHal::TABLE, then mm::dma's run table (M12, #716: fixed size,
+    f. VirtioHal::TABLE, then mm::dma's PROBE (leaf, released before RUNS),
+       then its RUNS table (M12, #719: fixed size,
        never allocates, released before the frame allocator; a `Device`
-       run's failure-path Drop takes ECAM, so it never runs under a 10f or
+       run's failure-path Drop takes PCI REGISTRY via stop_dma, then ECAM,
+       so it never runs under a 10f or
        10i lock or in IRQ context); WaitQueue locks; (ECAM's lock is a
        leaf, taken only with the dma table released); the scheduler's run queues
        (two in ascending CPU order for stealing, affinity relocation from
@@ -19701,6 +19738,13 @@ Still planned:
       their own functions; by thread they show up by their thread's name.
 
 ## 15. Testing architecture (built)
+
+M12 #719: harness `Devices` and `QemuOptions` expose `blk_model` (virtio/nvme),
+`net_model` (virtio/e1000e), and `input_model` (virtio/usb).
+`LUMEN_HW_PROFILE=native` selects all three native models without changing
+which devices a test requests. Default arguments retain their existing order.
+The profile plumbing is host-tested; native-driver scenario coverage belongs
+to the subsequent driver lanes.
 
 | Layer | Tool | Where |
 |---|---|---|

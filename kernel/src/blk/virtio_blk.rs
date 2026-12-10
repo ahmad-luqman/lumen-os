@@ -3,13 +3,10 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use log::{info, warn};
-use lumen_bcache::{
-    BLOCK_SIZE, BlockCache, BlockCacheStats, BlockDevice, BlockError, BlockInfo, DEFAULT_CAPACITY, SECTOR_SIZE,
-};
+use lumen_bcache::{BLOCK_SIZE, BlockDevice, BlockError, BlockInfo, SECTOR_SIZE};
 use lumen_pci::PciAddr;
 use virtio_drivers::queue::VirtQueue;
 use virtio_drivers::transport::{DeviceStatus, Transport};
@@ -21,7 +18,7 @@ use crate::sync::{SleepMutex, SpinLock};
 use crate::virtio::{self, Doorbell, MissedRule, ProbeError, StatusHandle, VirtioHal, VirtioTransport, WaitError};
 
 /// Maximum number of bound `virtio-blk` devices (each holds one static MSI-X [`Doorbell`]).
-#[allow(dead_code)]
+#[allow(dead_code, reason = "driver diagnostics exposed for ktests")]
 pub const MAX_BLK_DEVICES: usize = 4;
 
 /// Driver table row for [`crate::drivers::DRIVERS`].
@@ -77,37 +74,12 @@ fn on_irq<const I: usize>() {
 
 const IRQ_HANDLERS: [fn(); MAX_BLK_DEVICES] = [on_irq::<0>, on_irq::<1>, on_irq::<2>, on_irq::<3>];
 
-/// Registered block device entry (driver + its 4 KiB [`BlockCache`]).
-#[derive(Clone)]
-pub struct BlkEntry {
-    pub id: usize,
-    pub dev: Arc<VirtioBlkDevice>,
-    /// Reached only through [`Self::stats`] and [`Self::into_cache`]: a
-    /// volume mounted on it reaches it through its own seam (`ext4`'s
-    /// `LatchedCache`, #349), never through the registry. Uses trait-object
-    /// backing (`Arc<dyn BlockDevice>`) so `SnapDevice` can wrap the root
-    /// device between `BlockCache` and `VirtioBlkDevice` (#655).
-    cache: Arc<SleepMutex<BlockCache<Arc<dyn BlockDevice>>>>,
-}
-
-impl BlkEntry {
-    /// Its block cache's statistics, for `blk`.
-    pub fn stats(&self) -> BlockCacheStats {
-        self.cache.lock().stats()
-    }
-
-    /// Its block cache, for `vfs::init` alone, which mounts it behind the
-    /// volume's seam.
-    pub fn into_cache(self) -> Arc<SleepMutex<BlockCache<Arc<dyn BlockDevice>>>> {
-        self.cache
-    }
-}
-
+#[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "typed slot lookup is for driver ktests"))]
 #[derive(Clone)]
 enum SlotState {
     Free,
     Probing,
-    Bound(BlkEntry),
+    Bound(Arc<VirtioBlkDevice>),
 }
 
 static SLOTS: SpinLock<[SlotState; MAX_BLK_DEVICES]> = SpinLock::new([const { SlotState::Free }; MAX_BLK_DEVICES]);
@@ -133,33 +105,12 @@ impl Drop for SlotGuard {
     }
 }
 
-/// Snapshot of all bound `virtio-blk` devices in slot order.
-pub fn devices() -> Vec<BlkEntry> {
-    let slots = SLOTS.lock();
-    slots
-        .iter()
-        .filter_map(|s| match s {
-            SlotState::Bound(entry) => Some(entry.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Look up a bound `virtio-blk` device by logical id (`0..MAX_BLK_DEVICES`).
-pub fn device(id: usize) -> Option<Arc<VirtioBlkDevice>> {
-    let slots = SLOTS.lock();
-    match slots.get(id) {
-        Some(SlotState::Bound(entry)) => Some(entry.dev.clone()),
+/// Look up a driver's private slot, independently of registry ids.
+#[cfg(feature = "ktest")]
+pub fn device(slot: usize) -> Option<Arc<VirtioBlkDevice>> {
+    match SLOTS.lock().get(slot) {
+        Some(SlotState::Bound(dev)) => Some(dev.clone()),
         _ => None,
-    }
-}
-
-/// Replace the registered [`BlockCache`] for bound device `id` (used by
-/// `vfs::init` when wrapping the root volume in [`crate::blk::SnapDevice`]).
-pub fn replace_cache(id: usize, cache: Arc<SleepMutex<BlockCache<Arc<dyn BlockDevice>>>>) {
-    let mut slots = SLOTS.lock();
-    if let Some(SlotState::Bound(entry)) = slots.get_mut(id) {
-        entry.cache = cache;
     }
 }
 
@@ -196,7 +147,7 @@ fn probe(res: DeviceResources) -> Result<(), ProbeError> {
     Ok(())
 }
 
-fn bring_up(slot: usize, res: DeviceResources) -> Result<BlkEntry, ProbeError> {
+fn bring_up(slot: usize, res: DeviceResources) -> Result<Arc<VirtioBlkDevice>, ProbeError> {
     let mut transport = virtio::transport(res, IRQ_HANDLERS[slot])?;
     let status = transport.status();
     let addr = transport.info().addr;
@@ -274,22 +225,21 @@ fn bring_up(slot: usize, res: DeviceResources) -> Result<BlkEntry, ProbeError> {
         #[cfg(feature = "ktest")]
         wait_bell: None,
     });
-    let blk_dyn: Arc<dyn BlockDevice> = dev.clone();
-    let cache = BlockCache::new(blk_dyn, DEFAULT_CAPACITY)
-        .map_err(|e| ProbeError::Unusable(format!("block cache init: {e}")))?;
-    let cache = Arc::new(SleepMutex::new(cache));
+    let id =
+        super::register(super::BlkKind::Virtio, super::BlkAddr { pci: addr, namespace: 0, partition: 0 }, dev.clone())
+            .map_err(|e| ProbeError::Unusable(format!("block registration: {e}")))?;
 
     let total_bytes = sector_count * u64::from(sector_size);
     info!(
         target: "blk",
-        "{addr}: blk{slot} virtio-blk, {} sectors ({} KiB), ro={}, flush={}",
+        "{addr}: blk{id} virtio-blk, {} sectors ({} KiB), ro={}, flush={}",
         info.sector_count,
         total_bytes / 1024,
         info.read_only,
         info.flush_supported
     );
 
-    Ok(BlkEntry { id: slot, dev, cache })
+    Ok(dev)
 }
 
 /// Field order matters: `transport` drops (resetting the device and freeing
@@ -302,7 +252,7 @@ struct Inner {
 /// Bound `virtio-blk` device implementing [`BlockDevice`].
 pub struct VirtioBlkDevice {
     slot: usize,
-    addr: PciAddr,
+    pub(super) addr: PciAddr,
     info: BlockInfo,
     status: StatusHandle,
     failed: AtomicBool,
@@ -319,14 +269,9 @@ pub struct VirtioBlkDevice {
 }
 
 impl VirtioBlkDevice {
-    /// PCI address of this block device.
-    pub fn addr(&self) -> PciAddr {
-        self.addr
-    }
-
-    /// Logical block device index (`0..MAX_BLK_DEVICES`).
-    #[allow(dead_code)]
-    pub fn id(&self) -> usize {
+    /// Private virtio driver slot (`0..MAX_BLK_DEVICES`), independent of registry ids.
+    #[allow(dead_code, reason = "private slot diagnostic accessor")]
+    pub fn slot(&self) -> usize {
         self.slot
     }
 
@@ -336,7 +281,7 @@ impl VirtioBlkDevice {
     }
 
     /// Completed request counters `(reads, writes, flushes)`.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "driver diagnostics exposed for ktests")]
     pub fn io_counts(&self) -> (u64, u64, u64) {
         (self.reads.load(Ordering::Relaxed), self.writes.load(Ordering::Relaxed), self.flushes.load(Ordering::Relaxed))
     }
@@ -646,7 +591,7 @@ crate::ktest!(
         use wait_tests::*;
         // The diagnostic reads the actual split-ring indices, including
         // wrapping counters, rather than descriptor tokens or queue size.
-        let real = crate::blk::device(0).ok_or("no blk device")?;
+        let real = crate::blk::virtio_blk::device(0).ok_or("no blk device")?;
         let indices =
             || real.state.lock().as_mut().expect("live device").transport.queue_indices(QUEUE).expect("live DMA");
         let before = indices();
@@ -941,3 +886,9 @@ crate::ktest!(
         Ok(())
     }
 );
+
+impl super::RegisteredBlock for VirtioBlkDevice {
+    fn is_failed(&self) -> bool {
+        self.is_failed()
+    }
+}

@@ -411,6 +411,11 @@ pub fn alloc_contiguous(count: usize, align_frames: usize) -> Option<PhysFrame> 
     allocate_frames(|f| f.alloc_contiguous(count, align_frames))
 }
 
+/// Allocate the lowest aligned contiguous run ending at or below `limit`.
+pub fn alloc_contiguous_below(count: usize, align_frames: usize, limit: u64) -> Option<PhysFrame> {
+    allocate_frames(|f| f.alloc_contiguous_below(count, align_frames, limit))
+}
+
 /// Return a frame from [`alloc`] or [`alloc_zeroed`].
 /// Panics if the frame still has a counted user reference.
 ///

@@ -244,8 +244,12 @@ def test_every_turns_every_device_on():
         # blk_image: the alternative to blk_mib, which is on; blk_readonly:
         # read-only option on blk; rng_rate and rng_no_msix: changes to rng;
         # restrict/services: networking policy and fixture-specific forwards.
+        # *_model choose models; they do not turn devices on.
         if f.name in (
             "blk_image",
+            "blk_model",
+            "net_model",
+            "input_model",
             "blk_readonly",
             "rng_rate",
             "rng_no_msix",
