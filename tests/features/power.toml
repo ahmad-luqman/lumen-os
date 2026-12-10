@@ -9,7 +9,7 @@ tests = [
 ]
 
 [[feature]]
-name = "`reboot` resets the machine through port 0xCF9 and it boots again; its fallbacks (the 8042's reset pulse, then a triple fault, each started with `lumen.reboot=`, an unknown value warned about) do too; `shutdown` enters ACPI S5 (SLP_TYP 0 on QEMU) and QEMU exits because the guest powered off (a power-off exit is a pass only for the power-off scenarios, with a guest-shutdown SHUTDOWN event)"
+name = "`reboot` resets the machine through port 0xCF9 and it boots again; its fallbacks (the 8042's reset pulse, then a triple fault, each started with `lumen.reboot=`, an unknown value warned about) do too; `shutdown` enters ACPI S5 (SLP_TYP 0 on QEMU) and QEMU exits because the guest powered off (a power-off exit is a pass only for the power-off scenarios, with a guest-shutdown SHUTDOWN event); QMP connect keeps events before the greeting and during capabilities, rejects other greetings, and uses one connect/greeting deadline with a read floor even after a late connect; non-object replies break the client and a silent greeting times out"
 milestone = "M2"
 tests = [
     "scenario:test_shell::test_reboot_boots_again",
@@ -26,4 +26,8 @@ tests = [
     "harness:test_qmp::test_qmp_connect_skips_events_before_the_greeting",
     "harness:test_qmp::test_qmp_connect_rejects_junk_before_the_greeting[*]",
     "harness:test_qmp::test_qmp_connect_greeting_uses_one_deadline",
+    "harness:test_qmp::test_qmp_connect_reads_a_queued_greeting_after_the_deadline[*]",
+    "harness:test_qmp::test_qmp_connect_silent_greeting_times_out",
+    "harness:test_qmp::test_qmp_non_object_reply_breaks_the_client[*]",
+    "harness:test_qmp::test_qmp_connect_rejects_non_object_greetings[*]",
 ]

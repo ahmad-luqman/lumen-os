@@ -1,7 +1,7 @@
 # Features: kernel tracing. See tests/features/README.md for the format.
 
 [[feature]]
-name = "Lock-free trace ring buffer: boot phases, exceptions and log lines recorded"
+name = "Lock-free trace ring buffer: boot phases, exceptions and log lines recorded; the shell's count line taken before the list, also used by the crash report with indented events"
 milestone = "M1"
 tests = [
     "cargo:lumen-trace",

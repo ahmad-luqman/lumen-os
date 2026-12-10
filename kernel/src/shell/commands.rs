@@ -582,7 +582,7 @@ fn trace(ctx: &mut Ctx<'_>, args: &[String]) {
     let Some(n) = n else {
         return ctx.fail(TRACE_USAGE);
     };
-    let _ = crate::trace::write_report(ctx.out, crate::trace::ring(), n);
+    let _ = crate::trace::write_report(ctx.out, crate::trace::ring(), n, "");
 }
 
 fn heap(ctx: &mut Ctx<'_>, _: &[String]) {

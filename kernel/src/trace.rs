@@ -929,27 +929,31 @@ fn raw_args(f: &mut fmt::Formatter<'_>, a: [u64; 4]) -> fmt::Result {
 }
 
 /// Print the newest `n` events of the current CPU's ring, oldest first, one
-/// per line with `indent`; a gap says why that event is missing. Lock-free,
-/// so the crash reporter can use it.
+/// per line with `indent`; a gap says why that event is missing. Lock-free
+/// and allocation-free.
 pub fn write_recent(w: &mut dyn fmt::Write, n: u64, indent: &str) -> fmt::Result {
     let ring = ring();
     write_recent_until(w, ring, n, indent, ring.written())
 }
 
-/// Print a ring's newest `n` events and the shell's count line using counts
-/// captured before any output. Later claims cannot extend the printed range
-/// or the summary; overwritten or unfinished slots still produce gap lines.
-pub fn write_report<const N: usize>(w: &mut dyn fmt::Write, ring: &TraceRing<N>, n: u64) -> fmt::Result {
+/// Print a ring's newest `n` events with `indent`, then the count line using
+/// counts captured before any output. `written` and `dropped` are read back
+/// to back, not atomically. Later claims cannot extend the printed range or
+/// the summary; overwritten or unfinished slots still produce gap lines.
+/// Lock-free and allocation-free, including on the crash path.
+pub fn write_report<const N: usize>(w: &mut dyn fmt::Write, ring: &TraceRing<N>, n: u64, indent: &str) -> fmt::Result {
     let (written, dropped) = (ring.written(), ring.dropped());
     let cap = ring.capacity() as u64;
     if n > cap {
         writeln!(w, "(the ring holds {cap} events; showing those)")?;
     }
-    write_recent_until(w, ring, n, "", written)?;
+    write_recent_until(w, ring, n, indent, written)?;
     writeln!(w, "trace: {written} events claimed, {dropped} dropped")
 }
 
-/// Print the newest `n` sequence numbers below `head` from this ring.
+/// Print sequence numbers `head - min(n, capacity) .. head` of `ring`
+/// (the start saturates at zero), oldest first, one per line with `indent`;
+/// a gap line says why an event is missing.
 fn write_recent_until<const N: usize>(
     w: &mut dyn fmt::Write,
     ring: &TraceRing<N>,
@@ -997,13 +1001,13 @@ crate::ktest!(
             }
         }
 
-        for n in [0, 2, 16, 17] {
+        for (n, indent) in [(0, ""), (2, ""), (16, ""), (17, ""), (16, "  ")] {
             let ring = TraceRing::<16>::new();
             for i in 0..3 {
                 record_at(&ring, i, Kind::Test, args([i]));
             }
             let mut sink = RecordingSink { ring: &ring, text: String::new(), recorded: false };
-            write_report(&mut sink, &ring, n).map_err(|_| "trace report failed")?;
+            write_report(&mut sink, &ring, n, indent).map_err(|_| "trace report failed")?;
             kassert!(sink.recorded);
             kassert_eq!(ring.written(), 4);
             let mut lines = sink.text.lines();
@@ -1017,16 +1021,14 @@ crate::ktest!(
             let dropped = dropped.parse::<u64>().map_err(|_| "bad dropped count")?;
             kassert_eq!((claimed, dropped), (3, 0));
             let mut seqs = Vec::new();
-            for line in lines.filter(|line| line.starts_with('#')) {
+            for line in lines.filter(|line| !line.starts_with("(the ring holds ")) {
+                let line = line.strip_prefix(indent).ok_or("missing event indent")?;
+                kassert!(line.starts_with('#'));
                 kassert!(line.contains(" tsc=")); // no gap lines, as in test_trace.py
                 let seq = line[1..].split_whitespace().next().ok_or("no sequence")?;
                 seqs.push(seq.parse::<u64>().map_err(|_| "bad sequence")?);
             }
             kassert_eq!(seqs, (3u64.saturating_sub(n)..3).collect::<Vec<_>>());
-            if n >= 3 {
-                kassert_eq!(claimed, seqs.len() as u64 + dropped);
-                kassert_eq!(seqs, (0..claimed).collect::<Vec<_>>());
-            }
             kassert_eq!(sink.text.starts_with("(the ring holds 16 events; showing those)\n"), n > 16);
         }
         Ok(())
@@ -1050,14 +1052,19 @@ crate::ktest!(
             crate::ktrace!(Kind::Test, 0x7e57, i, i * 2);
         }
         let mut prev_tsc = 0;
-        for i in 0..3u64 {
-            let e = ring.read(start + i).ok_or("a recorded event is missing")?;
-            kassert_eq!(e.kind, Kind::Test as u16);
+        let mut found = 0;
+        // Preemption can add other events between our three records.
+        for e in (start..ring.written())
+            .filter_map(|seq| ring.read(seq))
+            .filter(|e| e.kind == Kind::Test as u16 && e.args[0] == 0x7e57)
+        {
+            let i = found;
             kassert_eq!(e.args, [0x7e57, i, i * 2, 0]);
             kassert!(e.tsc >= prev_tsc);
             prev_tsc = e.tsc;
+            found += 1;
         }
-        kassert_eq!(ring.written(), start + 3);
+        kassert_eq!(found, 3);
         kassert_eq!(ring.dropped(), 0);
         Ok(())
     }
@@ -1271,14 +1278,10 @@ crate::ktest!(
         // SAFETY: #BP is handled and returns (see idt::lumen_exception_dispatch).
         unsafe { core::arch::asm!("int3") };
         log::info!(target: "tracetst", "a log line for the trace test");
-        let events: [Option<Event>; 4] = core::array::from_fn(|i| ring.read(start + i as u64));
-        let exception =
-            events.iter().flatten().find(|e| e.kind == Kind::Exception as u16).ok_or("no exception event")?;
+        let mut events = (start..ring.written()).filter_map(|seq| ring.read(seq));
+        let exception = events.clone().find(|e| e.kind == Kind::Exception as u16).ok_or("no exception event")?;
         kassert_eq!(exception.args[0], 3);
-        let log = events
-            .iter()
-            .flatten()
-            .find(|e| e.kind == Kind::Log as u16 && e.args[1] == u64::from_le_bytes(*b"tracetst"));
+        let log = events.find(|e| e.kind == Kind::Log as u16 && e.args[1] == u64::from_le_bytes(*b"tracetst"));
         let log = log.ok_or("no log event")?;
         kassert_eq!(log.args[0], log::Level::Info as u64);
         kassert!(log.seq > exception.seq);
@@ -1653,7 +1656,7 @@ crate::ktest!(
         // timeline reads the same text as before (if it was complete: once
         // the main ring has wrapped since boot it is unavailable either
         // way, and only that is compared); and the crash report's view of
-        // this CPU's ring (`write_recent`) still reaches back to a marker
+        // this CPU's ring (`write_recent_until`) still reaches back to a marker
         // recorded before the load.
         use core::fmt::Write;
 
@@ -1707,10 +1710,11 @@ crate::ktest!(
         }
         // The crash report prints the newest events; ask for all since the
         // marker (still well inside the ring) and find it first.
-        let since_mark = RINGS[me].written() - mark;
+        let head = RINGS[me].written();
+        let since_mark = head - mark;
         kassert!(since_mark < EVENTS as u64);
         let mut text = alloc::string::String::new();
-        write_recent(&mut text, since_mark, "").map_err(|_| "write_recent failed")?;
+        write_recent_until(&mut text, &RINGS[me], since_mark, "", head).map_err(|_| "write_recent_until failed")?;
         let first = text.lines().next().unwrap_or("");
         let mut want = alloc::string::String::new();
         let _ = write!(want, "#{mark:<6}");

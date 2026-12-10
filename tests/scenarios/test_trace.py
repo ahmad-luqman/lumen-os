@@ -21,7 +21,8 @@ def trace(m, arg: str) -> tuple[list[tuple[str, str, str, str]], int, int]:
     m.send_line(f"trace {arg}".strip())
     summary = m.expect(r"trace: (\d+) events claimed, (\d+) dropped\n", 20)
     out = m.output[start : summary.start()]
-    assert not GAP_LINE.findall(out), out  # nothing records while the shell prints
+    # events recorded after the snapshot are not printed, so no gaps
+    assert not GAP_LINE.findall(out), out
     return EVENT_LINE.findall(out), int(summary.group(1)), int(summary.group(2))
 
 

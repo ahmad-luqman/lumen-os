@@ -18851,7 +18851,9 @@ Still planned:
   (the boot timeline converts its phases; the shell and crash reports show them
   raw). The shell's `trace [n]` prints the newest events of this CPU's ring (the
   serial shell runs on the boot CPU)
-  (a gap line says why an event is missing), and the serial crash report
+  (a gap line says why an event is missing), then
+  `trace: <claimed> events claimed, <dropped> dropped`: both counts are read
+  once before printing, so the list ends at the claim (#709). The serial crash report
   includes the last 16 of the reporting CPU's (tested for a page fault and a
   panic, and on an AP).
 - **X-ray rings (built, #198):** what X-ray shows goes into a second set of
