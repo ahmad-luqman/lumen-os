@@ -151,7 +151,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   publication assertions before entry, absence assertions for empty slots,
   pure `parse_cap` with grammar ktests, and separate cap/no-memory halt counts.
   `lumen.test_ap_nomem` is parsed once (digits, AP indices below the cap)
-  and injects a rollback before publication.
+  and injects a rollback before publication. `may_run` exposes the fixed
+  nonempty slot set, including APs still starting, for scheduler reservations.
   `sched.rs`: kernel threads
   (each named by a `lumen_trace::ThreadName`, 16 bytes inline, #276; per-CPU run queues, preemption on the timer, `sleep`, `WaitQueue`
   with or without a deadline, `wait_interruptible` and `wait_killable` returning `Wake` on pending signals (`Thread::sigpending`, `fatal_pending`, `kick`, #373),
@@ -162,6 +163,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux_exit_fences_a_detached_siblings_stack` holds a detached sibling on
   another CPU and checks its stack frames retire before the fence returns;
   `spawn`/`join`, `scope`: threads borrowing from the caller, joined before it returns;
+  #724: fixed `HOMES` mask reserves queues only for nonempty SMP slots;
+  `Reservation` rolls back successful CPU bits, and `finish_switch` releases
+  the same homes. `thread_reservations_touch_only_homes` checks spawn/join
+  accounting and absent-slot buffers; the rollback ktest covers sparse homes;
   SMP migration and work-stealing (`spawn_migratable`, `spawn_fork_child`, `affinity`/`set_affinity`, `online_mask`, `nice`/`set_nice`, `cpu_time`, `comm`/`set_current_comm`, #377, #380, #391);
   per-thread ring-3 state (`UserSpaceGuard`, `current_address_space`/`replace_user_space`/`detach_user_space`, `current_user_thread`, `snapshot_user_fpu`/`restore_signal_fpu`, `set_restart_block`/`take_restart_block`);
   each run-queue change an X-ray `runq` event, `run_queue`: a queue's length both ways;

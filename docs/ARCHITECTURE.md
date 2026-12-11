@@ -2167,12 +2167,18 @@ CPUs (the IPI is tested; how soon a thread runs depends on the host).
   returns through the handler's `iretq`. Slices are counted in the CPU's
   own ticks (a ktest checks two threads' turns 20 ticks apart). Under TCG
   ticks arrive late, so slices are longer in time; tests bound waits by
-  progress. The timer never allocates: each CPU's queues have room for
-  every live thread, regardless of its placement (checked by ktests and
+  progress. The timer never allocates: each possible home CPU's queues have
+  room for every live thread, regardless of its placement (checked by ktests and
   asserted on every push). Each spawn reserves ready and sleeper slots
-  on all 32 CPU slots before constructing or publishing its thread;
-  allocation failure returns `SpawnError::NoMemory`, and a reservation
-  guard rolls back counts on failure.
+  on the fixed `HOMES` mask before constructing or publishing its thread.
+  `sched::init`, after `smp::start_all` and `smp::wait_online`, publishes this
+  mask with Release ordering from `smp::may_run`: all nonempty slots,
+  including Starting APs that may come online late. Holes, absent CPUs and
+  CPUs past the cap remain Empty forever (no hotplug), with no queue buffers
+  or reservation counts. Before publication regular spawns are refused;
+  only unqueued AP idle contexts run, and the boot main thread is reserved
+  after publication. Allocation failure returns `SpawnError::NoMemory`,
+  and a reservation guard rolls back counts on failure.
 - **Calls:** `yield_now`; `sleep(ns)` (a deadline from `now_ns`, checked by
   each tick on the thread's CPU, so it never wakes early; it runs once its
   turn comes after that); `exit` (returning from the entry point does it);
@@ -2282,11 +2288,15 @@ threads move to idle CPUs:
   ascending CPU order, and records an X-ray `runq` event on both. The
   next donor is tried if the busiest queue has no eligible thread or no
   longer meets the threshold. The timer must not allocate (section 5's heap
-  rule), so each spawn reserves a ready slot and a sleeper slot in every CPU's queues, not only its
-  home's: neither migration nor a timer tick grows either queue.
+  rule), so each spawn reserves a ready slot and a sleeper slot on every
+  CPU in `HOMES`, regardless of its current placement: neither migration nor
+  a timer tick grows either queue. Online affinity targets, migration targets
+  and enqueue destinations must be in `HOMES` (debug-asserted).
   `Cpu::reserved` counts live threads plus pending spawn reservations.
   `try_reserve` fails with `NoMemory` before `Thread::spawned`; the guard
-  rolls back all counts acquired so far. Fork maps that error to `ENOMEM`.
+  rolls back exactly the successful CPU bits, including across holes.
+  `finish_switch` releases the same immutable mask when a thread dies.
+  Fork maps that error to `ENOMEM`.
 - **Priorities:** `Thread::nice` (-20..=19, 0 at spawn, inherited by
   `fork` and `clone`; `setpriority`) scales the slice: `SLICE_TICKS` (10)
   times the thread's weight over nice 0's, from Linux's
@@ -21067,7 +21077,12 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   containing only pins and migrates an ordinary user root from the next donor.
   `queue_reservations_fail_and_roll_back` refuses a real queue allocation
   after an earlier queue reserved successfully, then checks both counts
-  rolled back, and checks dropping a successful unpublished reservation.
+  rolled back across an excluded slot, and checks dropping a successful
+  unpublished reservation. `thread_reservations_touch_only_homes` checks
+  the published mask against SMP slots, each live spawn's count increment,
+  matching release after join, and zero counts and capacities outside HOMES.
+  `scenario:test_mm::test_heap_command_reports_usage` retains its single-CPU
+  live-block limit as the absent-CPU allocation regression check (#724).
   `ktest:lumen_kernel::linux::process::fork_inherits_affinity_and_nice`
   gives a separate migratable parent a two-CPU mask and nice 5, verifies
   both in the child, then moves it within that mask.

@@ -215,3 +215,12 @@ tests = [
     "ktest:lumen_kernel::sched::affinity_refuses_immutable_pins",
     "ktest:lumen_kernel::sched::queue_reservations_fail_and_roll_back",
 ]
+
+[[feature]]
+name = "Thread queue reservations cover only possible home CPUs, including late APs; absent slots retain zero counts and no buffers (#724)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::sched::thread_reservations_touch_only_homes",
+    "ktest:lumen_kernel::sched::queue_reservations_fail_and_roll_back",
+    "scenario:test_mm::test_heap_command_reports_usage",
+]

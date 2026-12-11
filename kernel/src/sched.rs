@@ -49,7 +49,8 @@
 //! may hold two; a signal sender may hold its signal lock around [`kick`]),
 //! then a thread's `stack` lock (only
 //! [`exit`] nests it); then the heap, page tables and frame allocator. Every
-//! live thread has room reserved in every CPU's queues ([`Cpu::reserved`],
+//! live thread has room reserved in every possible home CPU's queues (`HOMES`,
+//! [`Cpu::reserved`],
 //! asserted on every push), so the timer interrupt never allocates. It can
 //! free, in [`finish_switch`]: a dead thread's stack (through the page
 //! tables and frame allocator), and on the heap its joiners' list (a
@@ -770,7 +771,8 @@ struct Cpu {
     switched_from: Option<Arc<Thread>>,
     /// Published non-idle threads plus unpublished reservations counted
     /// here. Both ready and sleeper capacity cover this count, independent
-    /// of placement; a thread is published only after reserving every CPU.
+    /// of placement; publication reserves every CPU in `HOMES`. Empty CPU
+    /// slots keep zero reservations and no queue buffers.
     reserved: usize,
     /// Ticks left in the current thread's slice.
     slice_left: u32,
@@ -827,6 +829,7 @@ impl Cpu {
     /// the queue goes through here or [`pop_ready`](Self::pop_ready), each
     /// recording a `runq` event in the CPU's X-ray ring under its lock.
     fn push_ready(&mut self, cpu: usize, t: Arc<Thread>) {
+        debug_assert!(HOMES.load(Ordering::Acquire) & (1 << cpu) != 0);
         assert!(self.ready.len() < self.ready.capacity(), "queueing thread {t:?}, which isn't reserved on cpu {cpu}");
         let id = t.id;
         self.ready.push_back(t);
@@ -894,6 +897,9 @@ struct Sleeper {
     on_queue: bool,
 }
 
+/// Possible thread homes, fixed by init after SMP startup (no hotplug).
+/// Zero before publication: idle contexts may run, but no spawn may reserve.
+static HOMES: AtomicU64 = AtomicU64::new(0);
 static CPUS: [SpinLock<Cpu>; MAX_CPUS] = [const { SpinLock::new(Cpu::new()) }; MAX_CPUS];
 /// Each CPU whose current and idle threads are set and whose timer is
 /// started: its next tick sets `RUNNING`.
@@ -1929,7 +1935,9 @@ pub(crate) fn spawn_fork_child(
 
 /// CPUs whose schedulers can accept threads. CPU hot-unplug is unsupported.
 pub fn online_mask() -> u64 {
-    (0..MAX_CPUS).filter(|&cpu| running_on(cpu)).fold(0, |mask, cpu| mask | (1 << cpu))
+    let mask = (0..MAX_CPUS).filter(|&cpu| running_on(cpu)).fold(0, |mask, cpu| mask | (1 << cpu));
+    debug_assert_eq!(mask & !HOMES.load(Ordering::Acquire), 0);
+    mask
 }
 
 /// The lowest online CPU allowed by a nonempty effective affinity mask.
@@ -1939,26 +1947,36 @@ fn lowest_online(mask: u64) -> usize {
     online.trailing_zeros() as usize
 }
 
-/// Reserve before publishing a new thread. Every CPU can receive it later,
-/// including as a sleeper; neither migration nor a timer tick may allocate.
+/// Reserve on every possible home before publishing a new thread, including
+/// CPUs still starting. HOMES is immutable after init; absent slots never
+/// allocate buffers. Neither migration nor a timer tick may allocate.
 fn reserve_thread() -> Result<Reservation<'static>, SpawnError> {
-    reserve_queues(&CPUS)
+    let homes = HOMES.load(Ordering::Acquire);
+    assert_ne!(homes, 0, "reserving before sched::init");
+    reserve_queues(&CPUS, homes)
 }
 
-fn reserve_queues(queues: &[SpinLock<Cpu>]) -> Result<Reservation<'_>, SpawnError> {
+fn reserve_queues(queues: &[SpinLock<Cpu>], homes: u64) -> Result<Reservation<'_>, SpawnError> {
     let mut reservation = Reservation { queues, cpus: 0 };
-    for q in queues {
+    for (cpu, q) in queues.iter().enumerate().filter(|(cpu, _)| homes & (1 << cpu) != 0) {
         q.lock().try_home()?;
-        reservation.cpus += 1;
+        reservation.cpus |= 1 << cpu;
     }
     Ok(reservation)
 }
 
-/// Counts owned by an unpublished thread. A failed reservation or stack
-/// creation rolls them back; enqueue transfers them to finish_switch.
+fn release_queues(queues: &[SpinLock<Cpu>], homes: u64) {
+    for (_, q) in queues.iter().enumerate().filter(|(cpu, _)| homes & (1 << cpu) != 0) {
+        q.lock().reserved -= 1;
+    }
+}
+
+/// Counts owned by an unpublished thread, tracked by CPU bit (homes may
+/// have holes). Failure rolls back exactly the successful reservations;
+/// commit transfers the complete, immutable HOMES set to finish_switch.
 struct Reservation<'a> {
     queues: &'a [SpinLock<Cpu>],
-    cpus: usize,
+    cpus: u64,
 }
 
 impl Reservation<'_> {
@@ -1969,9 +1987,7 @@ impl Reservation<'_> {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        for q in &self.queues[..self.cpus] {
-            q.lock().reserved -= 1;
-        }
+        release_queues(self.queues, self.cpus);
     }
 }
 
@@ -1999,6 +2015,7 @@ fn with_queues<R>(a: usize, b: usize, f: impl FnOnce(&mut Cpu, &mut Cpu) -> R) -
 
 /// Move a saved Ready thread while both queue locks are held.
 fn move_ready(from: usize, source: &mut Cpu, to: usize, dest: &mut Cpu, at: usize) {
+    debug_assert!(HOMES.load(Ordering::Acquire) & (1 << to) != 0);
     let thread = source.ready.remove(at).expect("queued thread");
     assert_eq!(thread.state(), State::Ready);
     assert!(!thread.on_cpu.load(Ordering::Acquire));
@@ -2159,7 +2176,7 @@ fn spawn_configured(
     user: Option<UserThreadState>,
     placement: Placement,
 ) -> Result<JoinHandle, SpawnError> {
-    if !running_on(cpu) {
+    if HOMES.load(Ordering::Acquire) == 0 || !running_on(cpu) {
         return Err(SpawnError::NotRunning);
     }
     let reservation = reserve_thread()?;
@@ -2265,6 +2282,7 @@ pub fn sleep(ns: u64) -> bool {
         let me = q.running().clone();
         me.change(State::Running, State::Sleeping);
         assert!(q.sleepers.len() < q.sleepers.capacity(), "thread {me:?} sleeping without room reserved");
+        debug_assert!(HOMES.load(Ordering::Acquire) & (1 << cpu) != 0);
         q.sleepers.push(Sleeper { at: deadline, thread: me, on_queue: false });
     }
     schedule(cpu);
@@ -2441,9 +2459,7 @@ fn finish_switch(cpu: usize) {
         return;
     }
     prev.release();
-    for q in &CPUS {
-        q.lock().reserved -= 1;
-    }
+    release_queues(&CPUS, HOMES.load(Ordering::Acquire));
     // Published before `reaped`, so a joiner that sees `reaped` then sees
     // this id or a later store: the clearing below, or a later dead
     // thread's id (never its own). Release, so that a later id carries the
@@ -2862,6 +2878,7 @@ impl<const RETAIN: bool> WaitQueue<RETAIN> {
                 if let Some(at) = deadline {
                     let mut q = CPUS[cpu].lock();
                     assert!(q.sleepers.len() < q.sleepers.capacity(), "thread {me:?} waiting without room reserved");
+                    debug_assert!(HOMES.load(Ordering::Acquire) & (1 << cpu) != 0);
                     q.sleepers.push(Sleeper { at, thread: me.clone(), on_queue: true });
                 }
                 // A waker (or a kick) on another CPU may make it ready (and
@@ -3045,6 +3062,13 @@ pub fn init() {
     assert_eq!(arch::cpu_index(), 0, "sched::init is for the boot CPU");
     assert!(time::timer_published(), "sched::init before time::init");
     assert!(arch::irq::enabled(), "sched::init with interrupts off: no tick could start a scheduler");
+    // start_all has fixed the nonempty slots; a Starting AP may arrive late.
+    // AP idle contexts are never queued/reserved, and spawn_configured refuses
+    // work before this publication. The boot CPU's main reservation comes next.
+    assert_eq!(HOMES.load(Ordering::Acquire), 0, "sched::init called twice");
+    let homes = (0..MAX_CPUS).filter(|&cpu| smp::may_run(cpu)).fold(0, |mask, cpu| mask | (1 << cpu));
+    assert!(homes & 1 != 0, "sched::init before smp::start_all");
+    HOMES.store(homes, Ordering::Release);
     let idle = Thread::spawned(
         "idle".into(),
         0,
@@ -3957,7 +3981,7 @@ crate::ktest!(
 
 crate::ktest!(
     fn every_homed_thread_has_room_in_its_queues() {
-        // The timer never allocates: with 40 threads reserved on every CPU (blocked,
+        // The timer never allocates: with 40 threads reserved on every home CPU (blocked,
         // so on neither queue) its ready and sleeper queues already have room
         // for all of them (pushing asserts it too); once they are reaped the
         // count is back.
@@ -6174,28 +6198,32 @@ crate::ktest!(
 crate::ktest!(
     fn queue_reservations_fail_and_roll_back() {
         use crate::{kassert, kassert_eq};
-        let queues = [SpinLock::new(Cpu::new()), SpinLock::new(Cpu::new())];
-        // The first queue can reserve without allocating; the second has
+        let queues = [const { SpinLock::new(Cpu::new()) }; 3];
+        let homes = 0b101;
+        // The first queue can reserve without allocating; the third has
         // no buffers. Its real try_reserve failure must roll back the first.
         queues[0].lock().try_home().map_err(|_| "prepare queue")?;
         queues[0].lock().reserved -= 1;
-        queues[1].lock().reserved = 4095;
+        queues[2].lock().reserved = 4095;
         let failed = {
             let _irq = arch::irq::push_off();
             // 4096 Arc slots require at least 32 KiB; small unrelated
             // allocations remain available while this reservation fails.
             crate::mm::heap::refuse_from(16 * 1024);
-            let failed = reserve_queues(&queues);
+            let failed = reserve_queues(&queues, homes);
             crate::mm::heap::refuse_from(usize::MAX);
             failed
         };
         kassert!(matches!(failed, Err(SpawnError::NoMemory)));
         kassert_eq!(queues[0].lock().reserved, 0);
-        kassert_eq!(queues[1].lock().reserved, 4095);
-        queues[1].lock().reserved = 0;
-        let reserved = reserve_queues(&queues).map_err(|_| "reserve queues")?;
-        for q in &queues {
-            kassert_eq!(q.lock().reserved, 1);
+        kassert_eq!(queues[2].lock().reserved, 4095);
+        kassert_eq!(queues[1].lock().reserved, 0);
+        kassert_eq!(queues[1].lock().ready.capacity(), 0);
+        kassert_eq!(queues[1].lock().sleepers.capacity(), 0);
+        queues[2].lock().reserved = 0;
+        let reserved = reserve_queues(&queues, homes).map_err(|_| "reserve queues")?;
+        for (cpu, q) in queues.iter().enumerate() {
+            kassert_eq!(q.lock().reserved, usize::from(homes & (1 << cpu) != 0));
         }
         drop(reserved); // a later Thread::spawned failure uses this same rollback
         for q in &queues {
@@ -6529,6 +6557,41 @@ crate::ktest!(
         let fence = root.thread.exit_fence.clone().ok_or("exit fence")?;
         root.join();
         kassert_eq!(fence.pending.load(Ordering::Acquire), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn thread_reservations_touch_only_homes() {
+        use crate::{kassert, kassert_eq};
+        let homes = HOMES.load(Ordering::Acquire);
+        let expected = (0..MAX_CPUS).filter(|&cpu| smp::may_run(cpu)).fold(0, |mask, cpu| mask | (1 << cpu));
+        kassert_eq!(homes, expected);
+        kassert_eq!(online_mask() & !homes, 0);
+        let snapshot = || CPUS.each_ref().map(|q| q.lock().reserved);
+        let (before, during, child) = {
+            // A pinned child cannot exit before the live reservation snapshot.
+            let _irq = arch::irq::push_off();
+            let before = snapshot();
+            let child = spawn_test(arch::cpu_index(), "home-check", || {})?;
+            (before, snapshot(), child)
+        };
+        join_bounded(child)?;
+        let after = snapshot();
+        for (cpu, q) in CPUS.iter().enumerate() {
+            let home = homes & (1 << cpu) != 0;
+            kassert_eq!(during[cpu], before[cpu] + usize::from(home));
+            kassert_eq!(after[cpu], before[cpu]);
+            if !home {
+                let q = q.lock();
+                kassert_eq!(q.reserved, 0);
+                kassert_eq!(q.ready.capacity(), 0);
+                kassert_eq!(q.sleepers.capacity(), 0);
+            } else {
+                let q = q.lock();
+                kassert!(q.ready.capacity() >= q.reserved && q.sleepers.capacity() >= q.reserved);
+            }
+        }
         Ok(())
     }
 );

@@ -147,6 +147,13 @@ static NO_MEMORY_HALTED: AtomicUsize = AtomicUsize::new(0);
 /// [`start_all`] has run.
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether this slot may ever run threads, including an AP still starting.
+/// After start_all returns this set is fixed: empty slots stay empty, and
+/// there is no CPU hotplug. The scheduler snapshots it for queue reservations.
+pub(crate) fn may_run(index: usize) -> bool {
+    SLOTS.get(index).is_some_and(|slot| slot.state() != State::Empty)
+}
+
 /// CPU `index`'s local APIC id, if it is online (it can take IPIs).
 /// Lock-free (the crash reporter stops exactly these CPUs).
 pub fn online_lapic_id(index: usize) -> Option<u32> {
