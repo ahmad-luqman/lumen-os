@@ -582,7 +582,10 @@ fn trace(ctx: &mut Ctx<'_>, args: &[String]) {
     let Some(n) = n else {
         return ctx.fail(TRACE_USAGE);
     };
-    let _ = crate::trace::write_report(ctx.out, crate::trace::ring(), n, "");
+    let Some(ring) = crate::trace::ring_for(arch::cpu_index()) else {
+        return ctx.fail("trace: this CPU has no ring");
+    };
+    let _ = crate::trace::write_report(ctx.out, ring, n, "");
 }
 
 fn heap(ctx: &mut Ctx<'_>, _: &[String]) {

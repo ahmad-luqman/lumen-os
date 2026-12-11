@@ -316,9 +316,10 @@ def test_multithreaded_workload_uses_all_cpus(boot, tmp_path):
 
 @pytest.mark.parametrize("value", ["0", "x", "33", "-1", "+5", "", "18446744073709551616"])
 def test_max_cpus_ignores_bad_values(boot, value):
-    m, online = boot_to_prompt(boot, 10, options=f"lumen.max_cpus={value}")
-    assert online == 10
-    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, 10))
+    cpus = 10 if value == "0" else 4
+    m, online = boot_to_prompt(boot, cpus, options=f"lumen.max_cpus={value}")
+    assert online == cpus
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, cpus))
     assert f"WARN  smp: lumen.max_cpus={value}: not a number from 1 to 32; ignored\n" in m.output
 
 
@@ -331,28 +332,11 @@ def test_max_cpus_one_keeps_only_boot_cpu(boot):
     assert "cpus: 1 online, 3 halted past the CPU cap\n" in run(m, "cpus")
 
 
-@pytest.mark.heavy
-def test_thirty_two_cpus(boot):
-    # Shard 2: baseline 22.2 min (run 48002447020); this adds one 60 s
-    # boot watchdog. The kernel's 2 s AP deadline is at risk on a busy host.
-    require_heavy_shard("test_thirty_two_cpus", 2)
-    m, online = boot_to_prompt(boot, 33)
-    assert online == 32
-    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, 32))
-    assert "WARN  smp: 1 CPU(s) past the limit halted: the kernel runs on at most 32\n" in m.output
-    assert "INFO  sched: threads on 32 CPUs, 10 ms slices\n" in m.output
-    stacks = ap_stacks(m.output)
-    assert sorted(stacks) == list(range(1, 32))
-    bottoms = list(BOOT_CPU_STACKS.search(m.output).groups())
-    bottoms += [b for s in stacks.values() for b in (s.main_bottom, s.df, s.nmi, s.mc, s.db)]
-    assert len(set(bottoms)) == len(bottoms) == 160
-
-
 @pytest.mark.parametrize("options", ["lumen.max_cpus=32", "lumen.max_cpus=32 lumen.max_cpus=1"])
 def test_max_cpus_accepts_32_and_first_occurrence_wins(boot, options):
-    m, online = boot_to_prompt(boot, 10, options=options)
-    assert online == 10
-    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, 10))
+    m, online = boot_to_prompt(boot, 4, options=options)
+    assert online == 4
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == [1, 2, 3]
     assert "WARN  smp: lumen.max_cpus=" not in m.output
 
 
@@ -361,7 +345,10 @@ def test_ap_no_memory_leaves_a_hole(boot):
 
     m, online = boot_to_prompt(boot, 4, options="lumen.test_ap_nomem=2")
     assert online == 3
-    assert "INFO  smp: lumen.test_ap_nomem=2 injected\n" in m.output
+    assert (
+        "INFO  smp: lumen.test_ap_nomem=2 injected: dropped five stacks, "
+        "three trace rings and the perf buffer\n"
+    ) in m.output
     assert "WARN  smp: cpu 2 not started: no memory for its stacks or trace buffers\n" in m.output
     assert "WARN  smp: 1 of 1 CPU(s) halted for lack of memory\n" in m.output
     assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == [1, 3]
@@ -384,3 +371,30 @@ def test_ap_no_memory_leaves_a_hole(boot):
     assert (header["want"], header["cpus"], header["total"]) == (20, 3, 60)
     assert "spinning on cpu 3" in run(m, "perf burn")
     assert "stopped on cpu 3" in run(m, "perf burn stop")
+
+
+@pytest.mark.parametrize("value", ["0", "x", "3", "4", "-1", "+2", "", "18446744073709551616"])
+def test_ap_no_memory_ignores_bad_indices(boot, value):
+    m, online = boot_to_prompt(boot, 4, options=f"lumen.max_cpus=3 lumen.test_ap_nomem={value}")
+    assert online == 3
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == [1, 2]
+    assert f"WARN  smp: lumen.test_ap_nomem={value}: not a CPU index; ignored\n" in m.output
+    assert "injected:" not in m.output
+    assert "halted for lack of memory" not in m.output
+
+
+@pytest.mark.heavy
+def test_thirty_two_cpus(boot):
+    # Shard 2: baseline 22.2 min (run 48002447020); this adds one 60 s
+    # boot watchdog. The kernel's 2 s AP deadline is at risk on a busy host.
+    require_heavy_shard("test_thirty_two_cpus", 2)
+    m, online = boot_to_prompt(boot, 33)
+    assert online == 32
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, 32))
+    assert "WARN  smp: 1 CPU(s) past the limit halted: the kernel runs on at most 32\n" in m.output
+    assert "INFO  sched: threads on 32 CPUs, 10 ms slices\n" in m.output
+    stacks = ap_stacks(m.output)
+    assert sorted(stacks) == list(range(1, 32))
+    bottoms = list(BOOT_CPU_STACKS.search(m.output).groups())
+    bottoms += [b for s in stacks.values() for b in (s.main_bottom, s.df, s.nmi, s.mc, s.db)]
+    assert len(set(bottoms)) == len(bottoms) == 160

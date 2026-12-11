@@ -300,10 +300,14 @@ kept; the remaining indices follow Limine's MADT order.
   stacks (guard pages, hard rule 4) together with three trace rings and a
   perf buffer. Any failure drops all allocations and sends the AP to
   `park_no_memory` on its Limine stack, leaving its index empty and counted
-  separately from the cap. Success publishes the buffers with Release
-  ordering (read with Acquire), installs the IST stacks in the TSS, and
+  separately from CPUs halted past the cap. The failed AP still counts
+  toward the cap; later APs do not reuse its index. Success publishes the
+  buffers with Release ordering (read with Acquire), installs the IST
+  stacks in the TSS, and
   asserts every buffer is published before writing `goto_address` to
-  jump the AP to `ap_entry` with its CPU index.
+  jump the AP to `ap_entry` with its CPU index. It logs the allocated
+  stack ranges in `INFO  smp: cpu N stacks: main ...` (the guard page
+  below each stack included in the description).
 - `ap_entry`, still on Limine's tables and stack: the AP's GDT/TSS, its GS
   base, the shared IDT (hard rule 6), EFER.NXE and CR0.WP; then
   `arch::enter_kernel_space` loads the kernel's root, flushes the TLB
@@ -339,7 +343,7 @@ kept; the remaining indices follow Limine's MADT order.
 (`arch::percpu`), so `percpu::index()` (0 is the boot CPU) is one
 GS-relative load, usable from interrupt and crash paths. Indexed by it: the
 GDT and TSS (`ltr` marks a TSS busy), interrupt nesting (`arch::irq`), and
-the trace ring. The IDT and the local APIC's mapping are shared (every
+the three trace rings. The IDT and the local APIC's mapping are shared (every
 CPU's local APIC answers at the same address). The stack registry holds 512
 stacks: five per CPU (main, #DF, NMI, #MC, #DB), and the rest for threads
 and tests (a build-time assert keeps the five per CPU below it). Each CPU's `smp` slot is empty, starting or online; only online CPUs
@@ -5850,7 +5854,9 @@ Lumen's MP request carries no `X2APIC` flag.
 - **`lumen.max_cpus=<n>`** caps the CPUs started at `n`, and
   `smp::start_all`'s limit check uses it (`MAX_CPUS` without it).
   - The first occurrence wins. Only ASCII digits from 1 to `MAX_CPUS`
-    are accepted (`+5` is invalid). Other values are ignored with
+    are accepted. Rejected values include `0`, `x`, `33`, `-1`, `+5`,
+    the empty value and overflow (`18446744073709551616`); whitespace,
+    mixed digits/text and non-ASCII digits are also rejected. They are ignored with
     `WARN  smp: lumen.max_cpus=<v>: not a number from 1 to 32; ignored`.
   - CPUs past the cap halt on their Limine stacks, exactly as CPUs past
     `MAX_CPUS` do.
@@ -5867,23 +5873,37 @@ Lumen's MP request carries no `X2APIC` flag.
 - `scenario:test_smp::test_cpus_past_the_limit_are_halted`. It keeps its
   `-smp 10` and adds `lumen.max_cpus=8`. It asserts 8 CPUs online and
   "at most 8".
-- `scenario:test_smp::test_max_cpus_ignores_bad_values`: `lumen.max_cpus=0`
-  and `lumen.max_cpus=x` each give the `WARN`, with every CPU online
-  (`-smp 10`, so a default cap of 8 fails); also rejects `+5`.
+- `ktest:lumen_kernel::smp::cap_parse_accepts_only_digits_in_range`: pure
+  `parse_cap(Option<&str>)` checks the absent default, every valid cap (also
+  with leading zeroes), and every rejected value listed above.
+- `scenario:test_smp::test_max_cpus_ignores_bad_values`: `0` gives the
+  `WARN` with all 10 CPUs online (so a default cap of 8 fails); `x`, `33`,
+  `-1`, `+5`, the empty value and overflow give the warning with `-smp 4`.
 - `scenario:test_smp::test_max_cpus_accepts_32_and_first_occurrence_wins`:
-  accepts 32 with 10 CPUs online, including when a second occurrence is 1.
+  accepts 32 with 4 CPUs online, including when a second occurrence is 1.
 - `scenario:test_smp::test_ap_no_memory_leaves_a_hole`: `-smp 4` with
   `lumen.test_ap_nomem=2` injects failure after allocation, before publication
-  (`INFO  smp: lumen.test_ap_nomem=2 injected`). Both no-memory WARNs,
+  (`INFO  smp: lumen.test_ap_nomem=2 injected: dropped five stacks, three trace rings and the perf buffer`).
+  The option is parsed once in `start_all`, accepting only ASCII digits for
+  an AP index greater than zero and below the effective cap. Invalid values
+  warn `WARN  smp: lumen.test_ap_nomem=<v>: not a CPU index; ignored`.
+  `ap_nomem_parse_accepts_only_ap_indices_below_cap` checks the grammar and
+  all cap boundaries; `test_ap_no_memory_ignores_bad_indices` checks warnings
+  and unchanged startup. `wait_online` asserts each ring separately and the
+  perf buffer absent for every empty slot below the cap. Both no-memory WARNs,
   CPUs 1 and 3 online with a hole at 2, 3 CPUs online, `mem`'s stack counts
   proving rollback, `cpus`/`top`'s count, trace output and perf sampling/burning
   must work.
 - `ktest:lumen_kernel::perf::ap_buffers_skip_absent_cpus` checks absent APs
   have no buffer and are not profiled. Both zeroed-allocation ktests first
-  fill a same-layout allocation with 0xff and free it.
+  fill a same-layout allocation with 0xff and free it, then assert the new
+  allocation overlaps that dirty block before checking zero initialization.
 - `cargo:lumen-xray`'s `linux_streams_outnumber_visible_lanes`: Linux cursors
   and events cover all CPUs while lanes cap at 8; the app drains all Linux
-  streams and labels the cap as "8 of N CPUs shown".
+  streams through `LinuxView::drain_cpus()` and labels the cap as
+  "CPUs 0-7 of 0-<last> shown" (indices, including holes).
+  `scenario:test_xray::test_xray_shows_first_eight_of_ten_cpus` boots with
+  `-smp 10` and checks the automation label and the eight CPU rows.
 - `ktest:lumen_kernel::trace::*ap_rings*`. On every online CPU, through
   `smp::run_on`, it records an event and finds it in that CPU's ring. An
   AP's ring pointer is non-null and isn't the boot CPU's. Reads advance
@@ -14192,7 +14212,7 @@ kernel (no SSE); #197 checks the results' bits.
 - **What #208 adds (X-ray):** `apps/xray` (bundled, `caps=time,desktop,trace`),
   its logic `crates/lumen-xray` (a path dependency, host-tested).
   - **Reading:** live, every half second (`run_until`, animating), each
-    CPU below `trace_cpus` (at most 8) has both rings read on from the
+    CPU below `min(trace_cpus, 8)` has both Main and Xray rings read on from the
     last read's `next`, up to `READS_PER_RING` (16) reads of
     `TRACE_EVENTS_PER_READ` (256) a ring a refresh: 4096 events, a whole
     ring (the kernel's `trace::EVENTS`), so it keeps up unless a ring fills

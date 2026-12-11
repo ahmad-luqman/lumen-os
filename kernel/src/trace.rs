@@ -5,7 +5,7 @@
 //!
 //! Timestamps are raw TSC ticks (the boot timeline converts its phases with
 //! the frequency `time` calibrates; the shell's `trace` shows them raw). Each CPU
-//! records into its own ring ([`ring`] picks the current one), and each event
+//! records into its own ring ([`ring_for`] selects by index), and each event
 //! carries the CPU's index; the boot timeline reads the boot CPU's.
 //!
 //! X-ray's scheduler/IRQ/lock events go into a second set of rings, one per CPU
@@ -442,12 +442,20 @@ pub(crate) fn ap_rings_published(cpu: usize) -> bool {
     RINGS.get(cpu).is_some() && XRAY_RINGS.get(cpu).is_some() && LINUX_RINGS.get(cpu).is_some()
 }
 
+/// Assert that no stream was published for an empty AP slot.
+pub(crate) fn assert_no_ap_rings(cpu: usize) {
+    assert!(RINGS.get(cpu).is_none(), "empty CPU {cpu} has a main ring");
+    assert!(XRAY_RINGS.get(cpu).is_none(), "empty CPU {cpu} has an X-ray ring");
+    assert!(LINUX_RINGS.get(cpu).is_none(), "empty CPU {cpu} has a Linux ring");
+}
+
 /// CPU `cpu`'s main ring, if allocated; safe to use while reporting a crash.
 pub(crate) fn ring_for(cpu: usize) -> Option<&'static TraceRing<EVENTS>> {
     RINGS.get(cpu)
 }
 
-/// The current CPU's ring.
+/// The current CPU's ring, required by scheduler and trace ktests.
+#[cfg(feature = "ktest")]
 pub fn ring() -> &'static TraceRing<EVENTS> {
     RINGS.get(arch::cpu_index()).expect("running CPU has trace rings")
 }
@@ -637,7 +645,9 @@ fn record_xray(ring: &TraceRing<XRAY_EVENTS>, kind: Kind, args: [u64; 4]) {
 
 /// Record a switch in this CPU's main ring.
 pub fn record_switch(sw: Switch) {
-    record_in(ring(), Kind::Switch, sw.args());
+    if let Some(ring) = ring_for(arch::cpu_index()) {
+        record_in(ring, Kind::Switch, sw.args());
+    }
 }
 
 /// One past the highest online CPU's index: the CPUs [`read`] may accept
@@ -906,7 +916,9 @@ pub const fn args<const M: usize>(given: [u64; M]) -> [u64; 4] {
 macro_rules! ktrace {
     ($kind:expr $(, $arg:expr)* $(,)?) => {{
         const { assert!($kind.is_main(), "not a main-ring kind: use its typed recorder") };
-        $crate::trace::record_in($crate::trace::ring(), $kind, $crate::trace::args([$($arg as u64),*]))
+        if let Some(ring) = $crate::trace::ring_for($crate::arch::cpu_index()) {
+            $crate::trace::record_in(ring, $kind, $crate::trace::args([$($arg as u64),*]));
+        }
     }};
 }
 
@@ -1012,7 +1024,10 @@ fn raw_args(f: &mut fmt::Formatter<'_>, a: [u64; 4]) -> fmt::Result {
 /// per line with `indent`; a gap says why that event is missing. Lock-free
 /// and allocation-free.
 pub fn write_recent(w: &mut dyn fmt::Write, n: u64, indent: &str) -> fmt::Result {
-    let ring = ring();
+    let cpu = arch::cpu_index();
+    let Some(ring) = ring_for(cpu) else {
+        return writeln!(w, "{indent}cpu {cpu} has no ring");
+    };
     write_recent_until(w, ring, n, indent, ring.written())
 }
 
@@ -2161,16 +2176,20 @@ crate::ktest!(
         let layout = Layout::new::<TraceRing<EVENTS>>();
         // SAFETY: the nonzero layout is valid; the block is uniquely owned,
         // filled only within its bounds, then freed with the same layout.
-        unsafe {
+        let dirty_start = unsafe {
             let dirty = alloc::alloc::alloc(layout);
             if dirty.is_null() {
                 return Err("allocating dirty block");
             }
             core::ptr::write_bytes(dirty, 0xff, layout.size());
             core::hint::black_box(core::slice::from_raw_parts(dirty, layout.size()));
+            let start = dirty as usize;
             alloc::alloc::dealloc(dirty, layout);
-        }
+            start
+        };
         let rings = ApRings::allocate().ok_or("allocating AP rings")?;
+        let fresh_start = core::ptr::from_ref(rings.0[0].as_ref()) as usize;
+        kassert!(fresh_start < dirty_start + layout.size() && dirty_start < fresh_start + layout.size());
         for (i, ring) in rings.0.iter().enumerate() {
             kassert_eq!(ring.written(), 0);
             kassert_eq!(ring.dropped(), 0);

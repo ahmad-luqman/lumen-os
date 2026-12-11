@@ -717,3 +717,15 @@ def test_xray_linux_golden(boot, artifacts, golden_dir):
         artifacts=artifacts,
     )
     close_xray(m, mark, app_id, record)
+
+
+def test_xray_shows_first_eight_of_ten_cpus(boot):
+    m = desktop(boot, "-smp", "10")
+    assert "INFO  smp: 10 CPUs online\n" in m.output
+    app_id, mark, wid, record = start_xray(m)
+    rows = gui.ui_tree(m, wid)
+    assert label(rows, "CPUs shown") == "CPUs 0-7 of 0-9 shown", rows
+    assert [r["name"] for r in rows if re.fullmatch(r"cpu [0-9]+", r["name"])] == [
+        f"cpu {cpu}" for cpu in range(8)
+    ], rows
+    close_xray(m, mark, app_id, record)

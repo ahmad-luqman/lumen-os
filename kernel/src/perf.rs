@@ -819,16 +819,20 @@ crate::ktest!(
         let layout = Layout::new::<Buffer<CAPACITY>>();
         // SAFETY: the nonzero layout is valid; the block is uniquely owned,
         // filled only within its bounds, then freed with the same layout.
-        unsafe {
+        let dirty_start = unsafe {
             let dirty = alloc::alloc::alloc(layout);
             if dirty.is_null() {
                 return Err("allocating dirty block");
             }
             core::ptr::write_bytes(dirty, 0xff, layout.size());
             core::hint::black_box(core::slice::from_raw_parts(dirty, layout.size()));
+            let start = dirty as usize;
             alloc::alloc::dealloc(dirty, layout);
-        }
+            start
+        };
         let fresh = allocate_ap().ok_or("allocating perf buffer")?;
+        let fresh_start = core::ptr::from_ref(fresh.as_ref()) as usize;
+        kassert!(fresh_start < dirty_start + layout.size() && dirty_start < fresh_start + layout.size());
         kassert_eq!(fresh.progress(), (0, 0));
         let sample = Sample { rip: 724, thread: 32, idle: false };
         fresh.record(sample);

@@ -11,6 +11,8 @@
 //!     swept in place at a 1-pixel cursor line — newest to its left, oldest to
 //!     its right — showing each interval's longest run-queue bar, handled
 //!     device interrupts, locks that waited in orange, and context switches).
+//!     The CPU page shows at most eight lanes (indices 0–7), with a
+//!     `CPUs 0-7 of 0-<last> shown` note beyond that; Linux drains all CPUs.
 //!   - **Linux** (M11, X): `Trace all` / `Trace off` controls (`trace_linux`),
 //!     `LinuxTrace` (reflecting the kernel's global filter: `off`, `all`,
 //!     `pid P`, or `replay`) and `Lost` labels (`"N lost"` = exact counters
@@ -207,7 +209,7 @@ fn build_cpu_page(ui: &mut Ui, n: usize, total: usize, mode: Mode) -> PageWidget
     let root = ui.vstack(None, "CPU Page");
     let state = ui.fixed_label(Some(root), "State", mode.name(), CPU_W);
     if n < total {
-        ui.fixed_label(Some(root), "CPUs shown", &format!("{n} of {total} CPUs shown"), TREE_W);
+        ui.fixed_label(Some(root), "CPUs shown", &format!("CPUs 0-{} of 0-{} shown", n - 1, total - 1), TREE_W);
     }
     let heading = ui.hstack(Some(root), "Heading");
     for (name, w) in [
@@ -469,7 +471,7 @@ impl Xray {
             }
         }
         if read_linux {
-            for cpu in 0..self.linux.cpus() {
+            for cpu in self.linux.drain_cpus() {
                 let _ = self.drain_ring(trace, cpu, Stream::Linux)?;
             }
         }

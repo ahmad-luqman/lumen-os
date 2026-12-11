@@ -204,7 +204,7 @@ run --without time clock    # withhold a grant (time, desktop or trace)
 | `editor` | a text editor (the text lives in memory) | arrows, Home/End, PageUp/PageDown, Ctrl+Z undo, Ctrl+Y redo; `run editor --no-blink` keeps the cursor solid |
 | `life` | Conway's Game of Life with a list of patterns | the Start, Stop and Step buttons |
 | `viewer` | an image viewer for its bundled PNGs | the arrow keys pan a large image |
-| `xray` | a live view of what each CPU and Linux process runs, read from the kernel's trace rings (Linux tracing is global and off by default, so the Linux page stays empty until `Trace all` is pressed or `trace linux on [pid]` is run) | the Pause, Resume, CPU/Linux tab, and Trace all / Trace off buttons |
+| `xray` | a live view from the kernel's trace rings: the CPU page shows at most eight lanes (CPUs 0–7), with `CPUs 0-7 of 0-<last> shown` beyond that; Linux streams cover every CPU (Linux tracing is global and off by default, so the Linux page stays empty until `Trace all` is pressed or `trace linux on [pid]` is run) | the Pause, Resume, CPU/Linux tab, and Trace all / Trace off buttons |
 | `template` | the starting point for `make app NAME=<name>` | shows the keys you type |
 
 To write your own app, run `make app NAME=foo`. It copies
@@ -214,16 +214,6 @@ kernel.
 ## Linux programs
 
 Lumen runs unmodified x86-64 Linux binaries.
-
-CPU limits (#724): `lumen.max_cpus=<n>` in the kernel command line caps the
-number of CPUs started, including the boot CPU; valid values are 1 through 32
-(default 32). Values must contain only ASCII digits; invalid values warn
-and are ignored. The first occurrence wins, even when invalid. A cap keeps
-the boot CPU and then APs in Limine's MADT order. CPUs past the cap halt on
-their bootloader stacks; `cpus` lists each started CPU's scheduler, ticks,
-load and threads and reports CPUs halted past the cap or for lack of memory
-(as does `top`). Lumen uses xAPIC;
-the boot log reports the APIC mode Limine handed over.
 
 The stack registry has 512 slots, with five permanent stacks per started CPU
 and one per spawned thread. At 32 CPUs, 160 slots are permanent, leaving 352
@@ -551,7 +541,7 @@ Lumen is a teaching OS, so most of its state can be read from the shell:
 
 | Command | Shows |
 |---|---|
-| `cpus` | each CPU's scheduler, ticks, load and threads |
+| `cpus` | each CPU's scheduler, ticks, load and threads; CPUs halted past the cap or for lack of memory |
 | `threads`, `ps` | kernel threads; Linux processes |
 | `mem`, `heap` | physical frames, the heap and its free list, kernel stacks |
 | `irqs`, `ticks` | I/O APIC inputs and interrupt counts; MSI rows `msi <pci>` and MSI-X rows `msix <pci> #<entry>`; timer ticks |
@@ -602,8 +592,19 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 | `lumen.keymap=<name>` | keyboard layout: `us` (default), `uk`, `de`, `fr`, `no`, `se`, `jp`, `dvorak`, `colemak` |
 | `lumen.theme=<light\|dark>` | the desktop's theme at boot |
 | `lumen.desktop` | start the desktop at boot (what `DESKTOP=1` does) |
-| `lumen.max_cpus=<n>` | CPU limit including the boot CPU (default 32, digits only, 1–32); first occurrence wins. Keeps APs in Limine's MADT order; excess CPUs halt. |
+| `lumen.max_cpus=<n>` | CPU limit including the boot CPU (default 32, digits only, 1–32); first occurrence wins. Invalid values warn and are ignored. Keeps APs in Limine's MADT order; excess CPUs halt. |
 | `lumen.log=<level>` | log level: `error`, `warn`, `info`, `debug`, `trace` |
+
+CPU limits (#724): `lumen.max_cpus=<n>` in the kernel command line caps the
+number of CPUs started, including the boot CPU; valid values are 1 through 32
+(default 32). Values must contain only ASCII digits; invalid values warn
+and are ignored. The first occurrence wins, even when invalid. A cap keeps
+the boot CPU and then APs in Limine's MADT order. An AP halted for lack of
+memory still counts toward the cap; its index stays empty. CPUs past the
+cap halt on their bootloader stacks; `cpus` lists each started CPU's scheduler, ticks,
+load and threads and reports CPUs halted past the cap or for lack of memory
+(as does `top`). Lumen uses xAPIC;
+the boot log reports the APIC mode Limine handed over.
 
 ## Troubleshooting
 

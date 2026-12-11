@@ -142,15 +142,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   randomized connection churn.
 - `kernel/src/main.rs`: boot sequence. `boot.rs`: the Limine requests
   (and, by hand, the TSC-frequency and bootloader-performance ones;
-  `before_kmain`).
+  `before_kmain`); logs Limine's APIC mode (#724).
   `cmdline.rs`: kernel command line (flags and `key=value`, e.g.
   `lumen.log=debug`). `sync.rs`: `SpinLock` (interrupts off while held; a wait recorded as an X-ray `lock` event)
   and `SleepMutex` (interrupts left on, its waiters asleep: for code that may block, e.g. the VFS's).
   `smp.rs`: starting the other CPUs, `run_on`; #724's CPU cap (default 32),
   fallible allocation of all five stacks and trace/perf buffers before publication,
-  publication assertions before entry, and separate cap/no-memory halt counts.
-  `lumen.test_ap_nomem` injects a rollback before publication.
-  `boot.rs` logs Limine's APIC mode (#724). `sched.rs`: kernel threads
+  publication assertions before entry, absence assertions for empty slots,
+  pure `parse_cap` with grammar ktests, and separate cap/no-memory halt counts.
+  `lumen.test_ap_nomem` is parsed once (digits, AP indices below the cap)
+  and injects a rollback before publication.
+  `sched.rs`: kernel threads
   (each named by a `lumen_trace::ThreadName`, 16 bytes inline, #276; per-CPU run queues, preemption on the timer, `sleep`, `WaitQueue`
   with or without a deadline, `wait_interruptible` and `wait_killable` returning `Wake` on pending signals (`Thread::sigpending`, `fatal_pending`, `kick`, #373),
   #557: `begin_user_exit`/`join_exits` fence a run's already-exiting clones through
@@ -433,7 +435,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `trace.rs`: trace rings (three per CPU), event kinds, `ktrace!`;
   #724 keeps boot rings static, publishes zeroed heap AP rings with
   Release/Acquire ordering, skips absent CPUs, and offers non-panicking
-  crash lookup. `ap_rings` ktests cover zeroing, independent streams,
+  crash lookup; `ktrace!` skips absent rings. `ap_rings` ktests cover zeroing
+  with dirty-block overlap asserted, independent streams,
   absent CPUs and marker reads advancing to their deadline.
   `write_report` (#709: `shell/commands.rs` and `crash.rs`'s event lists and
   claimed/dropped summaries share counts captured before output, with the
@@ -549,8 +552,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   as bands to a thread per CPU through `sched::scope`; #157's Life window
   is the Life app since #202).
   `perf.rs`: #724 keeps the boot sample buffer static, publishes zeroed
-  AP buffers before startup, and skips absent CPUs (allocation and absent-AP
-  ktests). `perf top`, the sampling profiler (#205): the timer tick's
+  AP buffers before startup, and skips absent CPUs (allocation with
+  dirty-block overlap asserted, and absent-AP ktests). `perf top`, the
+  sampling profiler (#205): the timer tick's
   samples (`on_tick`, a call and one load unless a profile runs) into a
   per-CPU `lumen_perf::Buffer`, `profile` (a count per CPU, not a duration;
   a `Profiling` guard disarms; silent CPUs a hint), ranked by function (an
@@ -2273,8 +2277,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   PCM buffers (host-tested).
 - `crates/lumen-xray`: the X-ray app's logic (#208, #654, #724):
   `live_views` caps CPU lanes at eight while Linux cursors cover all CPUs;
-  host test `linux_streams_outnumber_visible_lanes`. `apps/xray/src/lib.rs`
-  drains every Linux stream and labels the lane cap as "8 of N CPUs shown".
+  host test `linux_streams_outnumber_visible_lanes` exercises the full
+  `LinuxView::drain_cpus` range used by `apps/xray/src/lib.rs`. The app labels
+  the lane cap as "CPUs 0-7 of 0-<last> shown"; `test_xray` checks it at ten CPUs.
   Trace events read from
   each CPU's main and X-ray rings into per-CPU state (`View`, `Cpu`:
   `Presence` unread, online or offline; the run queue from the newest `runq`

@@ -58,12 +58,21 @@ use alloc::vec::Vec;
 use lumen_trace::Event;
 use lumen_trace::kind::{self, Irq, LockWait, RunQueue, Stream, Switch};
 
-/// Maximum CPU lanes that fit in the window; Linux streams have no layout cap.
+/// Maximum CPU lanes that fit: 8 × 56 + 20 = 468 ≤ 480 pixels.
+/// Linux streams have no layout cap.
 pub const MAX_SHOWN: usize = 8;
 
 /// CPU lanes capped for layout and Linux cursors for every reported CPU index.
 pub fn live_views(cpus: usize) -> (View, LinuxView) {
     (View::new(cpus.min(MAX_SHOWN)), LinuxView::new(cpus))
+}
+
+impl LinuxView {
+    /// All CPU indices whose Linux rings must be drained, including offline
+    /// holes (which the reader skips) and indices beyond the visible CPU lanes.
+    pub fn drain_cpus(&self) -> core::ops::Range<usize> {
+        0..self.cpus()
+    }
 }
 
 /// The columns kept for each CPU: the lanes' width.
@@ -418,7 +427,8 @@ mod tests {
         let (view, mut linux) = live_views(12);
         assert_eq!(view.cpus().len(), 8);
         assert_eq!(linux.cpus(), 12);
-        for cpu in 0..linux.cpus() {
+        assert_eq!(linux.drain_cpus().collect::<Vec<_>>(), (0..12).collect::<Vec<_>>());
+        for cpu in linux.drain_cpus() {
             assert_eq!(linux.since(cpu), 0);
             let event = Event {
                 cpu: cpu as u16,

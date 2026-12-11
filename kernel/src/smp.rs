@@ -270,7 +270,8 @@ pub fn wake(index: usize) -> bool {
 /// What [`start_all`] did, for [`wait_online`].
 #[must_use = "wait_online needs it"]
 pub struct Started {
-    /// APs successfully started (allocation failures leave empty CPU slots).
+    /// APs successfully started. Allocation failures leave empty CPU slots
+    /// that still count toward the cap; later APs do not reuse their indices.
     aps: usize,
     /// CPUs past the cap sent to `park`.
     parked: usize,
@@ -280,20 +281,32 @@ pub struct Started {
     cap: usize,
 }
 
-/// The configured CPU cap; invalid values leave the default in effect.
-fn cpu_cap() -> usize {
-    let Some(value) = crate::cmdline::value("lumen.max_cpus") else { return MAX_CPUS };
+/// Parse the CPU cap: absent means the hardware limit; only ASCII digits in range are valid.
+fn parse_cap(value: Option<&str>) -> Result<usize, ()> {
+    let Some(value) = value else { return Ok(MAX_CPUS) };
     match value.parse::<usize>() {
-        Ok(n) if value.bytes().all(|b| b.is_ascii_digit()) && (1..=MAX_CPUS).contains(&n) => n,
-        _ => {
-            warn!(target: "smp", "lumen.max_cpus={value}: not a number from 1 to {MAX_CPUS}; ignored");
-            MAX_CPUS
-        }
+        Ok(n) if value.bytes().all(|b| b.is_ascii_digit()) && (1..=MAX_CPUS).contains(&n) => Ok(n),
+        _ => Err(()),
     }
 }
 
+/// The configured CPU cap; invalid values leave the default in effect.
+fn cpu_cap() -> usize {
+    let value = crate::cmdline::value("lumen.max_cpus");
+    parse_cap(value).unwrap_or_else(|()| {
+        let value = value.unwrap_or("");
+        warn!(target: "smp", "lumen.max_cpus={value}: not a number from 1 to {MAX_CPUS}; ignored");
+        MAX_CPUS
+    })
+}
+
+/// Parse a failure-injection AP index below the effective cap.
+fn parse_ap_nomem(value: &str, cap: usize) -> Option<usize> {
+    value.parse::<usize>().ok().filter(|&n| value.bytes().all(|b| b.is_ascii_digit()) && (1..cap).contains(&n))
+}
+
 /// Allocate all AP resources before publishing any. Failure drops every allocation.
-fn prepare(index: usize) -> Option<[KernelStack; 5]> {
+fn prepare(index: usize, no_memory: Option<usize>) -> Option<[KernelStack; 5]> {
     let rings = crate::trace::ApRings::allocate()?;
     let perf = crate::perf::allocate_ap()?;
     let stacks = [
@@ -304,8 +317,8 @@ fn prepare(index: usize) -> Option<[KernelStack; 5]> {
         KernelStack::new(MAIN_STACK_SIZE, StackKind::Main).ok()?,
     ];
     // Exercise rollback with all resources still owned and none published.
-    if crate::cmdline::value("lumen.test_ap_nomem").and_then(|v| v.parse::<usize>().ok()) == Some(index) {
-        info!(target: "smp", "lumen.test_ap_nomem={index} injected");
+    if no_memory == Some(index) {
+        info!(target: "smp", "lumen.test_ap_nomem={index} injected: dropped five stacks, three trace rings and the perf buffer");
         return None;
     }
     rings.publish(index);
@@ -323,6 +336,13 @@ pub fn start_all() -> Started {
     SLOTS[0].lapic_id.store(bsp, Ordering::Relaxed);
     SLOTS[0].set(State::Online);
     let mut started = Started { aps: 0, parked: 0, no_memory: 0, cap: cpu_cap() };
+    let no_memory = crate::cmdline::value("lumen.test_ap_nomem").and_then(|value| {
+        let index = parse_ap_nomem(value, started.cap);
+        if index.is_none() {
+            warn!(target: "smp", "lumen.test_ap_nomem={value}: not a CPU index; ignored");
+        }
+        index
+    });
     let Some(resp) = boot::MP.get_response() else {
         warn!(target: "smp", "no MP response from the bootloader: only the boot CPU runs");
         return started;
@@ -334,7 +354,7 @@ pub fn start_all() -> Started {
         if index >= started.cap {
             cpu.goto_address.write(park);
             started.parked += 1;
-        } else if let Some(stacks) = prepare(index) {
+        } else if let Some(stacks) = prepare(index, no_memory) {
             started.aps += 1;
             start(cpu, index, stacks);
         } else {
@@ -363,6 +383,12 @@ pub(crate) fn spin_until(deadline: u64, done: impl Fn() -> bool) -> bool {
 /// make it is warned about; it keeps its index and stacks (it may still be
 /// on its way).
 pub fn wait_online(started: Started) {
+    for (index, slot) in SLOTS.iter().enumerate().take(started.cap).skip(1) {
+        if slot.state() == State::Empty {
+            crate::trace::assert_no_ap_rings(index);
+            assert!(crate::perf::buffer(index).is_none(), "empty CPU {index} has a perf buffer");
+        }
+    }
     let deadline = time::now_ns() + START_TIMEOUT_NS;
     for (index, slot) in SLOTS.iter().enumerate().skip(1).filter(|(_, slot)| slot.state() != State::Empty) {
         if !spin_until(deadline, || slot.state() == State::Online) {
@@ -492,3 +518,36 @@ extern "C" fn ap_main() -> ! {
         },
     )
 }
+
+crate::ktest!(
+    fn cap_parse_accepts_only_digits_in_range() {
+        use crate::kassert_eq;
+        kassert_eq!(parse_cap(None), Ok(MAX_CPUS));
+        for n in 1..=MAX_CPUS {
+            kassert_eq!(parse_cap(Some(&alloc::format!("{n}"))), Ok(n));
+            kassert_eq!(parse_cap(Some(&alloc::format!("00{n}"))), Ok(n));
+        }
+        for value in ["0", "00", "x", "33", "-1", "+5", "", "18446744073709551616", " 1", "1 ", "1x", "１"] {
+            kassert_eq!(parse_cap(Some(value)), Err(()));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ap_nomem_parse_accepts_only_ap_indices_below_cap() {
+        use crate::kassert_eq;
+        for cap in 1..=MAX_CPUS {
+            for n in 1..cap {
+                kassert_eq!(parse_ap_nomem(&alloc::format!("{n}"), cap), Some(n));
+                kassert_eq!(parse_ap_nomem(&alloc::format!("00{n}"), cap), Some(n));
+            }
+            kassert_eq!(parse_ap_nomem(&alloc::format!("{cap}"), cap), None);
+            kassert_eq!(parse_ap_nomem(&alloc::format!("{}", cap + 1), cap), None);
+            for value in ["0", "00", "x", "33", "-1", "+2", "", "18446744073709551616", " 1", "1 ", "1x", "１"] {
+                kassert_eq!(parse_ap_nomem(value, cap), None);
+            }
+        }
+        Ok(())
+    }
+);
