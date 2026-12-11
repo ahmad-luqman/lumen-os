@@ -292,7 +292,7 @@ Limine's MP request starts every CPU and parks the application processors
 (APs), each spinning on its `goto_address` with Limine's page tables, GDT
 and a bootloader stack. `smp::start_all` (`kernel/src/smp.rs`), on the
 boot CPU right after the interrupt controllers are set up (inside the
-`interrupts` boot phase), starts them all, up to `arch::MAX_CPUS` = 8 CPUs
+`interrupts` boot phase), starts them all, up to `arch::MAX_CPUS` = 32 CPUs
 in all, without waiting:
 
 - It allocates the AP's 128 KiB main stack and 64 KiB #DF, NMI and #MC
@@ -2157,7 +2157,7 @@ CPUs (the IPI is tested; how soon a thread runs depends on the host).
   progress. The timer never allocates: each CPU's queues have room for
   every live thread, regardless of its placement (checked by ktests and
   asserted on every push). Each spawn reserves ready and sleeper slots
-  on all eight CPU slots before constructing or publishing its thread;
+  on all 32 CPU slots before constructing or publishing its thread;
   allocation failure returns `SpawnError::NoMemory`, and a reservation
   guard rolls back counts on failure.
 - **Calls:** `yield_now`; `sleep(ns)` (a deadline from `now_ns`, checked by
@@ -2328,11 +2328,11 @@ threads move to idle CPUs:
   section 15, "M8's tests", says what each checks).
 
 **`MAX_STACKS` (C3).** The stack registry's 128 slots hold five
-permanent stacks per CPU (40 at `MAX_CPUS` = 8) and every thread's
+permanent stacks per CPU (160 at `MAX_CPUS` = 32) and every thread's
 stack. Each user thread has a kernel stack, and the gates run tens of
 processes and threads at once (make, the compiler driver and its
 subprocesses, git, libc-test's thread tests), so M8 raises `MAX_STACKS` to
-512 (472 threads past the permanent stacks, at most 30 MiB of 64 KiB
+512 (352 threads past the permanent stacks, at most 22 MiB of 64 KiB
 stacks); the stack window's free-range list already holds `2 *
 MAX_STACKS`. User threads may take all but `KERNEL_STACK_RESERVE` (32) of
 the slots: `spawn_user_on` refuses past that, so a `fork` or `clone` that
@@ -20133,7 +20133,7 @@ Still planned:
   readers skip events that change while they copy them, so they never see a
   torn event.
   Events are in `seq` order; timestamps can be out of order across nested
-  writers. One 4096-event ring per CPU (up to 8); events carry the CPU's
+  writers. One 4096-event ring per CPU (up to 32); events carry the CPU's
   index, and the boot timeline reads the boot CPU's ring.
   Recorded so far: boot phases, CPU exceptions and device interrupts nothing
   handles (not the timer, spurious interrupts or local APIC errors; I/O

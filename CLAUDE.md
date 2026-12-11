@@ -87,7 +87,7 @@ Each rule exists because breaking it caused a real bug in v1.
    `smp::ap_entry` until `enter_kernel_space`. Nothing in that stretch may
    fault: its IST stacks are mapped only in the kernel's tables (an NMI, #DF
    or #MC there is a triple fault), and any other exception loses its report
-   (one `!!!` line). CPUs past `MAX_CPUS` halt for good on their Limine
+   (one `!!!` line). CPUs past `MAX_CPUS` or past `lumen.max_cpus=` halt for good on their Limine
    stack.
 5. **A real heap with working `free`**, plus in-kernel fragmentation and reuse
    tests.

@@ -30,24 +30,61 @@ use crate::sched::{self, JoinHandle, SpawnError};
 use crate::shell::Ctx;
 use crate::shell::sysinfo::{DASH, int, text};
 use crate::sync::SpinLock;
+use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use lumen_perf::{Buffer, FnIndex, Ranking, Sample, Silence, Taken, TopArgs};
 use lumen_shell::Key;
 use lumen_shell::pipe::{self, Align, Column, Kind};
 use lumen_trace::ThreadName;
 
 /// The most samples a profile takes per CPU (`perf top --samples`):
-/// about 2 s of ticks at 1 kHz. 16 bytes a sample: 256 KiB for 8 CPUs.
+/// about 2 s of ticks at 1 kHz. 16 bytes a sample: 32 KiB per started CPU.
 pub const CAPACITY: usize = 2048;
 
 /// Each CPU's samples, written only by that CPU's timer interrupt.
-static BUFFERS: [Buffer<CAPACITY>; MAX_CPUS] = [const { Buffer::new() }; MAX_CPUS];
+static BOOT_BUFFER: Buffer<CAPACITY> = Buffer::new();
+static AP_BUFFERS: [AtomicPtr<Buffer<CAPACITY>>; MAX_CPUS - 1] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS - 1];
+
+fn buffer(cpu: usize) -> Option<&'static Buffer<CAPACITY>> {
+    if cpu == 0 {
+        return Some(&BOOT_BUFFER);
+    }
+    let ptr = AP_BUFFERS.get(cpu - 1)?.load(Ordering::Acquire);
+    // SAFETY: publish_ap leaks an initialized Box with Release ordering;
+    // it is never replaced or freed. Null means the AP has no buffer.
+    unsafe { ptr.as_ref() }
+}
+
+/// Allocate an empty, disarmed buffer without a large stack temporary.
+pub(crate) fn allocate_ap() -> Option<Box<Buffer<CAPACITY>>> {
+    // SAFETY: Buffer contains only AtomicU64 words, whose all-zero state
+    // is Buffer::new(). The allocation has its nonzero size and alignment.
+    let ptr = unsafe { alloc_zeroed(Layout::new::<Buffer<CAPACITY>>()) }.cast::<Buffer<CAPACITY>>();
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: uniquely owned initialized allocation with Box's layout.
+        Some(unsafe { Box::from_raw(ptr) })
+    }
+}
+
+/// Publish once, before this AP is given its entry point.
+pub(crate) fn publish_ap(cpu: usize, buffer: Box<Buffer<CAPACITY>>) {
+    let slot = &AP_BUFFERS[cpu.checked_sub(1).expect("AP index")];
+    let ptr = Box::into_raw(buffer);
+    assert!(
+        slot.compare_exchange(core::ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed).is_ok(),
+        "AP perf buffer already published"
+    );
+}
 /// Whether a profile runs: the timer's fast path (a disarmed buffer would
 /// refuse the sample anyway).
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -61,7 +98,9 @@ pub fn on_tick(rip: u64) {
         return;
     }
     let (thread, idle) = sched::running_id_here().unwrap_or((0, false));
-    BUFFERS[crate::arch::cpu_index()].record(Sample { rip, thread, idle });
+    if let Some(buffer) = buffer(crate::arch::cpu_index()) {
+        buffer.record(Sample { rip, thread, idle });
+    }
 }
 
 /// Another profile is running.
@@ -73,6 +112,7 @@ pub struct Busy;
 /// returns.
 struct Profiling {
     cpus: Vec<usize>,
+    buffers: Vec<&'static Buffer<CAPACITY>>,
 }
 
 impl Profiling {
@@ -84,20 +124,21 @@ impl Profiling {
             return Err(Busy);
         }
         let want = want.min(CAPACITY);
-        let cpus: Vec<usize> = (0..MAX_CPUS).filter(|&c| sched::running_on(c)).collect();
-        for &cpu in &cpus {
-            BUFFERS[cpu].arm(want);
+        let cpus: Vec<usize> = (0..MAX_CPUS).filter(|&c| sched::running_on(c) && buffer(c).is_some()).collect();
+        let buffers: Vec<_> = cpus.iter().filter_map(|&c| buffer(c)).collect();
+        for buffer in &buffers {
+            buffer.arm(want);
         }
         ARMED.store(true, Ordering::Release);
-        Ok((Profiling { cpus }, want))
+        Ok((Profiling { cpus, buffers }, want))
     }
 }
 
 impl Drop for Profiling {
     fn drop(&mut self) {
         ARMED.store(false, Ordering::Release);
-        for &cpu in &self.cpus {
-            BUFFERS[cpu].disarm();
+        for buffer in &self.buffers {
+            buffer.disarm();
         }
         PROFILING.store(false, Ordering::Release);
     }
@@ -155,7 +196,7 @@ pub fn profile(want: usize, mut stop: impl FnMut(&[usize]) -> bool) -> Result<Pr
     let mut silence = Silence::new(&ticks());
     loop {
         // One snapshot of the counts per poll.
-        let done: Vec<bool> = cpus.iter().map(|&c| BUFFERS[c].progress().0 >= want).collect();
+        let done: Vec<bool> = guard.buffers.iter().map(|b| b.progress().0 >= want).collect();
         if done.iter().all(|&d| d) {
             break;
         }
@@ -167,9 +208,9 @@ pub fn profile(want: usize, mut stop: impl FnMut(&[usize]) -> bool) -> Result<Pr
     }
     let mut samples = Vec::with_capacity(want * cpus.len());
     let mut taken = Vec::with_capacity(cpus.len());
-    for &cpu in cpus {
+    for (&cpu, buffer) in cpus.iter().zip(&guard.buffers) {
         let before = samples.len();
-        BUFFERS[cpu].copy_into(&mut samples);
+        buffer.copy_into(&mut samples);
         taken.push(Taken { cpu, samples: samples.len() - before });
     }
     let silent = silence.silent().into_iter().map(|i| cpus[i]).collect();
@@ -573,15 +614,15 @@ crate::ktest!(
         // armed buffer (the fast path), until a profile arms the timer.
         kassert!(!ARMED.load(Ordering::Relaxed));
         let cpu = crate::arch::cpu_index();
-        BUFFERS[cpu].arm(WANT);
+        buffer(cpu).ok_or("no perf buffer")?.arm(WANT);
         let ticks = crate::arch::idt::ticks_on(cpu);
         let mut late = test_deadline();
         while crate::arch::idt::ticks_on(cpu) < ticks + 3 && !late() {
             crate::time::sleep(1_000_000);
         }
         let ticked = crate::arch::idt::ticks_on(cpu) >= ticks + 3;
-        let left = BUFFERS[cpu].progress();
-        BUFFERS[cpu].disarm();
+        let left = buffer(cpu).ok_or("no perf buffer")?.progress();
+        buffer(cpu).ok_or("no perf buffer")?.disarm();
         kassert!(ticked);
         kassert_eq!(left, (0, WANT));
         // One at a time.
@@ -603,7 +644,7 @@ crate::ktest!(
         kassert!(p.samples.len() == p.taken.iter().map(|t| t.samples).sum::<usize>());
         // The guard disarmed everything on the way out.
         kassert!(!ARMED.load(Ordering::Relaxed) && !PROFILING.load(Ordering::Relaxed));
-        kassert!(BUFFERS.iter().all(|b| b.progress() == (0, 0)));
+        kassert!((0..MAX_CPUS).filter_map(buffer).all(|b| b.progress() == (0, 0)));
         Ok(())
     }
 );
@@ -639,7 +680,7 @@ crate::ktest!(
         kassert!(p.stopped());
         let header = lumen_perf::header(p.want, &p.taken, &p.silent, p.idle());
         kassert!(header.contains(&alloc::format!("cpu {cpu}: 0 (silent)")));
-        kassert!(!ARMED.load(Ordering::Relaxed) && BUFFERS.iter().all(|b| b.progress() == (0, 0)));
+        kassert!(!ARMED.load(Ordering::Relaxed) && (0..MAX_CPUS).filter_map(buffer).all(|b| b.progress() == (0, 0)));
         Ok(())
     }
 );
@@ -768,6 +809,34 @@ crate::ktest!(
             kassert!(scanned.is_some());
             kassert_eq!(index.lookup(addr), scanned);
         }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ap_buffers_are_zeroed_and_independent() {
+        use crate::{kassert, kassert_eq};
+        let fresh = allocate_ap().ok_or("allocating perf buffer")?;
+        kassert_eq!(fresh.progress(), (0, 0));
+        let sample = Sample { rip: 724, thread: 32, idle: false };
+        fresh.record(sample);
+        kassert_eq!(fresh.progress(), (0, 0));
+        fresh.arm(1);
+        fresh.record(sample);
+        let mut samples = Vec::new();
+        fresh.copy_into(&mut samples);
+        kassert_eq!(samples.as_slice(), &[sample]);
+        fresh.disarm();
+        kassert_eq!(fresh.progress(), (0, 0));
+        let mut pointers = Vec::new();
+        for cpu in (0..MAX_CPUS).filter(|&c| sched::running_on(c)) {
+            let ptr = core::ptr::from_ref(buffer(cpu).ok_or("online CPU has no perf buffer")?);
+            kassert!(!pointers.contains(&ptr));
+            pointers.push(ptr);
+        }
+        kassert!(buffer(MAX_CPUS).is_none());
+        let p = test_profile(2)?;
+        kassert_eq!(p.taken.len(), pointers.len());
         Ok(())
     }
 );

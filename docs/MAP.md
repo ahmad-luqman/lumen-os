@@ -3129,3 +3129,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
+
+
+- M12 hardware lane K (#724): `kernel/src/arch/x86_64/percpu.rs` sets
+  `MAX_CPUS` to 32. `smp.rs` applies `lumen.max_cpus=`, allocates AP trace and
+  perf buffers before entry, and counts allocation failures separately from
+  CPUs halted past the cap. `boot.rs` logs Limine's MP response APIC mode.
+  `trace.rs` keeps the boot CPU's three rings static, publishes zeroed heap
+  rings for APs through release/acquire pointers, and skips absent buffers
+  in cross-CPU writers and readers. `perf.rs` does the same for sample buffers.
+  `tests/scenarios/test_smp.py` covers caps, invalid values and 32 CPUs (heavy
+  shard 2); trace `ap_rings` ktests cover allocation and per-CPU recording.
+  `kernel/src/shell/sysinfo.rs` labels halted CPUs as past the CPU cap in
+  `cpus` and `top`, including command-line caps below the supported maximum.

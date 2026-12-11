@@ -67,6 +67,12 @@ pub static RSDP: RsdpRequest = RsdpRequest::new();
 #[unsafe(link_section = ".limine_requests")]
 pub static MP: MpRequest = MpRequest::new();
 
+/// Report the APIC mode in Limine's MP response, without enabling x2APIC.
+pub(crate) fn log_mp_mode(response: &limine::response::MpResponse) {
+    let mode = if response.flags().contains(limine::mp::ResponseFlags::X2APIC) { "x2APIC" } else { "xAPIC" };
+    log::info!(target: "smp", "Limine handed over in {mode} mode");
+}
+
 /// Boot modules loaded by Limine (static Linux ELF64 binaries in M6).
 #[used]
 #[unsafe(link_section = ".limine_requests")]
