@@ -443,26 +443,35 @@ The user's go and choices, 2026-12-10:
 - **The installer** writes to QEMU's NVMe and to external disks only,
   never a machine's internal disk.
 
-**Two design PRs.** D1 (#716) covers what doesn't depend on the
+**Three design PRs.** D1 (#716) covers what doesn't depend on the
 machines: the vDSO, and the shared groundwork for native drivers (a block
 registry for any bus, GPT partitions with `lumen.root=PARTUUID=`,
 `mm::dma`, MSI, and the harness's native device profile; ARCHITECTURE
 section 7, "Native devices: shared groundwork", and section 8, "The
-vDSO"). D2 follows the recon: NVMe, `e1000e`, xHCI with USB HID, the
-installer and login (`argon2`), the per-machine checklists, and the list of
-scenarios the native profile runs.
+vDSO"). D2 follows the recon (ARCHITECTURE section 7, "Native drivers and
+the real machines"). Machine A (an HP Victus: NVMe as its only disk, a
+Realtek NIC, an MSI-only xHCI, a PS/2 keyboard, an I2C touchpad, no COM1)
+changed the list: `e1000e` leaves M12 for USB Ethernet (CDC-ECM, which QEMU's
+`usb-net` speaks; on A, an adapter with a CDC-ECM configuration), USB mass storage joins (the live
+root and the install target on A are sticks), and NVMe is read-only unless
+`lumen.writable=<serial>` names it. Machine B is deferred until it is
+bought.
 
 **Lanes:**
 - wave 1: V (the vDSO) and P (the groundwork), after D1;
-- after D2: N (NVMe), E (`e1000e`) and X (xHCI and HID);
-- then L (installer and login) and H (bring-up on the real machines, with
-  fixes from what they show).
+- wave 2: K (boot on real machines: 32 CPUs) and N (NVMe), after D2;
+- then D3, a third design PR: the USB core and HID, USB mass storage, USB
+  Ethernet, `make usb-image`, the installer and login, the native CI job, and
+  bring-up on machine A. Its lanes follow it.
 
 | Feature | Exit criteria (tests) |
 |---|---|
 | V: the vDSO. `clock_gettime`, `gettimeofday`, `time`, `getcpu` and `clock_getres` in user mode, through a shared `vvar` page; `AT_SYSINFO_EHDR`; `[vdso]`/`[vvar]` mappings; an image checked by `make audit` | `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall[*]`, `scenario:test_linux_proc::test_vdso_dynamic_date`, `ktest:lumen_kernel::linux::*vdso*`, `ktest:lumen_kernel::time::*realtime_anchor*`, `cargo:lumen-time`, `cargo:lumen-elf`, `cargo:lumen-vm`, `audit:flags`, `harness:test_audit::test_vdso_*` |
 | P: the groundwork. The block registry for any bus, GPT partitions and `lumen.root=PARTUUID=`, `mm::dma`, MSI, the native profile's plumbing | `cargo:lumen-part`, `cargo:lumen-mm`, `cargo:lumen-pci`, `ktest:lumen_kernel::blk::*registry*`, `ktest:lumen_kernel::blk::*partition*`, `ktest:lumen_kernel::mm::dma::*`, `ktest:lumen_kernel::pci::*edu*`, `ktest:lumen_kernel::pci::*interrupt_prefers_msix*`, `scenario:test_blk::test_gpt_partitions_and_partuuid_root`, `harness:test_gpt::*`, `harness:test_qemu::test_native_profile_*` |
-| N, E, X, L, H | designed in D2 after #715. The exit is D2's native-profile scenario list on QEMU with `-device nvme`, `qemu-xhci` (`usb-kbd`, `usb-tablet`) and `e1000e`, plus each real machine's checklist in H's PR |
+| K: boot on real machines. `MAX_CPUS` 32 with per-AP trace buffers, `lumen.max_cpus=` | `scenario:test_smp::test_cpus_past_the_limit_are_halted`, `scenario:test_smp::test_max_cpus_ignores_bad_values`, `ktest:lumen_kernel::trace::*ap_rings*` |
+| K (heavy): 32 CPUs online, the 33rd halted | `scenario:test_smp::test_thirty_two_cpus` |
+| N: NVMe, read-only unless `lumen.writable=<serial>` names the controller | `cargo:lumen-nvme`, `ktest:lumen_kernel::blk::nvme::*`, `scenario:test_blk::test_nvme_root`, `scenario:test_blk::test_nvme_read_only_without_writable`, `harness:test_qemu::test_native_profile_nvme_writable_*` |
+| The rest of the hardware half | designed in D3. The exit adds D3's native-profile scenario list on QEMU and machine A's checklist in its bring-up PR (a report, not "verified"; machine B's is a backlog issue until it is bought) |
 
 ## M13: ARM64 port
 
