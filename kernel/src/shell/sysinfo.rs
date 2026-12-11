@@ -303,7 +303,7 @@ fn starting() -> impl Iterator<Item = usize> {
     (0..MAX_CPUS).filter(|&c| crate::smp::is_starting(c))
 }
 
-/// `, 1 starting, 2 halted past the 8 supported` for the CPUs that aren't
+/// `, 1 starting, 2 halted past the CPU cap` for the CPUs that aren't
 /// online, or nothing.
 fn not_online() -> String {
     let mut t = String::new();
@@ -311,9 +311,13 @@ fn not_online() -> String {
     if stuck > 0 {
         let _ = write!(t, ", {stuck} starting");
     }
-    let halted = crate::smp::halted_past_max();
+    let halted = crate::smp::halted_past_cap();
     if halted > 0 {
-        let _ = write!(t, ", {halted} halted past the {MAX_CPUS} supported");
+        let _ = write!(t, ", {halted} halted past the CPU cap");
+    }
+    let no_memory = crate::smp::halted_no_memory();
+    if no_memory > 0 {
+        let _ = write!(t, ", {no_memory} halted for lack of memory");
     }
     t
 }

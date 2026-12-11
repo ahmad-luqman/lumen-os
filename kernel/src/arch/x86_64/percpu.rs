@@ -25,7 +25,7 @@ use super::cpu::{rdmsr, wrmsr};
 
 /// The most CPUs the kernel runs on. More are halted for good in
 /// `smp::park` (with a warning).
-pub const MAX_CPUS: usize = 8;
+pub const MAX_CPUS: usize = 32;
 
 pub const IA32_GS_BASE: u32 = 0xc000_0101;
 pub const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;

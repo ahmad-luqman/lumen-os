@@ -5,7 +5,7 @@
 //!
 //! Timestamps are raw TSC ticks (the boot timeline converts its phases with
 //! the frequency `time` calibrates; the shell's `trace` shows them raw). Each CPU
-//! records into its own ring ([`ring`] picks the current one), and each event
+//! records into its own ring ([`ring_for`] selects by index), and each event
 //! carries the CPU's index; the boot timeline reads the boot CPU's.
 //!
 //! X-ray's scheduler/IRQ/lock events go into a second set of rings, one per CPU
@@ -19,8 +19,10 @@
 //! capability (section 8) hands them to apps. Kind numbers, event layouts and
 //! which ring each kind goes to are `lumen_trace::kind`'s.
 
+use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::boxed::Box;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use lumen_trace::counts::LinuxTraceMode;
 use lumen_trace::kind::{self, FutexWait, Irq, LockWait, PageFault, RunQueue, RunQueueOp, Switch, Syscall};
@@ -31,7 +33,68 @@ use crate::arch;
 /// Events a ring holds (a power of two). 4096 × 56 bytes = 224 KiB a CPU.
 pub const EVENTS: usize = 4096;
 
-static RINGS: [TraceRing<EVENTS>; arch::MAX_CPUS] = [const { TraceRing::new() }; arch::MAX_CPUS];
+/// The boot ring exists before the heap; AP rings are published once and never freed.
+struct Rings<const N: usize> {
+    boot: TraceRing<N>,
+    aps: [AtomicPtr<TraceRing<N>>; arch::MAX_CPUS - 1],
+}
+
+impl<const N: usize> Rings<N> {
+    const fn new() -> Self {
+        Self { boot: TraceRing::new(), aps: [const { AtomicPtr::new(core::ptr::null_mut()) }; arch::MAX_CPUS - 1] }
+    }
+
+    fn get(&self, cpu: usize) -> Option<&TraceRing<N>> {
+        if cpu == 0 {
+            return Some(&self.boot);
+        }
+        let ptr = self.aps.get(cpu - 1)?.load(Ordering::Acquire);
+        // SAFETY: publish leaks an initialized Box, published with Release,
+        // and no pointer is ever replaced or freed. Null means no buffer.
+        unsafe { ptr.as_ref() }
+    }
+
+    fn publish(&self, cpu: usize, ring: Box<TraceRing<N>>) {
+        let slot = &self.aps[cpu.checked_sub(1).expect("AP index")];
+        let ptr = Box::into_raw(ring);
+        assert!(
+            slot.compare_exchange(core::ptr::null_mut(), ptr, Ordering::Release, Ordering::Relaxed).is_ok(),
+            "AP trace ring already published"
+        );
+    }
+}
+
+static RINGS: Rings<EVENTS> = Rings::new();
+
+/// Allocate an empty AP ring without constructing it on the boot stack.
+fn allocate_ring() -> Option<Box<TraceRing<EVENTS>>> {
+    // SAFETY: nonzero layout with the ring's alignment. TraceRing consists
+    // only of AtomicU64 words; all zero is exactly its empty initial state.
+    let ptr = unsafe { alloc_zeroed(Layout::new::<TraceRing<EVENTS>>()) }.cast::<TraceRing<EVENTS>>();
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: unique initialized allocation with Box's layout and allocator.
+        Some(unsafe { Box::from_raw(ptr) })
+    }
+}
+
+/// Unpublished AP rings; dropping them returns all their memory on failure.
+pub(crate) struct ApRings([Box<TraceRing<EVENTS>>; 3]);
+
+impl ApRings {
+    pub(crate) fn allocate() -> Option<Self> {
+        Some(Self([allocate_ring()?, allocate_ring()?, allocate_ring()?]))
+    }
+
+    /// Publish once before the AP is given its entry point.
+    pub(crate) fn publish(self, cpu: usize) {
+        let [main, xray, linux] = self.0;
+        RINGS.publish(cpu, main);
+        XRAY_RINGS.publish(cpu, xray);
+        LINUX_RINGS.publish(cpu, linux);
+    }
+}
 
 /// Events an X-ray ring holds (a power of two): 224 KiB a CPU, as the main
 /// ring. Estimates, not tested: an idle AP records about none, the boot CPU
@@ -45,12 +108,12 @@ static RINGS: [TraceRing<EVENTS>; arch::MAX_CPUS] = [const { TraceRing::new() };
 /// Linux) with one type.
 pub const XRAY_EVENTS: usize = EVENTS;
 
-static XRAY_RINGS: [TraceRing<XRAY_EVENTS>; arch::MAX_CPUS] = [const { TraceRing::new() }; arch::MAX_CPUS];
+static XRAY_RINGS: Rings<XRAY_EVENTS> = Rings::new();
 
 /// Events a Linux workload trace ring holds (a power of two): 224 KiB a CPU.
 pub const LINUX_EVENTS: usize = EVENTS;
 
-static LINUX_RINGS: [TraceRing<LINUX_EVENTS>; arch::MAX_CPUS] = [const { TraceRing::new() }; arch::MAX_CPUS];
+static LINUX_RINGS: Rings<LINUX_EVENTS> = Rings::new();
 
 const LINUX_OFF: u64 = 0;
 const LINUX_ALL: u64 = 1;
@@ -374,17 +437,35 @@ const _: () = {
     assert!(matches!(BootPhase::ALL[BootPhase::ALL.len() - 1], BootPhase::Complete));
 };
 
-/// The current CPU's ring.
+/// Whether all three rings are published for this CPU before its entry point is set.
+pub(crate) fn ap_rings_published(cpu: usize) -> bool {
+    RINGS.get(cpu).is_some() && XRAY_RINGS.get(cpu).is_some() && LINUX_RINGS.get(cpu).is_some()
+}
+
+/// Assert that no stream was published for an empty AP slot.
+pub(crate) fn assert_no_ap_rings(cpu: usize) {
+    assert!(RINGS.get(cpu).is_none(), "empty CPU {cpu} has a main ring");
+    assert!(XRAY_RINGS.get(cpu).is_none(), "empty CPU {cpu} has an X-ray ring");
+    assert!(LINUX_RINGS.get(cpu).is_none(), "empty CPU {cpu} has a Linux ring");
+}
+
+/// CPU `cpu`'s main ring, if allocated; safe to use while reporting a crash.
+pub(crate) fn ring_for(cpu: usize) -> Option<&'static TraceRing<EVENTS>> {
+    RINGS.get(cpu)
+}
+
+/// The current CPU's ring, required by scheduler and trace ktests.
+#[cfg(feature = "ktest")]
 pub fn ring() -> &'static TraceRing<EVENTS> {
-    &RINGS[arch::cpu_index()]
+    RINGS.get(arch::cpu_index()).expect("running CPU has trace rings")
 }
 
 /// The boot CPU's ring (boot phases are recorded there).
 pub fn boot_ring() -> &'static TraceRing<EVENTS> {
-    &RINGS[0]
+    &RINGS.boot
 }
 
-/// CPU `cpu`'s X-ray ring (`None` past the CPUs Lumen supports).
+/// CPU `cpu`'s X-ray ring (`None` if absent or past the supported CPUs).
 pub fn xray_ring(cpu: usize) -> Option<&'static TraceRing<XRAY_EVENTS>> {
     XRAY_RINGS.get(cpu)
 }
@@ -523,7 +604,9 @@ pub fn user_fault(start: Option<u64>, cr2: u64, err: u32, rip: u64, fault: Optio
 
 fn record_linux(pid: u32, kind: Kind, args: [u64; 4]) {
     let cpu = arch::cpu_index();
-    let _ = LINUX_RINGS[cpu].record(arch::rdtsc(), cpu as u16, kind as u16, pid, args);
+    if let Some(ring) = LINUX_RINGS.get(cpu) {
+        let _ = ring.record(arch::rdtsc(), cpu as u16, kind as u16, pid, args);
+    }
 }
 
 /// Record a run-queue change in the X-ray ring of the queue's CPU
@@ -541,13 +624,17 @@ pub fn record_run_queue(rq: RunQueue) {
 /// Record a device interrupt a handler took in this CPU's X-ray ring.
 /// Lock-free, never allocates: interrupt handlers call it.
 pub fn record_irq(irq: Irq) {
-    record_xray(&XRAY_RINGS[arch::cpu_index()], Kind::Irq, irq.args());
+    if let Some(ring) = xray_ring(arch::cpu_index()) {
+        record_xray(ring, Kind::Irq, irq.args());
+    }
 }
 
 /// Record a lock that waited in this CPU's X-ray ring. Lock-free, never
 /// allocates, never logs: `SpinLock::lock` calls it holding the lock.
 pub fn record_lock_wait(w: LockWait) {
-    record_xray(&XRAY_RINGS[arch::cpu_index()], Kind::LockWait, w.args());
+    if let Some(ring) = xray_ring(arch::cpu_index()) {
+        record_xray(ring, Kind::LockWait, w.args());
+    }
 }
 
 /// The typed recorders' one path into an X-ray ring (the main ring's,
@@ -558,7 +645,9 @@ fn record_xray(ring: &TraceRing<XRAY_EVENTS>, kind: Kind, args: [u64; 4]) {
 
 /// Record a switch in this CPU's main ring.
 pub fn record_switch(sw: Switch) {
-    record_in(ring(), Kind::Switch, sw.args());
+    if let Some(ring) = ring_for(arch::cpu_index()) {
+        record_in(ring, Kind::Switch, sw.args());
+    }
 }
 
 /// One past the highest online CPU's index: the CPUs [`read`] may accept
@@ -601,10 +690,11 @@ pub fn read(stream: Stream, cpu: usize, since: u64, out: &mut [Event]) -> Result
         return Err(ReadError::NoSuchCpu);
     }
     let ring: &TraceRing<EVENTS> = match stream {
-        Stream::Main => &RINGS[cpu],
-        Stream::Xray => &XRAY_RINGS[cpu],
-        Stream::Linux => &LINUX_RINGS[cpu],
-    };
+        Stream::Main => RINGS.get(cpu),
+        Stream::Xray => XRAY_RINGS.get(cpu),
+        Stream::Linux => LINUX_RINGS.get(cpu),
+    }
+    .ok_or(ReadError::NoSuchCpu)?;
     let next = ring.written();
     if since > next {
         return Err(ReadError::SinceAhead { next });
@@ -616,7 +706,7 @@ pub fn read(stream: Stream, cpu: usize, since: u64, out: &mut [Event]) -> Result
 /// ring (ktest helper paired with [`linux_events_since`]).
 #[cfg(feature = "ktest")]
 pub(crate) fn linux_heads() -> [u64; arch::MAX_CPUS] {
-    core::array::from_fn(|c| LINUX_RINGS[c].written())
+    core::array::from_fn(|c| LINUX_RINGS.get(c).map_or(0, |r| r.written()))
 }
 
 /// Drain every online CPU's Linux trace ring from `heads` onward and return
@@ -826,7 +916,9 @@ pub const fn args<const M: usize>(given: [u64; M]) -> [u64; 4] {
 macro_rules! ktrace {
     ($kind:expr $(, $arg:expr)* $(,)?) => {{
         const { assert!($kind.is_main(), "not a main-ring kind: use its typed recorder") };
-        $crate::trace::record_in($crate::trace::ring(), $kind, $crate::trace::args([$($arg as u64),*]))
+        if let Some(ring) = $crate::trace::ring_for($crate::arch::cpu_index()) {
+            $crate::trace::record_in(ring, $kind, $crate::trace::args([$($arg as u64),*]));
+        }
     }};
 }
 
@@ -932,7 +1024,10 @@ fn raw_args(f: &mut fmt::Formatter<'_>, a: [u64; 4]) -> fmt::Result {
 /// per line with `indent`; a gap says why that event is missing. Lock-free
 /// and allocation-free.
 pub fn write_recent(w: &mut dyn fmt::Write, n: u64, indent: &str) -> fmt::Result {
-    let ring = ring();
+    let cpu = arch::cpu_index();
+    let Some(ring) = ring_for(cpu) else {
+        return writeln!(w, "{indent}cpu {cpu} has no ring");
+    };
     write_recent_until(w, ring, n, indent, ring.written())
 }
 
@@ -1671,8 +1766,8 @@ crate::ktest!(
             b
         };
         let before = Timeline::boot();
-        let main_before: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| RINGS[c].written());
-        let dropped_before: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| RINGS[c].dropped());
+        let main_before: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| RINGS.get(c).map_or(0, |r| r.written()));
+        let dropped_before: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| RINGS.get(c).map_or(0, |r| r.dropped()));
         let me = arch::cpu_index();
         let mark =
             ring().record(arch::rdtsc(), me as u16, Kind::Test as u16, 0, args([MARK])).ok_or("marker dropped")?;
@@ -1692,7 +1787,7 @@ crate::ktest!(
         }
         kassert!(xray_ring(me).map_or(0, |r| r.written()) - xray_before[0] >= 2 * XRAY_EVENTS as u64);
         for c in 0..arch::MAX_CPUS {
-            let ring = &RINGS[c];
+            let Some(ring) = RINGS.get(c) else { continue };
             for seq in main_before[c]..ring.written() {
                 if let Some(e) = ring.read(seq)
                     && (is_xray_kind(e.kind) || (e.kind == Kind::Exception as u16 && e.args[0] == u64::from(vector)))
@@ -1713,7 +1808,7 @@ crate::ktest!(
         // Leave room for preemption between measuring the window and
         // write_recent taking its own snapshot. Older lines must be events,
         // not gaps; using an X-ray ring or another CPU's ring loses the marker.
-        let head = RINGS[me].written();
+        let head = RINGS.get(me).ok_or("no main ring")?.written();
         let since_mark = head - mark;
         kassert!(since_mark + SLACK < EVENTS as u64);
         let mut text = alloc::string::String::new();
@@ -1738,7 +1833,7 @@ crate::ktest!(
         // Buf formats one event without allocation or blocking.
         let (newest, last) = {
             let _off = arch::irq::push_off();
-            let newest = RINGS[me].written() - 1;
+            let newest = RINGS.get(me).ok_or("no main ring")?.written() - 1;
             let mut last = crate::ktest::Buf::new();
             write_recent(&mut last, 1, "").map_err(|_| "write_recent failed")?;
             (newest, last)
@@ -1758,7 +1853,8 @@ crate::ktest!(
         use crate::kassert;
         let mut out = ring_buffer();
         let me = arch::cpu_index();
-        let since = [RINGS[me].written(), XRAY_RINGS[me].written()];
+        let since =
+            [RINGS.get(me).ok_or("no main ring")?.written(), XRAY_RINGS.get(me).ok_or("no X-ray ring")?.written()];
         let mark = ring().record(arch::rdtsc(), me as u16, Kind::Test as u16, 0, args([0x5717])).ok_or("dropped")?;
         record_irq(Irq { vector: 0xee, rip: 0x5717 });
         let has_mark = |out: &[Event]| out.iter().any(|e| e.seq == mark && e.kind == Kind::Test as u16);
@@ -1782,7 +1878,10 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let mut out = [Event::default(); 4];
         let me = arch::cpu_index();
-        for (stream, ring) in [(Stream::Main, &RINGS[me]), (Stream::Xray, &XRAY_RINGS[me])] {
+        for (stream, ring) in [
+            (Stream::Main, RINGS.get(me).ok_or("no main ring")?),
+            (Stream::Xray, XRAY_RINGS.get(me).ok_or("no X-ray ring")?),
+        ] {
             let (low, said, high) = {
                 let _off = arch::irq::push_off();
                 let low = ring.written();
@@ -1871,7 +1970,7 @@ crate::ktest!(
             }
             // Off: zero events written to any CPU's Linux ring, and counters untouched.
             for (c, &before) in before_heads.iter().enumerate() {
-                kassert_eq!(LINUX_RINGS[c].written(), before);
+                kassert_eq!(LINUX_RINGS.get(c).map_or(0, |r| r.written()), before);
             }
             let snap = proc.trace_counters().snapshot(pid);
             kassert_eq!(snap.syscalls_total, 0);
@@ -1940,8 +2039,8 @@ crate::ktest!(
         in_test_process(|pid| {
             let proc = current_process();
             let me = arch::cpu_index();
-            let main_before = RINGS[me].written();
-            let xray_before = XRAY_RINGS[me].written();
+            let main_before = RINGS.get(me).ok_or("no main ring")?.written();
+            let xray_before = XRAY_RINGS.get(me).ok_or("no X-ray ring")?.written();
             let linux_since = linux_heads();
 
             let sc = Syscall { nr: 110, ret: -11, ticks: 4321, tid: 88 };
@@ -2067,6 +2166,138 @@ crate::ktest!(
         {
             crate::kassert_eq!(lumen_trace::syscall_name(u64::from(nr)), Some(name));
         }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ap_rings_are_zeroed_and_independent() {
+        use crate::{kassert, kassert_eq};
+        let layout = Layout::new::<TraceRing<EVENTS>>();
+        // SAFETY: the nonzero layout is valid; the block is uniquely owned,
+        // filled only within its bounds, then freed with the same layout.
+        let dirty_start = unsafe {
+            let dirty = alloc::alloc::alloc(layout);
+            if dirty.is_null() {
+                return Err("allocating dirty block");
+            }
+            core::ptr::write_bytes(dirty, 0xff, layout.size());
+            core::hint::black_box(core::slice::from_raw_parts(dirty, layout.size()));
+            let start = dirty as usize;
+            alloc::alloc::dealloc(dirty, layout);
+            start
+        };
+        let rings = ApRings::allocate().ok_or("allocating AP rings")?;
+        let fresh_start = core::ptr::from_ref(rings.0[0].as_ref()) as usize;
+        kassert!(fresh_start < dirty_start + layout.size() && dirty_start < fresh_start + layout.size());
+        for (i, ring) in rings.0.iter().enumerate() {
+            kassert_eq!(ring.written(), 0);
+            kassert_eq!(ring.dropped(), 0);
+            kassert!(ring.read(0).is_none());
+            kassert_eq!(ring.capacity(), EVENTS);
+            for other in rings.0.iter().skip(i + 1) {
+                kassert!(!core::ptr::eq(ring.as_ref(), other.as_ref()));
+            }
+            kassert_eq!(ring.record(724, i as u16, Kind::Test as u16, 0, [i as u64; 4]), Some(0));
+            let event = ring.read(0).ok_or("zeroed ring did not record")?;
+            kassert_eq!((event.tsc, event.cpu, event.args), (724, i as u16, [i as u64; 4]));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ap_rings_record_on_every_online_cpu() {
+        use crate::{kassert, kassert_eq};
+        use core::sync::atomic::AtomicBool;
+        static DONE: AtomicBool = AtomicBool::new(false);
+        const MARK: u64 = 0x724a_b001;
+        fn record() {
+            crate::ktrace!(Kind::Test, MARK);
+            record_irq(Irq { vector: 0xee, rip: MARK });
+            record_linux(724, Kind::Syscall, [MARK, 0, 0, 0]);
+            DONE.store(true, Ordering::Release);
+        }
+        let sets = [&RINGS, &XRAY_RINGS, &LINUX_RINGS];
+        let streams = [Stream::Main, Stream::Xray, Stream::Linux];
+        let kinds = [Kind::Test, Kind::Irq, Kind::Syscall];
+        let mut out = ring_buffer();
+        let mut pointers = alloc::vec::Vec::new();
+        for cpu in (0..arch::MAX_CPUS).filter(|&c| crate::smp::online_lapic_id(c).is_some()) {
+            let mut heads = [0; 3];
+            for (i, set) in sets.iter().enumerate() {
+                let ring = set.get(cpu).ok_or("online CPU has no ring")?;
+                let ptr = core::ptr::from_ref(ring);
+                kassert!(!pointers.contains(&ptr));
+                pointers.push(ptr);
+                if cpu != 0 {
+                    kassert!(!core::ptr::eq(ring, &set.boot));
+                }
+                heads[i] = ring.written();
+            }
+            DONE.store(false, Ordering::Relaxed);
+            if cpu == arch::cpu_index() {
+                record();
+            } else {
+                crate::smp::run_on_test(cpu, record)?;
+                kassert!(crate::smp::job_reached(cpu, || DONE.load(Ordering::Acquire)));
+            }
+            for i in 0..3 {
+                let deadline = crate::time::now_ns() + 10_000_000_000;
+                loop {
+                    let r = read(streams[i], cpu, heads[i], &mut out).map_err(|_| "reading AP ring")?;
+                    kassert_eq!(r.missed, 0);
+                    heads[i] = r.next;
+                    if let Some(marker) = out[..r.copied]
+                        .iter()
+                        .find(|e| e.kind == kinds[i] as u16 && e.args[if i == 1 { 1 } else { 0 }] == MARK)
+                    {
+                        kassert_eq!(usize::from(marker.cpu), cpu);
+                        kassert_eq!(marker.pid, if i == 2 { 724 } else { 0 });
+                        break;
+                    }
+                    kassert!(crate::time::now_ns() < deadline);
+                    crate::sched::yield_now();
+                }
+            }
+        }
+        kassert_eq!(
+            pointers.len(),
+            (0..arch::MAX_CPUS).filter(|&c| crate::smp::online_lapic_id(c).is_some()).count() * 3
+        );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ap_rings_skip_absent_cpus() {
+        use crate::{kassert, kassert_eq};
+        let mut out = [Event::default(); 1];
+        for cpu in 1..arch::MAX_CPUS {
+            if RINGS.get(cpu).is_some() {
+                continue;
+            }
+            kassert!(ring_for(cpu).is_none());
+            kassert!(xray_ring(cpu).is_none());
+            kassert!(LINUX_RINGS.get(cpu).is_none());
+            let before = xray_ring(0).ok_or("no boot X-ray ring")?.written();
+            // No fallback to CPU 0, and no allocation, even for a cross-CPU writer.
+            record_run_queue(RunQueue { cpu: cpu as u16, len: 1, thread: 724, op: RunQueueOp::Enqueue });
+            kassert!(newest_run_queue(cpu).is_none());
+            for stream in [Stream::Main, Stream::Xray, Stream::Linux] {
+                kassert_eq!(read(stream, cpu, 0, &mut out), Err(ReadError::NoSuchCpu));
+            }
+            let boot = xray_ring(0).ok_or("no boot X-ray ring")?;
+            kassert!(
+                !(before..boot.written())
+                    .filter_map(|seq| boot.read(seq))
+                    .any(|e| { RunQueue::decode(&e).is_some_and(|rq| rq.cpu as usize == cpu && rq.thread == 724) })
+            );
+        }
+        kassert!(ring_for(arch::MAX_CPUS).is_none());
+        kassert!(core::ptr::eq(ring_for(0).ok_or("no boot ring")?, boot_ring()));
+        kassert!(RINGS.get(arch::MAX_CPUS).is_none());
+        kassert!(xray_ring(arch::MAX_CPUS).is_none());
         Ok(())
     }
 );

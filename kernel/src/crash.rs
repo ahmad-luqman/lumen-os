@@ -423,9 +423,12 @@ fn emit(body: &dyn Fn(&mut dyn Write), tail: &dyn Fn(&mut dyn Write)) {
     // What led up to it (serial only: the screen has no room). The ring is
     // lock-free, so reading it here can't deadlock.
     // (SerialWriter never fails, so nothing is cut short silently.)
-    let ring = crate::trace::ring();
     let _ = writeln!(s, "recent trace events (oldest first):");
-    let _ = crate::trace::write_report(&mut s, ring, RECENT_TRACE_EVENTS, "  ");
+    if let Some(ring) = crate::trace::ring_for(arch::cpu_index()) {
+        let _ = crate::trace::write_report(&mut s, ring, RECENT_TRACE_EVENTS, "  ");
+    } else {
+        let _ = writeln!(s, "  cpu {} has no trace ring", arch::cpu_index());
+    }
     // If the tail faults, `nested` (via `enter`) closes the report (the screen copy is then
     // lost; serial has everything else).
     IN_TAIL.store(true, Ordering::SeqCst);

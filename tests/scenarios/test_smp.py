@@ -1,4 +1,4 @@
-"""SMP: the boot CPU starts every other CPU Limine reports (up to 8), each on
+"""SMP: the boot CPU starts every other CPU Limine reports (up to 32), each on
 its own allocated stacks, and each says `INFO  smp: cpu N online (lapic id X)`.
 A crash on any CPU is reported by that CPU (`cpu: N`, on its own stacks)
 after it has stopped every other one (`other cpus stopped: ...`).
@@ -12,7 +12,7 @@ import re
 from typing import NamedTuple
 
 import pytest
-from lumen_harness import crash
+from lumen_harness import crash, require_heavy_shard
 from lumen_harness.crash import OVERFLOW, assert_main_stack_overflow
 from lumen_harness.qemu import EXIT_CRASH, EXIT_SUCCESS, Devices
 from lumen_harness.rng import boot_with_virtio_rng
@@ -53,13 +53,13 @@ def ap_stacks(output: str) -> dict[int, ApStacks]:
     return {int(s[0]): ApStacks(*s[1:]) for s in STACKS.findall(output)}
 
 
-def boot_to_prompt(boot, cpus: int, parked: bool = True):
+def boot_to_prompt(boot, cpus: int, parked: bool = True, options: str = ""):
     """Boot `cpus` CPUs to the serial prompt. With `parked` (all but one
     test), boot with `PARKED_CMDLINE` (`lumen.log=debug`: more lines on
     serial only, none on the screen) and check the screen shells were all
     parked before the prompt (#119); without it, at the default log level,
     as shipped. Returns (machine, CPUs online)."""
-    cmdline = PARKED_CMDLINE if parked else None
+    cmdline = " ".join(filter(None, [PARKED_CMDLINE if parked else "", options])) or None
     m = boot("qemutest", extra=["-smp", str(cpus)], cmdline=cmdline)
     summary = m.expect(SUMMARY, BOOT_TIMEOUT)
     if parked:
@@ -108,7 +108,7 @@ def test_one_cpu_boots_alone(boot):
 def test_cpus_past_the_limit_are_halted(boot):
     # At the default log level, as shipped (the one test_smp boot without
     # the readiness check).
-    m, online = boot_to_prompt(boot, 10, parked=False)
+    m, online = boot_to_prompt(boot, 10, parked=False, options="lumen.max_cpus=8")
     # The serial prompt's warning (#119) is logged at the default level too.
     assert HELD not in m.output, m.output[-2000:]
     assert online == 8
@@ -278,7 +278,7 @@ def test_crash_alone_names_no_other_cpus(boot):
 
 def test_crash_on_a_cpu_that_isnt_online_is_refused(boot):
     m, _ = boot_to_prompt(boot, 2)
-    for cpu in (5, 8, 99):  # past the CPUs present, at the limit, far past it
+    for cpu in (5, 32, 99):  # past the CPUs present, at the limit, far past it
         m.send_line(f"crash pf {cpu}")
         m.expect(rf"crash: cpu {cpu} isn't online\n", 10)
     m.send_line("crash pf x")
@@ -312,3 +312,89 @@ def test_multithreaded_workload_uses_all_cpus(boot, tmp_path):
             assert re.search(r"linux: /usr/local/bin/m8_proc exit=0 leaked_frames=0\b", out), out
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+@pytest.mark.parametrize("value", ["0", "x", "33", "-1", "+5", "", "18446744073709551616"])
+def test_max_cpus_ignores_bad_values(boot, value):
+    cpus = 10 if value == "0" else 4
+    m, online = boot_to_prompt(boot, cpus, options=f"lumen.max_cpus={value}")
+    assert online == cpus
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, cpus))
+    assert f"WARN  smp: lumen.max_cpus={value}: not a number from 1 to 32; ignored\n" in m.output
+
+
+def test_max_cpus_one_keeps_only_boot_cpu(boot):
+    m, online = boot_to_prompt(boot, 4, options="lumen.max_cpus=1")
+    assert online == 1
+    assert not ONLINE.search(m.output)
+    assert "WARN  smp: 3 CPU(s) past the limit halted: the kernel runs on at most 1\n" in m.output
+    assert "INFO  smp: Limine handed over in xAPIC mode\n" in m.output
+    assert "cpus: 1 online, 3 halted past the CPU cap\n" in run(m, "cpus")
+
+
+@pytest.mark.parametrize("options", ["lumen.max_cpus=32", "lumen.max_cpus=32 lumen.max_cpus=1"])
+def test_max_cpus_accepts_32_and_first_occurrence_wins(boot, options):
+    m, online = boot_to_prompt(boot, 4, options=options)
+    assert online == 4
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == [1, 2, 3]
+    assert "WARN  smp: lumen.max_cpus=" not in m.output
+
+
+def test_ap_no_memory_leaves_a_hole(boot):
+    from test_perf import perf_top
+
+    m, online = boot_to_prompt(boot, 4, options="lumen.test_ap_nomem=2")
+    assert online == 3
+    assert (
+        "INFO  smp: lumen.test_ap_nomem=2 injected: dropped five stacks, "
+        "three trace rings and the perf buffer\n"
+    ) in m.output
+    assert "WARN  smp: cpu 2 not started: no memory for its stacks or trace buffers\n" in m.output
+    assert "WARN  smp: 1 of 1 CPU(s) halted for lack of memory\n" in m.output
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == [1, 3]
+    assert sorted(ap_stacks(m.output)) == [1, 3]
+    # The hole is skipped, not waited for as a CPU that never came online.
+    assert "didn't come online" not in m.output
+    # The failed AP's five stacks were dropped, not leaked before publication.
+    memory = run(m, "mem")
+    for kind in ("kernel main", "#DF IST", "NMI IST", "#DB IST", "#MC IST"):
+        assert f" 3 {kind} (" in memory
+    cpus = run(m, "cpus")
+    assert "cpus: 3 online, 1 halted for lack of memory\n" in cpus
+    assert re.findall(r"^\s*(\d+)\s+\d+\s+running\b", cpus, re.MULTILINE) == ["0", "1", "3"]
+    assert "3 CPUs, 1 halted for lack of memory" in run(m, "top 1")
+    assert re.search(r"trace: [1-9][0-9]* events claimed,", run(m, "trace 8"))
+    trace = run(m, "trace runq")
+    assert re.findall(r"^  cpu (\d+):", trace, re.MULTILINE) == ["0", "1", "3"]
+    assert "MISMATCH" not in trace
+    header, _ = perf_top(m, "--samples 20")
+    assert (header["want"], header["cpus"], header["total"]) == (20, 3, 60)
+    assert "spinning on cpu 3" in run(m, "perf burn")
+    assert "stopped on cpu 3" in run(m, "perf burn stop")
+
+
+@pytest.mark.parametrize("value", ["0", "x", "3", "4", "-1", "+2", "", "18446744073709551616"])
+def test_ap_no_memory_ignores_bad_indices(boot, value):
+    m, online = boot_to_prompt(boot, 4, options=f"lumen.max_cpus=3 lumen.test_ap_nomem={value}")
+    assert online == 3
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == [1, 2]
+    assert f"WARN  smp: lumen.test_ap_nomem={value}: not a CPU index; ignored\n" in m.output
+    assert "injected:" not in m.output
+    assert "halted for lack of memory" not in m.output
+
+
+@pytest.mark.heavy
+def test_thirty_two_cpus(boot):
+    # Shard 2: baseline 22.2 min (run 48002447020); this adds one 60 s
+    # boot watchdog. The kernel's 2 s AP deadline is at risk on a busy host.
+    require_heavy_shard("test_thirty_two_cpus", 2)
+    m, online = boot_to_prompt(boot, 33)
+    assert online == 32
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, 32))
+    assert "WARN  smp: 1 CPU(s) past the limit halted: the kernel runs on at most 32\n" in m.output
+    assert "INFO  sched: threads on 32 CPUs, 10 ms slices\n" in m.output
+    stacks = ap_stacks(m.output)
+    assert sorted(stacks) == list(range(1, 32))
+    bottoms = list(BOOT_CPU_STACKS.search(m.output).groups())
+    bottoms += [b for s in stacks.values() for b in (s.main_bottom, s.df, s.nmi, s.mc, s.db)]
+    assert len(set(bottoms)) == len(bottoms) == 160

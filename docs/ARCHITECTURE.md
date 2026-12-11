@@ -292,13 +292,22 @@ Limine's MP request starts every CPU and parks the application processors
 (APs), each spinning on its `goto_address` with Limine's page tables, GDT
 and a bootloader stack. `smp::start_all` (`kernel/src/smp.rs`), on the
 boot CPU right after the interrupt controllers are set up (inside the
-`interrupts` boot phase), starts them all, up to `arch::MAX_CPUS` = 8 CPUs
-in all, without waiting:
+`interrupts` boot phase), starts them all, up to `arch::MAX_CPUS` = 32 CPUs
+in all (or `lumen.max_cpus=`), without waiting. The boot CPU is always
+kept; the remaining indices follow Limine's MADT order.
 
-- It allocates the AP's 128 KiB main stack and 64 KiB #DF, NMI and #MC
-  stacks (guard pages, hard rule 4; `INFO  smp: cpu N stacks: ...`), puts the
-  IST ones in the AP's own TSS, and jumps the AP to `ap_entry` with its CPU
-  index.
+- It allocates the AP's 128 KiB main stack and 64 KiB #DF, NMI, #DB and #MC
+  stacks (guard pages, hard rule 4) together with three trace rings and a
+  perf buffer. Any failure drops all allocations and sends the AP to
+  `park_no_memory` on its Limine stack, leaving its index empty and counted
+  separately from CPUs halted past the cap. The failed AP still counts
+  toward the cap; later APs do not reuse its index. Success publishes the
+  buffers with Release ordering (read with Acquire), installs the IST
+  stacks in the TSS, and
+  asserts every buffer is published before writing `goto_address` to
+  jump the AP to `ap_entry` with its CPU index. It logs the allocated
+  stack ranges in `INFO  smp: cpu N stacks: main ...` (the guard page
+  below each stack included in the description).
 - `ap_entry`, still on Limine's tables and stack: the AP's GDT/TSS, its GS
   base, the shared IDT (hard rule 6), EFER.NXE and CR0.WP; then
   `arch::enter_kernel_space` loads the kernel's root, flushes the TLB
@@ -334,8 +343,8 @@ in all, without waiting:
 (`arch::percpu`), so `percpu::index()` (0 is the boot CPU) is one
 GS-relative load, usable from interrupt and crash paths. Indexed by it: the
 GDT and TSS (`ltr` marks a TSS busy), interrupt nesting (`arch::irq`), and
-the trace ring. The IDT and the local APIC's mapping are shared (every
-CPU's local APIC answers at the same address). The stack registry holds 128
+the three trace rings. The IDT and the local APIC's mapping are shared (every
+CPU's local APIC answers at the same address). The stack registry holds 512
 stacks: five per CPU (main, #DF, NMI, #MC, #DB), and the rest for threads
 and tests (a build-time assert keeps the five per CPU below it). Each CPU's `smp` slot is empty, starting or online; only online CPUs
 get IPIs. The in-kernel tests boot with 4 CPUs online.
@@ -543,6 +552,9 @@ terminal taken to be 80 columns wide; plain text without it, section 6,
 `lumen.stall_timer_windows=...` (each boot calibration window's end, and
 start, stalled by a share of it, up to 10 windows' worth; a deliberate fault
 for scenarios, said at INFO, section 6, "Time"),
+`lumen.max_cpus=<n>` (digits only, 1..32, first occurrence wins; invalid
+values warn and leave the default 32; section 7, Lane K),
+`lumen.test_ap_nomem=<index>` (AP allocation-failure scenario seam, said at INFO),
 `lumen.tsc_warp=<signed i64 ticks>` (vDSO scenario seam: positive advances
 the AP second sample, negative subtracts from its first read; nonzero values
 are said at INFO, invalid values WARN and are ignored), `lumen.desktop` (start the
@@ -1362,9 +1374,10 @@ never run on again. Until the switch it is the boot CPU's one stack without
 a guard page, and a #DF with a broken `rsp` before then is a triple fault
 instead of a report. Each AP likewise runs on its own Limine stack from
 `smp::ap_entry` until `enter_kernel_space` (not registered; nothing there
-may fault, see "Other CPUs"), and CPUs past the cap halt on theirs.
+may fault, see "Other CPUs"); CPUs past the cap and APs lacking memory
+for their stacks or buffers halt on theirs.
 
-The registry (lock-free, 128 slots, each a seqlock; registering is `unsafe`
+The registry (lock-free, 512 slots, each a seqlock; registering is `unsafe`
 because readers dereference what it lists) and the boot stack are what the
 crash reporter trusts: a frame pointer is followed only into a known stack,
 and frames move toward the top of their stack; the chain may change stacks
@@ -2154,12 +2167,18 @@ CPUs (the IPI is tested; how soon a thread runs depends on the host).
   returns through the handler's `iretq`. Slices are counted in the CPU's
   own ticks (a ktest checks two threads' turns 20 ticks apart). Under TCG
   ticks arrive late, so slices are longer in time; tests bound waits by
-  progress. The timer never allocates: each CPU's queues have room for
-  every live thread, regardless of its placement (checked by ktests and
+  progress. The timer never allocates: each possible home CPU's queues have
+  room for every live thread, regardless of its placement (checked by ktests and
   asserted on every push). Each spawn reserves ready and sleeper slots
-  on all eight CPU slots before constructing or publishing its thread;
-  allocation failure returns `SpawnError::NoMemory`, and a reservation
-  guard rolls back counts on failure.
+  on the fixed `HOMES` mask before constructing or publishing its thread.
+  `sched::init`, after `smp::start_all` and `smp::wait_online`, publishes this
+  mask with Release ordering from `smp::may_run`: all nonempty slots,
+  including Starting APs that may come online late. Holes, absent CPUs and
+  CPUs past the cap remain Empty forever (no hotplug), with no queue buffers
+  or reservation counts. Before publication regular spawns are refused;
+  only unqueued AP idle contexts run, and the boot main thread is reserved
+  after publication. Allocation failure returns `SpawnError::NoMemory`,
+  and a reservation guard rolls back counts on failure.
 - **Calls:** `yield_now`; `sleep(ns)` (a deadline from `now_ns`, checked by
   each tick on the thread's CPU, so it never wakes early; it runs once its
   turn comes after that); `exit` (returning from the entry point does it);
@@ -2269,11 +2288,15 @@ threads move to idle CPUs:
   ascending CPU order, and records an X-ray `runq` event on both. The
   next donor is tried if the busiest queue has no eligible thread or no
   longer meets the threshold. The timer must not allocate (section 5's heap
-  rule), so each spawn reserves a ready slot and a sleeper slot in every CPU's queues, not only its
-  home's: neither migration nor a timer tick grows either queue.
+  rule), so each spawn reserves a ready slot and a sleeper slot on every
+  CPU in `HOMES`, regardless of its current placement: neither migration nor
+  a timer tick grows either queue. Online affinity targets, migration targets
+  and enqueue destinations must be in `HOMES` (debug-asserted).
   `Cpu::reserved` counts live threads plus pending spawn reservations.
   `try_reserve` fails with `NoMemory` before `Thread::spawned`; the guard
-  rolls back all counts acquired so far. Fork maps that error to `ENOMEM`.
+  rolls back exactly the successful CPU bits, including across holes.
+  `finish_switch` releases the same immutable mask when a thread dies.
+  Fork maps that error to `ENOMEM`.
 - **Priorities:** `Thread::nice` (-20..=19, 0 at spawn, inherited by
   `fork` and `clone`; `setpriority`) scales the slice: `SLICE_TICKS` (10)
   times the thread's weight over nice 0's, from Linux's
@@ -2327,12 +2350,12 @@ threads move to idle CPUs:
   threads pinned to each CPU, confirmed by `getcpu`, each make progress;
   section 15, "M8's tests", says what each checks).
 
-**`MAX_STACKS` (C3).** The stack registry's 128 slots hold five
-permanent stacks per CPU (40 at `MAX_CPUS` = 8) and every thread's
+**`MAX_STACKS` (C3).** The stack registry's 512 slots hold five
+permanent stacks per CPU (160 at `MAX_CPUS` = 32) and every thread's
 stack. Each user thread has a kernel stack, and the gates run tens of
 processes and threads at once (make, the compiler driver and its
 subprocesses, git, libc-test's thread tests), so M8 raises `MAX_STACKS` to
-512 (472 threads past the permanent stacks, at most 30 MiB of 64 KiB
+512 (352 threads past the permanent stacks, at most 22 MiB of 64 KiB
 stacks); the stack window's free-range list already holds `2 *
 MAX_STACKS`. User threads may take all but `KERNEL_STACK_RESERVE` (32) of
 the slots: `spawn_user_on` refuses past that, so a `fork` or `clone` that
@@ -2804,8 +2827,10 @@ pipelines, `pipe.rs`; the deliberate faults, `crash.rs`; `trace runq` and
     idle thread, as idle; sampling at 1 kHz; a ktest spins on a CPU and
     leaves it idle and checks both), and the threads currently placed there
     (`sched::threads`, a registry of weak references); then CPUs stuck
-    starting, and in the header those halted past `MAX_CPUS` (neither
-    tested). An idle boot CPU reads nearly 100% busy only where the serial
+    starting, and in the header those halted past the CPU cap or for lack
+    of memory (`test_max_cpus_one_keeps_only_boot_cpu` and
+    `test_ap_no_memory_leaves_a_hole`, section 7, Lane K). An idle boot CPU
+    reads nearly 100% busy only where the serial
     shell polls serial: without COM1's interrupt (`serial_in`, #120).
   - `mem`: frames used of those the allocator owns, the heap's counters,
     the kernel stacks registered, by kind (sizes without their guard
@@ -5807,7 +5832,7 @@ Lumen's MP request carries no `X2APIC` flag.
   checklist can show it.
 
 **`MAX_CPUS` = 32** (A has 24 threads).
-- **Memory.** Each CPU costs about 704 KiB of static buffers: three trace
+- **Memory.** Each started CPU needs about 704 KiB of buffers: three trace
   rings of 224 KiB (`trace.rs`) and a 32 KiB perf buffer (`perf.rs`). 24
   more CPUs in `.bss` would cost about 16.5 MiB of every boot. So:
   - the boot CPU's rings and perf buffer stay static, because it records
@@ -5821,9 +5846,13 @@ Lumen's MP request carries no `X2APIC` flag.
     CPU;
   - they are allocated zeroed (`alloc_zeroed`: an all-zero ring is
     valid, and nothing that large is built on the boot CPU's stack),
-    before the AP is counted as started. A failed allocation leaves that
-    AP halted, counted apart from the CPUs past the cap, with
-    `WARN  smp: cpu <n> not started: no memory for its trace buffers`;
+    together with all five `KernelStack`s before anything is published or
+    the AP is counted as started. A failure drops every allocation and
+    leaves that AP halted, counted apart from the CPUs past the cap, with
+    `WARN  smp: cpu <n> not started: no memory for its stacks or trace buffers`
+    and `WARN  smp: <halted> of <expected> CPU(s) halted for lack of memory`.
+    The rings and perf buffer are asserted published before `goto_address`;
+    `cpus` and `top` include the no-memory halt count;
   - the PR states the `.bss` size before and after.
 - **Limits that still hold:** affinity masks are `u64` (`sched.rs`), and
   `crash.rs` asserts at most 64 CPUs.
@@ -5834,7 +5863,10 @@ Lumen's MP request carries no `X2APIC` flag.
   and §8's thread limits say so.
 - **`lumen.max_cpus=<n>`** caps the CPUs started at `n`, and
   `smp::start_all`'s limit check uses it (`MAX_CPUS` without it).
-  - A value that isn't a number from 1 to `MAX_CPUS` is ignored with
+  - The first occurrence wins. Only ASCII digits from 1 to `MAX_CPUS`
+    are accepted. Rejected values include `0`, `x`, `33`, `-1`, `+5`,
+    the empty value and overflow (`18446744073709551616`); whitespace,
+    mixed digits/text and non-ASCII digits are also rejected. They are ignored with
     `WARN  smp: lumen.max_cpus=<v>: not a number from 1 to 32; ignored`.
   - CPUs past the cap halt on their Limine stacks, exactly as CPUs past
     `MAX_CPUS` do.
@@ -5851,12 +5883,41 @@ Lumen's MP request carries no `X2APIC` flag.
 - `scenario:test_smp::test_cpus_past_the_limit_are_halted`. It keeps its
   `-smp 10` and adds `lumen.max_cpus=8`. It asserts 8 CPUs online and
   "at most 8".
-- `scenario:test_smp::test_max_cpus_ignores_bad_values`: `lumen.max_cpus=0`
-  and `lumen.max_cpus=x` each give the `WARN`, with every CPU online
-  (`-smp 4`).
+- `ktest:lumen_kernel::smp::cap_parse_accepts_only_digits_in_range`: pure
+  `parse_cap(Option<&str>)` checks the absent default, every valid cap (also
+  with leading zeroes), and every rejected value listed above.
+- `scenario:test_smp::test_max_cpus_ignores_bad_values`: `0` gives the
+  `WARN` with all 10 CPUs online (so a default cap of 8 fails); `x`, `33`,
+  `-1`, `+5`, the empty value and overflow give the warning with `-smp 4`.
+- `scenario:test_smp::test_max_cpus_accepts_32_and_first_occurrence_wins`:
+  accepts 32 with 4 CPUs online, including when a second occurrence is 1.
+- `scenario:test_smp::test_ap_no_memory_leaves_a_hole`: `-smp 4` with
+  `lumen.test_ap_nomem=2` injects failure after allocation, before publication
+  (`INFO  smp: lumen.test_ap_nomem=2 injected: dropped five stacks, three trace rings and the perf buffer`).
+  The option is parsed once in `start_all`, accepting only ASCII digits for
+  an AP index greater than zero and below the effective cap. Invalid values
+  warn `WARN  smp: lumen.test_ap_nomem=<v>: not a CPU index; ignored`.
+  `ap_nomem_parse_accepts_only_ap_indices_below_cap` checks the grammar and
+  all cap boundaries; `test_ap_no_memory_ignores_bad_indices` checks warnings
+  and unchanged startup. `wait_online` asserts each ring separately and the
+  perf buffer absent for every empty slot below the cap. Both no-memory WARNs,
+  CPUs 1 and 3 online with a hole at 2, 3 CPUs online, `mem`'s stack counts
+  proving rollback, `cpus`/`top`'s count, trace output and perf sampling/burning
+  must work.
+- `ktest:lumen_kernel::perf::ap_buffers_skip_absent_cpus` checks absent APs
+  have no buffer and are not profiled. Both zeroed-allocation ktests first
+  fill a same-layout allocation with 0xff and free it, then assert the new
+  allocation overlaps that dirty block before checking zero initialization.
+- `cargo:lumen-xray`'s `linux_streams_outnumber_visible_lanes`: Linux cursors
+  and events cover all CPUs while lanes cap at 8; the app drains all Linux
+  streams through `LinuxView::drain_cpus()` and labels the cap as
+  "CPUs 0-7 of 0-<last> shown" (indices, including holes).
+  `scenario:test_xray::test_xray_shows_first_eight_of_ten_cpus` boots with
+  `-smp 10` and checks the automation label and the eight CPU rows.
 - `ktest:lumen_kernel::trace::*ap_rings*`. On every online CPU, through
   `smp::run_on`, it records an event and finds it in that CPU's ring. An
-  AP's ring pointer is non-null and isn't the boot CPU's.
+  AP's ring pointer is non-null and isn't the boot CPU's. Reads advance
+  from `r.next` until the marker is found or the test deadline expires.
 - `scenario:test_smp::test_thirty_two_cpus`, heavy (KVM), pinned to one
   heavy shard: `-smp 33` gives 32 CPUs online and the 33rd halted with
   the cap `WARN`. 33 vCPUs on a 4-core runner race the 2 s AP start-up
@@ -14161,7 +14222,7 @@ kernel (no SSE); #197 checks the results' bits.
 - **What #208 adds (X-ray):** `apps/xray` (bundled, `caps=time,desktop,trace`),
   its logic `crates/lumen-xray` (a path dependency, host-tested).
   - **Reading:** live, every half second (`run_until`, animating), each
-    CPU below `trace_cpus` (at most 8) has both rings read on from the
+    CPU below `min(trace_cpus, 8)` has both Main and Xray rings read on from the
     last read's `next`, up to `READS_PER_RING` (16) reads of
     `TRACE_EVENTS_PER_READ` (256) a ring a refresh: 4096 events, a whole
     ring (the kernel's `trace::EVENTS`), so it keeps up unless a ring fills
@@ -20133,7 +20194,7 @@ Still planned:
   readers skip events that change while they copy them, so they never see a
   torn event.
   Events are in `seq` order; timestamps can be out of order across nested
-  writers. One 4096-event ring per CPU (up to 8); events carry the CPU's
+  writers. One 4096-event ring per CPU (up to 32); events carry the CPU's
   index, and the boot timeline reads the boot CPU's ring.
   Recorded so far: boot phases, CPU exceptions and device interrupts nothing
   handles (not the timer, spurious interrupts or local APIC errors; I/O
@@ -21016,7 +21077,12 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   containing only pins and migrates an ordinary user root from the next donor.
   `queue_reservations_fail_and_roll_back` refuses a real queue allocation
   after an earlier queue reserved successfully, then checks both counts
-  rolled back, and checks dropping a successful unpublished reservation.
+  rolled back across an excluded slot, and checks dropping a successful
+  unpublished reservation. `thread_reservations_touch_only_homes` checks
+  the published mask against SMP slots, each live spawn's count increment,
+  matching release after join, and zero counts and capacities outside HOMES.
+  `scenario:test_mm::test_heap_command_reports_usage` retains its single-CPU
+  live-block limit as the absent-CPU allocation regression check (#724).
   `ktest:lumen_kernel::linux::process::fork_inherits_affinity_and_nice`
   gives a separate migratable parent a two-CPU mask and nice 5, verifies
   both in the child, then moves it within that mask.

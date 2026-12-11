@@ -25,7 +25,7 @@ use crate::window::Window;
 pub const GUARD_SIZE: u64 = FRAME_SIZE;
 
 /// How many stacks can be registered at once: five per CPU (main, #DF, NMI,
-/// #MC, #DB) for up to eight CPUs, and the rest for kernel threads (one each)
+/// #MC, #DB) for up to 32 CPUs, and the rest for kernel threads (one each)
 /// and tests.
 pub const MAX_STACKS: usize = 512;
 

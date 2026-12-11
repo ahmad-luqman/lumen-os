@@ -62,3 +62,48 @@ milestone = "M8"
 tests = [
     "scenario:test_smp::test_multithreaded_workload_uses_all_cpus",
 ]
+
+[[feature]]
+name = "M12 hardware CPU cap (#724): up to 32 CPUs, lumen.max_cpus=1..32, invalid values warned and ignored, and CPUs past the cap halted with the effective limit"
+milestone = "M12"
+tests = [
+    "scenario:test_smp::test_cpus_past_the_limit_are_halted",
+    "scenario:test_smp::test_max_cpus_ignores_bad_values[*]",
+    "scenario:test_smp::test_max_cpus_one_keeps_only_boot_cpu",
+    "scenario:test_smp::test_max_cpus_accepts_32_and_first_occurrence_wins[*]",
+    "ktest:lumen_kernel::smp::cap_parse_accepts_only_digits_in_range",
+]
+
+[[feature]]
+name = "AP trace rings and perf buffers are zeroed heap allocations, independent per CPU and stream; absent buffers are skipped (#724)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::trace::ap_rings_are_zeroed_and_independent",
+    "ktest:lumen_kernel::trace::ap_rings_record_on_every_online_cpu",
+    "ktest:lumen_kernel::trace::ap_rings_skip_absent_cpus",
+    "ktest:lumen_kernel::perf::ap_buffers_are_zeroed_and_independent",
+]
+
+[[feature]]
+name = "32 CPUs start with distinct guarded stacks and schedulers; a 33rd CPU halts at the default cap (#724, at risk on a busy host)"
+milestone = "M12"
+tier = "heavy"
+tests = ["scenario:test_smp::test_thirty_two_cpus"]
+
+[[feature]]
+name = "AP resource failures roll back and halt with a CPU-index hole; trace, perf, cpus and top skip the hole (#724)"
+milestone = "M12"
+tests = [
+    "scenario:test_smp::test_ap_no_memory_leaves_a_hole",
+    "scenario:test_smp::test_ap_no_memory_ignores_bad_indices[*]",
+    "ktest:lumen_kernel::smp::ap_nomem_parse_accepts_only_ap_indices_below_cap",
+    "ktest:lumen_kernel::perf::ap_buffers_skip_absent_cpus",
+]
+
+[[feature]]
+name = "X-ray shows CPU lanes 0-7 with the full index range labelled, while draining Linux streams beyond eight CPUs (#724)"
+milestone = "M12"
+tests = [
+    "cargo:lumen-xray",
+    "scenario:test_xray::test_xray_shows_first_eight_of_ten_cpus",
+]

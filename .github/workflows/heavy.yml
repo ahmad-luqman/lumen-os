@@ -36,6 +36,8 @@ on:
       - 'tools/mirror-alpine-packages.sh'
       - 'tools/harness/lumen_harness/rootfs.py'
       - 'tools/harness/lumen_harness/shell.py'
+      # M12 K (#724): CPU startup affects the 32-CPU heavy boot.
+      - 'kernel/src/smp.rs'
       # M11 T (#652): PTY terminal windows and their heavy gate in test_gui.py
       # (`tests/scenarios/**` and `tools/alpine-runtimes.*` are already above).
       - 'kernel/src/termwin.rs'
@@ -169,6 +171,7 @@ jobs:
                   "tools/mirror-alpine-packages.sh",
                   "tools/harness/lumen_harness/rootfs.py",
                   "tools/harness/lumen_harness/shell.py",
+                  "kernel/src/smp.rs",
                   "kernel/src/termwin.rs",
                   "kernel/src/vfs/devpts.rs",
                   # M12 W4: Wayland and the GUI apps image.
@@ -223,6 +226,13 @@ jobs:
                           r"\b(?:test_page_cache_reclaim_under_memory_pressure|_RECLAIM_HEAVY_SHARD)\b",
                           line,
                       )
+                      for line in patch.splitlines()
+                  ):
+                      needed = True
+                  # The heavy test is last: later light tests cannot inherit its
+                  # hunk header. The nightly schedule catches helper edits above it.
+                  if path == "tests/scenarios/test_smp.py" and any(
+                      re.search(r"\btest_thirty_two_cpus\b", line)
                       for line in patch.splitlines()
                   ):
                       needed = True
