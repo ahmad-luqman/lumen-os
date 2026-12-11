@@ -16195,7 +16195,7 @@ charges with atomics and drops retired snapshots after both guards.
       Locks 4–9 one step at a time (cloning the 10c `MNT_NAMESPACES` leaf out
       before taking each namespace's Lock 9 tree to detach stale non-root
       mounts, and dropping retired mounts only after step 8 reopens the gate).
- 8. BlockDevice request lock (SleepMutex)
+ 8. BlockDevice request lock (SleepMutex; includes the NVMe controller request lock, #725)
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
     MntNamespace::tree -> DentryCache -> InodeCache (M11 S2, #656;
     the current Path's namespace, one namespace's tree at a time)

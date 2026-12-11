@@ -46,3 +46,15 @@ tests = [
     "ktest:lumen_kernel::blk::*partition*",
     "scenario:test_blk::test_gpt_partitions_and_partuuid_root",
 ]
+
+[[feature]]
+name = "NVMe namespaces (#725): bounded interrupt-driven bounce I/O, serial-authorized writes, MDTS splitting and shutdown notices"
+milestone = "M12"
+tests = [
+    "cargo:lumen-nvme",
+    "ktest:lumen_kernel::blk::nvme::*",
+    "scenario:test_blk::test_nvme_root",
+    "scenario:test_blk::test_nvme_read_only_without_writable",
+    "harness:test_qemu::test_native_profile_nvme_writable_lists_every_serial",
+    "harness:test_qemu::test_native_profile_nvme_writable_none",
+]

@@ -718,3 +718,20 @@ the volume as it was *before* step K ran, `all` restores before step 1, and no
 argument restores before the latest step (undoing only the last tool). Session
 numbers, sandbox ids and step mappings restart on each boot, so the persistent
 audit log's `agent` field is unique only within a boot.
+
+### NVMe write authorization (#725)
+
+NVMe namespaces default to read-only. `blk` includes a `serial` column
+(`-` for devices without a serial; partitions inherit their controller's).
+To authorize writes, add `lumen.writable=<serial>[,<serial>...]` to the kernel
+command line. Only the first occurrence counts. Serials match exactly, with
+case preserved and trailing Identify spaces/NULs removed; empty values and
+empty serials never authorize writes. An unnamed controller refuses writes
+in the driver, including raw `blk write`, and its filesystems mount read-only.
+Every healthy NVMe controller receives a shutdown notice, including read-only
+controllers. Shut down through the shell's `shutdown` command.
+
+Scenario boots using NVMe (including `LUMEN_HW_PROFILE=native`) add one
+`lumen.writable=` automatically for attached root/store serials. Override this
+with `Devices.nvme_writable`; `()` tests read-only behavior. Additional test
+controllers must list their serials there, not add another command-line key.

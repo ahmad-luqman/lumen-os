@@ -584,6 +584,7 @@ dependencies = [
  "lumen-input",
  "lumen-mm",
  "lumen-net",
+ "lumen-nvme",
  "lumen-part",
  "lumen-pci",
  "lumen-perf",
@@ -630,6 +631,10 @@ version = "0.0.1"
 dependencies = [
  "smoltcp",
 ]
+
+[[package]]
+name = "lumen-nvme"
+version = "0.0.1"
 
 [[package]]
 name = "lumen-part"

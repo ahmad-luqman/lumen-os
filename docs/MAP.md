@@ -3157,3 +3157,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
+
+- M12 #725: `crates/lumen-nvme` owns bounded command encoding and its opcode
+  allowlist, ring phase/CID checks, PRP construction, Identify parsing, MDTS,
+  version/fallback namespace selection and exact serial write authorization.
+  `kernel/src/blk/nvme.rs` owns four controller slots, interrupt trampolines,
+  Lock 8 request serialization, bounce DMA, namespace registration, driver-level
+  read-only enforcement, timeout retirement and register-only shutdown notices.
+  `blk/mod.rs` forwards controller serials through partitions and lists them in
+  `blk`; `power.rs` calls NVMe shutdown notices with interrupts disabled.
+  `Devices.nvme_writable` and `tests/conftest.py` provide the single test-ISO
+  write allowlist; `test_blk.py` covers persistence and unchanged read-only images.

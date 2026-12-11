@@ -2,6 +2,7 @@
 
 import re
 
+import pytest
 from lumen_harness.calibration import assert_quiet_boot
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
 from lumen_harness.shell import PROMPT, run
@@ -330,3 +331,54 @@ def test_gpt_partitions_and_partuuid_root(boot, tmp_path):
     assert f"ERROR vfs: lumen.root=PARTUUID={first}: not ext4" in m.output
     assert "mounted / (tmpfs," in m.output
     finish(m)
+
+
+def nvme_shutdown(m):
+    """Require the root controller's notice and a genuine guest power-off."""
+    controller = re.search(r"INFO  nvme: (\S+): .* serial lumen-nvme0,", m.output)
+    assert controller, m.output
+    m.qmp()
+    m.send_line("shutdown")
+    assert m.wait_event("SHUTDOWN", 120)["data"] == {"guest": True, "reason": "guest-shutdown"}
+    assert m.wait_exit(30) == 0
+    assert f"INFO  nvme: {controller[1]}: shut down\n" in m.output
+    m.close()
+
+
+@pytest.mark.native
+def test_nvme_root(boot, tmp_path):
+    from lumen_harness.rootfs import copy_rootfs, run_busybox
+
+    disk = copy_rootfs(tmp_path)
+    devices = Devices(blk_image=disk, blk_model="nvme", rng=True)
+    m = shell(boot, devices=devices)
+    assert "lumen-nvme0" in run(m, "blk | select serial")
+    result = run_busybox(m, "ash -c 'echo nvme-persisted > /nvme-proof'")
+    assert result.status == 0, result.raw
+    nvme_shutdown(m)
+    m = shell(boot, devices=devices)
+    result = run_busybox(m, "cat /nvme-proof")
+    assert result.status == 0 and result.output == "nvme-persisted\n", result.raw
+    nvme_shutdown(m)
+
+
+@pytest.mark.native
+def test_nvme_read_only_without_writable(boot, tmp_path):
+    import hashlib
+
+    from lumen_harness.rootfs import copy_rootfs
+
+    # Bare ext4, no GPT parent/partition protection and no QEMU readonly flag.
+    disk = copy_rootfs(tmp_path)
+    before = hashlib.sha256(disk.read_bytes()).digest()
+    assert disk.read_bytes()[512:520] != b"EFI PART"
+    m = shell(boot, devices=Devices(blk_image=disk, blk_model="nvme", nvme_writable=()))
+    assert re.search(r"INFO  nvme: \S+ n1: \d+ sectors of 512, read-only\n", m.output)
+    rows = run(m, "blk | select id kind mode serial")
+    assert re.search(r"0\s+nvme\s+ro\s+lumen-nvme0", rows), rows
+    assert "read-only" in run(m, "blk write 0 128 deadbeef")
+    assert "RoFs" in run(m, "vfstest write /nvme-refused blocked")
+    mounts = run(m, "mount")
+    assert re.search(r"^\s*/\s+ext4\s+\S+\s+ro(?:\s|$)", mounts, re.MULTILINE), mounts
+    nvme_shutdown(m)
+    assert hashlib.sha256(disk.read_bytes()).digest() == before

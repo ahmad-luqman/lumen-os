@@ -142,6 +142,7 @@ pub fn reboot() -> ! {
     // For good: nothing below may be interrupted by a thread switch, and
     // nothing runs after a reset.
     irq::disable_for_good();
+    crate::blk::nvme::shutdown_notice();
     if first <= Method::ResetControl {
         info!(target: "power", "rebooting: reset through port 0xcf9");
         reset::reset_control();
@@ -191,10 +192,12 @@ pub fn power_off(plan: &PowerOff) -> String {
         if !reset::acpi_mode(fadt.pm1a_control) {
             switch_to_acpi_mode(fadt);
         }
+        crate::blk::nvme::shutdown_notice();
         reset::enter_sleep(fadt.pm1a_control, fadt.pm1b_control, s5);
         crate::time::spin(SETTLE_NS);
         reset::acpi_mode(fadt.pm1a_control)
     };
+    crate::blk::nvme::power_off_returned();
     let why = format!(
         "still on after ACPI S5 (SLP_TYP {}/{} into PM1a control {:#x}, SCI_EN {})",
         s5.a,
