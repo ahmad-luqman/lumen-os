@@ -5803,8 +5803,8 @@ Lumen's MP request carries no `X2APIC` flag.
 - **So `interrupts.rs`'s xAPIC assert stays,** and x2APIC support is out of
   M12 (backlog). It comes back if #715's step 2 photo, or a later machine,
   shows that Limine message. The MP response's `X2APIC` flag is logged
-  (`INFO  smp: Limine handed over in xAPIC mode`), so H's checklist can
-  show it.
+  (`INFO  smp: Limine handed over in xAPIC mode`), so D3's bring-up
+  checklist can show it.
 
 **`MAX_CPUS` = 32** (A has 24 threads).
 - **Memory.** Each CPU costs about 704 KiB of static buffers: three trace
@@ -5815,9 +5815,14 @@ Lumen's MP request carries no `X2APIC` flag.
   - each AP's are allocated from the heap in `smp::start_all` before the
     AP is given its entry point, and published in a per-CPU `AtomicPtr`
     (`Release`, read with `Acquire`);
-  - every reader (`trace`'s dump and drain paths, `perf`) skips a null
-    entry;
-  - an allocation failure leaves that AP halted with
+  - everything that indexes another CPU's buffers skips a null entry:
+    the readers (`trace`'s dump and drain paths, `perf`), the one
+    cross-CPU writer (`record_run_queue`), and the ktests that walk every
+    CPU;
+  - they are allocated zeroed (`alloc_zeroed`: an all-zero ring is
+    valid, and nothing that large is built on the boot CPU's stack),
+    before the AP is counted as started. A failed allocation leaves that
+    AP halted, counted apart from the CPUs past the cap, with
     `WARN  smp: cpu <n> not started: no memory for its trace buffers`;
   - the PR states the `.bss` size before and after.
 - **Limits that still hold:** affinity masks are `u64` (`sched.rs`), and
@@ -5827,8 +5832,8 @@ Lumen's MP request carries no `X2APIC` flag.
   User threads stop at 480 slots in all, so the thread ceiling falls by
   the stacks of CPUs actually online (120 on A). USING's limits paragraph
   and §8's thread limits say so.
-- **`lumen.max_cpus=<n>`** caps the CPUs started. The cap is
-  `min(n, MAX_CPUS)`, and `smp::start_all`'s limit check uses it.
+- **`lumen.max_cpus=<n>`** caps the CPUs started at `n`, and
+  `smp::start_all`'s limit check uses it (`MAX_CPUS` without it).
   - A value that isn't a number from 1 to `MAX_CPUS` is ignored with
     `WARN  smp: lumen.max_cpus=<v>: not a number from 1 to 32; ignored`.
   - CPUs past the cap halt on their Limine stacks, exactly as CPUs past
@@ -5949,7 +5954,7 @@ and 4 controllers. Past either:
 `WARN  nvme: <pci>: <k> namespaces past the first 4 ignored`, or
 `WARN  nvme: <pci>: more than 4 NVMe controllers; this one is not used`.
 - Bring-up logs
-  `INFO  nvme: <pci>: <model>, <n> namespace(s), MDTS <k> KiB|none`.
+  `INFO  nvme: <pci>: <model> serial <serial>, <n> namespace(s), MDTS <k> KiB|none`.
 - Each namespace logs
   `INFO  nvme: <pci> n<ns>: <sectors> sectors of <size>, read-only|writable`.
 - **`RegisteredBlock` gains `fn serial(&self) -> Option<String>`**: `None`
@@ -6019,10 +6024,13 @@ through `BlockDevice::flush` with interrupts on.
 - **Every controller that isn't failed** gets the notice, read-only ones
   included. The notice writes no data, and without it every Lumen
   power-off would count as an unsafe shutdown on A's disk.
-- **If S5 fails and `power_off` returns,** every controller that was shut
-  down is marked failed: `ERROR nvme: <pci>: power-off returned after
-  shutdown; controller failed`. So the snapshot store's clean-mark write
-  that follows gets `Io`, and nothing reaches a shut-down controller.
+- **Each controller is marked failed before `CC.SHN` is written** (the
+  atomic every submit checks), because the other CPUs keep running
+  (`power.rs`). So no command reaches a controller that is shutting
+  down. If S5 fails and `power_off` returns, those controllers stay
+  failed: `ERROR nvme: <pci>: power-off returned after shutdown;
+  controller failed`. The snapshot store's clean-mark write that follows
+  then gets `Io`.
 
 **Pure logic in `crates/lumen-nvme`**, host-tested over made-up
 structures:
@@ -6045,9 +6053,10 @@ structures:
 - **The ktests' guard.** The `blk::nvme` ktests write only to a controller
   whose PCI id is `1b36:0010` and whose serial is `lumen-ktest`. They call
   `write_sectors` on a read-only namespace only when its id is `1b36:0010`
-  and its serial is `lumen-ktest-ro`. With no NVMe at all they skip. On
-  any other controller they fail without writing, so a ktest ISO booted
-  on A can't touch its disk.
+  and its serial is `lumen-ktest-ro`. They find their own controllers by
+  PCI id and serial and ignore every other one (the native profile adds
+  `lumen-nvme0`). If either is missing they fail, without writing to any
+  other controller, so a ktest ISO booted on A can't touch its disk.
 - `ktest:lumen_kernel::blk::nvme::*`:
   - identify;
   - a read-write-read round trip;
@@ -6059,7 +6068,8 @@ structures:
   the normal PR shards:
   - Alpine boots from NVMe, writes a file, and the shell's `shutdown`
     powers off;
-  - the boot logs `shut down` for `lumen-nvme0`;
+  - the boot logs `shut down` for the PCI address whose bring-up line
+    names `lumen-nvme0`;
   - the next boot reads the file back.
 - `scenario:test_blk::test_nvme_read_only_without_writable`, with
   `Devices(blk_model="nvme", nvme_writable=())`. The root is a bare ext4
