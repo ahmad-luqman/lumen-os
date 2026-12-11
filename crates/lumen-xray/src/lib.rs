@@ -58,6 +58,14 @@ use alloc::vec::Vec;
 use lumen_trace::Event;
 use lumen_trace::kind::{self, Irq, LockWait, RunQueue, Stream, Switch};
 
+/// Maximum CPU lanes that fit in the window; Linux streams have no layout cap.
+pub const MAX_SHOWN: usize = 8;
+
+/// CPU lanes capped for layout and Linux cursors for every reported CPU index.
+pub fn live_views(cpus: usize) -> (View, LinuxView) {
+    (View::new(cpus.min(MAX_SHOWN)), LinuxView::new(cpus))
+}
+
 /// The columns kept for each CPU: the lanes' width.
 pub const COLUMNS: usize = 50;
 
@@ -401,6 +409,38 @@ mod tests {
         }
         v.end_column();
         v
+    }
+
+    #[test]
+    fn linux_streams_outnumber_visible_lanes() {
+        use lumen_trace::counts::{LinuxCountsHeader, LinuxProcCounts};
+        use lumen_trace::kind::Syscall;
+        let (view, mut linux) = live_views(12);
+        assert_eq!(view.cpus().len(), 8);
+        assert_eq!(linux.cpus(), 12);
+        for cpu in 0..linux.cpus() {
+            assert_eq!(linux.since(cpu), 0);
+            let event = Event {
+                cpu: cpu as u16,
+                pid: 724,
+                tsc: cpu as u64,
+                kind: kind::SYSCALL,
+                args: Syscall { nr: 110, ret: 1, ticks: 1, tid: 724 }.args(),
+                ..Event::default()
+            };
+            linux.read(cpu, cpu as u64 + 1, 0, &[event]);
+        }
+        for cpu in 0..12 {
+            assert_eq!(linux.since(cpu), cpu as u64 + 1);
+        }
+        assert_eq!(linux.recent().len(), 12);
+        assert_eq!(linux.recent().last().unwrap().tsc, 11);
+        linux.update_counts(
+            1,
+            &LinuxCountsHeader::default(),
+            &[LinuxProcCounts { pid: 724, syscalls_total: 12, ..Default::default() }],
+        );
+        assert_eq!(linux.lost(), 0);
     }
 
     #[test]

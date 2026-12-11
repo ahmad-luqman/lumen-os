@@ -437,6 +437,16 @@ const _: () = {
     assert!(matches!(BootPhase::ALL[BootPhase::ALL.len() - 1], BootPhase::Complete));
 };
 
+/// Whether all three rings are published for this CPU before its entry point is set.
+pub(crate) fn ap_rings_published(cpu: usize) -> bool {
+    RINGS.get(cpu).is_some() && XRAY_RINGS.get(cpu).is_some() && LINUX_RINGS.get(cpu).is_some()
+}
+
+/// CPU `cpu`'s main ring, if allocated; safe to use while reporting a crash.
+pub(crate) fn ring_for(cpu: usize) -> Option<&'static TraceRing<EVENTS>> {
+    RINGS.get(cpu)
+}
+
 /// The current CPU's ring.
 pub fn ring() -> &'static TraceRing<EVENTS> {
     RINGS.get(arch::cpu_index()).expect("running CPU has trace rings")
@@ -2148,6 +2158,18 @@ crate::ktest!(
 crate::ktest!(
     fn ap_rings_are_zeroed_and_independent() {
         use crate::{kassert, kassert_eq};
+        let layout = Layout::new::<TraceRing<EVENTS>>();
+        // SAFETY: the nonzero layout is valid; the block is uniquely owned,
+        // filled only within its bounds, then freed with the same layout.
+        unsafe {
+            let dirty = alloc::alloc::alloc(layout);
+            if dirty.is_null() {
+                return Err("allocating dirty block");
+            }
+            core::ptr::write_bytes(dirty, 0xff, layout.size());
+            core::hint::black_box(core::slice::from_raw_parts(dirty, layout.size()));
+            alloc::alloc::dealloc(dirty, layout);
+        }
         let rings = ApRings::allocate().ok_or("allocating AP rings")?;
         for (i, ring) in rings.0.iter().enumerate() {
             kassert_eq!(ring.written(), 0);
@@ -2202,15 +2224,22 @@ crate::ktest!(
                 kassert!(crate::smp::job_reached(cpu, || DONE.load(Ordering::Acquire)));
             }
             for i in 0..3 {
-                let read = read(streams[i], cpu, heads[i], &mut out).map_err(|_| "reading AP ring")?;
-                kassert_eq!(read.missed, 0);
-                let events = &out[..read.copied];
-                let marker = events
-                    .iter()
-                    .find(|e| e.kind == kinds[i] as u16 && e.args[if i == 1 { 1 } else { 0 }] == MARK)
-                    .ok_or("event missing from its CPU's stream")?;
-                kassert_eq!(usize::from(marker.cpu), cpu);
-                kassert_eq!(marker.pid, if i == 2 { 724 } else { 0 });
+                let deadline = crate::time::now_ns() + 10_000_000_000;
+                loop {
+                    let r = read(streams[i], cpu, heads[i], &mut out).map_err(|_| "reading AP ring")?;
+                    kassert_eq!(r.missed, 0);
+                    heads[i] = r.next;
+                    if let Some(marker) = out[..r.copied]
+                        .iter()
+                        .find(|e| e.kind == kinds[i] as u16 && e.args[if i == 1 { 1 } else { 0 }] == MARK)
+                    {
+                        kassert_eq!(usize::from(marker.cpu), cpu);
+                        kassert_eq!(marker.pid, if i == 2 { 724 } else { 0 });
+                        break;
+                    }
+                    kassert!(crate::time::now_ns() < deadline);
+                    crate::sched::yield_now();
+                }
             }
         }
         kassert_eq!(
@@ -2229,6 +2258,7 @@ crate::ktest!(
             if RINGS.get(cpu).is_some() {
                 continue;
             }
+            kassert!(ring_for(cpu).is_none());
             kassert!(xray_ring(cpu).is_none());
             kassert!(LINUX_RINGS.get(cpu).is_none());
             let before = xray_ring(0).ok_or("no boot X-ray ring")?.written();
@@ -2245,6 +2275,8 @@ crate::ktest!(
                     .any(|e| { RunQueue::decode(&e).is_some_and(|rq| rq.cpu as usize == cpu && rq.thread == 724) })
             );
         }
+        kassert!(ring_for(arch::MAX_CPUS).is_none());
+        kassert!(core::ptr::eq(ring_for(0).ok_or("no boot ring")?, boot_ring()));
         kassert!(RINGS.get(arch::MAX_CPUS).is_none());
         kassert!(xray_ring(arch::MAX_CPUS).is_none());
         Ok(())

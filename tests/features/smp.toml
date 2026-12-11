@@ -87,3 +87,14 @@ name = "32 CPUs start with distinct guarded stacks and schedulers; a 33rd CPU ha
 milestone = "M12"
 tier = "heavy"
 tests = ["scenario:test_smp::test_thirty_two_cpus"]
+
+
+[[feature]]
+name = "AP resource failures roll back and halt with a CPU-index hole; trace, perf, cpus and top skip the hole (#724)"
+milestone = "M12"
+tests = [
+    "scenario:test_smp::test_ap_no_memory_leaves_a_hole",
+    "scenario:test_smp::test_max_cpus_accepts_32_and_first_occurrence_wins[*]",
+    "ktest:lumen_kernel::perf::ap_buffers_skip_absent_cpus",
+    "cargo:lumen-xray",
+]

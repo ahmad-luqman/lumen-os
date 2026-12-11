@@ -215,6 +215,23 @@ kernel.
 
 Lumen runs unmodified x86-64 Linux binaries.
 
+CPU limits (#724): `lumen.max_cpus=<n>` in the kernel command line caps the
+number of CPUs started, including the boot CPU; valid values are 1 through 32
+(default 32). Values must contain only ASCII digits; invalid values warn
+and are ignored. The first occurrence wins, even when invalid. A cap keeps
+the boot CPU and then APs in Limine's MADT order. CPUs past the cap halt on
+their bootloader stacks; `cpus` lists each started CPU's scheduler, ticks,
+load and threads and reports CPUs halted past the cap or for lack of memory
+(as does `top`). Lumen uses xAPIC;
+the boot log reports the APIC mode Limine handed over.
+
+The stack registry has 512 slots, with five permanent stacks per started CPU
+and one per spawned thread. At 32 CPUs, 160 slots are permanent, leaving 352
+for kernel and user thread stacks. User-thread creation stops at 480 occupied
+slots (32 reserved for kernel use): at most 320 user-thread stacks at 32 CPUs,
+or 360 at 24 CPUs, minus slots used by other kernel threads. A stack allocation
+failure makes `fork`/`clone` return `EAGAIN`; fewer started CPUs leave more slots.
+
 Every Linux exec receives `[vvar]` and `[vdso]` mappings and `AT_SYSINFO_EHDR`.
 The boot line `INFO  vdso: clock <tsc|off>, getcpu <rdpid|rdtscp|syscall>`
 reports the enabled fast paths; unsupported operations use syscalls.
@@ -585,6 +602,7 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 | `lumen.keymap=<name>` | keyboard layout: `us` (default), `uk`, `de`, `fr`, `no`, `se`, `jp`, `dvorak`, `colemak` |
 | `lumen.theme=<light\|dark>` | the desktop's theme at boot |
 | `lumen.desktop` | start the desktop at boot (what `DESKTOP=1` does) |
+| `lumen.max_cpus=<n>` | CPU limit including the boot CPU (default 32, digits only, 1–32); first occurrence wins. Keeps APs in Limine's MADT order; excess CPUs halt. |
 | `lumen.log=<level>` | log level: `error`, `warn`, `info`, `debug`, `trace` |
 
 ## Troubleshooting
@@ -699,18 +717,3 @@ the volume as it was *before* step K ran, `all` restores before step 1, and no
 argument restores before the latest step (undoing only the last tool). Session
 numbers, sandbox ids and step mappings restart on each boot, so the persistent
 audit log's `agent` field is unique only within a boot.
-
-
-CPU limits (#724): `lumen.max_cpus=<n>` in the kernel command line caps the
-number of CPUs started, including the boot CPU; valid values are 1 through 32
-(default 32). Invalid values warn and are ignored. CPUs past the cap halt on
-their bootloader stacks; `cpus` lists each started CPU's scheduler, ticks,
-load and threads and reports the CPUs halted past the cap. Lumen uses xAPIC;
-the boot log reports the APIC mode Limine handed over.
-
-The stack registry has 512 slots, with five permanent stacks per started CPU
-and one per spawned thread. At 32 CPUs, 160 slots are permanent, leaving 352
-for kernel and user thread stacks. User-thread creation stops at 480 occupied
-slots (32 reserved for kernel use): at most 320 user-thread stacks at 32 CPUs,
-or 360 at 24 CPUs, less slots used by other kernel threads. A stack allocation
-failure makes `fork`/`clone` return `EAGAIN`; fewer started CPUs leave more slots.

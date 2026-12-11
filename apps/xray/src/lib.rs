@@ -67,8 +67,6 @@ const _: () = assert!(READS_PER_RING * TRACE_EVENTS_PER_READ == 4096);
 const INITIAL_COUNTS_BUF: usize = 64 * 1024;
 /// Upper bound on `counts_buf` growth (1 MiB).
 const MAX_COUNTS_BUF: usize = 1024 * 1024;
-/// The CPUs shown at most (the kernel's `MAX_CPUS`).
-const MAX_SHOWN: usize = 8;
 
 /// The CPU tree's part of the window, on the left.
 const TREE_W: u32 = 424;
@@ -205,9 +203,12 @@ fn linux_trace_label(mode: Mode, linux: &LinuxView) -> String {
     if mode == Mode::Replay { String::from("replay") } else { linux.filter_label() }
 }
 
-fn build_cpu_page(ui: &mut Ui, n: usize, mode: Mode) -> PageWidgets {
+fn build_cpu_page(ui: &mut Ui, n: usize, total: usize, mode: Mode) -> PageWidgets {
     let root = ui.vstack(None, "CPU Page");
     let state = ui.fixed_label(Some(root), "State", mode.name(), CPU_W);
+    if n < total {
+        ui.fixed_label(Some(root), "CPUs shown", &format!("{n} of {total} CPUs shown"), TREE_W);
+    }
     let heading = ui.hstack(Some(root), "Heading");
     for (name, w) in [
         ("cpu", CPU_W),
@@ -266,7 +267,7 @@ impl Xray {
             ui.set_disabled(resume, true);
         }
         let n = view.cpus().len();
-        let page = build_cpu_page(&mut ui, n, mode);
+        let page = build_cpu_page(&mut ui, n, linux.cpus(), mode);
         let mut x = Xray {
             ui,
             view,
@@ -305,7 +306,7 @@ impl Xray {
         self.page = if to_linux {
             build_linux_page(&mut self.ui, self.height, self.mode, &self.linux)
         } else {
-            build_cpu_page(&mut self.ui, self.view.cpus().len(), self.mode)
+            build_cpu_page(&mut self.ui, self.view.cpus().len(), self.linux.cpus(), self.mode)
         };
         self.ui.invalidate();
         self.show();
@@ -460,15 +461,15 @@ impl Xray {
         self.read_linux_counts(trace, now_ns)?;
         let read_linux = self.is_linux_page() || self.linux.is_tracing();
         for cpu in 0..self.view.cpus().len() {
-            let mut online = true;
             for stream in [Stream::Main, Stream::Xray] {
                 if !self.drain_ring(trace, cpu, stream)? {
                     self.view.offline(cpu);
-                    online = false;
                     break;
                 }
             }
-            if online && read_linux {
+        }
+        if read_linux {
+            for cpu in 0..self.linux.cpus() {
                 let _ = self.drain_ring(trace, cpu, Stream::Linux)?;
             }
         }
@@ -761,8 +762,9 @@ fn app(replay: bool) -> Result<bool, (&'static str, Error)> {
         (replay::view(), replay::linux_view(), Mode::Replay, None)
     } else {
         let trace = Trace::get().map_err(|e| ("no trace grant", e))?;
-        let cpus = (trace.cpus().map_err(|e| ("no cpu count", e))? as usize).min(MAX_SHOWN);
-        (View::new(cpus), LinuxView::new(cpus), Mode::Live, Some(trace))
+        let cpus = trace.cpus().map_err(|e| ("no cpu count", e))? as usize;
+        let (view, linux) = lumen_xray::live_views(cpus);
+        (view, linux, Mode::Live, Some(trace))
     };
     let n = view.cpus().len();
     let lanes = 2 * LANE_Y0 as u32 + n as u32 * LANE_H;

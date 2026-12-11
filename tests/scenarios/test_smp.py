@@ -314,11 +314,11 @@ def test_multithreaded_workload_uses_all_cpus(boot, tmp_path):
     assert m.wait_exit(10) == EXIT_SUCCESS
 
 
-@pytest.mark.parametrize("value", ["0", "x", "33", "-1", "", "18446744073709551616"])
+@pytest.mark.parametrize("value", ["0", "x", "33", "-1", "+5", "", "18446744073709551616"])
 def test_max_cpus_ignores_bad_values(boot, value):
-    m, online = boot_to_prompt(boot, 4, options=f"lumen.max_cpus={value}")
-    assert online == 4
-    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == [1, 2, 3]
+    m, online = boot_to_prompt(boot, 10, options=f"lumen.max_cpus={value}")
+    assert online == 10
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, 10))
     assert f"WARN  smp: lumen.max_cpus={value}: not a number from 1 to 32; ignored\n" in m.output
 
 
@@ -346,3 +346,41 @@ def test_thirty_two_cpus(boot):
     bottoms = list(BOOT_CPU_STACKS.search(m.output).groups())
     bottoms += [b for s in stacks.values() for b in (s.main_bottom, s.df, s.nmi, s.mc, s.db)]
     assert len(set(bottoms)) == len(bottoms) == 160
+
+
+@pytest.mark.parametrize("options", ["lumen.max_cpus=32", "lumen.max_cpus=32 lumen.max_cpus=1"])
+def test_max_cpus_accepts_32_and_first_occurrence_wins(boot, options):
+    m, online = boot_to_prompt(boot, 10, options=options)
+    assert online == 10
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == list(range(1, 10))
+    assert "WARN  smp: lumen.max_cpus=" not in m.output
+
+
+def test_ap_no_memory_leaves_a_hole(boot):
+    from test_perf import perf_top
+
+    m, online = boot_to_prompt(boot, 4, options="lumen.test_ap_nomem=2")
+    assert online == 3
+    assert "INFO  smp: lumen.test_ap_nomem=2 injected\n" in m.output
+    assert "WARN  smp: cpu 2 not started: no memory for its stacks or trace buffers\n" in m.output
+    assert "WARN  smp: 1 of 1 CPU(s) halted for lack of memory\n" in m.output
+    assert sorted(int(c) for c, _ in ONLINE.findall(m.output)) == [1, 3]
+    assert sorted(ap_stacks(m.output)) == [1, 3]
+    # The hole is skipped, not waited for as a CPU that never came online.
+    assert "didn't come online" not in m.output
+    # The failed AP's five stacks were dropped, not leaked before publication.
+    memory = run(m, "mem")
+    for kind in ("kernel main", "#DF IST", "NMI IST", "#DB IST", "#MC IST"):
+        assert f" 3 {kind} (" in memory
+    cpus = run(m, "cpus")
+    assert "cpus: 3 online, 1 halted for lack of memory\n" in cpus
+    assert re.findall(r"^\s*(\d+)\s+\d+\s+running\b", cpus, re.MULTILINE) == ["0", "1", "3"]
+    assert "3 CPUs, 1 halted for lack of memory" in run(m, "top 1")
+    assert re.search(r"trace: [1-9][0-9]* events claimed,", run(m, "trace 8"))
+    trace = run(m, "trace runq")
+    assert re.findall(r"^  cpu (\d+):", trace, re.MULTILINE) == ["0", "1", "3"]
+    assert "MISMATCH" not in trace
+    header, _ = perf_top(m, "--samples 20")
+    assert (header["want"], header["cpus"], header["total"]) == (20, 3, 60)
+    assert "spinning on cpu 3" in run(m, "perf burn")
+    assert "stopped on cpu 3" in run(m, "perf burn stop")

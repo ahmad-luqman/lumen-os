@@ -53,7 +53,7 @@ static BOOT_BUFFER: Buffer<CAPACITY> = Buffer::new();
 static AP_BUFFERS: [AtomicPtr<Buffer<CAPACITY>>; MAX_CPUS - 1] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS - 1];
 
-fn buffer(cpu: usize) -> Option<&'static Buffer<CAPACITY>> {
+pub(crate) fn buffer(cpu: usize) -> Option<&'static Buffer<CAPACITY>> {
     if cpu == 0 {
         return Some(&BOOT_BUFFER);
     }
@@ -816,6 +816,18 @@ crate::ktest!(
 crate::ktest!(
     fn ap_buffers_are_zeroed_and_independent() {
         use crate::{kassert, kassert_eq};
+        let layout = Layout::new::<Buffer<CAPACITY>>();
+        // SAFETY: the nonzero layout is valid; the block is uniquely owned,
+        // filled only within its bounds, then freed with the same layout.
+        unsafe {
+            let dirty = alloc::alloc::alloc(layout);
+            if dirty.is_null() {
+                return Err("allocating dirty block");
+            }
+            core::ptr::write_bytes(dirty, 0xff, layout.size());
+            core::hint::black_box(core::slice::from_raw_parts(dirty, layout.size()));
+            alloc::alloc::dealloc(dirty, layout);
+        }
         let fresh = allocate_ap().ok_or("allocating perf buffer")?;
         kassert_eq!(fresh.progress(), (0, 0));
         let sample = Sample { rip: 724, thread: 32, idle: false };
@@ -837,6 +849,22 @@ crate::ktest!(
         kassert!(buffer(MAX_CPUS).is_none());
         let p = test_profile(2)?;
         kassert_eq!(p.taken.len(), pointers.len());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ap_buffers_skip_absent_cpus() {
+        use crate::kassert;
+        let absent: Vec<_> = (1..MAX_CPUS)
+            .filter(|&c| crate::smp::online_lapic_id(c).is_none() && !crate::smp::is_starting(c))
+            .collect();
+        kassert!(!absent.is_empty()); // The ktest machine has four CPUs.
+        for &cpu in &absent {
+            kassert!(buffer(cpu).is_none());
+        }
+        let p = test_profile(2)?;
+        kassert!(p.taken.iter().all(|t| !absent.contains(&t.cpu)));
         Ok(())
     }
 );

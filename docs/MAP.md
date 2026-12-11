@@ -146,7 +146,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `cmdline.rs`: kernel command line (flags and `key=value`, e.g.
   `lumen.log=debug`). `sync.rs`: `SpinLock` (interrupts off while held; a wait recorded as an X-ray `lock` event)
   and `SleepMutex` (interrupts left on, its waiters asleep: for code that may block, e.g. the VFS's).
-  `smp.rs`: starting the other CPUs, `run_on`. `sched.rs`: kernel threads
+  `smp.rs`: starting the other CPUs, `run_on`; #724's CPU cap (default 32),
+  fallible allocation of all five stacks and trace/perf buffers before publication,
+  publication assertions before entry, and separate cap/no-memory halt counts.
+  `lumen.test_ap_nomem` injects a rollback before publication.
+  `boot.rs` logs Limine's APIC mode (#724). `sched.rs`: kernel threads
   (each named by a `lumen_trace::ThreadName`, 16 bytes inline, #276; per-CPU run queues, preemption on the timer, `sleep`, `WaitQueue`
   with or without a deadline, `wait_interruptible` and `wait_killable` returning `Wake` on pending signals (`Thread::sigpending`, `fatal_pending`, `kick`, #373),
   #557: `begin_user_exit`/`join_exits` fence a run's already-exiting clones through
@@ -161,10 +165,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   each run-queue change an X-ray `runq` event, `run_queue`: a queue's length both ways;
   ktests: `TraceMark`/`for_each_switch_since` and `ManualBalance`/`InflightGuard` waiting out `balance` passes, #522); `arch/x86_64/context.rs` switches threads.
   `arch/x86_64/`: GDT/TSS (per CPU), IDT (`TLB_SHOOTDOWN` on vector `0x3e`, #376; M6's deferred `#DB` handling, `DEFERRED_LSTAR_DB`/`DEFERRED_STUB_DB`), entry
-  stubs and the vector map, `percpu.rs` (GS base, CPU index, `loaded_space`, #376, `DebugTrap` pending debug traps, #384), `irq.rs` (nested interrupt disable),
+  stubs and the vector map, `percpu.rs` (`MAX_CPUS = 32`, #724; GS base, CPU index, `loaded_space`, #376, `DebugTrap` pending debug traps, #384), `irq.rs` (nested interrupt disable),
   `syscall.rs` (`SyscallFrame`, `SyscallReturn`, `unwind_to_kernel`), `fpu.rs` (M6's `FpuMode`, `UserFpuState`; `install_signal`, `signal_xfeature_layout`, #384; `CR0_AM` set at boot on every CPU so ring-3 `RFLAGS.AC` raises `#AC`, #599),
   local and I/O APIC, 8259 and PIT registers, serial, IST stacks. `user.rs`: ring-3 entry/exit (`run_elf_process`, `spawn_elf_process`/`SpawnedElf` with `SpawnHooks` and retained `PidRef` (#652), `UserExit`/`UserExit::status`, `UserFault`), fault-safe copies (`copy_from_user`, `copy_to_user`, `copy_to_user_partial`, `copy_cstr_from_user`, `.lumen_fixup`), non-faulting futex atomics (`read_u32_nofault`, `cmpxchg_u32`, `fault_in_writable`, `.lumen_fixup_nofault`, #373, #383), `handle_user_exception` and `dispatch_syscall`. `crash.rs`: crash
-  reporter. `ktest.rs`: test runner (`lumen.ktest=` runs only the tests with
+  reporter (#724: absent trace rings are reported without a panicking lookup).
+  `shell/sysinfo.rs` counts both cap and no-memory halts in `cpus` and `top` (#724).
+  `ktest.rs`: test runner (`lumen.ktest=` runs only the tests with
   given name prefixes); #702's `run_test` diagnoses and clears both heap
   refusals after each test, failing a test that left one armed, checked by
   `heap_refusals_are_cleared_after_each_test`.
@@ -424,7 +430,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
   `mprotect_with_limits`/`brk_with_limits`, and `mremap` growth checks (#598);
   `release_order`, the ktests' unmap-order recorder).
-  `trace.rs`: trace rings (one per CPU), event kinds, `ktrace!`,
+  `trace.rs`: trace rings (three per CPU), event kinds, `ktrace!`;
+  #724 keeps boot rings static, publishes zeroed heap AP rings with
+  Release/Acquire ordering, skips absent CPUs, and offers non-panicking
+  crash lookup. `ap_rings` ktests cover zeroing, independent streams,
+  absent CPUs and marker reads advancing to their deadline.
   `write_report` (#709: `shell/commands.rs` and `crash.rs`'s event lists and
   claimed/dropped summaries share counts captured before output, with the
   crash events indented; `write_recent_until` bounds the list,
@@ -538,7 +548,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the launcher's Mandelbrot window (`draw_bands`: a window's surface lent
   as bands to a thread per CPU through `sched::scope`; #157's Life window
   is the Life app since #202).
-  `perf.rs`: `perf top`, the sampling profiler (#205): the timer tick's
+  `perf.rs`: #724 keeps the boot sample buffer static, publishes zeroed
+  AP buffers before startup, and skips absent CPUs (allocation and absent-AP
+  ktests). `perf top`, the sampling profiler (#205): the timer tick's
   samples (`on_tick`, a call and one load unless a profile runs) into a
   per-CPU `lumen_perf::Buffer`, `profile` (a count per CPU, not a duration;
   a `Profiling` guard disarms; silent CPUs a hint), ranked by function (an
@@ -2259,7 +2271,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   LFSR noise), ADSR envelopes, saturating mixing, the melody notation
   (`t=140 w=sine C4/8 r/8`), and `Source`s that fill interleaved 16-bit
   PCM buffers (host-tested).
-- `crates/lumen-xray`: the X-ray app's logic (#208, #654): trace events read from
+- `crates/lumen-xray`: the X-ray app's logic (#208, #654, #724):
+  `live_views` caps CPU lanes at eight while Linux cursors cover all CPUs;
+  host test `linux_streams_outnumber_visible_lanes`. `apps/xray/src/lib.rs`
+  drains every Linux stream and labels the lane cap as "8 of N CPUs shown".
+  Trace events read from
   each CPU's main and X-ray rings into per-CPU state (`View`, `Cpu`:
   `Presence` unread, online or offline; the run queue from the newest `runq`
   event, the thread from the newest `switch`, counts known from a ring's
@@ -3046,7 +3062,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   D4 `test_cpp20_multifile_build` #606 running `/opt/m10/run.sh cpp` plus a
   parallel `make -j2` multi-file C++20 build exercising `<thread>`,
   `<filesystem>`, `std::format`, concepts, and cross-`.so` exception unwinding
-  with `e2fsck` and persisted ELF checks), and `test_smp.py` (incl. MT stress, #390).
+  with `e2fsck` and persisted ELF checks), and `test_smp.py` (MT stress, #390; #724: caps, invalid values at
+  10 CPUs, first-occurrence precedence, no-memory holes with trace/perf and
+  shell counts, and 32 CPUs on heavy shard 2).
   `tests/harness/`: harness self-tests (incl. `test_crash.py` (#492),
   `test_rng.py` (#496), `test_rootfs.py`,
   `test_rootfs_dev.py`, `test_rootfs_gui.py` (#695), `test_libctest.py`,
@@ -3129,16 +3147,3 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
-
-
-- M12 hardware lane K (#724): `kernel/src/arch/x86_64/percpu.rs` sets
-  `MAX_CPUS` to 32. `smp.rs` applies `lumen.max_cpus=`, allocates AP trace and
-  perf buffers before entry, and counts allocation failures separately from
-  CPUs halted past the cap. `boot.rs` logs Limine's MP response APIC mode.
-  `trace.rs` keeps the boot CPU's three rings static, publishes zeroed heap
-  rings for APs through release/acquire pointers, and skips absent buffers
-  in cross-CPU writers and readers. `perf.rs` does the same for sample buffers.
-  `tests/scenarios/test_smp.py` covers caps, invalid values and 32 CPUs (heavy
-  shard 2); trace `ap_rings` ktests cover allocation and per-CPU recording.
-  `kernel/src/shell/sysinfo.rs` labels halted CPUs as past the CPU cap in
-  `cpus` and `top`, including command-line caps below the supported maximum.

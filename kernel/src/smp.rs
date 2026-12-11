@@ -5,9 +5,10 @@
 //! stack. [`start_all`], on the boot CPU right after the interrupt
 //! controllers are set up, starts them all:
 //!
-//! 1. it allocates the AP's main stack and its double-fault, NMI and
-//!    machine-check stacks (each with a guard page, hard rule 4) and puts the
-//!    latter in the AP's TSS;
+//! 1. it allocates all five guarded stacks (main, #DF, NMI, #DB, #MC),
+//!    three trace rings and the perf buffer as one fallible step. A failure
+//!    drops them all and halts the AP on its Limine stack. On success it
+//!    publishes the buffers and puts the IST stacks in the AP's TSS;
 //! 2. it hands the AP its CPU index and jumps it to [`ap_entry`], which loads
 //!    the AP's own GDT/TSS, per-CPU record and the IDT first (hard rule 6),
 //!    turns on NX and WP, then switches to the kernel's page tables and its
@@ -31,7 +32,8 @@
 //! calibrating alongside under emulation (docs/ARCHITECTURE.md, "Other
 //! CPUs", has the measurements). Once started, an AP halts.
 //!
-//! CPUs past [`MAX_CPUS`](crate::arch::MAX_CPUS) are halted for good, with a
+//! CPUs past `lumen.max_cpus=` (default [`MAX_CPUS`](crate::arch::MAX_CPUS))
+//! and APs whose resources cannot be allocated are halted for good, with a
 //! warning (left in Limine, each would spin on its `goto_address` forever).
 //! An AP never handles I/O APIC interrupts (every input targets the boot
 //! CPU); its local APIC timer drives its scheduler.
@@ -41,7 +43,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use limine::mp::Cpu;
 use log::{info, warn};
-use lumen_mm::stacks::{StackKind, StackRange};
+use lumen_mm::stacks::StackKind;
 
 use crate::arch::{self, MAX_CPUS};
 use crate::mm::stack::{KernelStack, MAIN_STACK_SIZE, STACK_SIZE};
@@ -139,7 +141,7 @@ static SLOTS: [Slot; MAX_CPUS] = [const {
 
 /// How many CPUs past the configured cap have reached [`park`].
 static HALTED: AtomicUsize = AtomicUsize::new(0);
-/// APs halted because their observability buffers could not be allocated.
+/// APs halted because their stacks or observability buffers could not be allocated.
 static NO_MEMORY_HALTED: AtomicUsize = AtomicUsize::new(0);
 /// The kernel's page-table root, for the APs (read lock-free); nonzero once
 /// [`start_all`] has run.
@@ -154,8 +156,13 @@ pub fn online_lapic_id(index: usize) -> Option<u32> {
 
 /// How many CPUs past the configured cap have halted for good (on their Limine
 /// stack); the shell's `cpus` and `top` say so.
-pub fn halted_past_max() -> usize {
+pub fn halted_past_cap() -> usize {
     HALTED.load(Ordering::Acquire)
+}
+
+/// APs that reached the halt loop after a resource allocation failure.
+pub fn halted_no_memory() -> usize {
+    NO_MEMORY_HALTED.load(Ordering::Acquire)
 }
 
 /// Has CPU `index` been started but isn't online yet? (The crash reporter
@@ -267,7 +274,9 @@ pub struct Started {
     aps: usize,
     /// CPUs past the cap sent to `park`.
     parked: usize,
+    /// APs sent to `park_no_memory`, with no published allocations.
     no_memory: usize,
+    /// Total CPU limit, including the boot CPU.
     cap: usize,
 }
 
@@ -275,7 +284,7 @@ pub struct Started {
 fn cpu_cap() -> usize {
     let Some(value) = crate::cmdline::value("lumen.max_cpus") else { return MAX_CPUS };
     match value.parse::<usize>() {
-        Ok(n) if (1..=MAX_CPUS).contains(&n) => n,
+        Ok(n) if value.bytes().all(|b| b.is_ascii_digit()) && (1..=MAX_CPUS).contains(&n) => n,
         _ => {
             warn!(target: "smp", "lumen.max_cpus={value}: not a number from 1 to {MAX_CPUS}; ignored");
             MAX_CPUS
@@ -283,13 +292,25 @@ fn cpu_cap() -> usize {
     }
 }
 
-/// Allocate all buffers before publishing any. Failure drops unpublished allocations.
-fn prepare_buffers(index: usize) -> Option<()> {
+/// Allocate all AP resources before publishing any. Failure drops every allocation.
+fn prepare(index: usize) -> Option<[KernelStack; 5]> {
     let rings = crate::trace::ApRings::allocate()?;
     let perf = crate::perf::allocate_ap()?;
+    let stacks = [
+        KernelStack::new(STACK_SIZE, StackKind::DoubleFault).ok()?,
+        KernelStack::new(STACK_SIZE, StackKind::Nmi).ok()?,
+        KernelStack::new(STACK_SIZE, StackKind::Debug).ok()?,
+        KernelStack::new(STACK_SIZE, StackKind::MachineCheck).ok()?,
+        KernelStack::new(MAIN_STACK_SIZE, StackKind::Main).ok()?,
+    ];
+    // Exercise rollback with all resources still owned and none published.
+    if crate::cmdline::value("lumen.test_ap_nomem").and_then(|v| v.parse::<usize>().ok()) == Some(index) {
+        info!(target: "smp", "lumen.test_ap_nomem={index} injected");
+        return None;
+    }
     rings.publish(index);
     crate::perf::publish_ap(index, perf);
-    Some(())
+    Some(stacks)
 }
 
 /// Start every other CPU Limine reports, up to the configured cap in all (the rest
@@ -313,13 +334,13 @@ pub fn start_all() -> Started {
         if index >= started.cap {
             cpu.goto_address.write(park);
             started.parked += 1;
-        } else if prepare_buffers(index).is_none() {
-            warn!(target: "smp", "cpu {index} not started: no memory for its trace buffers");
+        } else if let Some(stacks) = prepare(index) {
+            started.aps += 1;
+            start(cpu, index, stacks);
+        } else {
+            warn!(target: "smp", "cpu {index} not started: no memory for its stacks or trace buffers");
             cpu.goto_address.write(park_no_memory);
             started.no_memory += 1;
-        } else {
-            started.aps += 1;
-            start(cpu, index);
         }
     }
     started
@@ -363,7 +384,7 @@ pub fn wait_online(started: Started) {
         let expected = started.no_memory;
         let _ = spin_until(deadline, || NO_MEMORY_HALTED.load(Ordering::Acquire) >= expected);
         let halted = NO_MEMORY_HALTED.load(Ordering::Acquire);
-        warn!(target: "smp", "{halted} of {expected} CPU(s) without trace buffers halted");
+        warn!(target: "smp", "{halted} of {expected} CPU(s) halted for lack of memory");
     }
     let (n, expected) = (online(), started.aps + 1);
     if n == expected {
@@ -373,19 +394,9 @@ pub fn wait_online(started: Started) {
     }
 }
 
-fn allocate(size: u64, kind: StackKind, index: usize) -> StackRange {
-    KernelStack::new(size, kind)
-        .unwrap_or_else(|e| panic!("allocating cpu {index}'s {} stack: {e}", kind.name()))
-        .leak()
-}
-
-/// Start `cpu` as CPU `index`.
-fn start(cpu: &Cpu, index: usize) {
-    let df = allocate(STACK_SIZE, StackKind::DoubleFault, index);
-    let nmi = allocate(STACK_SIZE, StackKind::Nmi, index);
-    let db = allocate(STACK_SIZE, StackKind::Debug, index);
-    let mc = allocate(STACK_SIZE, StackKind::MachineCheck, index);
-    let main = allocate(MAIN_STACK_SIZE, StackKind::Main, index);
+/// Start `cpu` as CPU `index`, with every resource already allocated.
+fn start(cpu: &Cpu, index: usize, stacks: [KernelStack; 5]) {
+    let [df, nmi, db, mc, main] = stacks.map(KernelStack::leak);
     // SAFETY: leaked, mapped stacks nothing else uses; the AP is parked in
     // Limine and runs no kernel code until `goto_address` is written below.
     unsafe { arch::set_ap_ist_stacks(index, df.top, nmi.top, mc.top, db.top) };
@@ -404,6 +415,8 @@ fn start(cpu: &Cpu, index: usize) {
     slot.lapic_id.store(cpu.lapic_id, Ordering::Relaxed);
     slot.set(State::Starting);
     cpu.extra.store(index as u64, Ordering::Relaxed);
+    assert!(crate::trace::ap_rings_published(index), "AP trace rings not published");
+    assert!(crate::perf::buffer(index).is_some(), "AP perf buffer not published");
     // A SeqCst store: everything above is visible to the AP before it jumps.
     cpu.goto_address.write(ap_entry);
 }

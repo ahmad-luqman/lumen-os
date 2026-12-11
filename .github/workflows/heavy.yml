@@ -226,6 +226,11 @@ jobs:
                       for line in patch.splitlines()
                   ):
                       needed = True
+                  if path == "tests/scenarios/test_smp.py" and any(
+                      re.search(r"\btest_thirty_two_cpus\b", line)
+                      for line in patch.splitlines()
+                  ):
+                      needed = True
                   changed = [line[1:] for line in patch.splitlines()
                              if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
                   if any(re.search(r"\bmark\.heavy\b", line) for line in changed):

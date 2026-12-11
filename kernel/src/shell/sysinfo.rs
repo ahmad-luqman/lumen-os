@@ -311,9 +311,13 @@ fn not_online() -> String {
     if stuck > 0 {
         let _ = write!(t, ", {stuck} starting");
     }
-    let halted = crate::smp::halted_past_max();
+    let halted = crate::smp::halted_past_cap();
     if halted > 0 {
         let _ = write!(t, ", {halted} halted past the CPU cap");
+    }
+    let no_memory = crate::smp::halted_no_memory();
+    if no_memory > 0 {
+        let _ = write!(t, ", {no_memory} halted for lack of memory");
     }
     t
 }
