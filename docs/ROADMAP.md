@@ -448,21 +448,35 @@ machines: the vDSO, and the shared groundwork for native drivers (a block
 registry for any bus, GPT partitions with `lumen.root=PARTUUID=`,
 `mm::dma`, MSI, and the harness's native device profile; ARCHITECTURE
 section 7, "Native devices: shared groundwork", and section 8, "The
-vDSO"). D2 follows the recon: NVMe, `e1000e`, xHCI with USB HID, the
-installer and login (`argon2`), the per-machine checklists, and the list of
-scenarios the native profile runs.
+vDSO"). D2 follows the recon (ARCHITECTURE section 7, "Native drivers and
+the real machines"). Machine A (an HP Victus: NVMe as its only disk, a
+Realtek NIC, an MSI-only xHCI, a PS/2 keyboard, an I2C touchpad, no COM1)
+changed the list: `e1000e` leaves M12 for USB Ethernet (CDC-ECM, which QEMU's
+`usb-net` and most RTL8153 dongles speak), USB mass storage joins (the live
+root and the install target on A are sticks), and NVMe is read-only unless
+`lumen.writable=<serial>` names it. Machine B is deferred until it is
+bought.
 
 **Lanes:**
 - wave 1: V (the vDSO) and P (the groundwork), after D1;
-- after D2: N (NVMe), E (`e1000e`) and X (xHCI and HID);
-- then L (installer and login) and H (bring-up on the real machines, with
-  fixes from what they show).
+- wave 2: K (boot on real machines: x2APIC, 32 CPUs, the log on a stick) and
+  N (NVMe);
+- wave 3: X (xHCI, the USB core and HID);
+- wave 4: U (USB mass storage) and E (USB Ethernet);
+- wave 5: L (`make usb-image`, the installer and login);
+- wave 6: H (bring-up on machine A, with fixes from what it shows).
 
 | Feature | Exit criteria (tests) |
 |---|---|
 | V: the vDSO. `clock_gettime`, `gettimeofday`, `time`, `getcpu` and `clock_getres` in user mode, through a shared `vvar` page; `AT_SYSINFO_EHDR`; `[vdso]`/`[vvar]` mappings; an image checked by `make audit` | `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall[*]`, `scenario:test_linux_proc::test_vdso_dynamic_date`, `ktest:lumen_kernel::linux::*vdso*`, `ktest:lumen_kernel::time::*realtime_anchor*`, `cargo:lumen-time`, `cargo:lumen-elf`, `cargo:lumen-vm`, `audit:flags`, `harness:test_audit::test_vdso_*` |
 | P: the groundwork. The block registry for any bus, GPT partitions and `lumen.root=PARTUUID=`, `mm::dma`, MSI, the native profile's plumbing | `cargo:lumen-part`, `cargo:lumen-mm`, `cargo:lumen-pci`, `ktest:lumen_kernel::blk::*registry*`, `ktest:lumen_kernel::blk::*partition*`, `ktest:lumen_kernel::mm::dma::*`, `ktest:lumen_kernel::pci::*edu*`, `ktest:lumen_kernel::pci::*interrupt_prefers_msix*`, `scenario:test_blk::test_gpt_partitions_and_partuuid_root`, `harness:test_gpt::*`, `harness:test_qemu::test_native_profile_*` |
-| N, E, X, L, H | designed in D2 after #715. The exit is D2's native-profile scenario list on QEMU with `-device nvme`, `qemu-xhci` (`usb-kbd`, `usb-tablet`) and `e1000e`, plus each real machine's checklist in H's PR |
+| K: boot on real machines. x2APIC mode, `MAX_CPUS` 32, the boot log saved to the root | `scenario:test_smp::test_x2apic_mode_boots_all_cpus`, `scenario:test_smp::test_thirty_two_cpus`, `ktest:lumen_kernel::arch::*apic_mode*`, `scenario:test_rootfs::test_boot_log_saved_to_root` |
+| N: NVMe, read-only unless `lumen.writable=<serial>` | `cargo:lumen-nvme`, `ktest:lumen_kernel::blk::nvme::*`, `scenario:test_blk::test_nvme_root`, `scenario:test_blk::test_nvme_read_only_without_writable` |
+| X: xHCI, the USB core, HID keyboards, mice and tablets | `cargo:lumen-usb`, `cargo:lumen-hid`, `ktest:lumen_kernel::usb::*`, `scenario:test_input::test_usb_keyboard_types`, `scenario:test_gui::test_usb_tablet_clicks`, `scenario:test_input::test_usb_hotplug` |
+| U: USB mass storage (bulk-only, SCSI) | `scenario:test_blk::test_usb_stick_root` |
+| E: USB Ethernet (CDC-ECM) | `scenario:test_net::test_usb_net_dhcp_and_http` |
+| L: `make usb-image`, `lumen-install`, argon2id login | `cargo:lumen-login`, `harness:test_usb_image::*`, `scenario:test_install::*` |
+| H: bring-up on machine A | the native-profile scenario list (`@pytest.mark.native`) passes on QEMU; machine A's checklist is in H's PR (a report, not "verified") |
 
 ## M13: ARM64 port
 
