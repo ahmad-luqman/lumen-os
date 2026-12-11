@@ -459,7 +459,7 @@ bought.
 
 **Lanes:**
 - wave 1: V (the vDSO) and P (the groundwork), after D1;
-- wave 2: K (boot on real machines: x2APIC, 32 CPUs) and N (NVMe), after D2;
+- wave 2: K (boot on real machines: 32 CPUs) and N (NVMe), after D2;
 - then D3, a third design PR: the USB core and HID, USB mass storage, USB
   Ethernet, `make usb-image`, the installer and login, the native CI job, and
   bring-up on machine A. Its lanes follow it.
@@ -468,10 +468,10 @@ bought.
 |---|---|
 | V: the vDSO. `clock_gettime`, `gettimeofday`, `time`, `getcpu` and `clock_getres` in user mode, through a shared `vvar` page; `AT_SYSINFO_EHDR`; `[vdso]`/`[vvar]` mappings; an image checked by `make audit` | `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall[*]`, `scenario:test_linux_proc::test_vdso_dynamic_date`, `ktest:lumen_kernel::linux::*vdso*`, `ktest:lumen_kernel::time::*realtime_anchor*`, `cargo:lumen-time`, `cargo:lumen-elf`, `cargo:lumen-vm`, `audit:flags`, `harness:test_audit::test_vdso_*` |
 | P: the groundwork. The block registry for any bus, GPT partitions and `lumen.root=PARTUUID=`, `mm::dma`, MSI, the native profile's plumbing | `cargo:lumen-part`, `cargo:lumen-mm`, `cargo:lumen-pci`, `ktest:lumen_kernel::blk::*registry*`, `ktest:lumen_kernel::blk::*partition*`, `ktest:lumen_kernel::mm::dma::*`, `ktest:lumen_kernel::pci::*edu*`, `ktest:lumen_kernel::pci::*interrupt_prefers_msix*`, `scenario:test_blk::test_gpt_partitions_and_partuuid_root`, `harness:test_gpt::*`, `harness:test_qemu::test_native_profile_*` |
-| K: boot on real machines. x2APIC mode, `MAX_CPUS` 32, `lumen.max_cpus=` | `scenario:test_smp::test_x2apic_mode_boots_all_cpus`, `scenario:test_smp::test_x2apic_seam_without_cpu_support`, `scenario:test_smp::test_cpus_past_the_limit_are_halted`, `ktest:lumen_kernel::arch::*apic_id*` |
+| K: boot on real machines. `MAX_CPUS` 32 with per-AP trace buffers, `lumen.max_cpus=` | `scenario:test_smp::test_cpus_past_the_limit_are_halted`, `scenario:test_smp::test_max_cpus_ignores_bad_values`, `ktest:lumen_kernel::trace::*ap_rings*` |
 | K (heavy): 32 CPUs online, the 33rd halted | `scenario:test_smp::test_thirty_two_cpus` |
-| N: NVMe, read-only unless `lumen.writable=<serial>` names the controller | `cargo:lumen-nvme`, `ktest:lumen_kernel::blk::nvme::*`, `scenario:test_blk::test_nvme_root`, `scenario:test_blk::test_nvme_read_only_without_writable`, `harness:test_qemu::test_native_profile_*` |
-| The rest of the hardware half | designed in D3. The exit adds D3's native-profile scenario list on QEMU and machine A's checklist in its bring-up PR (a report, not "verified"; machine B's when it is bought) |
+| N: NVMe, read-only unless `lumen.writable=<serial>` names the controller | `cargo:lumen-nvme`, `ktest:lumen_kernel::blk::nvme::*`, `scenario:test_blk::test_nvme_root`, `scenario:test_blk::test_nvme_read_only_without_writable`, `harness:test_qemu::test_native_profile_nvme_writable_*` |
+| The rest of the hardware half | designed in D3. The exit adds D3's native-profile scenario list on QEMU and machine A's checklist in its bring-up PR (a report, not "verified"; machine B's is a backlog issue until it is bought) |
 
 ## M13: ARM64 port
 

@@ -5376,10 +5376,10 @@ behind the same traits.
 
 ### Native devices: shared groundwork (M12 hardware half, designed in #716)
 
-M12's hardware half brings the first drivers that aren't virtio: NVMe, and
-xHCI with USB HID, mass storage and Ethernet. They are designed in the second
-design PR, D2 ("Native drivers and the real machines", below), after the
-real machines' recon (#715). They need five things the
+M12's hardware half brings the first drivers that aren't virtio: NVMe
+(designed in D2, "Native drivers and the real machines", below, after the
+real machines' recon, #715), and xHCI with USB HID, mass storage and
+Ethernet (designed in D3). They need five things the
 virtio drivers got from `virtio-drivers` or never needed. These land first,
 in lane P, so the driver lanes don't stack on each other.
 
@@ -5532,7 +5532,7 @@ impl DmaRun {
     pub fn pages(&self) -> usize;
     pub fn as_mut_ptr(&self) -> *mut u8;            // valid for pages * 4096 bytes
     pub fn device_done(&mut self);                  // the device holds no reference: Drop frees
-    pub fn leak_for_failed_device(self, why: &str); // reserved for the boot, with a WARN
+    pub fn leak_for_failed_device(self, why: &str); // a device whose disable wasn't confirmed, with a WARN
 }
 pub enum DmaLimit { Any, Below4G, Below(u64) }   // Below4G: devices that can't address 64 bits (xHCI without AC64)
 pub enum DmaError { ZeroPages, NoMemory, NoMemoryBelowLimit, TableFull }
@@ -5622,7 +5622,7 @@ edge, fixed delivery.
   calls `interrupt`.
 - **Native drivers use one vector:** NVMe points every queue at vector 0,
   and xHCI uses interrupter 0 (the USB class drivers ride on it).
-- **No INTx.** Legacy INTx stays out: D2's recon (#715) found MSI or
+- **No INTx.** Legacy INTx stays out: the recon (#715) found MSI or
   MSI-X on every device machine A needs.
 - **Config writes.** `FunctionConfig` already refuses writes inside the
   MSI capability (`interrupt_cap_at`).
@@ -5730,7 +5730,7 @@ preference test.
 ### Native drivers and the real machines (M12 hardware half, designed in D2)
 
 D2 turns the recon (#715) into a driver list and designs the first two
-lanes: K (booting on real machines) and N (NVMe). The USB lanes, the live
+lanes: K (32 CPUs) and N (NVMe). The USB lanes, the live
 image and the installer need more design: they are D3, a design PR of their
 own (below, "What D3 designs"). All of it builds on the groundwork above:
 the registry, `lumen-part`, `mm::dma`, MSI and the native profile.
@@ -5752,27 +5752,27 @@ hardware-reduced, an HPET and an ACPI PM timer. Its MADT wasn't captured
 | Touchpad | I2C-HID (Synaptics on Intel Serial IO I2C) | nothing (backlog); a USB mouse instead |
 | USB keyboard and mouse | one composite device (`09da:0024`) | D3 |
 | Serial | **no COM1** (`serial.rs` already detects a missing port) | D3 saves the log to the stick |
-| CPUs | 24 threads, perhaps handed over in x2APIC mode | lane K |
+| CPUs | 24 threads | lane K: `MAX_CPUS` 32 |
 
 Machine B (a spare laptop) doesn't exist yet. When it does, a follow-up
-issue boots it with Lumen's `lspci`, and ROADMAP's "each real machine's
-checklist" means A's until then. D2 and D3 also cover the common laptop
+issue boots it with Lumen's `lspci`; its checklist is a backlog issue,
+not part of M12's exit. D2 and D3 also cover the common laptop
 baseline #715 names: NVMe, xHCI with a USB keyboard and mouse, the PS/2
 keyboard, MSI and MSI-X, the TSC and HPET, GOP, and no COM1.
 
 > **Step 2 findings (placeholder).** Booting today's ISO on A from USB
 > (#715 step 2) hasn't been done yet. What it shows (where the boot stops,
 > whether Limine's fixed `1280x800` mode exists on the panel) becomes
-> follow-up issues against lane K or D3, not a change to this design. One
-> stop is likely: `interrupts.rs` asserts the local APIC isn't in x2APIC
-> mode, and recent Intel firmware often hands over in x2APIC mode. Lane K
-> removes that assert.
+> follow-up issues against lane K or D3, not a change to this design.
+> Limine switches firmware's x2APIC mode back to xAPIC, so Lumen's xAPIC
+> assert shouldn't stop A. A Limine message "x2APIC cannot be disabled"
+> would bring x2APIC support back into scope (lane K).
 
 **Changes from the plan before the recon:**
 - **`e1000e` leaves M12** (backlog). It would test in QEMU but drive
   neither machine. D3's NIC is **USB CDC-ECM** instead: QEMU's `usb-net`
   has a CDC Ethernet configuration, so the driver is tested in CI, and on
-  A it works with an adapter that shows a CDC-ECM configuration in
+  A it is meant to work with an adapter that shows a CDC-ECM configuration in
   `lsusb -v` (D3 names candidates, checked before the user buys one).
 - **USB mass storage joins M12** (D3). A's only disk is internal, and the
   installer never writes an internal disk, so on A the live root and the
@@ -5787,88 +5787,83 @@ unmerged branch.
 
 | Wave | Lane | Needs |
 |---|---|---|
-| 2 | K: boot on real machines (x2APIC, 32 CPUs) | D2 |
+| 2 | K: boot on real machines (32 CPUs, `lumen.max_cpus=`) | D2 |
 | 2 | N: NVMe | D2 |
 | 3 and later | the USB lanes, the live image, the installer and login, bring-up on A | D3 |
 
 #### Lane K: boot on real machines
 
-**x2APIC.** `apic.rs` drives the local APIC in either mode.
-- **The mode is global, the boot CPU's.** `interrupts::init` reads the boot
-  CPU's `IA32_APIC_BASE`: `EXTD` set means x2APIC. Each AP, in `ap_entry`,
-  reads its own: an AP found in xAPIC mode while the mode is x2APIC is
-  switched up (set `EXTD` with `EN` already set). An AP found in x2APIC
-  mode while the mode is xAPIC halts with a `WARN` (going back down needs
-  a disable cycle; firmware doesn't hand over mixed modes). The assert in
-  `interrupts.rs` goes.
-- **Limine's MP request is unchanged** (no `X2APIC` flag), so QEMU still
-  boots in xAPIC mode. The response's `X2APIC` flag and each CPU's 32-bit
-  `lapic_id` are read; the boot CPU logs
-  `INFO  apic: x2APIC mode (firmware)` or `INFO  apic: xAPIC mode`, and
-  each AP `INFO  apic: cpu <n>: x2APIC mode` (or `xAPIC mode`).
-- **One access type.** `LocalApic` hides the mode: `read(reg)`,
-  `write(reg, v)`, `eoi()`, `icr_send(dest, low)` and `id()`.
-  - xAPIC: the MMIO page as today; `icr_send` writes `ICR_HIGH`, then
-    `ICR_LOW`, then waits for delivery status to clear; `id()` is
-    `ID >> 24`.
-  - x2APIC: MSR `0x800 + (reg >> 4)`; `icr_send` is one 64-bit write to
-    MSR `0x830` with a 32-bit destination and no delivery-status wait;
-    `id()` is the full 32-bit `ID`; `eoi()` writes 0. `DFR` and
-    `ICR_HIGH` don't exist (writing them faults), `ID` and `LDR` are
-    read-only, and `ESR` is written 0 before it is read.
-  - Today's `LAPIC` MMIO base and the `lapic_ready()` check (non-zero
-    base) become a mode check, so `eoi()` never silently does nothing in
-    x2APIC mode.
-- **APIC ids above 255** aren't supported in M12 (an MSI address carries
-  8 bits, and percpu's id lookup is sized for xAPIC ids): such a CPU is
-  left halted with
-  `WARN  smp: cpu <n> (x2APIC id <id>) not started: ids above 255 aren't supported`.
-  A boot CPU with such an id panics with that reason.
-- **The test seam.** `lumen.x2apic=1` makes the boot CPU switch itself to
-  x2APIC mode in `interrupts::init`, before the local APIC is first used.
-  The APs then switch up in `ap_entry` as above. It first checks
-  CPUID.01H:ECX[21]; without it:
-  `WARN  apic: lumen.x2apic=1: this CPU has no x2APIC; staying in xAPIC mode`.
-  The harness's default CPU (`qemu64`) lacks the bit, so the scenarios
-  boot with `-cpu qemu64,+x2apic`. The lane checks that CI's QEMU accepts
-  that under TCG (CI's re-run of a failed scenario uses TCG). If it
-  doesn't, the scenario becomes heavy (KVM only).
+**The APIC mode stays xAPIC.** The pinned Limine (12.9.4) starts the CPUs.
+Lumen's MP request carries no `X2APIC` flag.
+- **What Limine does.** If firmware left x2APIC on, Limine switches each
+  CPU back to xAPIC before Lumen runs (`common/sys/smp.c`). It skips any
+  CPU whose APIC id is `0xff` or above. If xAPIC is permanently disabled
+  (`IA32_XAPIC_DISABLE_STATUS`, newer than A's Raptor Lake), Limine stops
+  with "x2APIC cannot be disabled" before the kernel runs.
+- **So `interrupts.rs`'s xAPIC assert stays,** and x2APIC support is out of
+  M12 (backlog). It comes back if #715's step 2 photo, or a later machine,
+  shows that Limine message. The MP response's `X2APIC` flag is logged
+  (`INFO  smp: Limine handed over in xAPIC mode`), so H's checklist can
+  show it.
 
-**`MAX_CPUS` = 32.**
-- **Memory.** Per-CPU statics grow: the trace rings (`trace.rs`) and perf
-  buffers (`perf.rs`) are per CPU. The lane states the `.bss` growth in
-  its PR. If it costs the ktest boot more than 8 MiB, the rings are
-  allocated for online CPUs at boot instead.
-- **Limits that still hold:** affinity masks are `u64` (`sched.rs`),
-  `crash.rs` asserts at most 64, and `5 * MAX_CPUS` stays under
-  `MAX_STACKS` (512).
-- **ARCHITECTURE lines naming 8** ("Other CPUs", "Kernel threads") are
-  updated.
-- **`lumen.max_cpus=<n>`** (1 to `MAX_CPUS`) caps the CPUs started, so
-  `test_smp::test_cpus_past_the_limit_are_halted` keeps its `-smp 10` and
-  checks 8 online, now with `lumen.max_cpus=8`. A CPU past the cap halts
-  as one past `MAX_CPUS` does, with the same `WARN`.
+**`MAX_CPUS` = 32** (A has 24 threads).
+- **Memory.** Each CPU costs about 704 KiB of static buffers: three trace
+  rings of 224 KiB (`trace.rs`) and a 32 KiB perf buffer (`perf.rs`). 24
+  more CPUs in `.bss` would cost about 16.5 MiB of every boot. So:
+  - the boot CPU's rings and perf buffer stay static, because it records
+    before `mm::init`;
+  - each AP's are allocated from the heap in `smp::start_all` before the
+    AP is given its entry point, and published in a per-CPU `AtomicPtr`
+    (`Release`, read with `Acquire`);
+  - every reader (`trace`'s dump and drain paths, `perf`) skips a null
+    entry;
+  - an allocation failure leaves that AP halted with
+    `WARN  smp: cpu <n> not started: no memory for its trace buffers`;
+  - the PR states the `.bss` size before and after.
+- **Limits that still hold:** affinity masks are `u64` (`sched.rs`), and
+  `crash.rs` asserts at most 64 CPUs.
+- **Thread slots shrink.** CPU stacks share `mm::stack`'s registry with
+  threads: 5 stacks per CPU, so 160 of `MAX_STACKS` (512) at 32 CPUs.
+  User threads stop at 480 slots in all, so the thread ceiling falls by
+  the stacks of CPUs actually online (120 on A). USING's limits paragraph
+  and §8's thread limits say so.
+- **`lumen.max_cpus=<n>`** caps the CPUs started. The cap is
+  `min(n, MAX_CPUS)`, and `smp::start_all`'s limit check uses it.
+  - A value that isn't a number from 1 to `MAX_CPUS` is ignored with
+    `WARN  smp: lumen.max_cpus=<v>: not a number from 1 to 32; ignored`.
+  - CPUs past the cap halt on their Limine stacks, exactly as CPUs past
+    `MAX_CPUS` do.
+  - Both cases print the cap:
+    `WARN  smp: <k> CPU(s) past the limit halted: the kernel runs on at most <cap>`.
+- **Docs that name 8:**
+  - ARCHITECTURE's "Other CPUs", "Kernel threads" and §14's trace rings
+    ("up to 8");
+  - CLAUDE.md hard rule 4 ("CPUs past `MAX_CPUS`" gains "or past
+    `lumen.max_cpus=`");
+  - USING's `cpus` row.
 
 **Tests:**
-- `scenario:test_smp::test_x2apic_mode_boots_all_cpus`. It boots the
-  ktest kernel with `lumen.x2apic=1`, `-cpu qemu64,+x2apic`, `-smp 4`.
-  Every CPU logs `x2APIC mode`, and the IPI-driven ktests (TLB
-  shootdowns, `smp::run_on`, the vDSO's warp check) pass in that mode.
-- `scenario:test_smp::test_x2apic_seam_without_cpu_support`: `qemu64`
-  without `+x2apic` gives the `WARN` and an xAPIC boot.
-- `ktest:lumen_kernel::arch::*apic_id*`: `id()` matches CPUID, compared
-  in whichever mode the CPU is in (leaf 0xB's x2APIC id, or
-  CPUID.01H:EBX[31:24] in xAPIC mode).
-- `scenario:test_smp::test_cpus_past_the_limit_are_halted` (changed as
-  above).
-- `scenario:test_smp::test_thirty_two_cpus`, heavy (KVM only): `-smp 33`
-  gives 32 CPUs online and the 33rd halted with the `WARN`.
+- `scenario:test_smp::test_cpus_past_the_limit_are_halted`. It keeps its
+  `-smp 10` and adds `lumen.max_cpus=8`. It asserts 8 CPUs online and
+  "at most 8".
+- `scenario:test_smp::test_max_cpus_ignores_bad_values`: `lumen.max_cpus=0`
+  and `lumen.max_cpus=x` each give the `WARN`, with every CPU online
+  (`-smp 4`).
+- `ktest:lumen_kernel::trace::*ap_rings*`. On every online CPU, through
+  `smp::run_on`, it records an event and finds it in that CPU's ring. An
+  AP's ring pointer is non-null and isn't the boot CPU's.
+- `scenario:test_smp::test_thirty_two_cpus`, heavy (KVM), pinned to one
+  heavy shard: `-smp 33` gives 32 CPUs online and the 33rd halted with
+  the cap `WARN`. 33 vCPUs on a 4-core runner race the 2 s AP start-up
+  deadline. That is a precondition, not something the test claims, so
+  K's PR marks it at risk on a busy host.
 
-**K also lands:** USING.md rows for `lumen.x2apic=` and `lumen.max_cpus=`;
-`cpus` printing each CPU's APIC id and mode.
+**K also lands:** USING.md rows for `lumen.max_cpus=` and the `cpus`
+change, and MAP's entries for `smp.rs`, `trace.rs` and `perf.rs`.
 
-**Not tested:** firmware handing over in x2APIC mode (QEMU's OVMF never
-does; the seam stands in for it); APIC ids above 255.
+**Not tested:** firmware with x2APIC locked on (Limine's stop happens
+before the kernel); a real machine with more than 8 CPUs (A's report, in
+D3's bring-up).
 
 #### Lane N: NVMe
 
@@ -5876,50 +5871,76 @@ One driver for NVMe controllers 1.0 and later, in `kernel/src/blk/nvme.rs`,
 with pure logic in `crates/lumen-nvme`. CI runs QEMU's `nvme`
 (`1b36:0010`); A's SK hynix is a checklist item.
 
+**Matching.** The driver row matches PCI class `01h`/`08h`/`02h` (NVMe),
+any vendor. On a controller that isn't named in `lumen.writable=`,
+bring-up does only the following: the disable and enable, the Identify
+commands, creating the queues, and READs. At power-off it gets the
+shutdown notice (below).
+
 **Bring-up.**
-1. Disable: clear `CC.EN`, wait for `CSTS.RDY = 0` (`CAP.TO` × 500 ms, a
-   floor). A controller reporting `CSTS.CFS` is failed.
-2. Check `CAP.CSS` has NVM and `CAP.MPSMIN` allows 4 KiB. Read the doorbell
-   stride from `CAP.DSTRD`.
-3. Allocate the admin queues: 64-entry submission and completion rings,
-   each a `Device` `DmaRun` of one page. Program `AQA`, `ASQ` and `ACQ`.
-4. Enable: write `CC` with `EN = 1`, `CSS = 0` (NVM), `MPS = 0` (4 KiB),
-   `AMS = 0` (round robin), `IOSQES = 6` and `IOCQES = 4` (QEMU refuses to
-   create I/O queues otherwise). Wait for `RDY` (same deadline).
-5. Identify the controller (`CNS 1`: serial, model, firmware, `MDTS`, `NN`,
-   `VER`).
-6. Find namespaces. On 1.1 and later, the active list (`CNS 2`). On 1.0,
+1. **Version.** Read `VS` (offset `08h`); Identify's `VER` field is only
+   required from 1.2.
+2. **Disable.** If `CC.EN = 1` and `CSTS.RDY = 0`, first wait for `RDY = 1`
+   (clearing `EN` then is undefined). Clear `EN` and wait for `RDY = 0`.
+   The deadline for both waits is `CAP.TO` × 500 ms, a floor.
+   - A controller reporting `CSTS.CFS` is failed with
+     `ERROR nvme: <pci>: controller fatal status; not used`.
+   - A missed deadline fails it with
+     `ERROR nvme: <pci>: ready bit stuck at <0|1>; not used`.
+3. **Check the capabilities.** `CAP.CSS` must include NVM, and `CAP.MPSMIN`
+   must allow 4 KiB. Read the doorbell stride from `CAP.DSTRD`.
+4. **Admin queues.** 64-entry submission and completion rings, each one
+   `Device` `DmaRun` page. Program `AQA` (0-based: 63, 63), `ASQ` and
+   `ACQ`. Then call `DeviceResources::interrupt` (MSI-X or MSI).
+5. **Enable.** Write `CC` with `EN = 1`, `CSS = 0` (NVM), `MPS = 0` (4 KiB),
+   `AMS = 0` (round robin), `IOSQES = 6` and `IOCQES = 4`. QEMU refuses to
+   create I/O queues without the queue entry sizes. Wait for `RDY = 1`
+   with the same deadline. Unmask the vector. Admin commands wait for
+   their interrupt, as I/O commands do.
+6. **Identify the controller** (`CNS 1`): serial, model, firmware, `MDTS`,
+   `NN`, `VWC` and `RTD3E`.
+7. **Find namespaces.** On 1.1 and later, the active list (`CNS 2`). On 1.0,
    Identify Namespace (`CNS 0`) for ids 1 to `min(NN, 4)`, skipping any
    with `NSZE = 0`.
-7. Identify each namespace (`CNS 0`). Its LBA format must be 512 or 4096
-   bytes with no metadata, else
+8. **Identify each namespace** (`CNS 0`). Its LBA format must be 512 or
+   4096 bytes with no metadata, else
    `WARN  nvme: <pci> n<ns>: LBA format <bytes>+<ms> not supported; skipped`.
-8. `Set Features` Number of Queues (one submission and one completion
-   queue). Create the I/O completion queue, then the I/O submission queue:
-   64 entries each, on interrupt vector 0.
+9. **I/O queues.** `Set Features` Number of Queues (`NSQR = NCQR = 0`,
+   0-based for one each). Create the I/O completion queue (`PC = 1`,
+   `IEN = 1`, `IV` = the vector's table entry, `QSIZE = 63`), then the I/O
+   submission queue (`PC = 1`, `QSIZE = 63`, bound to that CQ).
 
-**Commands.** `READ`, `WRITE` and `FLUSH` (the last only when the
-controller's `VWC` says a volatile write cache exists; otherwise `flush`
-succeeds at once).
+**Commands.** The opcode allowlist is: admin Identify, Set Features
+(Number of Queues only), Create I/O CQ and SQ; I/O `READ`, `WRITE` and
+`FLUSH`. The encoder in `lumen-nvme` can build nothing else. A host test
+lists every opcode it can produce.
+- **`FLUSH`** goes to each namespace's own NSID, and only when `VWC` says
+  a volatile write cache exists. Otherwise `flush` succeeds without a
+  command.
 - **One command in flight per controller,** serialised by the
   controller's request lock (§9 Lock 8, a `SleepMutex`, as virtio-blk's
   is). `BlockDevice` calls are synchronous, so depth 1 costs little.
 - **Never caller memory.** Each controller allocates, at bring-up, one
   128 KiB bounce `DmaRun` and one PRP-list page. Commands point only into
-  them: data is copied in before a write and out after a read. A request
-  above `min(MDTS, 128 KiB)` is split. PRP1 points at the bounce run's
-  first page; PRP2 at the second page or the PRP list.
+  them: data is copied in before a write and out after a read.
+  - **The transfer limit** is 128 KiB, or 2^`MDTS` × 4 KiB if smaller.
+    `MDTS = 0` means no limit (logged `MDTS none`). Larger requests are
+    split.
+  - PRP1 points at the bounce run's first page; PRP2 at the second page
+    or at the PRP list.
 - **Runs per controller:** admin queues 2, I/O queues 2, bounce 1, PRP
-  list 1, and one identify buffer, `device_done` after use. Four
-  controllers use 28 of `mm::dma`'s 256 native runs.
+  list 1, and one identify buffer, `device_done` after use. That is 7
+  runs; four controllers use 28 of `mm::dma`'s 256 native runs.
 
-**Interrupts.** `DeviceResources::interrupt` takes MSI-X or MSI. Its
-handler is a plain `fn()`, so the driver has four static trampolines, one
-per controller slot.
-- The handler only rings that controller's doorbell (a `WaitQueue`
-  notify). The thread waiting for the command reaps the completion queue,
-  checks the phase bit and command id, writes the CQ head doorbell, and
-  frees nothing in IRQ context.
+**Interrupts.** `interrupt`'s handler is a plain `fn()`, so the driver has
+four static trampolines, one per controller slot.
+- Each trampoline rings that slot's `virtio::Doorbell`. This is Lumen's
+  wake type, as virtio_blk's `on_irq::<I>` and `BELLS` use it, not the
+  device's NVMe doorbell register.
+- The thread that issued the command waits with `wait_after` and the
+  deadline. It then reaps the completion queue, checks the phase bit and
+  command id, and writes the CQ head doorbell. Nothing is freed in IRQ
+  context.
 - A spurious wake rechecks the phase bit and waits again.
 
 **Namespaces.** Each registers through `blk::register` with kind `Nvme`
@@ -5928,9 +5949,12 @@ and 4 controllers. Past either:
 `WARN  nvme: <pci>: <k> namespaces past the first 4 ignored`, or
 `WARN  nvme: <pci>: more than 4 NVMe controllers; this one is not used`.
 - Bring-up logs
-  `INFO  nvme: <pci>: <model>, <n> namespace(s), MDTS <k> KiB`.
+  `INFO  nvme: <pci>: <model>, <n> namespace(s), MDTS <k> KiB|none`.
 - Each namespace logs
   `INFO  nvme: <pci> n<ns>: <sectors> sectors of <size>, read-only|writable`.
+- **`RegisteredBlock` gains `fn serial(&self) -> Option<String>`**: `None`
+  by default, and partitions forward their parent's. `blk` gains a
+  `serial` column. N's PR updates the scenarios that match `blk`'s header.
 
 **Read-only unless named.** This is the rule that keeps A's disk safe.
 - **What makes a namespace writable.** `lumen.writable=<serial>[,<serial>...]`
@@ -5943,100 +5967,133 @@ and 4 controllers. Past either:
   `BlockInfo { read_only: true }`. Its `write_sectors` returns
   `BlockError::ReadOnly` before any command is built, and its `flush`
   succeeds without a command.
-  - The check is in the driver, below the registry. So partitions
-    (which inherit `read_only`), the ext4 mount (`vfs::init`'s `hw_ro`:
-    read-only mounts build no writer, and journal replay stays in
-    memory), the snapshot pass and `blk write` all see a read-only disk.
-  - The registry's `protected` flag is not the mechanism.
-- **Printing.** The `blk` command prints the serial and `ro`/`rw`. Serials
-  aren't secrets, but H's report on a public PR redacts them (D3).
-- **The harness.** When `blk_model = nvme`, it passes `lumen.writable=`
-  with every attached NVMe serial (the root disk `lumen-nvme0` and the
-  snapshot store `lumen-nvme1`). A new `Devices.nvme_writable` (default:
-  all attached) lets a test pass none. The default profile's command line
-  is unchanged.
+- **The check is in the driver, below the registry.** So everything above
+  it sees a read-only disk:
+  - partitions, which inherit `read_only`;
+  - the ext4 mount (`vfs::init`'s `hw_ro`: read-only mounts build no
+    writer, and journal replay stays in memory);
+  - the snapshot pass (a store's recovery writes are refused, and the
+    volume falls back to read-only);
+  - `blk write`.
+
+  The registry's `protected` flag is not the mechanism.
+- **The harness.** The kernel command line is baked into each test's ISO
+  by conftest's `boot(cmdline=)`. So whenever the effective block model
+  is `nvme` (the `Devices` field, or `LUMEN_HW_PROFILE=native`), conftest
+  adds **one** `lumen.writable=` listing the serials in a new
+  `Devices.nvme_writable`. It defaults to every attached NVMe: the root
+  `lumen-nvme0`, and the snapshot store `lumen-nvme1`. A test that adds an
+  NVMe adds its serial there and never writes `lumen.writable=` itself.
+  `nvme_writable=()` passes none. The default profile's command line is
+  unchanged.
 
 **Failures.**
 - **Errors.** A completion with an error status fails that request with
-  `BlockError::Io` and logs `WARN  nvme: <pci>: command <op> failed: status <sct>/<sc>`.
+  `BlockError::Io` and logs
+  `WARN  nvme: <pci>: command <op> failed: status <sct>/<sc>`.
 - **Timeouts.** A command not complete in 30 s (a floor) fails the
-  controller for good. It logs
+  controller for good, with
   `ERROR nvme: <pci>: command <op> timed out; controller failed`. The
-  device then reports `is_failed()` and every later request is `Io`.
-  - The controller is disabled (`CC.EN = 0`, wait for `RDY = 0` within the
-    `CAP.TO` deadline).
-  - If `RDY` reads 0, the device holds no reference: every run gets
-    `device_done` and is freed.
-  - If it doesn't, every run is `leak_for_failed_device` (today's text
-    reserves that for the boot; N widens it to "a device whose disable
-    wasn't confirmed").
+  device then reports `is_failed()`, and every later request is `Io`.
+  - The controller is disabled (`CC.EN = 0`, wait for `RDY = 0` within
+    the `CAP.TO` deadline).
+  - If `RDY` reads 0, the runs are dropped *without* `device_done`. So
+    `mm::dma`'s failure path turns bus mastering off, checks it, and then
+    frees them. That doesn't trust a controller that just misbehaved.
+  - If `RDY` doesn't read 0, every run is `leak_for_failed_device` (the
+    groundwork's "a device whose disable wasn't confirmed").
   - Either way the controller is never re-enabled in M12.
 
-**Shutdown.** Power-off and reboot (`power.rs`, after the filesystems and
-snapshot stores are flushed) shut down each writable controller:
-1. `FLUSH`, polled (interrupts are off by then);
-2. `CC.SHN = 01`;
-3. wait for `CSTS.SHST = 10` (`CAP.TO` deadline, then give up with a
-   `WARN`).
-
-A read-only controller is left alone. It has nothing to write, and
-leaving A's disk untouched is the point.
+**Shutdown sends no command.** The flushes before power-off and reboot
+(`vfs::sync_all`, and `prepare_clean_shutdown`'s clean mark) already go
+through `BlockDevice::flush` with interrupts on.
+- **The shutdown notice.** With interrupts off, the driver writes only
+  registers: `CC.SHN = 01`, then poll `CSTS.SHST` until it reads `10`.
+  The deadline is `RTD3E`, or 1 s if that is 0, capped at 10 s; on a miss,
+  `WARN  nvme: <pci>: shutdown not confirmed`. Success logs
+  `INFO  nvme: <pci>: shut down`.
+  - It takes no lock and touches no queue. A command another CPU has in
+    flight simply never completes, because the machine is about to go off.
+  - Reboot does this after `irq::disable_for_good`. Power-off does it
+    inside the `push_off` block, right before `enter_sleep`.
+- **Every controller that isn't failed** gets the notice, read-only ones
+  included. The notice writes no data, and without it every Lumen
+  power-off would count as an unsafe shutdown on A's disk.
+- **If S5 fails and `power_off` returns,** every controller that was shut
+  down is marked failed: `ERROR nvme: <pci>: power-off returned after
+  shutdown; controller failed`. So the snapshot store's clean-mark write
+  that follows gets `Io`, and nothing reaches a shut-down controller.
 
 **Pure logic in `crates/lumen-nvme`**, host-tested over made-up
 structures:
 - the ring arithmetic (phase bits, wrap, doorbell offsets with any stride);
-- command encoding;
+- command encoding and the opcode allowlist;
 - PRP setup for any length and offset within the bounce run;
+- the transfer limit, `MDTS = 0` included;
 - the Identify parsers (serial trimming included);
+- the version check from `VS`;
 - the namespace-list fallback for 1.0;
 - the `lumen.writable=` matcher.
 
 **Tests:**
 - `cargo:lumen-nvme`, with each rule above as a case.
-- **`test_ktest`'s boot gains** `-device nvme,serial=lumen-ktest,mdts=2`
-  (16 KiB transfers) on a scratch image, with `lumen.writable=lumen-ktest`.
-  The `blk::nvme` ktests write only to a controller whose PCI id is
-  `1b36:0010` and whose serial is `lumen-ktest`. On anything else they
-  fail without writing, so a ktest ISO booted on A can't touch its disk.
+- **`test_ktest`'s boot gains two controllers,** added after the existing
+  virtio disk so its registry id stays 0. Each has its own scratch image:
+  - `-device nvme,serial=lumen-ktest,mdts=2`: 16 KiB transfers, named in
+    `lumen.writable=lumen-ktest`;
+  - `-device nvme,serial=lumen-ktest-ro`: not named.
+- **The ktests' guard.** The `blk::nvme` ktests write only to a controller
+  whose PCI id is `1b36:0010` and whose serial is `lumen-ktest`. They call
+  `write_sectors` on a read-only namespace only when its id is `1b36:0010`
+  and its serial is `lumen-ktest-ro`. With no NVMe at all they skip. On
+  any other controller they fail without writing, so a ktest ISO booted
+  on A can't touch its disk.
 - `ktest:lumen_kernel::blk::nvme::*`:
   - identify;
   - a read-write-read round trip;
   - a 64 KiB transfer split by the 16 KiB `MDTS`, with its data checked at
     every split boundary;
-  - a namespace not named refusing `write_sectors` with `ReadOnly`, with
-    the submission queue's tail unchanged.
-- `scenario:test_blk::test_nvme_root`. It uses
-  `Devices(blk_model="nvme")` in the normal PR shards. Alpine boots from
-  NVMe, writes a file and powers off. The next boot reads the file back,
-  and `e2fsck` on the host is clean (the shutdown ran).
-- `scenario:test_blk::test_nvme_read_only_without_writable`. It uses
-  `Devices(blk_model="nvme", nvme_writable=())` with a GPT image.
+  - `lumen-ktest-ro` refusing `write_sectors` with `ReadOnly`, with its
+    submission queue's tail unchanged.
+- `scenario:test_blk::test_nvme_root`, with `Devices(blk_model="nvme")`, in
+  the normal PR shards:
+  - Alpine boots from NVMe, writes a file, and the shell's `shutdown`
+    powers off;
+  - the boot logs `shut down` for `lumen-nvme0`;
+  - the next boot reads the file back.
+- `scenario:test_blk::test_nvme_read_only_without_writable`, with
+  `Devices(blk_model="nvme", nvme_writable=())`. The root is a bare ext4
+  image with no GPT, so `blk write` reaches the driver: no partition
+  wrapper or GPT-parent rule refuses it first.
   - The boot logs `read-only` for the namespace and mounts the root
     read-only.
-  - `blk write` to a partition is refused, and so is `touch /x`.
+  - `blk write` to the disk is refused with the driver's `ReadOnly`
+    error, and `vfstest write` to a root file is refused.
+  - The boot logs `shut down`.
   - After power-off, the image's SHA-256 on the host equals its value
     before the boot.
-- `harness:test_qemu::test_native_profile_*`: the `lumen.writable=` list,
-  and `nvme_writable=()`.
+- `harness:test_qemu::test_native_profile_nvme_writable_lists_every_serial`
+  and `harness:test_qemu::test_native_profile_nvme_writable_none`.
 
-These scenarios also carry `@pytest.mark.native` (registered in
-`pyproject.toml`). D3 defines the CI job that re-runs the marked
-scenarios under `LUMEN_HW_PROFILE=native`, and the job's results as a
+**The `native` marker.** These scenarios also carry `@pytest.mark.native`
+(registered in `pyproject.toml`). D3 defines the CI job that re-runs the
+marked scenarios under `LUMEN_HW_PROFILE=native`, and makes its results a
 feature-gate input. Until then the marker only tags them; they run in the
 normal shards with their own `Devices`.
 
 **N also lands:**
-- USING.md: `lumen.writable=`, and `blk`'s serial and `ro`/`rw` columns;
+- USING.md: `lumen.writable=`, and `blk`'s `serial` column;
 - MAP entries for `crates/lumen-nvme` and `blk/nvme.rs`;
-- §9: Lock 8 names the NVMe request lock.
+- §9: Lock 8 names the NVMe request lock;
 
 **Not tested** (N's PR repeats this):
 - A's controller (a checklist item in D3's bring-up);
+- the shutdown notice's effect on a real SSD (QEMU writes its image
+  either way);
 - a controller that won't disable after a timeout (the leak path);
 - NVMe 1.0 controllers (QEMU's is 1.4; the fallback is host-tested);
 - 4 KiB LBA formats in the kernel (host-tested; QEMU's default is 512);
-- more than one namespace (QEMU's `nvme` gives one unless `nvme-ns`
-  devices are added; the lane may add one to the ktest boot).
+- more than one namespace on a controller.
 
 #### What D3 designs
 
@@ -6140,7 +6197,51 @@ the following.
 - The starting list of existing scenarios it re-runs.
 - `net_model` changing from `e1000e` to `usb`.
 
-**Out of M12** (backlog issues): `e1000e`; the Realtek RTL8168; AHCI; the
+**Smaller items D3 must also cover** (from D2's two review rounds):
+- **xHCI:**
+  - scratchpad buffers and 64-byte contexts (`CSZ = 1`; A's `8086:7a60`
+    needs both, QEMU shows neither);
+  - the register traps: PORTSC's write-1-to-clear bits, `ERSTSZ` before
+    `ERSTBA`, `ERDP.EHB` and `IMAN.IP`, `HCRST` then `CNR`;
+  - SuperSpeed Endpoint Companion descriptors;
+  - `CLEAR_FEATURE(ENDPOINT_HALT)` to the device after Reset Endpoint
+    (not on EP0);
+  - the run budget beside N's 28;
+  - `test_ktest` gaining `qemu-xhci` with `usb-kbd` and `usb-tablet`.
+- **Bounce buffers only, never caller memory,** for TRB buffers, BOT data
+  and ECM frames.
+- **HID:** Report IDs, `SET_IDLE` and ErrorRollOver.
+- **Mass storage:**
+  - the BOT transfer cap, the block sizes accepted, and the
+    `TEST UNIT READY` retry;
+  - a port marked non-removable (`PORTSC.DR`) registers read-only unless
+    named.
+- **ECM:** the notification parser, and reading the MAC string after the
+  LANGID; a test asserting the `mac=` given to `usb-net`.
+- **The installer:**
+  - its `limine.conf` never carries the live image's `lumen.writable=`;
+  - no EFI `SetVariable`;
+  - after an install, the target's old partition entries are failed and
+    their caches dropped;
+  - the backup GPT at the last LBA of a larger target.
+- **Login:**
+  - a delay of at least 1 s after a failure;
+  - how scenarios log in on serial;
+  - a "wrong password refused" test;
+  - an install test that boots the live stick and the installed disk
+    together with no duplicate-GUID `ERROR`.
+- **Hotplug's assertions:** a ready line, a disconnect line, and
+  re-enumeration.
+- **Docs:** ARCHITECTURE §15's and MAP's `virtio/e1000e` when the model
+  changes.
+- **Bring-up commands and logs:**
+  - `net` rather than `ip addr` (no netlink);
+  - a `usb` records command, since there is no `lsusb`;
+  - the BIOS-handoff and no-ECM-adapter log lines;
+  - the stick image's GOP `resolution:`.
+
+**Out of M12** (backlog issues): x2APIC mode (unless step 2 shows Limine's
+stop); `e1000e`; the Realtek RTL8168; AHCI; the
 I2C-HID touchpad; USB hubs; UAS; Wi-Fi; Intel and NVIDIA graphics beyond
 GOP; audio on real hardware; interrupt remapping; machine B's checklist
 (until it is bought).
