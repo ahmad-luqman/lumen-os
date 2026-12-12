@@ -36,7 +36,7 @@ EXPECTED_OOM_LINES = (
 )
 
 
-def boot_ktests(boot, cmdline=None):
+def boot_ktests(boot, tmp_path, cmdline=None):
     """The ktest machine: with other CPUs online (idle), so the per-CPU
     state, the heap, the stack registry and the frame allocator are tested
     with their stacks and state in place, as on any multi-CPU machine. With
@@ -58,6 +58,16 @@ def boot_ktests(boot, cmdline=None):
         "virtio-keyboard-pci",
     ):
         extra += ["-device", device]
+    # device_args attaches the virtio disk before extra, preserving registry id 0.
+    for serial in ("lumen-ktest", "lumen-ktest-ro", "lumen-ktest-fail"):
+        disk = tmp_path / f"{serial}.img"
+        disk.write_bytes(bytes(1 << 20))
+        extra += [
+            "-drive",
+            f"if=none,id={serial},format=raw,file={disk}",
+            "-device",
+            f"nvme,drive={serial},serial={serial}" + (",mdts=2" if serial == "lumen-ktest" else ""),
+        ]
     # `lumen-kernel-ktest` (~94 MiB ELF kept in RAM for `.symtab` plus ~28 MiB
     # loaded image) leaves only ~77 MiB usable in a 256 MiB guest, so after the
     # `mm::heap` growth ktests lock ~60 MiB in the non-shrinking heap, fewer
@@ -69,7 +79,9 @@ def boot_ktests(boot, cmdline=None):
         extra=extra,
         cmdline=cmdline,
         memory="384M",
-        devices=Devices(blk_mib=1, net=True, share=True, rng=True, keyboard=True),
+        devices=Devices(
+            blk_mib=1, net=True, share=True, rng=True, keyboard=True, nvme_writable=("lumen-ktest",)
+        ),
     )
 
 
@@ -93,8 +105,8 @@ def finished(m, save=False):
     return out, report
 
 
-def test_in_kernel_tests_pass(boot):
-    out, report = finished(boot_ktests(boot), save=True)
+def test_in_kernel_tests_pass(boot, tmp_path):
+    out, report = finished(boot_ktests(boot, tmp_path), save=True)
     # The other CPUs really were online while the tests ran.
     assert "INFO  smp: 4 CPUs online\n" in out, "the APs didn't come online"
     assert len(report.cases) >= 7
@@ -132,8 +144,10 @@ def test_in_kernel_tests_pass(boot):
     # the console, and refuses the SCSI device's decline (its probe kept the
     # resources); offered again, the 9p device isn't probed.
     assert re.search(
-        r"INFO  drivers: 3 bound, 0 failed, 0 declined, 0 not probed \(\d+ driver rows?\)\n", out
+        r"INFO  drivers: 6 bound, 0 failed, 0 declined, 0 not probed \(\d+ driver rows?\)\n", out
     )
+    failed = re.search(r"INFO  nvme: (\S+): .* serial lumen-ktest-fail,", out)
+    assert failed and f"ERROR nvme: {failed[1]}: command READ timed out; controller failed" in out
     assert "INFO  rng: sources: virtio-rng\n" in out
     p9 = re.search(r"INFO  drivers: probing ktest-9p on (\S+)\n", out)
     assert p9, "no ktest-9p probe logged"
@@ -652,7 +666,7 @@ CALIBRATION_KTESTS = ("lumen_kernel::time::", "lumen_kernel::sched::")
 @pytest.mark.parametrize(
     "key, ppm", [("tsc", 6000), ("timer", 12000)], ids=["tsc-0.6%", "timer-1.2%"]
 )
-def test_in_kernel_tests_pass_with_calibrations_stalled_within_tolerance(boot, key, ppm):
+def test_in_kernel_tests_pass_with_calibrations_stalled_within_tolerance(boot, tmp_path, key, ppm):
     # Every check moves together (#139): a boot whose calibration filled in
     # (each window's end stalled, so none steady) but stayed within its
     # tolerance logs no warning, and the ktests whose claims are tight to the
@@ -667,7 +681,7 @@ def test_in_kernel_tests_pass_with_calibrations_stalled_within_tolerance(boot, k
     name = {"tsc": "tsc", "timer": "local APIC timer"}[key]
     only = ",".join(CALIBRATION_KTESTS)
     out, report = finished(
-        boot_ktests(boot, cmdline=f"lumen.stall_{key}_windows={ppm} lumen.ktest={only}")
+        boot_ktests(boot, tmp_path, cmdline=f"lumen.stall_{key}_windows={ppm} lumen.ktest={only}")
     )
     # Only those ran, some of each, as many as the kernel says it selected,
     # and fewer than all.
@@ -692,10 +706,10 @@ def test_in_kernel_tests_pass_with_calibrations_stalled_within_tolerance(boot, k
     check_clock_diags(report, out)
 
 
-def test_a_ktest_filter_that_selects_nothing_fails(boot):
+def test_a_ktest_filter_that_selects_nothing_fails(boot, tmp_path):
     # `lumen.ktest=` matching no test checks nothing: the run fails (a `1..0`
     # plan alone is TAP's "skip all", which would read as a pass).
-    m = boot_ktests(boot, cmdline="lumen.ktest=lumen_kernel::no_such_module::")
+    m = boot_ktests(boot, tmp_path, cmdline="lumen.ktest=lumen_kernel::no_such_module::")
     code = m.wait_exit(120)
     out = m.output
     assert code != EXIT_CRASH, out[out.find("==== LUMEN CRASH REPORT") :]

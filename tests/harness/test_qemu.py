@@ -1119,3 +1119,69 @@ def test_native_profile_default_arguments_unchanged(monkeypatch):
         "-device",
         "virtio-net-pci,id=lumen-nic,netdev=lumen-net,romfile=",
     ]
+
+
+@pytest.mark.parametrize("profile,model", [("native", "virtio"), ("virtio", "nvme")])
+def test_native_profile_nvme_writable_lists_every_serial(monkeypatch, profile, model):
+    monkeypatch.setenv("LUMEN_HW_PROFILE", profile)
+    d = Devices(blk_mib=1, snapstore=True, blk_model=model)
+    assert d.writable_cmdline("lumen.foo=bar") == (
+        "lumen.foo=bar lumen.writable=lumen-nvme0,lumen-nvme1"
+    )
+    assert Devices(blk_model=model).writable_cmdline(None) is None
+    assert Devices(blk_mib=1, blk_model=model).writable_cmdline(None) == (
+        "lumen.writable=lumen-nvme0"
+    )
+    extra = Devices(blk_model=model, nvme_writable=("lumen-nvme0", "extra"))
+    assert extra.writable_cmdline(None) == "lumen.writable=lumen-nvme0,extra"
+    with pytest.raises(ValueError, match="Devices.nvme_writable"):
+        d.writable_cmdline("lumen.writable=other")
+
+
+def test_native_profile_nvme_writable_none(monkeypatch):
+    monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
+    assert Devices(blk_mib=1, snapstore=True, nvme_writable=()).writable_cmdline(None) == (
+        "lumen.writable="
+    )
+    monkeypatch.delenv("LUMEN_HW_PROFILE")
+    assert Devices(blk_mib=1).writable_cmdline(None) is None
+    assert Devices().writable_cmdline("lumen.foo=bar") == "lumen.foo=bar"
+    assert Devices(nvme_writable=("lumen-ktest",)).writable_cmdline(None) == (
+        "lumen.writable=lumen-ktest"
+    )
+    for bad in [("",), ("a,b",), ("a b",), ("a\x00b",)]:
+        with pytest.raises(ValueError, match="nvme_writable"):
+            Devices(nvme_writable=bad)
+
+
+def test_nvme_writable_readonly_root(monkeypatch):
+    monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
+    with pytest.raises(ValueError, match="blk_readonly"):
+        Devices(blk_mib=1, blk_readonly=True, nvme_writable=("extra", "lumen-nvme0"))
+    for serials in (None, ("lumen-nvme1",)):
+        d = Devices(blk_mib=1, blk_readonly=True, snapstore=True, nvme_writable=serials)
+        assert d.writable_cmdline(None) == "lumen.writable=lumen-nvme1"
+    assert Devices(blk_mib=1, blk_readonly=True).writable_cmdline(None) == "lumen.writable="
+
+
+def test_nvme_writable_omit():
+    d = Devices(blk_model="nvme", blk_mib=1, nvme_writable="omit")
+    assert d.writable_cmdline(None) is None
+    assert d.writable_cmdline("lumen.foo=bar") == "lumen.foo=bar"
+    with pytest.raises(ValueError, match="nvme_writable"):
+        d.writable_cmdline("lumen.writable=other")
+
+
+def test_nvme_writable_native_without_disk(monkeypatch, boot, tmp_path):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
+    assert Devices().writable_cmdline(None) is None
+    assert Devices().writable_cmdline("lumen.foo=bar") == "lumen.foo=bar"
+    iso = tmp_path / "default.iso"
+    iso.touch()
+    monkeypatch.setitem(boot.__globals__["ISOS"], "qemutest", iso)
+    machine = MagicMock()
+    monkeypatch.setitem(boot.__globals__, "Machine", machine)
+    boot()
+    assert machine.call_args.args[0] == iso

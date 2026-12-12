@@ -1,6 +1,7 @@
-//! Block device subsystem: `virtio-blk` driver, [`lumen_bcache`] cache registry,
+//! Virtio-blk and NVMe drivers, GPT partitions, the [`lumen_bcache`] registry,
 //! and the `blk` shell command.
 
+pub mod nvme;
 pub mod snap;
 mod virtio_blk;
 
@@ -14,7 +15,9 @@ use core::fmt::Write;
 use lumen_bcache::{BlockCache, BlockCacheStats, BlockError, BlockInfo, DEFAULT_CAPACITY};
 use lumen_pci::PciAddr;
 
-use lumen_bcache::{BlockDevice, SECTOR_SIZE};
+use lumen_bcache::BlockDevice;
+#[cfg(feature = "ktest")]
+use lumen_bcache::SECTOR_SIZE;
 use lumen_shell::pipe::{self, Align, Column, Kind, Value};
 
 use crate::shell::{Ctx, sysinfo, write_in_chunks};
@@ -25,18 +28,18 @@ pub use virtio_blk::DRIVER;
 /// A live block device, including failure reporting independent of its bus.
 pub trait RegisteredBlock: BlockDevice {
     fn is_failed(&self) -> bool;
+    /// Controller serial, inherited by partitions when available.
+    fn serial(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Device transport or the parent and GPT index of a partition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlkKind {
     Virtio,
-    #[allow(dead_code, reason = "native NVMe driver follows groundwork")]
     Nvme,
-    Partition {
-        parent: usize,
-        index: u32,
-    },
+    Partition { parent: usize, index: u32 },
 }
 
 pub type BlkAddr = lumen_part::BlkAddr<PciAddr>;
@@ -207,6 +210,9 @@ impl BlockDevice for PartitionDevice {
     }
 }
 impl RegisteredBlock for PartitionDevice {
+    fn serial(&self) -> Option<String> {
+        self.parent.serial()
+    }
     fn is_failed(&self) -> bool {
         self.parent.is_failed()
     }
@@ -234,7 +240,7 @@ fn format_size(bytes: u64) -> String {
 
 /// `blk`'s records table: one row per registered whole disk or partition, including cacheless GPT parents.
 pub fn table() -> pipe::Table {
-    const COLUMNS: [Column; 10] = [
+    const COLUMNS: [Column; 11] = [
         Column::new("id", Kind::Int, Align::Right, 2),
         Column::new("kind", Kind::Text, Align::Left, 6),
         Column::new("addr", Kind::Text, Align::Left, 12),
@@ -245,6 +251,7 @@ pub fn table() -> pipe::Table {
         Column::new("hits", Kind::Int, Align::Right, 4),
         Column::new("misses", Kind::Int, Align::Right, 6),
         Column::new("dirty", Kind::Int, Align::Right, 5),
+        Column::new("serial", Kind::Text, Align::Left, 6),
     ];
     let mut t = pipe::Table::new(&COLUMNS);
     for entry in devices() {
@@ -273,6 +280,7 @@ pub fn table() -> pipe::Table {
             stats.map_or(sysinfo::DASH, |s| sysinfo::int(s.hits)),
             stats.map_or(sysinfo::DASH, |s| sysinfo::int(s.misses)),
             stats.map_or(sysinfo::DASH, |s| sysinfo::int(s.dirty)),
+            entry.dev.serial().map_or(sysinfo::DASH, Value::Text),
         ]);
     }
     t
@@ -343,7 +351,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let Some(dev) = device(id) else {
                 return ctx.fail(format_args!("blk read: no device {id}"));
             };
-            let mut buf = vec![0u8; sectors * SECTOR_SIZE];
+            let mut buf = vec![0u8; sectors * dev.info().sector_size as usize];
             if let Err(e) = dev.read_sectors(lba, &mut buf) {
                 return ctx.fail(format_args!("blk read: {e}"));
             }
@@ -385,7 +393,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             if is_write_protected(id) {
                 return ctx.fail(format_args!("blk write: blk{id} is protected by the snapshot store"));
             }
-            let total = sectors * SECTOR_SIZE;
+            let total = sectors * dev.info().sector_size as usize;
             let mut buf = vec![0u8; total];
             for (i, dst) in buf.iter_mut().enumerate() {
                 *dst = pattern[i % pattern.len()];

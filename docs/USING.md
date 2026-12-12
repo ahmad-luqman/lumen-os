@@ -545,7 +545,7 @@ Lumen is a teaching OS, so most of its state can be read from the shell:
 | `threads`, `ps` | kernel threads; Linux processes |
 | `mem`, `heap` | physical frames, the heap and its free list, kernel stacks |
 | `irqs`, `ticks` | I/O APIC inputs and interrupt counts; MSI rows `msi <pci>` and MSI-X rows `msix <pci> #<entry>`; timer ticks |
-| `lspci`, `blk`, `net` | PCI devices and drivers; block devices with kind (`virtio`, `nvme`, `part`) and address (`n<ns>`, `p<n>`); the network device |
+| `lspci`, `blk`, `net` | PCI devices and drivers; block devices with kind (`virtio`, `nvme`, `part`) and address (`n<ns>`, `p<n>`), plus a `serial` column (`-` if unavailable); the network device |
 | `top` | CPUs, interrupts, heap and threads once a second (`q` quits) |
 | `perf top` | the functions the CPUs spend their time in, sampled on the timer tick |
 | `trace [n]` | this CPU's last trace events; `trace xray <cpu>` one CPU's; `trace linux on [pid] \| off` toggles Linux workload tracing; `trace linux counts <pid>` prints nonzero syscall counters as `<number> <name> <count>` after tracing is enabled (vDSO fast paths do not increment them) |
@@ -587,6 +587,7 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 
 | Flag | Effect |
 |---|---|
+| `lumen.writable=<serial>[,<serial>...]` | allow writes to all namespaces on the named NVMe controllers (default read-only), first occurrence wins |
 | `lumen.root=PARTUUID=<guid>` | select exactly one GPT partition (case-insensitive GUID); bad value, no match, duplicate, not-ext4 or unmountable selections log an error and use tmpfs. Snapshot stores must share its parent disk. GPT parents and disks unreadable at registration refuse raw writes, with distinct protection messages. |
 | `lumen.ansi` | full line editing on the serial shell |
 | `lumen.keymap=<name>` | keyboard layout: `us` (default), `uk`, `de`, `fr`, `no`, `se`, `jp`, `dvorak`, `colemak` |
@@ -594,6 +595,26 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 | `lumen.desktop` | start the desktop at boot (what `DESKTOP=1` does) |
 | `lumen.max_cpus=<n>` | CPU limit including the boot CPU (default 32, digits only, 1–32); first occurrence wins. Invalid values warn and are ignored. Keeps APs in Limine's MADT order; excess CPUs halt. |
 | `lumen.log=<level>` | log level: `error`, `warn`, `info`, `debug`, `trace` |
+
+**NVMe write authorization (#725).** Use the `serial` column in `blk`.
+Partitions inherit the controller serial. Only the first `lumen.writable=`
+counts. Matches are exact and case-sensitive after trimming trailing spaces
+and NUL bytes from the device field. Empty values and empty serials never
+authorize writes. Serials containing commas or spaces cannot be named.
+Unnamed controllers reject raw `blk write` and their filesystems mount
+read-only. A volume also mounts read-only if its store is read-only.
+The kernel skips unrelated read-only stores.
+
+Use `shutdown` or `reboot` to notify every healthy NVMe controller, including
+read-only ones. Ctrl-A x and crashes send no notice. If ACPI S5 returns,
+PCI still shows notified controllers as bound, but subsequent I/O fails
+until reboot.
+
+With `LUMEN_HW_PROFILE=native` or `blk_model="nvme"`, the test harness
+adds one `lumen.writable=` for attached disks, excluding a read-only root.
+Set `Devices.nvme_writable` to a tuple of serials to override the list, `()` for an empty value, or `"omit"` to
+boot without the option. Naming `lumen-nvme0` explicitly with
+`blk_readonly=True` raises `ValueError`.
 
 CPU limits (#724): `lumen.max_cpus=<n>` in the kernel command line caps the
 number of CPUs started, including the boot CPU; valid values are 1 through 32

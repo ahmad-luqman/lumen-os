@@ -244,7 +244,8 @@ def test_every_turns_every_device_on():
         # blk_image: the alternative to blk_mib, which is on; blk_readonly:
         # read-only option on blk; rng_rate and rng_no_msix: changes to rng;
         # restrict/services: networking policy and fixture-specific forwards.
-        # *_model choose models; they do not turn devices on.
+        # *_model choose models; nvme_writable chooses NVMe write access;
+        # they do not turn devices on.
         if f.name in (
             "blk_image",
             "blk_model",
@@ -255,6 +256,7 @@ def test_every_turns_every_device_on():
             "rng_no_msix",
             "restrict",
             "services",
+            "nvme_writable",
         ):
             continue
         assert getattr(every, f.name) != f.default, f.name

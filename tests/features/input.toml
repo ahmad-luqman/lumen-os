@@ -133,7 +133,7 @@ tests = [
 ]
 
 [[feature]]
-name = "A missed MSI-X interrupt is noticed: a wait that blocked to its deadline with no ring, after which the device had answered with the ring count unchanged, counts a miss (`MissedRule`, one rule for `wait_for` and the tablet's loop); a ring after the silent deadline, or a block a ring ended, isn't one, and an answer counts once; a ring during a wait's first look ends it at once with no miss (the ring count is read before looking); the first miss warns, naming the device (`<addr>: the device answered but its MSI-X interrupt never came (said once)`), every miss counts"
+name = "A missed MSI-X interrupt is noticed: a wait that blocked to its deadline with no ring, after which the device had answered with the ring count unchanged, counts a miss (`MissedRule`, one rule for `wait_for` and the tablet's loop); a ring after the silent deadline, or a block a ring ended, isn't one, and an answer counts once; a ring during a wait's first look ends it at once with no miss (the ring count is read before looking); the first miss warns, naming the device (`<addr>: the device answered but its interrupt never came (said once)`), every miss counts"
 milestone = "M3"
 tests = [
     "ktest:lumen_kernel::virtio::a_missed_interrupt_is_an_answer_after_a_silent_deadline_with_no_ring",

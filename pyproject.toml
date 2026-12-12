@@ -20,7 +20,7 @@ package = false
 pythonpath = ["tools/harness"]
 testpaths = ["tests"]
 addopts = "-ra"
-markers = ["heavy: long-running scenarios, run separately on KVM with make test-heavy"]
+markers = ["native: native hardware driver scenarios", "heavy: long-running scenarios, run separately on KVM with make test-heavy"]
 
 [tool.ruff]
 line-length = 100

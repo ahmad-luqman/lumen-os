@@ -37,6 +37,7 @@ lumen-heap.workspace = true
 lumen-inotify.workspace = true
 lumen-input.workspace = true
 lumen-mm.workspace = true
+lumen-nvme = { path = "../crates/lumen-nvme" }
 lumen-net = { path = "../crates/lumen-net" }
 lumen-pci.workspace = true
 lumen-part = { path = "../crates/lumen-part" }

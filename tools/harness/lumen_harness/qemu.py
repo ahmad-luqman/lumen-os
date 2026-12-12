@@ -43,7 +43,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, NamedTuple, Self
+from typing import IO, Any, Literal, NamedTuple, Self
 
 from PIL import Image
 
@@ -520,11 +520,45 @@ class Devices:
     # Each service implies net. Ports live at SERVICE_ADDRESS, not on the host.
     services: tuple[tuple[int, Path], ...] = ()
 
+    # None authorizes the attached built-in NVMe disks; () authorizes none.
+    # "omit" leaves the key absent even with a native disk.
+    nvme_writable: tuple[str, ...] | Literal["omit"] | None = None
     blk_model: str = "virtio"
     net_model: str = "virtio"
     input_model: str = "virtio"
 
+    def writable_cmdline(self, cmdline: str | None) -> str | None:
+        """Add exactly one write allowlist for native disks or explicitly supplied serials."""
+        native = os.environ.get("LUMEN_HW_PROFILE") == "native" or self.blk_model == "nvme"
+        words = (cmdline or "").split()
+        if any(w.startswith("lumen.writable=") for w in words):
+            raise ValueError("set Devices.nvme_writable instead of lumen.writable=")
+        serials = self.nvme_writable
+        if serials == "omit":
+            return cmdline
+        if serials is None:
+            if not native or not (self.wants_blk or self.snapstore):
+                return cmdline
+            serials = tuple(
+                serial
+                for serial, attached in (
+                    ("lumen-nvme0", self.wants_blk and not self.blk_readonly),
+                    ("lumen-nvme1", bool(self.snapstore)),
+                )
+                if attached
+            )
+        return " ".join([*words, "lumen.writable=" + ",".join(serials)])
+
     def __post_init__(self) -> None:
+        if self.nvme_writable is not None and self.nvme_writable != "omit":
+            if isinstance(self.nvme_writable, str):
+                raise ValueError("nvme_writable: expected a tuple or omit")
+            serials = tuple(self.nvme_writable)
+            if any(not s or "," in s or any(c.isspace() or c == "\0" for c in s) for s in serials):
+                raise ValueError("nvme_writable: serials must be nonempty command-line tokens")
+            if self.blk_readonly and "lumen-nvme0" in serials:
+                raise ValueError("nvme_writable: lumen-nvme0 conflicts with blk_readonly")
+            object.__setattr__(self, "nvme_writable", serials)
         for name, native in (
             ("blk_model", "nvme"),
             ("net_model", "e1000e"),
