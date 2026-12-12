@@ -587,7 +587,7 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 
 | Flag | Effect |
 |---|---|
-| `lumen.writable=<serial>[,<serial>...]` | Allow writes to all namespaces on the named NVMe controllers. Defaults to read-only. |
+| `lumen.writable=<serial>[,<serial>...]` | allow writes to all namespaces on the named NVMe controllers (default read-only), first occurrence wins |
 | `lumen.root=PARTUUID=<guid>` | select exactly one GPT partition (case-insensitive GUID); bad value, no match, duplicate, not-ext4 or unmountable selections log an error and use tmpfs. Snapshot stores must share its parent disk. GPT parents and disks unreadable at registration refuse raw writes, with distinct protection messages. |
 | `lumen.ansi` | full line editing on the serial shell |
 | `lumen.keymap=<name>` | keyboard layout: `us` (default), `uk`, `de`, `fr`, `no`, `se`, `jp`, `dvorak`, `colemak` |
@@ -602,16 +602,19 @@ counts. Matches are exact and case-sensitive after trimming trailing spaces
 and NUL bytes from the device field. Empty values and empty serials never
 authorize writes. Serials containing commas or spaces cannot be named.
 Unnamed controllers reject raw `blk write` and their filesystems mount
-read-only. A read-only snapshot store also forces its volume read-only.
+read-only. A volume also mounts read-only if its store is read-only.
+The kernel skips unrelated read-only stores.
 
 Use `shutdown` or `reboot` to notify every healthy NVMe controller, including
 read-only ones. Ctrl-A x and crashes send no notice. If ACPI S5 returns,
-notified controllers stay failed and subsequent I/O fails until reboot.
+PCI still shows notified controllers as bound, but subsequent I/O fails
+until reboot.
 
-The test harness adds one `lumen.writable=` for attached NVMe disks,
-excluding a read-only root. Set `Devices.nvme_writable` to a tuple of
-serials to override the list, `()` for an empty value, or `"omit"` to
-boot without the option.
+With `LUMEN_HW_PROFILE=native` or `blk_model="nvme"`, the test harness
+adds one `lumen.writable=` for attached disks, excluding a read-only root.
+Set `Devices.nvme_writable` to a tuple of serials to override the list, `()` for an empty value, or `"omit"` to
+boot without the option. Naming `lumen-nvme0` explicitly with
+`blk_readonly=True` raises `ValueError`.
 
 CPU limits (#724): `lumen.max_cpus=<n>` in the kernel command line caps the
 number of CPUs started, including the boot CPU; valid values are 1 through 32

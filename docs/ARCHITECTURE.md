@@ -3852,7 +3852,7 @@ groundwork" below for programming order and unmasked-MSI readiness rules.
   rule for `wait_for` and the tablet's loop: a ring in between is an
   interrupt that came late, not a miss), counts a missed interrupt,
   warned about once per device (`<addr>: the device answered but its
-  MSI-X interrupt never came (said once)`, ktested), so a dead interrupt
+  interrupt never came (said once)`, ktested), so a dead interrupt
   path doesn't hide as slow polling. A vector the device accepts must
   also read back as written, and its entry must read unmasked after the
   unmask: otherwise the probe fails too (not tested: QEMU echoes the
@@ -5939,9 +5939,9 @@ with pure logic in `crates/lumen-nvme`. CI runs QEMU's `nvme`
 
 **Matching.** The driver row matches PCI class `01h`/`08h`/`02h` (NVMe),
 any vendor. On a controller that isn't named in `lumen.writable=`,
-bring-up does only the following: the disable and enable, the Identify
-commands, creating the queues, and READs. At power-off it gets the
-shutdown notice (below).
+the driver only disables and enables the controller, issues Identify
+and Set Features (Number of Queues), creates queues and issues READs.
+At power-off it sends the shutdown notice (below).
 
 **Bring-up.**
 1. **Version.** Read `VS` (offset `08h`); Identify's `VER` field is only
@@ -5967,7 +5967,9 @@ shutdown notice (below).
    with the same deadline. Unmask the vector. Admin commands wait for
    their interrupt, as I/O commands do. If enable times out, teardown
    waits again for RDY = 1 before attempting to clear EN. If the second
-   wait also expires, disable is unconfirmed and the runs leak.
+   wait expires or CFS ends it early, clearing EN is unsafe. Disable
+   remains unconfirmed and the runs leak to prevent reuse during DMA.
+   After clearing EN, the driver waits for RDY = 0 even on CFS.
 6. **Identify the controller** (`CNS 1`): serial, model, firmware, `MDTS`,
    `NN`, `VWC` and `RTD3E`. Display serials with `from_utf8_lossy`,
    including invalid UTF-8. Authorization compares the trimmed raw bytes.
@@ -6017,8 +6019,10 @@ four static trampolines, one per controller slot.
   context.
 - Wait in slices of at most 100 ms, reaping on every wake. A spurious
   wake rechecks the phase bit and waits again. One `MissedRule` per command
-  calls `note_missed` for a completion after a silent deadline with the
-  ring count unchanged. Check phase before CID and skip CID 0xffff.
+  counts a miss for a completion after a silent deadline with the
+  ring count unchanged. The first logs
+  `WARN  nvme: <pci>: the device answered but its interrupt never came (said once)`.
+  Check phase before CID and skip CID 0xffff.
 
 **Namespaces.** Each registers through `blk::register` with kind `Nvme`
 and `BlkAddr { namespace }`. There are at most 4 namespaces per controller
@@ -6051,8 +6055,11 @@ and 4 controllers. Past either:
   - partitions, which inherit `read_only`;
   - the ext4 mount (`vfs::init`'s `hw_ro`: read-only mounts build no
     writer, and journal replay stays in memory);
-  - the snapshot pass (a read-only store forces the volume read-only
-    and protects its base before recovery);
+  - the snapshot pass (if its store is read-only, the volume mounts
+    read-only and its base is protected before recovery, with
+    `WARN  snap: store on blk<s> is read-only; mounting blk<b> read-only`.
+    A read-only store whose ID does not match the base marker logs
+    `WARN  snap: store on blk<s> is read-only; ignored` and the search continues);
   - `blk write`.
 
   The registry's `protected` flag is not the mechanism.
@@ -6062,31 +6069,42 @@ and 4 controllers. Past either:
   get one key listing the root `lumen-nvme0` and/or store `lumen-nvme1`.
   With no disk the command line stays unchanged. An explicit
   `Devices.nvme_writable` tuple adds the key even on the default virtio
-  profile for extra controllers. `blk_readonly` always removes the root
-  serial. `()` supplies an empty value and `"omit"` leaves the key absent.
+  profile for extra controllers. `blk_readonly` omits the root serial
+  from the default list and rejects an explicit tuple containing it.
+  `()` supplies an empty value and `"omit"` leaves the key absent.
 
 **Failures.**
 - **Errors.** A completion with an error status fails that request with
   `BlockError::Io` and logs
   `WARN  nvme: <pci>: command <op> failed: status <sct>/<sc>`.
-  Use command names (READ, WRITE, FLUSH, IDENTIFY, etc.) and hexadecimal
-  status fields. A current-phase CID mismatch or CFS during a pending
-  command retires the controller just like a timeout.
+  The format uses command names (READ, WRITE, FLUSH, IDENTIFY, etc.) and
+  hexadecimal status fields. A current-phase CID mismatch or CFS during
+  a pending command retires the controller just like a timeout, logging
+  `ERROR nvme: <pci>: command <op>: unexpected completion id; controller failed` or
+  `ERROR nvme: <pci>: command <op>: controller fatal status; controller failed`.
+  NVMe returns `Io` on retirement and all later requests because callers
+  handle both the same way. Virtio-blk distinguishes the initial `Timeout`
+  from later `DeviceFailed` errors. PCI retains the reason, including command
+  failures during probe such as `command IDENTIFY timed out`.
 - **Timeouts.** A command not complete in 30 s (a floor) fails the
   controller for good, with
   `ERROR nvme: <pci>: command <op> timed out; controller failed`. The
   device then reports `is_failed()`, and every later request is `Io`.
   - The controller is disabled (`CC.EN = 0`, wait for `RDY = 0` within
-    the `CAP.TO` deadline).
-  - If `RDY` reads 0, the runs are dropped *without* `device_done`. So
+    the `(CAP.TO + 1) × 500 ms` deadline). During retirement the ready
+    checks log `ERROR nvme: <pci>: ready bit stuck at <0|1>; controller failed`
+    or `ERROR nvme: <pci>: controller fatal status; controller failed`.
+  - If `EN` is clear and `RDY` reads 0, the runs are dropped *without* `device_done`. So
     `mm::dma`'s failure path turns bus mastering off, checks it, and then
     frees them. That doesn't trust a controller that just misbehaved.
-  - If `RDY` doesn't read 0, every run is `leak_for_failed_device` (the
-    groundwork's "a device whose disable wasn't confirmed").
-  - Log `disable not confirmed; <n> runs leaked` on that path. Release
+  - If EN cannot be cleared safely or RDY stays set, the driver calls
+    `leak_for_failed_device` on every run.
+  - Log `ERROR nvme: <pci>: disable not confirmed; <n> runs leaked` on that path. Release
     PCI resources and call `pci::failed_after_bind` with the failure reason
     so PCI records failure and attempts to turn bus mastering off.
-    If the GPT scan retires a controller during registration, probe fails.
+    Registration errors log `ERROR nvme: <pci> n<ns>: <error>; controller failed`
+    before retirement. Registration stops and probe fails on retirement,
+    including during a GPT scan.
     Published entries retain their ids and report failure.
   - Either way the controller is never re-enabled in M12.
 
@@ -6099,23 +6117,29 @@ through `BlockDevice::flush` with interrupts on.
   `min(max(RTD3E, 5 s), 10 s)` as the deadline. On a miss,
   `WARN  nvme: <pci>: shutdown not confirmed`. Success logs
   `INFO  nvme: <pci>: shut down`.
-  - It takes no lock and touches no queue. A command another CPU has in
-    flight simply never completes, because the machine is about to go off.
+  - It waits for the gate below but takes no lock and touches no queue.
+    It need not wait for commands in flight on other CPUs to complete.
   - Reboot does this after `irq::disable_for_good`. Power-off does it
     inside the `push_off` block, right before `enter_sleep`.
 - **Every controller that isn't failed** gets the notice, read-only ones
   included. The notice writes no data, and without it every Lumen
   power-off would count as an unsafe shutdown on A's disk.
 - **Submission and shutdown share one atomic byte.** With local IRQs off,
-  a submitter claims `0 → SUBMITTING` by CAS, fills the SQ entry, rings
-  the doorbell and clears only `SUBMITTING`. CQ doorbells use the same gate.
-  Once shutdown sets `FAILED`, no new doorbell can be admitted. Shutdown
-  drains any previously admitted write before `CC.SHN`, spinning for at
-  most 10 ms. On expiry it warns and proceeds even if that CPU stalled.
+  `Gate::submit` claims `0 → SUBMITTING` by CAS, fills the SQ entry,
+  rechecks `FAILED`, rings only if still live and clears only `SUBMITTING`.
+  CQ doorbells use the same gate. `Gate::shut` sets `FAILED` to prevent
+  admission and drains any previously admitted submission before `CC.SHN`,
+  spinning for at most 1 s. On expiry it logs
+  `WARN  nvme: <pci>: submission still active at shutdown; notifying anyway`.
+  Only an SMI, an NMI or the host stopping the vCPU can stretch the
+  window between the final check with interrupts off and the doorbell
+  write that long. Skipping SHN would guarantee an unsafe shutdown
+  instead of risking a late doorbell.
   Only the first `fetch_or(FAILED)` owns retirement or shutdown, so a
   timeout cannot disable a controller being notified.
   If S5 returns, ring every notified controller's software bell to wake
-  its waiters immediately. Those controllers stay failed. Log
+  its waiters immediately. Those controllers stay failed but PCI still
+  shows them bound. Log
   `ERROR nvme: <pci>: power-off returned after shutdown;
   controller failed`. The snapshot store's clean-mark write that follows
   then gets `Io`.
@@ -6149,6 +6173,8 @@ structures:
 - `ktest:lumen_kernel::blk::nvme::*`:
   - identify including flush support on both data disks;
   - a read-write-read round trip with exactly one flush submission;
+  - `lost_interrupt` on `lumen-ktest-ro` completes one READ with one
+    submission and one miss on a silent bell;
   - single-command zero reads of 128 KiB (PRP list) and 8 KiB (PRP2);
   - suppress one doorbell with a short deadline, check permanent Io,
     DMA release, PCI failure, bus mastering off and shutdown skipping it;
@@ -6176,7 +6202,10 @@ structures:
     before the boot.
 - `scenario:test_blk::test_nvme_reboot` checks the notice under `-no-reboot`.
 - `scenario:test_blk::test_nvme_read_only_snapshot_store` checks the mount
-  and raw write protections on a writable base with a read-only store.
+  and raw write protections on a writable base when its store is read-only,
+  and compares the store's SHA-256 across that boot.
+- `ktest:lumen_kernel::vfs::vfs_attach_store_ignores_foreign_read_only_store`
+  checks that an unmarked base remains writable and unprotected.
 - `harness:test_qemu::test_nvme_writable_*` covers omission, read-only
   roots and native boots without disks.
 - `harness:test_qemu::test_native_profile_nvme_writable_lists_every_serial`

@@ -519,9 +519,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   on a failed request) feeding a ChaCha20 pool. `power.rs`: `reboot` and `shutdown` (ACPI S5;
   the shell's commands sync the filesystems first, `shell/commands.rs`'s `sync_then_announce`, #352;
   #655's `CleanShutdownGuard` holds `GateClosed` across reset/S5 after persisting the Open layer map and `clean` mark, clearing `clean` if S5 returns);
+  `arch/x86_64/reset.rs` their registers.
   #725: `power.rs` notifies NVMe controllers with interrupts off before
   reset or S5 and wakes their waiters if S5 returns.
-  `arch/x86_64/reset.rs` their registers.
   `interrupts.rs`: 8259s masked, local APIC on, I/O APIC inputs masked,
   `route_isa_irq` (MADT overrides, handler registered before unmasking).
   `mouse.rs`: the virtio tablet (#98; bound by class, read by its own
@@ -630,8 +630,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   tables (`KernelVfsTables`: lumen-vfs's `VfsTables` on `SleepMutex`;
   `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (recognises snapshot stores by
   `lumen-snap` magic without formatting, pairs and runs boot recovery via `SnapDevice::open_and_recover`
-  before mounting the first ext4 entry in `BlkAddr` order (whole disks and partitions) at `/`, mounts a marked base with no matching store
-  read-only, clears `clean` on rw mount, exposes `root_ext4()`, else falls back to tmpfs root; `/tmp`, `/dev`,
+  before mounting the first ext4 entry in `BlkAddr` order (whole disks and partitions) at `/`,
+  mounts a marked base read-only if its store is missing or read-only and skips unrelated
+  read-only stores (#725), clears `clean` on rw mount, exposes `root_ext4()`, else falls back to tmpfs root; `/tmp`, `/dev`,
   `/dev/pts` (#388), `/dev/shm` (a 1777 tmpfs on `DevId::DEV_SHM`, #433),
   `/proc` over it). #719: `vfs::init` selects roots by exact PARTUUID when supplied,
   pairs selected roots only with snapshot stores on the same parent disk, and
@@ -1636,7 +1637,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `layout_by_name`, `layout_by_name_const`, #697), and the shared automation
   key-name parser (`KeyName`, `KeyNameMods`, `NAMED_KEYS`, `parse_key_name`)
   (host-tested).
-- `crates/lumen-nvme` (#725) owns the submission and failure gate, CAP parsing,
+- `crates/lumen-nvme` (#725) owns `Gate::submit` and `Gate::shut` (doorbell admission,
+  failure and bounded drain), CAP parsing,
   deadlines, ring and CID arithmetic, command encoding, PRPs, Identify fields,
   transfer limits, namespace selection and exact serial matching.
 - `crates/lumen-part` (#719): bounded GPT scanning and CRC-32, mixed-endian
@@ -2355,13 +2357,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and backup GPT metadata; `tests/fixtures/gpt` retains real sgdisk 1.0.10
   output and its recording command. `Devices`/`QemuOptions` select NVMe,
   e1000e and USB through `LUMEN_HW_PROFILE=native`, independent of driver
-  availability.
+  availability. #725 `Devices.writable_cmdline` and `tests/conftest.py` set
+  or omit the NVMe serial allowlist for each ISO.
   `__init__.py` (`require_image`,
   `require_dev_rootfs`, `require_runtime_rootfs`, `require_heavy_shard` with
   the shared heavy shard-budget method), `qemu.py` (the only place QEMU command lines
-  are built; #725 `Devices.writable_cmdline` and `tests/conftest.py` set
-  or omit the NVMe serial allowlist for each ISO. `test_blk.py` covers persistence,
-  read-only roots and stores, reboot and shutdown. Virtio devices through
+  are built; Virtio devices through
   `Devices`, including `Devices.snapstore`
   and `Machine.snapstore_image` kept across boots (#655); `press`/`type_text` for keys,
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
@@ -2995,7 +2996,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and pointer events), `frames N` (waits for frame callback and
   `wl_buffer.release`), and `bad <case>` (all 19 wave-1/W2 protocol-error and
   remap cases), plus W4's `sub`, `bad cycle`, and `bad subsurfaces` (#698).
-- `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
+- `tests/scenarios/`: QEMU tests. #725 `test_blk.py` covers NVMe persistence,
+  read-only roots and stores, reboot and shutdown. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,
   C1 `test_af_unix_and_scm_rights` #478, C3 `test_udp_datagrams_over_loopback`

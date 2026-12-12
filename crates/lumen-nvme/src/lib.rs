@@ -10,10 +10,40 @@ const SUBMITTING: u8 = 2;
 #[derive(Default)]
 pub struct Gate(AtomicU8);
 impl Gate {
-    pub fn begin(&self) -> bool {
+    /// Returns true only if the doorbell callback ran. Failure during fill
+    /// cancels publication without reopening the gate.
+    pub fn submit(&self, fill: impl FnOnce(), ring: impl FnOnce()) -> bool {
+        if !self.begin() {
+            return false;
+        }
+        fill();
+        let publish = !self.failed();
+        if publish {
+            ring();
+        }
+        self.finish();
+        publish
+    }
+
+    /// The first caller closes admission and waits for the current submitter.
+    /// Some(true) means drained, Some(false) means the wait expired.
+    pub fn shut(&self, mut expired: impl FnMut() -> bool) -> Option<bool> {
+        if !self.fail() {
+            return None;
+        }
+        while self.submitting() {
+            if expired() {
+                return Some(false);
+            }
+            core::hint::spin_loop();
+        }
+        Some(true)
+    }
+
+    fn begin(&self) -> bool {
         self.0.compare_exchange(0, SUBMITTING, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
-    pub fn finish(&self) {
+    fn finish(&self) {
         self.0.fetch_and(!SUBMITTING, Ordering::Release);
     }
     /// Only the winner may disable the controller or send the shutdown notice.
@@ -23,7 +53,7 @@ impl Gate {
     pub fn failed(&self) -> bool {
         self.0.load(Ordering::Acquire) & FAILED != 0
     }
-    pub fn submitting(&self) -> bool {
+    fn submitting(&self) -> bool {
         self.0.load(Ordering::Acquire) & SUBMITTING != 0
     }
 }

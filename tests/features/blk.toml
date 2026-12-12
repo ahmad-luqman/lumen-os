@@ -53,6 +53,7 @@ milestone = "M12"
 tests = [
     "cargo:lumen-nvme",
     "ktest:lumen_kernel::blk::nvme::*",
+    "ktest:lumen_kernel::vfs::vfs_attach_store_ignores_foreign_read_only_store",
     "scenario:test_blk::test_nvme_root",
     "scenario:test_blk::test_nvme_read_only_without_writable",
     "harness:test_qemu::test_native_profile_nvme_writable_lists_every_serial[*]",

@@ -1156,7 +1156,9 @@ def test_native_profile_nvme_writable_none(monkeypatch):
 
 def test_nvme_writable_readonly_root(monkeypatch):
     monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
-    for serials in (None, ("lumen-nvme0", "lumen-nvme1")):
+    with pytest.raises(ValueError, match="blk_readonly"):
+        Devices(blk_mib=1, blk_readonly=True, nvme_writable=("extra", "lumen-nvme0"))
+    for serials in (None, ("lumen-nvme1",)):
         d = Devices(blk_mib=1, blk_readonly=True, snapstore=True, nvme_writable=serials)
         assert d.writable_cmdline(None) == "lumen.writable=lumen-nvme1"
     assert Devices(blk_mib=1, blk_readonly=True).writable_cmdline(None) == "lumen.writable="

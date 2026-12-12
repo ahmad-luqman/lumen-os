@@ -542,13 +542,11 @@ class Devices:
             serials = tuple(
                 serial
                 for serial, attached in (
-                    ("lumen-nvme0", self.wants_blk),
+                    ("lumen-nvme0", self.wants_blk and not self.blk_readonly),
                     ("lumen-nvme1", bool(self.snapstore)),
                 )
                 if attached
             )
-        if self.blk_readonly:
-            serials = tuple(s for s in serials if s != "lumen-nvme0")
         return " ".join([*words, "lumen.writable=" + ",".join(serials)])
 
     def __post_init__(self) -> None:
@@ -558,6 +556,8 @@ class Devices:
             serials = tuple(self.nvme_writable)
             if any(not s or "," in s or any(c.isspace() or c == "\0" for c in s) for s in serials):
                 raise ValueError("nvme_writable: serials must be nonempty command-line tokens")
+            if self.blk_readonly and "lumen-nvme0" in serials:
+                raise ValueError("nvme_writable: lumen-nvme0 conflicts with blk_readonly")
             object.__setattr__(self, "nvme_writable", serials)
         for name, native in (
             ("blk_model", "nvme"),

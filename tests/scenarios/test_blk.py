@@ -400,12 +400,29 @@ def test_nvme_reboot(boot):
 
 @pytest.mark.native
 def test_nvme_read_only_snapshot_store(boot, tmp_path):
+    import hashlib
+    import subprocess
+    import sys
+
+    from lumen_harness import REPO_ROOT
     from lumen_harness.rootfs import copy_rootfs
 
+    disk = copy_rootfs(tmp_path)
+    store = tmp_path / "store.img"
+    subprocess.run(
+        [sys.executable, REPO_ROOT / "tools/mksnapstore.py", store, "--size-mib", "32"],
+        check=True,
+    )
+    # Pair the volume and store on a writable boot so the base carries its store ID.
+    m = shell(boot, devices=Devices(blk_image=disk, blk_model="nvme", snapstore=store))
+    assert "attached snapshot store blk1 to blk0" in m.output
+    assert "taken (label nvme-pair)" in run(m, "snap nvme-pair")
+    nvme_shutdown(m)
+    before = hashlib.sha256(store.read_bytes()).digest()
     devices = Devices(
-        blk_image=copy_rootfs(tmp_path),
+        blk_image=disk,
         blk_model="nvme",
-        snapstore=True,
+        snapstore=store,
         nvme_writable=("lumen-nvme0",),
     )
     m = shell(boot, devices=devices)
@@ -414,3 +431,4 @@ def test_nvme_read_only_snapshot_store(boot, tmp_path):
     assert "RoFs" in run(m, "vfstest write /nvme-refused blocked")
     assert "is protected by the snapshot store" in run(m, "blk write 0 128 deadbeef")
     nvme_shutdown(m)
+    assert hashlib.sha256(store.read_bytes()).digest() == before

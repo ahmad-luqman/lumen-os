@@ -373,7 +373,7 @@ pub(crate) fn open_and_log_snap_recovery_for_ktest(
 ///
 /// Fails closed (mounts read-only and protects `base` from `blk write`) when:
 /// - reading the base marker fails with an I/O error;
-/// - the base carries a marker whose matching store is missing, foreign, or
+/// - the base carries a marker whose matching store is missing, read-only, foreign, or
 ///   failed recovery with `Io` / `CorruptTables` / `CommitMapUnreadable`.
 fn attach_store(
     base_blk_id: usize,
@@ -403,6 +403,10 @@ fn attach_store(
         let is_matching_id = base_marker == Some(hdr.store_id);
         reported_stores.push(s_blk_id);
         if s_dev.info().read_only {
+            if !is_matching_id {
+                warn!(target: "snap", "store on blk{s_blk_id} is read-only; ignored");
+                continue;
+            }
             warn!(target: "snap", "store on blk{s_blk_id} is read-only; mounting blk{base_blk_id} read-only");
             return AttachOutcome::read_only();
         }
@@ -2350,6 +2354,35 @@ crate::ktest!(
         kassert!(recent.contains("ERROR snap: blk0 was snapshotted but its store is missing; mounted read-only"));
         kassert!(recent.contains("ERROR snap: store on blk1 belongs to another volume; ignored"));
         kassert!(recent.contains("ERROR snap: commit recovery can't read layer 1's map; volume mounted read-only"));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn vfs_attach_store_ignores_foreign_read_only_store() {
+        use crate::{kassert, kassert_eq};
+        let base = Arc::new(MemBlkDev::new(build_minimal_ext4_image_blocks(128), false));
+        let image = MemBlkDev::new(alloc::vec![0; 64 * lumen_snap::BLOCK_SIZE], false);
+        let hdr = lumen_snap::format_store(&image, [0x22; 16], 4).map_err(|_| "format store")?;
+        let store = Arc::new(MemBlkDev::new(image.bytes(), true));
+        let mut reported = Vec::new();
+        let outcome = attach_store(
+            0,
+            base.clone(),
+            lumen_snap::read_base_marker(&*base),
+            &[(1, store.clone(), hdr)],
+            false,
+            &mut reported,
+        );
+        kassert_eq!(reported.as_slice(), &[1]);
+        kassert!(outcome.snap.is_none() && !outcome.force_ro && !outcome.protect_base);
+        kassert_eq!(base.writes(), 0);
+        kassert_eq!(store.bytes(), image.bytes());
+        let mut log = alloc::vec![0; crate::klog::RING_BYTES];
+        let (n, _) = crate::klog::copy_recent(&mut log);
+        kassert!(
+            core::str::from_utf8(&log[..n]).unwrap_or("").contains("WARN  snap: store on blk1 is read-only; ignored")
+        );
         Ok(())
     }
 );

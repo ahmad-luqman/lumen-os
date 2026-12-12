@@ -1,3 +1,4 @@
+extern crate std;
 use super::*;
 
 #[test]
@@ -261,31 +262,77 @@ fn ktest_guards_require_both_pci_id_and_serial() {
 #[test]
 fn submit_then_shutdown() {
     let gate = Gate::default();
-    assert!(gate.begin());
-    assert!(!gate.begin());
-    gate.finish();
-    assert!(gate.fail());
-    assert!(!gate.submitting());
-    assert!(!gate.begin());
+    let mut rings = 0;
+    assert!(gate.submit(|| assert!(!gate.submit(|| panic!(), || panic!())), || rings += 1));
+    assert_eq!(rings, 1);
+    assert_eq!(gate.shut(|| panic!()), Some(true));
+    assert_eq!(gate.shut(|| panic!()), None);
 }
 #[test]
 fn shutdown_then_submit() {
     let gate = Gate::default();
-    assert!(gate.fail());
-    assert!(!gate.begin());
-    assert!(!gate.submitting());
+    assert_eq!(gate.shut(|| panic!()), Some(true));
+    assert!(!gate.submit(|| panic!(), || panic!()));
 }
 #[test]
 fn shutdown_mid_submit() {
+    use std::{
+        sync::{Barrier, atomic::AtomicBool, mpsc},
+        thread,
+    };
+
+    // Close on either side of the final FAILED check. Only a submitter
+    // already past that check may ring, and shut must wait in both cases.
+    for in_fill in [true, false] {
+        let gate = Gate::default();
+        let parked = Barrier::new(2);
+        let rang = AtomicBool::new(false);
+        let (release, resume) = mpsc::channel();
+        thread::scope(|scope| {
+            let (gate, parked, rang) = (&gate, &parked, &rang);
+            let task = scope.spawn(move || {
+                let park = || {
+                    parked.wait();
+                    resume.recv().unwrap();
+                };
+                gate.submit(
+                    || {
+                        if in_fill {
+                            park()
+                        }
+                    },
+                    || {
+                        if !in_fill {
+                            park()
+                        }
+                        rang.store(true, Ordering::Relaxed);
+                    },
+                )
+            });
+            parked.wait();
+            let mut waited = false;
+            let drained = gate.shut(|| {
+                if !waited {
+                    waited = true;
+                    release.send(()).unwrap();
+                }
+                false
+            });
+            drop(release);
+            assert!(waited);
+            assert_eq!(drained, Some(true));
+            assert_eq!(rang.load(Ordering::Relaxed), !in_fill);
+            assert_eq!(task.join().unwrap(), !in_fill);
+            assert!(!gate.submit(|| panic!(), || panic!()));
+        });
+    }
+}
+#[test]
+fn shutdown_drain_expiry_keeps_gate_closed() {
     let gate = Gate::default();
-    assert!(gate.begin());
-    assert!(gate.fail());
-    assert!(gate.submitting());
-    assert!(gate.failed());
-    gate.finish();
-    assert!(!gate.submitting());
-    assert!(gate.failed());
-    assert!(!gate.begin());
+    assert!(!gate.submit(|| assert_eq!(gate.shut(|| true), Some(false)), || panic!()));
+    assert_eq!(gate.shut(|| panic!()), None);
+    assert!(!gate.submit(|| panic!(), || panic!()));
 }
 #[test]
 fn double_fail() {
@@ -301,9 +348,9 @@ fn timeout_vs_shutdown_ownership() {
         let (retire, notify);
         if timeout_first {
             retire = gate.fail();
-            notify = gate.fail();
+            notify = gate.shut(|| panic!()).is_some();
         } else {
-            notify = gate.fail();
+            notify = gate.shut(|| panic!()).is_some();
             retire = gate.fail();
         }
         assert_eq!((retire, notify), (timeout_first, !timeout_first));
@@ -319,7 +366,13 @@ fn cap_fields_and_deadlines() {
     assert!(!Cap::parse(raw - 1).supported);
     assert!(!Cap::parse(63).supported);
     assert!(!Cap::parse(raw | (1 << 48)).supported);
-    let max = Cap::parse(raw | (255 << 24) | (15 << 32) | 65535);
+    assert!(!Cap::parse(raw | (2 << 48)).supported);
+    for mqes in [0x100, 0x7ff] {
+        assert!(Cap::parse((1 << 37) | mqes).supported);
+    }
+    // CQR, AMS, NSSRS, BPS, MPSMAX and CMBS do not constrain this driver.
+    let optional = (1 << 16) | (3 << 17) | (1 << 36) | (1 << 45) | (15 << 52) | (1 << 57);
+    let max = Cap::parse(raw | optional | (255 << 24) | (15 << 32) | 65535);
     assert!(max.supported);
     assert_eq!(max.timeout_ns, 128_000_000_000);
     assert_eq!(max.stride, 15);
