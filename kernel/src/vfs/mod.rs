@@ -402,6 +402,10 @@ fn attach_store(
         let (s_blk_id, ref s_dev, ref hdr) = snap_stores[idx];
         let is_matching_id = base_marker == Some(hdr.store_id);
         reported_stores.push(s_blk_id);
+        if s_dev.info().read_only {
+            warn!(target: "snap", "store on blk{s_blk_id} is read-only; mounting blk{base_blk_id} read-only");
+            return AttachOutcome::read_only();
+        }
         match crate::blk::SnapDevice::open_and_recover(base_dev.clone(), s_dev.clone()) {
             Ok((snap_dev, report)) => {
                 log_recovery(base_blk_id, s_blk_id, report);

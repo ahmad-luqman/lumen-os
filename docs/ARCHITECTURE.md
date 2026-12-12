@@ -5437,7 +5437,7 @@ in lane P, so the driver lanes don't stack on each other.
     `blk/mod.rs`;
   - `BlkAddr { pci: PciAddr, namespace: u32, partition: u32 }`, with a
     whole disk at partition 0, is the sort key `vfs::init` uses;
-  - `RegisteredBlock` is `BlockDevice` plus `is_failed()`.
+  - `RegisteredBlock` is `BlockDevice` plus `is_failed()` and `serial()` (#725).
 - **Virtio-typed lookups.** Code that needs virtio's own type (the
   `blk_slow_request_*` ktests) uses `virtio_blk::device(slot)`.
 - **Locking.** The registry lock is a §9 10c leaf (it allocates on push).
@@ -5948,27 +5948,35 @@ shutdown notice (below).
    required from 1.2.
 2. **Disable.** If `CC.EN = 1` and `CSTS.RDY = 0`, first wait for `RDY = 1`
    (clearing `EN` then is undefined). Clear `EN` and wait for `RDY = 0`.
-   The deadline for both waits is `CAP.TO` × 500 ms, a floor.
+   The deadline for each wait is `(CAP.TO + 1) × 500 ms`, a floor.
    - A controller reporting `CSTS.CFS` is failed with
      `ERROR nvme: <pci>: controller fatal status; not used`.
    - A missed deadline fails it with
      `ERROR nvme: <pci>: ready bit stuck at <0|1>; not used`.
 3. **Check the capabilities.** `CAP.CSS` must include NVM, and `CAP.MPSMIN`
-   must allow 4 KiB. Read the doorbell stride from `CAP.DSTRD`.
+   must allow 4 KiB. `CAP.MQES >= 63` permits 64 entries per queue.
+   Read the doorbell stride from `CAP.DSTRD`.
 4. **Admin queues.** 64-entry submission and completion rings, each one
    `Device` `DmaRun` page. Program `AQA` (0-based: 63, 63), `ASQ` and
    `ACQ`. Then call `DeviceResources::interrupt` (MSI-X or MSI).
+   Allocation or interrupt setup failure with EN clear marks all unseen
+   runs `device_done` before releasing them.
 5. **Enable.** Write `CC` with `EN = 1`, `CSS = 0` (NVM), `MPS = 0` (4 KiB),
    `AMS = 0` (round robin), `IOSQES = 6` and `IOCQES = 4`. QEMU refuses to
    create I/O queues without the queue entry sizes. Wait for `RDY = 1`
    with the same deadline. Unmask the vector. Admin commands wait for
-   their interrupt, as I/O commands do.
+   their interrupt, as I/O commands do. If enable times out, teardown
+   waits again for RDY = 1 before attempting to clear EN. If the second
+   wait also expires, disable is unconfirmed and the runs leak.
 6. **Identify the controller** (`CNS 1`): serial, model, firmware, `MDTS`,
-   `NN`, `VWC` and `RTD3E`.
+   `NN`, `VWC` and `RTD3E`. Display serials with `from_utf8_lossy`,
+   including invalid UTF-8. Authorization compares the trimmed raw bytes.
 7. **Find namespaces.** On 1.1 and later, the active list (`CNS 2`). On 1.0,
    Identify Namespace (`CNS 0`) for ids 1 to `min(NN, 4)`, skipping any
    with `NSZE = 0`.
-8. **Identify each namespace** (`CNS 0`). Its LBA format must be 512 or
+8. **Identify each namespace** (`CNS 0`). Skip an out-of-range or extended
+   format index with `WARN  nvme: <pci> n<ns>: invalid LBA format; skipped`.
+   Skip `NSZE = 0` silently on all versions. The LBA format must be 512 or
    4096 bytes with no metadata, else
    `WARN  nvme: <pci> n<ns>: LBA format <bytes>+<ms> not supported; skipped`.
 9. **I/O queues.** `Set Features` Number of Queues (`NSQR = NCQR = 0`,
@@ -5990,8 +5998,8 @@ lists every opcode it can produce.
   128 KiB bounce `DmaRun` and one PRP-list page. Commands point only into
   them: data is copied in before a write and out after a read.
   - **The transfer limit** is 128 KiB, or 2^`MDTS` × 4 KiB if smaller.
-    `MDTS = 0` means no limit (logged `MDTS none`). Larger requests are
-    split.
+    `MDTS = 0` imposes no device limit. Log the effective limit including
+    the bounce cap. Split larger requests.
   - PRP1 points at the bounce run's first page; PRP2 at the second page
     or at the PRP list.
 - **Runs per controller:** admin queues 2, I/O queues 2, bounce 1, PRP
@@ -6007,7 +6015,10 @@ four static trampolines, one per controller slot.
   deadline. It then reaps the completion queue, checks the phase bit and
   command id, and writes the CQ head doorbell. Nothing is freed in IRQ
   context.
-- A spurious wake rechecks the phase bit and waits again.
+- Wait in slices of at most 100 ms, reaping on every wake. A spurious
+  wake rechecks the phase bit and waits again. One `MissedRule` per command
+  calls `note_missed` for a completion after a silent deadline with the
+  ring count unchanged. Check phase before CID and skip CID 0xffff.
 
 **Namespaces.** Each registers through `blk::register` with kind `Nvme`
 and `BlkAddr { namespace }`. There are at most 4 namespaces per controller
@@ -6015,10 +6026,10 @@ and 4 controllers. Past either:
 `WARN  nvme: <pci>: <k> namespaces past the first 4 ignored`, or
 `WARN  nvme: <pci>: more than 4 NVMe controllers; this one is not used`.
 - Bring-up logs
-  `INFO  nvme: <pci>: <model> serial <serial>, <n> namespace(s), MDTS <k> KiB|none`.
+  `INFO  nvme: <pci>: <model> serial <serial>, <n> namespace(s), MDTS <k> KiB`.
 - Each namespace logs
   `INFO  nvme: <pci> n<ns>: <sectors> sectors of <size>, read-only|writable`.
-- **`RegisteredBlock` gains `fn serial(&self) -> Option<String>`**: `None`
+- **`RegisteredBlock::serial(&self) -> Option<String>`**: `None`
   by default, and partitions forward their parent's. `blk` gains a
   `serial` column. N's PR updates the scenarios that match `blk`'s header.
 
@@ -6032,31 +6043,35 @@ and 4 controllers. Past either:
 - **What read-only means.** A namespace that isn't named reports
   `BlockInfo { read_only: true }`. Its `write_sectors` returns
   `BlockError::ReadOnly` before any command is built, and its `flush`
-  succeeds without a command.
+  succeeds without a command. Check failure first, so `Io` wins even
+  on a read-only namespace. The controller independently refuses WRITE
+  and FLUSH at execution time unless authorized.
 - **The check is in the driver, below the registry.** So everything above
   it sees a read-only disk:
   - partitions, which inherit `read_only`;
   - the ext4 mount (`vfs::init`'s `hw_ro`: read-only mounts build no
     writer, and journal replay stays in memory);
-  - the snapshot pass (a store's recovery writes are refused, and the
-    volume falls back to read-only);
+  - the snapshot pass (a read-only store forces the volume read-only
+    and protects its base before recovery);
   - `blk write`.
 
   The registry's `protected` flag is not the mechanism.
-- **The harness.** The kernel command line is baked into each test's ISO
-  by conftest's `boot(cmdline=)`. So whenever the effective block model
-  is `nvme` (the `Devices` field, or `LUMEN_HW_PROFILE=native`), conftest
-  adds **one** `lumen.writable=` listing the serials in a new
-  `Devices.nvme_writable`. It defaults to every attached NVMe: the root
-  `lumen-nvme0`, and the snapshot store `lumen-nvme1`. A test that adds an
-  NVMe adds its serial there and never writes `lumen.writable=` itself.
-  `nvme_writable=()` passes none. The default profile's command line is
-  unchanged.
+- **The harness.** Conftest calls `Devices.writable_cmdline` before building
+  a test ISO. A hand-written `lumen.writable=` raises `ValueError`.
+  With `blk_model="nvme"` or `LUMEN_HW_PROFILE=native`, attached disks
+  get one key listing the root `lumen-nvme0` and/or store `lumen-nvme1`.
+  With no disk the command line stays unchanged. An explicit
+  `Devices.nvme_writable` tuple adds the key even on the default virtio
+  profile for extra controllers. `blk_readonly` always removes the root
+  serial. `()` supplies an empty value and `"omit"` leaves the key absent.
 
 **Failures.**
 - **Errors.** A completion with an error status fails that request with
   `BlockError::Io` and logs
   `WARN  nvme: <pci>: command <op> failed: status <sct>/<sc>`.
+  Use command names (READ, WRITE, FLUSH, IDENTIFY, etc.) and hexadecimal
+  status fields. A current-phase CID mismatch or CFS during a pending
+  command retires the controller just like a timeout.
 - **Timeouts.** A command not complete in 30 s (a floor) fails the
   controller for good, with
   `ERROR nvme: <pci>: command <op> timed out; controller failed`. The
@@ -6068,6 +6083,11 @@ and 4 controllers. Past either:
     frees them. That doesn't trust a controller that just misbehaved.
   - If `RDY` doesn't read 0, every run is `leak_for_failed_device` (the
     groundwork's "a device whose disable wasn't confirmed").
+  - Log `disable not confirmed; <n> runs leaked` on that path. Release
+    PCI resources and call `pci::failed_after_bind` with the failure reason
+    so PCI records failure and attempts to turn bus mastering off.
+    If the GPT scan retires a controller during registration, probe fails.
+    Published entries retain their ids and report failure.
   - Either way the controller is never re-enabled in M12.
 
 **Shutdown sends no command.** The flushes before power-off and reboot
@@ -6075,7 +6095,8 @@ and 4 controllers. Past either:
 through `BlockDevice::flush` with interrupts on.
 - **The shutdown notice.** With interrupts off, the driver writes only
   registers: `CC.SHN = 01`, then poll `CSTS.SHST` until it reads `10`.
-  The deadline is `RTD3E`, or 1 s if that is 0, capped at 10 s; on a miss,
+  RTD3E is typical. Wait at least 5 s if needed, using
+  `min(max(RTD3E, 5 s), 10 s)` as the deadline. On a miss,
   `WARN  nvme: <pci>: shutdown not confirmed`. Success logs
   `INFO  nvme: <pci>: shut down`.
   - It takes no lock and touches no queue. A command another CPU has in
@@ -6085,11 +6106,17 @@ through `BlockDevice::flush` with interrupts on.
 - **Every controller that isn't failed** gets the notice, read-only ones
   included. The notice writes no data, and without it every Lumen
   power-off would count as an unsafe shutdown on A's disk.
-- **Each controller is marked failed before `CC.SHN` is written** (the
-  atomic every submit checks), because the other CPUs keep running
-  (`power.rs`). So no command reaches a controller that is shutting
-  down. If S5 fails and `power_off` returns, those controllers stay
-  failed: `ERROR nvme: <pci>: power-off returned after shutdown;
+- **Submission and shutdown share one atomic byte.** With local IRQs off,
+  a submitter claims `0 → SUBMITTING` by CAS, fills the SQ entry, rings
+  the doorbell and clears only `SUBMITTING`. CQ doorbells use the same gate.
+  Once shutdown sets `FAILED`, no new doorbell can be admitted. Shutdown
+  drains any previously admitted write before `CC.SHN`, spinning for at
+  most 10 ms. On expiry it warns and proceeds even if that CPU stalled.
+  Only the first `fetch_or(FAILED)` owns retirement or shutdown, so a
+  timeout cannot disable a controller being notified.
+  If S5 returns, ring every notified controller's software bell to wake
+  its waiters immediately. Those controllers stay failed. Log
+  `ERROR nvme: <pci>: power-off returned after shutdown;
   controller failed`. The snapshot store's clean-mark write that follows
   then gets `Io`.
 
@@ -6097,30 +6124,34 @@ through `BlockDevice::flush` with interrupts on.
 structures:
 - the ring arithmetic (phase bits, wrap, doorbell offsets with any stride);
 - command encoding and the opcode allowlist;
-- PRP setup for any length and offset within the bounce run;
+- PRP setup for any nonzero length and dword-aligned offset within the bounce run;
 - the transfer limit, `MDTS = 0` included;
 - the Identify parsers (serial trimming included);
-- the version check from `VS`;
+- the submission gate, CAP fields, deadlines and version check from `VS`;
 - the namespace-list fallback for 1.0;
 - the `lumen.writable=` matcher.
 
 **Tests:**
 - `cargo:lumen-nvme`, with each rule above as a case.
-- **`test_ktest`'s boot gains two controllers,** added after the existing
+- **`test_ktest`'s boot gains three controllers,** added after the existing
   virtio disk so its registry id stays 0. Each has its own scratch image:
   - `-device nvme,serial=lumen-ktest,mdts=2`: 16 KiB transfers, named in
     `lumen.writable=lumen-ktest`;
   - `-device nvme,serial=lumen-ktest-ro`: not named.
+  - `-device nvme,serial=lumen-ktest-fail`: unnamed, reserved for timeout injection.
 - **The ktests' guard.** The `blk::nvme` ktests write only to a controller
   whose PCI id is `1b36:0010` and whose serial is `lumen-ktest`. They call
   `write_sectors` on a read-only namespace only when its id is `1b36:0010`
-  and its serial is `lumen-ktest-ro`. They find their own controllers by
-  PCI id and serial and ignore every other one (the native profile adds
-  `lumen-nvme0`). If either is missing they fail, without writing to any
-  other controller, so a ktest ISO booted on A can't touch its disk.
+  and its serial is `lumen-ktest-ro` or, after retirement, `lumen-ktest-fail`.
+  Each test checks the PCI id and exact serial of every disk it needs.
+  A missing disk fails the test. Other controllers, including the native
+  profile's `lumen-nvme0` and A's disk, are never substitutes.
 - `ktest:lumen_kernel::blk::nvme::*`:
-  - identify;
-  - a read-write-read round trip;
+  - identify including flush support on both data disks;
+  - a read-write-read round trip with exactly one flush submission;
+  - single-command zero reads of 128 KiB (PRP list) and 8 KiB (PRP2);
+  - suppress one doorbell with a short deadline, check permanent Io,
+    DMA release, PCI failure, bus mastering off and shutdown skipping it;
   - a 64 KiB transfer split by the 16 KiB `MDTS`, with its data checked at
     every split boundary;
   - `lumen-ktest-ro` refusing `write_sectors` with `ReadOnly`, with its
@@ -6133,7 +6164,7 @@ structures:
     names `lumen-nvme0`;
   - the next boot reads the file back.
 - `scenario:test_blk::test_nvme_read_only_without_writable`, with
-  `Devices(blk_model="nvme", nvme_writable=())`. The root is a bare ext4
+  `Devices(blk_model="nvme", nvme_writable="omit")` (key absent). The root is a bare ext4
   image with no GPT, so `blk write` reaches the driver: no partition
   wrapper or GPT-parent rule refuses it first.
   - The boot logs `read-only` for the namespace and mounts the root
@@ -6143,6 +6174,11 @@ structures:
   - The boot logs `shut down`.
   - After power-off, the image's SHA-256 on the host equals its value
     before the boot.
+- `scenario:test_blk::test_nvme_reboot` checks the notice under `-no-reboot`.
+- `scenario:test_blk::test_nvme_read_only_snapshot_store` checks the mount
+  and raw write protections on a writable base with a read-only store.
+- `harness:test_qemu::test_nvme_writable_*` covers omission, read-only
+  roots and native boots without disks.
 - `harness:test_qemu::test_native_profile_nvme_writable_lists_every_serial`
   and `harness:test_qemu::test_native_profile_nvme_writable_none`.
 
@@ -6159,6 +6195,8 @@ normal shards with their own `Devices`.
 
 **Not tested** (N's PR repeats this):
 - A's controller (a checklist item in D3's bring-up);
+- journal replay in memory on a read-only NVMe root;
+- the bounded wait for SUBMITTING expiring;
 - the shutdown notice's effect on a real SSD (QEMU writes its image
   either way);
 - a controller that won't disable after a timeout (the leak path);

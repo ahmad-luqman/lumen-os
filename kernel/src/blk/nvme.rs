@@ -1,9 +1,10 @@
 //! NVMe namespaces with controller-wide serialization and explicit write authorization.
+use crate::arch::irq;
 use crate::drivers::{Driver, ProbeError};
 use crate::mm::dma::{DmaLimit, DmaOwner, DmaRun};
 use crate::pci::{DeviceInfo, DeviceResources};
 use crate::sync::SleepMutex;
-use crate::virtio::Doorbell;
+use crate::virtio::{Doorbell, MissedRule, Wake};
 use alloc::{format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
 use lumen_bcache::{BlockDevice, BlockError, BlockInfo};
@@ -12,6 +13,7 @@ use lumen_pci::PciAddr;
 
 pub const DRIVER: Driver = Driver { name: "nvme", matches, probe };
 const MAX: usize = 4;
+/// Command timeout in nanoseconds (30 s, a floor).
 const TIMEOUT: u64 = 30_000_000_000;
 static CLAIMED: [AtomicBool; MAX] = [const { AtomicBool::new(false) }; MAX];
 // Published controllers have a permanent Arc reference: shutdown never takes a lock.
@@ -37,27 +39,27 @@ impl Registers {
         self.write(off, value as u32);
         self.write(off + 4, (value >> 32) as u32);
     }
-    fn ready(self, want: bool, timeout: u64, addr: PciAddr) -> bool {
+    fn ready(self, want: bool, timeout: u64, addr: PciAddr, failure: &str) -> bool {
         let deadline = crate::time::now_ns().saturating_add(timeout);
         loop {
             let status = self.read(0x1c);
             if status & 2 != 0 {
-                log::error!(target: "nvme", "{addr}: controller fatal status; not used");
+                log::error!(target: "nvme", "{addr}: controller fatal status; {failure}");
                 return false;
             }
             if (status & 1 != 0) == want {
                 return true;
             }
             if crate::time::now_ns() >= deadline {
-                log::error!(target: "nvme", "{addr}: ready bit stuck at {}; not used", u8::from(!want));
+                log::error!(target: "nvme", "{addr}: ready bit stuck at {}; {failure}", u8::from(!want));
                 return false;
             }
             core::hint::spin_loop();
         }
     }
-    fn disable(self, timeout: u64, addr: PciAddr) -> bool {
+    fn disable(self, timeout: u64, addr: PciAddr, failure: &str) -> bool {
         if self.read(0x14) & 1 != 0 {
-            if self.read(0x1c) & 1 == 0 && !self.ready(true, timeout, addr) {
+            if self.read(0x1c) & 1 == 0 && !self.ready(true, timeout, addr, failure) {
                 return false;
             }
             self.write(0x14, self.read(0x14) & !1);
@@ -70,7 +72,7 @@ impl Registers {
                 return true;
             }
             if crate::time::now_ns() >= deadline {
-                log::error!(target: "nvme", "{addr}: ready bit stuck at 1; not used");
+                log::error!(target: "nvme", "{addr}: ready bit stuck at 1; {failure}");
                 return false;
             }
             core::hint::spin_loop();
@@ -78,13 +80,21 @@ impl Registers {
     }
 }
 
-// The seven runs are admin SQ/CQ, I/O SQ/CQ, bounce, PRP list, Identify.
+struct Access {
+    gate: wire::Gate,
+    writable: bool,
+}
+
 struct Runtime {
-    res: DeviceResources,
+    res: Option<DeviceResources>,
+    addr: PciAddr,
+    #[cfg(feature = "ktest")]
+    timeout_next: bool,
     regs: Registers,
     timeout: u64,
     stride: u8,
     slot: usize,
+    // Admin SQ/CQ, I/O SQ/CQ, bounce, PRP list, Identify.
     runs: [Option<DmaRun>; 7],
     rings: [Ring; 2],
     cid: u16,
@@ -94,44 +104,75 @@ impl Runtime {
     fn run(&self, i: usize) -> &DmaRun {
         self.runs[i].as_ref().expect("live controller owns its runs")
     }
-    fn retire(&mut self) {
-        let stopped = self.regs.disable(self.timeout, self.res.info().addr);
-        for run in &mut self.runs {
-            if let Some(run) = run.take() {
-                if stopped {
-                    // No device_done: DMA's failure path independently stops bus mastering before reuse.
-                    drop(run);
-                } else {
-                    run.leak_for_failed_device("NVMe disable not confirmed");
-                }
+    fn retire(&mut self, why: String) {
+        let stopped = self.regs.disable(self.timeout, self.addr, "controller failed");
+        let mut leaked = 0;
+        for run in self.runs.iter_mut().filter_map(Option::take) {
+            if stopped {
+                // No device_done: DMA independently stops bus mastering before reuse.
+                drop(run);
+            } else {
+                run.leak_for_failed_device("NVMe disable not confirmed");
+                leaked += 1;
             }
         }
+        if !stopped {
+            log::error!(target: "nvme", "{}: disable not confirmed; {leaked} runs leaked", self.addr);
+        }
+        drop(self.res.take());
+        crate::pci::failed_after_bind(self.addr, DRIVER.name, why);
     }
-    fn execute(&mut self, failed: &AtomicBool, command: Command, p1: u64, p2: u64) -> Result<(), BlockError> {
-        if failed.load(Ordering::Acquire) {
+
+    fn fail(&mut self, access: &Access, why: core::fmt::Arguments<'_>) -> BlockError {
+        if access.gate.fail() {
+            log::error!(target: "nvme", "{}: {why}; controller failed", self.addr);
+            self.retire(format!("{why}"));
+        }
+        BlockError::Io
+    }
+
+    fn execute(&mut self, access: &Access, command: Command, p1: u64, p2: u64) -> Result<(), BlockError> {
+        let gate = &access.gate;
+        if gate.failed() {
             return Err(BlockError::Io);
+        }
+        if !access.writable && matches!(command, Command::Write { .. } | Command::Flush { .. }) {
+            return Err(BlockError::ReadOnly);
         }
         let q = usize::from(!command.admin());
         let cid = self.cid;
-        self.cid = self.cid.wrapping_add(1);
+        self.cid = wire::next_cid(cid);
         let words = command.encode(cid, p1, p2);
-        let op = words[0] & 255;
+        let op = command.name();
         let sq = self.run(q * 2).as_mut_ptr().cast::<[u32; 16]>();
-        // SAFETY: exclusive request lock; tail is within the 64-entry SQ page, and prior command completed.
-        unsafe {
-            core::ptr::write_volatile(sq.add(usize::from(self.rings[q].tail)), words);
+        #[cfg(feature = "ktest")]
+        let inject = core::mem::take(&mut self.timeout_next);
+        #[cfg(not(feature = "ktest"))]
+        let inject = false;
+        {
+            let _off = irq::push_off();
+            if !gate.begin() {
+                return Err(BlockError::Io);
+            }
+            // SAFETY: exclusive during bring-up or under the request lock. The tail is
+            // within the 64-entry SQ page and the previous command has completed.
+            unsafe {
+                core::ptr::write_volatile(sq.add(usize::from(self.rings[q].tail)), words);
+            }
+            self.rings[q].submitted();
+            fence(Ordering::SeqCst);
+            if !inject && !gate.failed() {
+                self.regs.write(wire::doorbell(q as u16, false, self.stride), u32::from(self.rings[q].tail));
+                self.submissions += 1;
+            }
+            gate.finish();
         }
-        self.rings[q].submitted();
-        fence(Ordering::SeqCst);
-        if failed.load(Ordering::Acquire) {
-            return Err(BlockError::Io);
-        }
-        self.regs.write(wire::doorbell(q as u16, false, self.stride), u32::from(self.rings[q].tail));
-        self.submissions += 1;
-        let deadline = crate::time::now_ns().saturating_add(TIMEOUT);
+        let deadline = crate::time::now_ns().saturating_add(if inject { 1_000_000 } else { TIMEOUT });
+        let bell = &BELLS[self.slot];
+        let mut rule = MissedRule::default();
         loop {
-            let seen = BELLS[self.slot].rings();
-            if failed.load(Ordering::Acquire) {
+            let seen = bell.rings();
+            if gate.failed() {
                 return Err(BlockError::Io);
             }
             let cq = self.run(q * 2 + 1).as_mut_ptr().cast::<u32>();
@@ -140,39 +181,44 @@ impl Runtime {
             match self.rings[q].completion(u32::from_le(word), cid) {
                 Ok(Some((sct, sc))) => {
                     fence(Ordering::Acquire);
-                    self.rings[q].completed();
-                    self.regs.write(wire::doorbell(q as u16, true, self.stride), u32::from(self.rings[q].head));
+                    if rule.answered(seen) {
+                        bell.note_missed(Some(self.addr));
+                    }
+                    {
+                        let _off = irq::push_off();
+                        if !gate.begin() {
+                            return Err(BlockError::Io);
+                        }
+                        self.rings[q].completed();
+                        self.regs.write(wire::doorbell(q as u16, true, self.stride), u32::from(self.rings[q].head));
+                        gate.finish();
+                    }
                     if sct != 0 || sc != 0 {
-                        log::warn!(target: "nvme", "{}: command {op} failed: status {sct}/{sc}", self.res.info().addr);
+                        log::warn!(target: "nvme", "{}: command {op} failed: status {sct:#x}/{sc:#04x}", self.addr);
                         return Err(BlockError::Io);
                     }
                     return Ok(());
                 }
-                Err(_) => {
-                    failed.store(true, Ordering::Release);
-                    log::error!(target: "nvme", "{}: unexpected completion id; controller failed", self.res.info().addr);
-                    self.retire();
-                    return Err(BlockError::Io);
-                }
+                Err(_) => return Err(self.fail(access, format_args!("command {op}: unexpected completion id"))),
                 Ok(None) => {}
             }
-            if self.regs.read(0x1c) & 2 != 0 || crate::time::now_ns() >= deadline {
-                failed.store(true, Ordering::Release);
-                if self.regs.read(0x1c) & 2 != 0 {
-                    log::error!(target: "nvme", "{}: controller fatal status; not used", self.res.info().addr);
-                } else {
-                    log::error!(target: "nvme", "{}: command {op} timed out; controller failed", self.res.info().addr);
-                }
-                self.retire();
-                return Err(BlockError::Io);
+            if self.regs.read(0x1c) & 2 != 0 {
+                return Err(self.fail(access, format_args!("command {op}: controller fatal status")));
             }
-            let _ = BELLS[self.slot].wait_after(seen, deadline);
+            let now = crate::time::now_ns();
+            if now >= deadline {
+                return Err(self.fail(access, format_args!("command {op} timed out")));
+            }
+            match bell.wait_after(seen, deadline.min(now.saturating_add(100_000_000))) {
+                Wake::CannotBlock => core::hint::spin_loop(),
+                wake => rule.blocked(seen, wake),
+            }
         }
     }
-    fn identify(&mut self, failed: &AtomicBool, kind: Identify) -> Result<[u8; 4096], BlockError> {
-        self.execute(failed, Command::Identify(kind), self.run(6).phys(), 0)?;
+    fn identify(&mut self, access: &Access, kind: Identify) -> Result<[u8; 4096], BlockError> {
+        self.execute(access, Command::Identify(kind), self.run(6).phys(), 0)?;
         let mut bytes = [0; 4096];
-        // SAFETY: completed Identify returned ownership; the locked buffer is one page.
+        // SAFETY: completed Identify returned ownership of this private page during bring-up.
         unsafe {
             core::ptr::copy_nonoverlapping(self.run(6).as_mut_ptr(), bytes.as_mut_ptr(), bytes.len());
         }
@@ -190,14 +236,14 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         if self.runs.iter().any(Option::is_some) {
-            self.retire();
+            self.retire(String::from("controller bring-up failed"));
         }
     }
 }
 struct Controller {
     regs: Registers,
     addr: PciAddr,
-    failed: AtomicBool,
+    access: Access,
     notified: AtomicBool,
     serial: String,
     limit: usize,
@@ -242,49 +288,68 @@ fn bring_up(mut res: DeviceResources, slot: usize) -> Result<(), ProbeError> {
     if !wire::supported_version(vs) {
         return Err(unusable("NVMe version before 1.0"));
     }
-    let cap = u64::from(regs.read(0)) | (u64::from(regs.read(4)) << 32);
-    let timeout = ((cap >> 24) & 255) * 500_000_000;
-    if !regs.disable(timeout, addr) {
+    let cap = wire::Cap::parse(u64::from(regs.read(0)) | (u64::from(regs.read(4)) << 32));
+    let timeout = cap.timeout_ns;
+    if !regs.disable(timeout, addr, "not used") {
         return Err(unusable("controller disable failed"));
     }
     if regs.read(0x1c) & 2 != 0 {
         log::error!(target: "nvme", "{addr}: controller fatal status; not used");
         return Err(unusable("controller fatal status"));
     }
-    if cap & (1 << 37) == 0 || (cap >> 48) & 15 != 0 || cap & 65535 < 63 {
+    if !cap.supported {
         return Err(unusable("NVM, 4 KiB pages and 64 queue entries required"));
     }
-    let stride = ((cap >> 32) & 15) as u8;
+    let stride = cap.stride;
     if bar.size() < (wire::doorbell(1, true, stride) + 4) as u64 {
         return Err(unusable("short doorbell BAR"));
     }
     let mut runs: [Option<DmaRun>; 7] = core::array::from_fn(|_| None);
-    for (i, run) in runs.iter_mut().enumerate() {
-        *run = Some(
-            DmaRun::alloc(if i == 4 { 32 } else { 1 }, DmaLimit::Any, DmaOwner::Device(addr))
-                .map_err(|e| unusable(format!("DMA: {e:?}")))?,
-        );
-    }
-    regs.write(0x24, 63 | (63 << 16));
-    regs.write64(0x28, runs[0].as_ref().unwrap().phys());
-    regs.write64(0x30, runs[1].as_ref().unwrap().phys());
-    // Still disabled: an interrupt setup error cannot leave DMA active.
-    let irq = res.interrupt(HANDLERS[slot]).map_err(unusable)?;
-    let mut rt =
-        Runtime { res, regs, timeout, stride, slot, runs, rings: [Ring::default(); 2], cid: 0, submissions: 0 };
+    // While EN is clear even the programmed admin pages are invisible to DMA.
+    let setup = (|| {
+        for (i, run) in runs.iter_mut().enumerate() {
+            *run = Some(
+                DmaRun::alloc(if i == 4 { 32 } else { 1 }, DmaLimit::Any, DmaOwner::Device(addr))
+                    .map_err(|e| unusable(format!("DMA: {e:?}")))?,
+            );
+        }
+        regs.write(0x24, 63 | (63 << 16));
+        regs.write64(0x28, runs[0].as_ref().unwrap().phys());
+        regs.write64(0x30, runs[1].as_ref().unwrap().phys());
+        res.interrupt(HANDLERS[slot]).map_err(unusable)
+    })();
+    let irq = setup.inspect_err(|_| {
+        for run in runs.iter_mut().flatten() {
+            run.device_done();
+        }
+    })?;
+    let mut rt = Runtime {
+        res: Some(res),
+        addr,
+        #[cfg(feature = "ktest")]
+        timeout_next: false,
+        regs,
+        timeout,
+        stride,
+        slot,
+        runs,
+        rings: [Ring::default(); 2],
+        cid: 0,
+        submissions: 0,
+    };
     regs.write(0x14, wire::ENABLE);
-    if !regs.ready(true, timeout, addr) {
+    if !regs.ready(true, timeout, addr, "not used") {
         return Err(unusable("controller enable failed"));
     }
     irq.unmask().map_err(unusable)?;
-    let failed = AtomicBool::new(false);
-    let bytes = rt.identify(&failed, Identify::Controller).map_err(unusable)?;
+    let mut access = Access { gate: wire::Gate::default(), writable: false };
+    let bytes = rt.identify(&access, Identify::Controller).map_err(unusable)?;
     let info = wire::controller(&bytes).ok_or_else(|| unusable("bad controller Identify"))?;
-    let serial = String::from_utf8(info.serial.to_vec()).map_err(|_| unusable("non-UTF8 serial"))?;
-    let writable = wire::writable(crate::cmdline::value("lumen.writable"), info.serial);
+    let serial = String::from_utf8_lossy(info.serial).into_owned();
+    access.writable = wire::writable(crate::cmdline::value("lumen.writable"), info.serial);
     let mut ids = Vec::new();
     if wire::active_list_supported(vs) {
-        let active = rt.identify(&failed, Identify::ActiveList).map_err(unusable)?;
+        let active = rt.identify(&access, Identify::ActiveList).map_err(unusable)?;
         let (nsids, len, ignored) = wire::active_namespaces(&active).ok_or_else(|| unusable("bad active list"))?;
         ids.extend_from_slice(&nsids[..len]);
         if ignored > 0 {
@@ -298,7 +363,7 @@ fn bring_up(mut res: DeviceResources, slot: usize) -> Result<(), ProbeError> {
     }
     let mut namespaces = Vec::new();
     for nsid in ids {
-        let bytes = rt.identify(&failed, Identify::Namespace(nsid)).map_err(unusable)?;
+        let bytes = rt.identify(&access, Identify::Namespace(nsid)).map_err(unusable)?;
         let Some(ns) = wire::namespace(&bytes) else {
             log::warn!(target: "nvme", "{addr} n{nsid}: invalid LBA format; skipped");
             continue;
@@ -312,56 +377,61 @@ fn bring_up(mut res: DeviceResources, slot: usize) -> Result<(), ProbeError> {
         }
         namespaces.push((nsid, ns));
     }
-    rt.execute(&failed, Command::NumberOfQueues, 0, 0).map_err(unusable)?;
-    rt.execute(&failed, Command::CreateCq { vector: irq.table_entry() }, rt.run(3).phys(), 0).map_err(unusable)?;
-    rt.execute(&failed, Command::CreateSq, rt.run(2).phys(), 0).map_err(unusable)?;
+    rt.execute(&access, Command::NumberOfQueues, 0, 0).map_err(unusable)?;
+    rt.execute(&access, Command::CreateCq { vector: irq.table_entry() }, rt.run(3).phys(), 0).map_err(unusable)?;
+    rt.execute(&access, Command::CreateSq, rt.run(2).phys(), 0).map_err(unusable)?;
     // Identify is complete and no command retains its address.
     if let Some(mut identify) = rt.runs[6].take() {
         identify.device_done();
     }
-    let mdts = if info.mdts == 0 {
-        String::from("none")
-    } else {
-        format!("{} KiB", (4096u64.checked_shl(u32::from(info.mdts)).unwrap_or(u64::MAX)) / 1024)
-    };
-    log::info!(target: "nvme", "{addr}: {} serial {serial}, {} namespace(s), MDTS {mdts}", String::from_utf8_lossy(info.model), namespaces.len());
+    let limit = wire::transfer_limit(info.mdts);
+    log::info!(
+        target: "nvme", "{addr}: {} serial {serial}, {} namespace(s), MDTS {} KiB",
+        String::from_utf8_lossy(info.model), namespaces.len(), limit / 1024
+    );
     let controller = Arc::new(Controller {
         regs,
         addr,
-        failed,
+        access,
         notified: AtomicBool::new(false),
         serial,
-        limit: wire::transfer_limit(info.mdts),
+        limit,
         rtd3e: info.rtd3e,
         state: SleepMutex::new(rt),
     });
     // Keep a permanent reference before registering: partial registration must retain shutdown access too.
     CONTROLLERS[slot].store(Arc::into_raw(controller.clone()).cast_mut(), Ordering::Release);
     for (nsid, ns) in namespaces {
-        log::info!(target: "nvme", "{addr} n{nsid}: {} sectors of {}, {}", ns.sectors, ns.bytes, if writable { "writable" } else { "read-only" });
+        log::info!(target: "nvme", "{addr} n{nsid}: {} sectors of {}, {}", ns.sectors, ns.bytes, if controller.access.writable { "writable" } else { "read-only" });
         let dev = Arc::new(Namespace {
             controller: controller.clone(),
             nsid,
             info: BlockInfo {
                 sector_size: ns.bytes,
                 sector_count: ns.sectors,
-                read_only: !writable,
+                read_only: !controller.access.writable,
                 flush_supported: info.volatile_cache,
             },
         });
         if let Err(e) =
             super::register(super::BlkKind::Nvme, super::BlkAddr { pci: addr, namespace: nsid, partition: 0 }, dev)
         {
-            controller.failed.store(true, Ordering::Release);
-            controller.state.lock().retire();
+            if controller.access.gate.fail() {
+                controller.state.lock().retire(format!("{e}"));
+            }
             return Err(unusable(e));
         }
+    }
+    // A GPT scan may have retired the device. Published entries stay registered
+    // with stable ids and report Io, but PCI must not bind a failed controller.
+    if controller.access.gate.failed() {
+        return Err(unusable("controller failed during registration"));
     }
     Ok(())
 }
 impl Namespace {
     fn validate(&self, lba: u64, len: usize) -> Result<(), BlockError> {
-        if self.controller.failed.load(Ordering::Acquire) {
+        if self.controller.access.gate.failed() {
             return Err(BlockError::Io);
         }
         let size = self.info.sector_size as usize;
@@ -376,7 +446,7 @@ impl Namespace {
 }
 impl super::RegisteredBlock for Namespace {
     fn is_failed(&self) -> bool {
-        self.controller.failed.load(Ordering::Acquire)
+        self.controller.access.gate.failed()
     }
     fn serial(&self) -> Option<String> {
         Some(self.controller.serial.clone())
@@ -390,13 +460,13 @@ impl BlockDevice for Namespace {
         self.validate(lba, buf.len())?;
         let c = &self.controller;
         let mut rt = c.state.lock();
-        if c.failed.load(Ordering::Acquire) {
+        if c.access.gate.failed() {
             return Err(BlockError::Io);
         }
         for chunk in buf.chunks_mut(c.limit) {
             let blocks = (chunk.len() / self.info.sector_size as usize) as u16;
             let (p1, p2) = rt.prps(chunk.len());
-            rt.execute(&c.failed, Command::Read { nsid: self.nsid, lba, blocks }, p1, p2)?;
+            rt.execute(&c.access, Command::Read { nsid: self.nsid, lba, blocks }, p1, p2)?;
             // SAFETY: command completed, request lock owns bounce, chunk is disjoint caller memory.
             unsafe {
                 core::ptr::copy_nonoverlapping(rt.run(4).as_mut_ptr(), chunk.as_mut_ptr(), chunk.len());
@@ -406,7 +476,7 @@ impl BlockDevice for Namespace {
         Ok(())
     }
     fn write_sectors(&self, mut lba: u64, buf: &[u8]) -> Result<(), BlockError> {
-        if self.controller.failed.load(Ordering::Acquire) {
+        if self.controller.access.gate.failed() {
             return Err(BlockError::Io);
         }
         if self.info.read_only {
@@ -415,7 +485,7 @@ impl BlockDevice for Namespace {
         self.validate(lba, buf.len())?;
         let c = &self.controller;
         let mut rt = c.state.lock();
-        if c.failed.load(Ordering::Acquire) {
+        if c.access.gate.failed() {
             return Err(BlockError::Io);
         }
         for chunk in buf.chunks(c.limit) {
@@ -425,20 +495,20 @@ impl BlockDevice for Namespace {
                 core::ptr::copy_nonoverlapping(chunk.as_ptr(), rt.run(4).as_mut_ptr(), chunk.len());
             }
             let (p1, p2) = rt.prps(chunk.len());
-            rt.execute(&c.failed, Command::Write { nsid: self.nsid, lba, blocks }, p1, p2)?;
+            rt.execute(&c.access, Command::Write { nsid: self.nsid, lba, blocks }, p1, p2)?;
             lba += u64::from(blocks);
         }
         Ok(())
     }
     fn flush(&self) -> Result<(), BlockError> {
         let c = &self.controller;
-        if c.failed.load(Ordering::Acquire) {
+        if c.access.gate.failed() {
             return Err(BlockError::Io);
         }
         if self.info.read_only || !self.info.flush_supported {
             return Ok(());
         }
-        c.state.lock().execute(&c.failed, Command::Flush { nsid: self.nsid }, 0, 0)
+        c.state.lock().execute(&c.access, Command::Flush { nsid: self.nsid }, 0, 0)
     }
 }
 /// With interrupts off, notify every healthy controller using registers only.
@@ -448,26 +518,37 @@ pub fn shutdown_notice() {
         if ptr.is_null() {
             continue;
         }
-        // SAFETY: a Release-published permanent Arc keeps every controller alive until reset.
+        // SAFETY: a Release-published permanent Arc keeps every controller alive forever.
         let c = unsafe { &*ptr };
-        if c.failed.swap(true, Ordering::AcqRel) {
-            continue;
+        notify(c);
+    }
+}
+fn notify(c: &Controller) {
+    if !c.access.gate.fail() {
+        return;
+    }
+    let drain = crate::time::now_ns().saturating_add(10_000_000);
+    while c.access.gate.submitting() {
+        if crate::time::now_ns() >= drain {
+            log::warn!(target: "nvme", "{}: submission still active at shutdown", c.addr);
+            break;
         }
-        c.notified.store(true, Ordering::Release);
-        c.regs.write(0x14, (c.regs.read(0x14) & !(3 << 14)) | (1 << 14));
-        let deadline = crate::time::now_ns().saturating_add(wire::shutdown_ns(c.rtd3e));
-        while c.regs.read(0x1c) & (3 << 2) != 2 << 2 && crate::time::now_ns() < deadline {
-            core::hint::spin_loop();
-        }
-        if c.regs.read(0x1c) & (3 << 2) == 2 << 2 {
-            log::info!(target: "nvme", "{}: shut down", c.addr);
-        } else {
-            log::warn!(target: "nvme", "{}: shutdown not confirmed", c.addr);
-        }
+        core::hint::spin_loop();
+    }
+    c.notified.store(true, Ordering::Release);
+    c.regs.write(0x14, (c.regs.read(0x14) & !(3 << 14)) | (1 << 14));
+    let deadline = crate::time::now_ns().saturating_add(wire::shutdown_ns(c.rtd3e));
+    while c.regs.read(0x1c) & (3 << 2) != 2 << 2 && crate::time::now_ns() < deadline {
+        core::hint::spin_loop();
+    }
+    if c.regs.read(0x1c) & (3 << 2) == 2 << 2 {
+        log::info!(target: "nvme", "{}: shut down", c.addr);
+    } else {
+        log::warn!(target: "nvme", "{}: shutdown not confirmed", c.addr);
     }
 }
 pub fn power_off_returned() {
-    for slot in &CONTROLLERS {
+    for (i, slot) in CONTROLLERS.iter().enumerate() {
         let ptr = slot.load(Ordering::Acquire);
         if ptr.is_null() {
             continue;
@@ -475,37 +556,38 @@ pub fn power_off_returned() {
         // SAFETY: same permanent publication as shutdown_notice.
         let c = unsafe { &*ptr };
         if c.notified.load(Ordering::Acquire) {
+            BELLS[i].ring();
             log::error!(target: "nvme", "{}: power-off returned after shutdown; controller failed", c.addr);
         }
     }
 }
 
 #[cfg(feature = "ktest")]
-fn test_pair() -> Result<(Namespace, Namespace), &'static str> {
-    fn find(role: wire::KtestDisk) -> Option<Namespace> {
-        for slot in &CONTROLLERS {
-            let ptr = slot.load(Ordering::Acquire);
-            if ptr.is_null() {
-                continue;
-            }
-            // SAFETY: published permanent Arc; cloned only after acquiring publication.
-            let c = unsafe { &*ptr };
-            let id = c.state.lock().res.info();
-            if !role.matches(id.vendor, id.device, &c.serial) {
-                continue;
-            }
-            let entry =
-                super::devices().into_iter().find(|e| e.kind == super::BlkKind::Nvme && e.addr.pci == c.addr)?;
-            // SAFETY: ptr is an Arc::into_raw reference that remains live permanently.
-            unsafe {
-                Arc::increment_strong_count(ptr);
-            }
-            // SAFETY: the extra strong count above belongs to this new Arc.
-            let controller = unsafe { Arc::from_raw(ptr) };
-            return Some(Namespace { controller, nsid: entry.addr.namespace, info: entry.dev.info() });
+fn find(role: wire::KtestDisk) -> Option<Namespace> {
+    for slot in &CONTROLLERS {
+        let ptr = slot.load(Ordering::Acquire);
+        if ptr.is_null() {
+            continue;
         }
-        None
+        // SAFETY: published permanent Arc; cloned only after acquiring publication.
+        let c = unsafe { &*ptr };
+        let Some(id) = c.state.lock().res.as_ref().map(DeviceResources::info) else { continue };
+        if !role.matches(id.vendor, id.device, &c.serial) {
+            continue;
+        }
+        let entry = super::devices().into_iter().find(|e| e.kind == super::BlkKind::Nvme && e.addr.pci == c.addr)?;
+        // SAFETY: ptr is an Arc::into_raw reference that remains live permanently.
+        unsafe {
+            Arc::increment_strong_count(ptr);
+        }
+        // SAFETY: the extra strong count above belongs to this new Arc.
+        let controller = unsafe { Arc::from_raw(ptr) };
+        return Some(Namespace { controller, nsid: entry.addr.namespace, info: entry.dev.info() });
     }
+    None
+}
+#[cfg(feature = "ktest")]
+fn test_pair() -> Result<(Namespace, Namespace), &'static str> {
     // Find BOTH before returning anything usable by a writing test; never fall back to another disk.
     let rw = find(wire::KtestDisk::Writable).ok_or("missing QEMU 1b36:0010 serial lumen-ktest")?;
     let ro = find(wire::KtestDisk::ReadOnly).ok_or("missing QEMU 1b36:0010 serial lumen-ktest-ro")?;
@@ -519,6 +601,7 @@ crate::ktest!(
         kassert!(rw.info.sector_count >= 2048);
         kassert!(!rw.info.read_only);
         kassert!(ro.info.read_only);
+        kassert!(ro.info.flush_supported && rw.info.flush_supported);
         kassert_eq!(rw.controller.limit, 16384);
         let first = crate::cmdline::value_in("lumen.writable= lumen.writable=lumen-ktest", "lumen.writable");
         kassert!(!wire::writable(first, b"lumen-ktest"));
@@ -539,6 +622,7 @@ fn round_trip(bytes: usize) -> Result<(), &'static str> {
     rw.write_sectors(256, &pattern).map_err(|_| "write")?;
     let written = rw.controller.state.lock().submissions - before;
     rw.flush().map_err(|_| "flush")?;
+    let flushed = rw.controller.state.lock().submissions - before - written;
     let mut got = alloc::vec![0;bytes];
     let before = rw.controller.state.lock().submissions;
     rw.read_sectors(256, &mut got).map_err(|_| "read back")?;
@@ -548,11 +632,12 @@ fn round_trip(bytes: usize) -> Result<(), &'static str> {
     rw.flush().map_err(|_| "restore flush")?;
     kassert_eq!(written, bytes.div_ceil(16384) as u64);
     kassert_eq!(read, written);
+    kassert_eq!(flushed, 1);
     kassert_eq!(&got, &pattern);
     for boundary in (16384..bytes).step_by(16384) {
         kassert_eq!(&got[boundary - 1..boundary + 1], &pattern[boundary - 1..boundary + 1]);
     }
-    kassert!(!rw.controller.failed.load(Ordering::Acquire));
+    kassert!(!rw.controller.access.gate.failed());
     kassert_eq!(rw.read_sectors(u64::MAX, &mut [0; 512]), Err(BlockError::OutOfRange));
     kassert_eq!(rw.write_sectors(rw.info.sector_count, &[0; 512]), Err(BlockError::OutOfRange));
     kassert_eq!(rw.read_sectors(0, &mut [0; 511]), Err(BlockError::Unaligned));
@@ -580,10 +665,69 @@ crate::ktest!(
         kassert_eq!(ro.write_sectors(u64::MAX, &[]), Err(BlockError::ReadOnly));
         ro.flush().map_err(|_| "read-only flush")?;
         let after = {
-            let rt = ro.controller.state.lock();
+            let mut rt = ro.controller.state.lock();
+            // Exercise the controller guard independently of the namespace check.
+            // Use an out-of-range LBA even on this guarded scratch device.
+            let write = Command::Write { nsid: ro.nsid, lba: ro.info.sector_count, blocks: 1 };
+            let (p1, p2) = rt.prps(512);
+            kassert_eq!(rt.execute(&ro.controller.access, write, p1, p2), Err(BlockError::ReadOnly));
+            kassert_eq!(
+                rt.execute(&ro.controller.access, Command::Flush { nsid: ro.nsid }, 0, 0),
+                Err(BlockError::ReadOnly)
+            );
             (rt.rings[1].tail, rt.submissions)
         };
         kassert_eq!(after, before);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn read_only_large_transfers() {
+        use crate::{kassert, kassert_eq};
+        let (_, ro) = test_pair()?;
+        for size in [128 * 1024, 8192] {
+            let mut buf = alloc::vec![0xa5;size];
+            let before = {
+                let rt = ro.controller.state.lock();
+                // SAFETY: the request lock excludes in-flight DMA and size fits the bounce run.
+                // Poison every page so a short DMA cannot pass by copying stale zeros.
+                unsafe { core::ptr::write_bytes(rt.run(4).as_mut_ptr(), 0xa5, size) };
+                rt.submissions
+            };
+            ro.read_sectors(256, &mut buf).map_err(|_| "large read")?;
+            kassert_eq!(ro.controller.state.lock().submissions - before, 1);
+            kassert!(buf.iter().all(|&byte| byte == 0));
+        }
+        Ok(())
+    }
+);
+crate::ktest!(
+    fn timeout_retires_controller() {
+        use super::RegisteredBlock;
+        use crate::{kassert, kassert_eq, pci};
+        let ns = find(wire::KtestDisk::Failure).ok_or("missing QEMU 1b36:0010 serial lumen-ktest-fail")?;
+        let c = &ns.controller;
+        kassert!(ns.info.read_only && !ns.is_failed());
+        kassert!(matches!(pci::binding(c.addr), Some(pci::Binding::Bound("nvme"))));
+        kassert_eq!(crate::mm::dma::outstanding_runs_of_function(c.addr), 6);
+        c.state.lock().timeout_next = true;
+        kassert_eq!(ns.read_sectors(0, &mut [0; 512]), Err(BlockError::Io));
+        kassert!(ns.is_failed());
+        kassert_eq!(ns.read_sectors(0, &mut [0; 512]), Err(BlockError::Io));
+        kassert_eq!(ns.write_sectors(0, &[0; 512]), Err(BlockError::Io));
+        kassert_eq!(ns.flush(), Err(BlockError::Io));
+        kassert!(c.state.lock().runs.iter().all(Option::is_none));
+        kassert_eq!(crate::mm::dma::outstanding_runs_of_function(c.addr), 0);
+        kassert!(
+            matches!(pci::binding(c.addr), Some(pci::Binding::Failed("nvme",why)) if why == "command READ timed out")
+        );
+        kassert_eq!(pci::ktest_command(c.addr, None) & lumen_pci::command::BUS_MASTER, 0);
+        {
+            let _off = irq::push_off();
+            notify(c);
+        }
+        kassert!(!c.notified.load(Ordering::Acquire));
         Ok(())
     }
 );

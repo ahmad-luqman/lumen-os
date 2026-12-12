@@ -1,4 +1,4 @@
-//! Block device subsystem: `virtio-blk` driver, [`lumen_bcache`] cache registry,
+//! Virtio-blk and NVMe drivers, GPT partitions, the [`lumen_bcache`] registry,
 //! and the `blk` shell command.
 
 pub mod nvme;
@@ -15,7 +15,9 @@ use core::fmt::Write;
 use lumen_bcache::{BlockCache, BlockCacheStats, BlockError, BlockInfo, DEFAULT_CAPACITY};
 use lumen_pci::PciAddr;
 
-use lumen_bcache::{BlockDevice, SECTOR_SIZE};
+use lumen_bcache::BlockDevice;
+#[cfg(feature = "ktest")]
+use lumen_bcache::SECTOR_SIZE;
 use lumen_shell::pipe::{self, Align, Column, Kind, Value};
 
 use crate::shell::{Ctx, sysinfo, write_in_chunks};
@@ -349,7 +351,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let Some(dev) = device(id) else {
                 return ctx.fail(format_args!("blk read: no device {id}"));
             };
-            let mut buf = vec![0u8; sectors * SECTOR_SIZE];
+            let mut buf = vec![0u8; sectors * dev.info().sector_size as usize];
             if let Err(e) = dev.read_sectors(lba, &mut buf) {
                 return ctx.fail(format_args!("blk read: {e}"));
             }
@@ -391,7 +393,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             if is_write_protected(id) {
                 return ctx.fail(format_args!("blk write: blk{id} is protected by the snapshot store"));
             }
-            let total = sectors * SECTOR_SIZE;
+            let total = sectors * dev.info().sector_size as usize;
             let mut buf = vec![0u8; total];
             for (i, dst) in buf.iter_mut().enumerate() {
                 *dst = pattern[i % pattern.len()];

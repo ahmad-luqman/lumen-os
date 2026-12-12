@@ -3,6 +3,11 @@ use super::*;
 #[test]
 fn ring_wrap_phase_and_completion_identity() {
     let mut r = Ring::default();
+    assert_eq!(r.completion(5, 7), Ok(None));
+    for sct in [4, 7] {
+        let word = 0xc000_0000 | (u32::from(sct) << 25) | (1 << 16) | 7;
+        assert_eq!(r.completion(word, 7), Ok(Some((sct, 0))));
+    }
     assert_eq!(r.completion(7, 7), Ok(None));
     assert_eq!(r.completion(7 | (1 << 16), 8), Err(BadCompletion));
     assert_eq!(r.completion(7 | (1 << 16), 7), Ok(Some((0, 0))));
@@ -96,6 +101,10 @@ fn prps_cover_all_offsets_and_page_boundaries() {
     // Independent page walk: every byte range must reference exactly its covered pages.
     for offset in 0..PAGE {
         for len in [1, PAGE - offset, PAGE - offset + 1, 2 * PAGE - offset, 2 * PAGE - offset + 1, BOUNCE - offset] {
+            if offset % 4 != 0 {
+                assert!(prps(0x100000, offset, len, 0x200000).is_none());
+                continue;
+            }
             let p = prps(0x100000, offset, len, 0x200000).unwrap();
             assert_eq!(p.first, 0x100000 + offset as u64);
             let last_page = (offset + len - 1) / PAGE;
@@ -114,7 +123,7 @@ fn prps_cover_all_offsets_and_page_boundaries() {
             }
         }
     }
-    assert_eq!(prps(0x100000, BOUNCE - 1, 1, 0x200000).unwrap().first, 0x11ffff);
+    assert_eq!(prps(0x100000, BOUNCE - 4, 4, 0x200000).unwrap().first, 0x11fffc);
     for (base, off, len, list) in [
         (1, 0, 1, 4096),
         (4096, 0, 1, 1),
@@ -184,6 +193,10 @@ fn identify_namespace_formats_and_empty_namespace() {
     assert!(!namespace(&b).unwrap().supported());
     b[26] = 4;
     assert!(namespace(&b).is_none());
+    for extended in [0x20, 0x40] {
+        b[26] = extended;
+        assert!(namespace(&b).is_none());
+    }
     b[26] = 0x63;
     assert!(namespace(&b).is_none());
     assert!(namespace(&b[..4095]).is_none());
@@ -218,19 +231,23 @@ fn writable_requires_a_whole_case_sensitive_nonempty_serial() {
         assert!(!writable(Some(",, "), serial));
     }
     assert!(!writable(Some("Ab12"), b" Ab12"));
+    assert!(!writable(Some("Ab�"), b"Ab\xff"));
 }
 #[test]
 fn shutdown_deadline_default_units_and_cap() {
-    assert_eq!(shutdown_ns(0), 1_000_000_000);
-    assert_eq!(shutdown_ns(123), 123000);
+    assert_eq!(shutdown_ns(0), 5_000_000_000);
+    assert_eq!(shutdown_ns(123), 5_000_000_000);
+    assert_eq!(shutdown_ns(6_123_456), 6_123_456_000);
     assert_eq!(shutdown_ns(u32::MAX), 10_000_000_000);
 }
 
 #[test]
 fn ktest_guards_require_both_pci_id_and_serial() {
-    for (role, serial, other) in
-        [(KtestDisk::Writable, "lumen-ktest", "lumen-ktest-ro"), (KtestDisk::ReadOnly, "lumen-ktest-ro", "lumen-ktest")]
-    {
+    for (role, serial, other) in [
+        (KtestDisk::Failure, "lumen-ktest-fail", "lumen-ktest-ro"),
+        (KtestDisk::Writable, "lumen-ktest", "lumen-ktest-ro"),
+        (KtestDisk::ReadOnly, "lumen-ktest-ro", "lumen-ktest"),
+    ] {
         assert!(role.matches(0x1b36, 0x0010, serial));
         for (vendor, device) in [(0x1c5c, 0x1959), (0x1b36, 0x1959), (0x1c5c, 0x0010)] {
             assert!(!role.matches(vendor, device, serial));
@@ -239,4 +256,82 @@ fn ktest_guards_require_both_pci_id_and_serial() {
             assert!(!role.matches(0x1b36, 0x0010, wrong));
         }
     }
+}
+
+#[test]
+fn submit_then_shutdown() {
+    let gate = Gate::default();
+    assert!(gate.begin());
+    assert!(!gate.begin());
+    gate.finish();
+    assert!(gate.fail());
+    assert!(!gate.submitting());
+    assert!(!gate.begin());
+}
+#[test]
+fn shutdown_then_submit() {
+    let gate = Gate::default();
+    assert!(gate.fail());
+    assert!(!gate.begin());
+    assert!(!gate.submitting());
+}
+#[test]
+fn shutdown_mid_submit() {
+    let gate = Gate::default();
+    assert!(gate.begin());
+    assert!(gate.fail());
+    assert!(gate.submitting());
+    assert!(gate.failed());
+    gate.finish();
+    assert!(!gate.submitting());
+    assert!(gate.failed());
+    assert!(!gate.begin());
+}
+#[test]
+fn double_fail() {
+    let gate = Gate::default();
+    assert!(gate.fail());
+    assert!(!gate.fail());
+    assert!(gate.failed());
+}
+#[test]
+fn timeout_vs_shutdown_ownership() {
+    for timeout_first in [true, false] {
+        let gate = Gate::default();
+        let (retire, notify);
+        if timeout_first {
+            retire = gate.fail();
+            notify = gate.fail();
+        } else {
+            notify = gate.fail();
+            retire = gate.fail();
+        }
+        assert_eq!((retire, notify), (timeout_first, !timeout_first));
+    }
+}
+#[test]
+fn cap_fields_and_deadlines() {
+    let raw = (1u64 << 37) | 63;
+    let cap = Cap::parse(raw);
+    assert!(cap.supported);
+    assert_eq!(cap.timeout_ns, 500_000_000);
+    assert_eq!(cap.stride, 0);
+    assert!(!Cap::parse(raw - 1).supported);
+    assert!(!Cap::parse(63).supported);
+    assert!(!Cap::parse(raw | (1 << 48)).supported);
+    let max = Cap::parse(raw | (255 << 24) | (15 << 32) | 65535);
+    assert!(max.supported);
+    assert_eq!(max.timeout_ns, 128_000_000_000);
+    assert_eq!(max.stride, 15);
+}
+#[test]
+fn cid_skips_ffff() {
+    assert_eq!(next_cid(0xfffd), 0xfffe);
+    assert_eq!(next_cid(0xfffe), 0);
+    assert_eq!(next_cid(0), 1);
+}
+#[test]
+#[should_panic(expected = "blocks > 0")]
+fn zero_blocks_rejected() {
+    Command::Read { nsid: 1, lba: 0, blocks: 0 }.encode(0, 0, 0);
 }

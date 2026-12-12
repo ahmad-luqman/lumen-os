@@ -495,6 +495,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   deterministic clock/bell ktests start at nonzero uptime and cover those polls,
   completion during the index read, missed interrupts across stages, missing indices,
   per-chunk sectors in read/write waiting, leak counts and retirement).
+  #725: `nvme.rs` owns four controller slots, interrupt trampolines, missed
+  interrupt accounting, Lock 8 serialization, bounce DMA, namespace registration,
+  serial-based write checks, PCI failure retirement and shutdown notices.
+  `mod.rs` forwards serials through partitions and sizes `blk` transfers by sector.
   #719: `virtio_blk.rs` retains four private slots and queues; `mod.rs` owns
   the bus-independent registry (`RegisteredBlock`, `BlkEntry`, monotonic ids,
   `devices`, `device`), `PartitionDevice`, GPT scanning before atomic publication,
@@ -515,6 +519,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   on a failed request) feeding a ChaCha20 pool. `power.rs`: `reboot` and `shutdown` (ACPI S5;
   the shell's commands sync the filesystems first, `shell/commands.rs`'s `sync_then_announce`, #352;
   #655's `CleanShutdownGuard` holds `GateClosed` across reset/S5 after persisting the Open layer map and `clean` mark, clearing `clean` if S5 returns);
+  #725: `power.rs` notifies NVMe controllers with interrupts off before
+  reset or S5 and wakes their waiters if S5 returns.
   `arch/x86_64/reset.rs` their registers.
   `interrupts.rs`: 8259s masked, local APIC on, I/O APIC inputs masked,
   `route_isa_irq` (MADT overrides, handler registered before unmasking).
@@ -1630,6 +1636,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `layout_by_name`, `layout_by_name_const`, #697), and the shared automation
   key-name parser (`KeyName`, `KeyNameMods`, `NAMED_KEYS`, `parse_key_name`)
   (host-tested).
+- `crates/lumen-nvme` (#725) owns the submission and failure gate, CAP parsing,
+  deadlines, ring and CID arithmetic, command encoding, PRPs, Identify fields,
+  transfer limits, namespace selection and exact serial matching.
 - `crates/lumen-part` (#719): bounded GPT scanning and CRC-32, mixed-endian
   GUID text, the `BlkAddr` sort key, silent unused slots and used-entry GUID
   validation, primary-error preservation, tiny-disk skips and extent-boundary
@@ -2350,7 +2359,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `__init__.py` (`require_image`,
   `require_dev_rootfs`, `require_runtime_rootfs`, `require_heavy_shard` with
   the shared heavy shard-budget method), `qemu.py` (the only place QEMU command lines
-  are built; virtio devices through `Devices`, including `Devices.snapstore`
+  are built; #725 `Devices.writable_cmdline` and `tests/conftest.py` set
+  or omit the NVMe serial allowlist for each ISO. `test_blk.py` covers persistence,
+  read-only roots and stores, reboot and shutdown. Virtio devices through
+  `Devices`, including `Devices.snapstore`
   and `Machine.snapstore_image` kept across boots (#655); `press`/`type_text` for keys,
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
   `Devices.services` TCP guest forwards to per-run Unix sockets (`Service`
@@ -3157,14 +3169,3 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
-
-- M12 #725: `crates/lumen-nvme` owns bounded command encoding and its opcode
-  allowlist, ring phase/CID checks, PRP construction, Identify parsing, MDTS,
-  version/fallback namespace selection and exact serial write authorization.
-  `kernel/src/blk/nvme.rs` owns four controller slots, interrupt trampolines,
-  Lock 8 request serialization, bounce DMA, namespace registration, driver-level
-  read-only enforcement, timeout retirement and register-only shutdown notices.
-  `blk/mod.rs` forwards controller serials through partitions and lists them in
-  `blk`; `power.rs` calls NVMe shutdown notices with interrupts disabled.
-  `Devices.nvme_writable` and `tests/conftest.py` provide the single test-ISO
-  write allowlist; `test_blk.py` covers persistence and unchanged read-only images.

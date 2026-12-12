@@ -59,7 +59,7 @@ def boot_ktests(boot, tmp_path, cmdline=None):
     ):
         extra += ["-device", device]
     # device_args attaches the virtio disk before extra, preserving registry id 0.
-    for serial in ("lumen-ktest", "lumen-ktest-ro"):
+    for serial in ("lumen-ktest", "lumen-ktest-ro", "lumen-ktest-fail"):
         disk = tmp_path / f"{serial}.img"
         disk.write_bytes(bytes(1 << 20))
         extra += [
@@ -144,8 +144,10 @@ def test_in_kernel_tests_pass(boot, tmp_path):
     # the console, and refuses the SCSI device's decline (its probe kept the
     # resources); offered again, the 9p device isn't probed.
     assert re.search(
-        r"INFO  drivers: 5 bound, 0 failed, 0 declined, 0 not probed \(\d+ driver rows?\)\n", out
+        r"INFO  drivers: 6 bound, 0 failed, 0 declined, 0 not probed \(\d+ driver rows?\)\n", out
     )
+    failed = re.search(r"INFO  nvme: (\S+): .* serial lumen-ktest-fail,", out)
+    assert failed and f"ERROR nvme: {failed[1]}: command READ timed out; controller failed" in out
     assert "INFO  rng: sources: virtio-rng\n" in out
     p9 = re.search(r"INFO  drivers: probing ktest-9p on (\S+)\n", out)
     assert p9, "no ktest-9p probe logged"

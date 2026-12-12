@@ -372,13 +372,45 @@ def test_nvme_read_only_without_writable(boot, tmp_path):
     disk = copy_rootfs(tmp_path)
     before = hashlib.sha256(disk.read_bytes()).digest()
     assert disk.read_bytes()[512:520] != b"EFI PART"
-    m = shell(boot, devices=Devices(blk_image=disk, blk_model="nvme", nvme_writable=()))
+    m = shell(boot, devices=Devices(blk_image=disk, blk_model="nvme", nvme_writable="omit"))
     assert re.search(r"INFO  nvme: \S+ n1: \d+ sectors of 512, read-only\n", m.output)
     rows = run(m, "blk | select id kind mode serial")
     assert re.search(r"0\s+nvme\s+ro\s+lumen-nvme0", rows), rows
-    assert "read-only" in run(m, "blk write 0 128 deadbeef")
+    assert run(m, "blk write 0 128 deadbeef") == "blk write: block device is read-only\n"
     assert "RoFs" in run(m, "vfstest write /nvme-refused blocked")
     mounts = run(m, "mount")
     assert re.search(r"^\s*/\s+ext4\s+\S+\s+ro(?:\s|$)", mounts, re.MULTILINE), mounts
     nvme_shutdown(m)
     assert hashlib.sha256(disk.read_bytes()).digest() == before
+
+
+@pytest.mark.native
+def test_nvme_reboot(boot):
+    m = shell(boot, devices=Devices(blk_mib=1, blk_model="nvme"), reboot=False)
+    controller = re.search(r"INFO  nvme: (\S+): .* serial lumen-nvme0,", m.output)
+    assert controller, m.output
+    m.qmp()
+    m.send_line("reboot")
+    assert m.wait_event("SHUTDOWN", 120)["data"]["reason"] == "guest-reset"
+    assert m.wait_exit(30) == 0
+    assert f"INFO  nvme: {controller[1]}: shut down\n" in m.output
+    assert "INFO  power: rebooting: reset through port 0xcf9" in m.output
+    m.close()
+
+
+@pytest.mark.native
+def test_nvme_read_only_snapshot_store(boot, tmp_path):
+    from lumen_harness.rootfs import copy_rootfs
+
+    devices = Devices(
+        blk_image=copy_rootfs(tmp_path),
+        blk_model="nvme",
+        snapstore=True,
+        nvme_writable=("lumen-nvme0",),
+    )
+    m = shell(boot, devices=devices)
+    assert re.search(r"INFO  nvme: \S+ n1: \d+ sectors of 512, writable\n", m.output)
+    assert "WARN  snap: store on blk1 is read-only; mounting blk0 read-only" in m.output
+    assert "RoFs" in run(m, "vfstest write /nvme-refused blocked")
+    assert "is protected by the snapshot store" in run(m, "blk write 0 128 deadbeef")
+    nvme_shutdown(m)

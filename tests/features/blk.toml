@@ -57,4 +57,9 @@ tests = [
     "scenario:test_blk::test_nvme_read_only_without_writable",
     "harness:test_qemu::test_native_profile_nvme_writable_lists_every_serial[*]",
     "harness:test_qemu::test_native_profile_nvme_writable_none",
+    "harness:test_qemu::test_nvme_writable_readonly_root",
+    "harness:test_qemu::test_nvme_writable_omit",
+    "harness:test_qemu::test_nvme_writable_native_without_disk",
+    "scenario:test_blk::test_nvme_reboot",
+    "scenario:test_blk::test_nvme_read_only_snapshot_store",
 ]

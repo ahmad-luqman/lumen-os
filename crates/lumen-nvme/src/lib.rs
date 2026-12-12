@@ -1,6 +1,53 @@
 //! Bounded NVMe wire formats and policy, without hardware access.
 #![no_std]
 
+use core::sync::atomic::{AtomicU8, Ordering};
+
+const FAILED: u8 = 1;
+const SUBMITTING: u8 = 2;
+
+/// Serializes queue publication with terminal failure without taking the request lock.
+#[derive(Default)]
+pub struct Gate(AtomicU8);
+impl Gate {
+    pub fn begin(&self) -> bool {
+        self.0.compare_exchange(0, SUBMITTING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    pub fn finish(&self) {
+        self.0.fetch_and(!SUBMITTING, Ordering::Release);
+    }
+    /// Only the winner may disable the controller or send the shutdown notice.
+    pub fn fail(&self) -> bool {
+        self.0.fetch_or(FAILED, Ordering::AcqRel) & FAILED == 0
+    }
+    pub fn failed(&self) -> bool {
+        self.0.load(Ordering::Acquire) & FAILED != 0
+    }
+    pub fn submitting(&self) -> bool {
+        self.0.load(Ordering::Acquire) & SUBMITTING != 0
+    }
+}
+
+pub struct Cap {
+    pub timeout_ns: u64,
+    pub stride: u8,
+    pub supported: bool,
+}
+impl Cap {
+    /// The disable deadline applies even to controllers we cannot enable.
+    pub fn parse(raw: u64) -> Self {
+        Self {
+            timeout_ns: (((raw >> 24) & 255) + 1) * 500_000_000,
+            stride: ((raw >> 32) & 15) as u8,
+            supported: raw & (1 << 37) != 0 && (raw >> 48) & 15 == 0 && raw as u16 >= DEPTH - 1,
+        }
+    }
+}
+
+pub fn next_cid(cid: u16) -> u16 {
+    if cid >= u16::MAX - 1 { 0 } else { cid + 1 }
+}
+
 pub const PAGE: usize = 4096;
 pub const BOUNCE: usize = 128 * 1024;
 pub const DEPTH: u16 = 64;
@@ -23,7 +70,7 @@ pub fn doorbell(qid: u16, completion: bool, stride: u8) -> usize {
     0x1000 + (2 * usize::from(qid) + usize::from(completion)) * (4usize << (stride & 15))
 }
 pub fn shutdown_ns(rtd3e: u32) -> u64 {
-    if rtd3e == 0 { 1_000_000_000 } else { (u64::from(rtd3e) * 1000).min(10_000_000_000) }
+    (u64::from(rtd3e) * 1000).clamp(5_000_000_000, 10_000_000_000)
 }
 pub fn trim_field(field: &[u8]) -> &[u8] {
     let end = field.iter().rposition(|b| *b != b' ' && *b != 0).map_or(0, |i| i + 1);
@@ -89,6 +136,17 @@ pub enum Command {
     Flush { nsid: u32 },
 }
 impl Command {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Identify(_) => "IDENTIFY",
+            Self::NumberOfQueues => "SET FEATURES",
+            Self::CreateCq { .. } => "CREATE IO CQ",
+            Self::CreateSq => "CREATE IO SQ",
+            Self::Read { .. } => "READ",
+            Self::Write { .. } => "WRITE",
+            Self::Flush { .. } => "FLUSH",
+        }
+    }
     pub fn admin(self) -> bool {
         !matches!(self, Self::Read { .. } | Self::Write { .. } | Self::Flush { .. })
     }
@@ -154,6 +212,7 @@ pub struct Prps {
 pub fn prps(base: u64, offset: usize, len: usize, list: u64) -> Option<Prps> {
     if !base.is_multiple_of(PAGE as u64)
         || !list.is_multiple_of(PAGE as u64)
+        || !offset.is_multiple_of(4)
         || len == 0
         || offset.checked_add(len)? > BOUNCE
     {
@@ -260,11 +319,13 @@ pub fn active_namespaces(b: &[u8]) -> Option<([u32; 4], usize, usize)> {
 pub enum KtestDisk {
     Writable,
     ReadOnly,
+    Failure,
 }
 impl KtestDisk {
     pub fn matches(self, vendor: u16, device: u16, serial: &str) -> bool {
         let expected = match self {
             Self::Writable => "lumen-ktest",
+            Self::Failure => "lumen-ktest-fail",
             Self::ReadOnly => "lumen-ktest-ro",
         };
         vendor == 0x1b36 && device == 0x0010 && serial == expected
