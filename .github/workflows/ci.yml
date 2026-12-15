@@ -326,7 +326,8 @@ jobs:
         id: lkl-cache
         uses: actions/cache/restore@v6
         with:
-          path: build/lkl
+          path: |
+            build/lkl
           key: lkl-${{ hashFiles('tools/lkl.lock', 'tools/lkl/**') }}
       - name: Fetch or build the LKL asset
         id: lkl-fetch
@@ -334,10 +335,11 @@ jobs:
         timeout-minutes: 30
         run: make deps-lkl || make lkl-build
       - name: Save the LKL asset
-        if: matrix.shard == 1 && steps.lkl-fetch.outcome == 'success'
+        if: matrix.shard == 1 && steps.lkl-fetch.outcome == 'success' && steps.lkl-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: build/lkl
+          path: |
+            build/lkl
           key: ${{ steps.lkl-cache.outputs.cache-primary-key }}
 
       - run: make build

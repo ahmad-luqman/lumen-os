@@ -3457,11 +3457,11 @@ def test_ci_scenarios_run_as_two_shards_with_one_cache_saver():
     assert not re.search(r"^\s*if:", uv_cache, re.MULTILINE)
     assert "uses: actions/cache@" not in ci
     saves = [s for s in ci_job_steps("ci") if "uses: actions/cache/save@" in s]
-    assert len(saves) == 3
+    assert len(saves) == 4
     for save, cache_id, fetch_id in zip(
         saves,
-        ("deps-cache", "libc-test-cache", "apk-cache"),
-        (None, "libc-test-fetch", "apk-fetch"),
+        ("deps-cache", "libc-test-cache", "apk-cache", "lkl-cache"),
+        (None, "libc-test-fetch", "apk-fetch", "lkl-fetch"),
         strict=True,
     ):
         assert "if: matrix.shard == 1 && " in save
@@ -3470,6 +3470,8 @@ def test_ci_scenarios_run_as_two_shards_with_one_cache_saver():
         restore = ci_step(f"id: {cache_id}\n", "ci")
         assert "uses: actions/cache/restore@" in restore
         assert _upload_paths(save) == _upload_paths(restore)
+        if cache_id == "lkl-cache":
+            assert _upload_paths(restore) == ["build/lkl"]
         if cache_id == "apk-cache":
             assert _upload_paths(restore) == [
                 "build/deps/alpine-packages",
