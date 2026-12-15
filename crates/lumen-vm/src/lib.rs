@@ -535,6 +535,13 @@ pub struct VmLimits {
 impl VmLimits {
     /// No virtual-memory or data limit enforced.
     pub const UNLIMITED: Self = Self { rlimit_as: u64::MAX, rlimit_data_cur: u64::MAX, rlimit_data_max: u64::MAX };
+
+    fn check_data(self, bytes: u64) -> Result<(), VmError> {
+        // Linux may_expand_vm's Valgrind workaround permits growth to the
+        // hard limit when the soft limit is zero (brk checks separately).
+        let limit = if self.rlimit_data_cur == 0 { self.rlimit_data_max } else { self.rlimit_data_cur };
+        if bytes / PAGE_SIZE > limit / PAGE_SIZE { Err(VmError::NoMem) } else { Ok(()) }
+    }
 }
 
 /// Bounds of a process's user stack reservation `[bottom, USER_STACK_TOP)` and
@@ -769,17 +776,7 @@ impl VmaMap {
         }
         if check_data {
             let new_data = self.data_bytes().checked_add(net_add).ok_or(VmError::NoMem)?;
-            let new_data_pages = new_data / PAGE_SIZE;
-            if new_data_pages > limits.rlimit_data_cur / PAGE_SIZE {
-                // Linux v6.12 `mm/mmap.c::may_expand_vm` Valgrind workaround:
-                // soft `RLIMIT_DATA == 0` permits `mmap`/`mremap`/`mprotect`
-                // growth up to the hard limit while `brk` still refuses via
-                // `check_data_rlimit`.
-                let valgrind_ok = limits.rlimit_data_cur == 0 && new_data_pages <= limits.rlimit_data_max / PAGE_SIZE;
-                if !valgrind_ok {
-                    return Err(VmError::NoMem);
-                }
-            }
+            limits.check_data(new_data)?;
         }
         Ok(())
     }
@@ -813,6 +810,22 @@ impl VmaMap {
         backing: Backing,
         limits: VmLimits,
         stack: StackBounds,
+    ) -> Result<Mapped, VmError> {
+        self.map_with_limits_prepared(place, len, prot, backing, limits, stack, |_, _| Ok(()))
+    }
+
+    /// Run `prepare` on the chosen range after placement and limit checks.
+    /// An error leaves all VMAs intact, including any fixed-map target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_with_limits_prepared(
+        &mut self,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        backing: Backing,
+        limits: VmLimits,
+        stack: StackBounds,
+        prepare: impl FnOnce(u64, u64) -> Result<(), VmError>,
     ) -> Result<Mapped, VmError> {
         if matches!(backing, Backing::Special { kind, .. } if prot.write() || (kind == SpecialKind::Vvar && prot.exec()))
             || (backing.is_device() && prot.exec())
@@ -869,6 +882,7 @@ impl VmaMap {
 
         let vma = Vma { flags: crate::VmaFlags::NONE, start, end, prot, backing, stack: StackRole::None };
         self.check_expand(limits, stack, aligned_len, is_data_vma(&vma), replace)?;
+        prepare(start, end)?;
         let unmapped = if replace.is_some() { self.unmap_range_unchecked(start, end) } else { Vec::new() };
         self.insert_and_merge(vma);
         Ok(Mapped { start, end, unmapped })
@@ -970,7 +984,7 @@ impl VmaMap {
         len: u64,
         prot: Prot,
         limits: VmLimits,
-        stack: StackBounds,
+        _stack: StackBounds,
         allows: impl Fn(&Vma) -> bool,
     ) -> Result<(), VmError> {
         if !is_page_aligned(start) {
@@ -980,9 +994,14 @@ impl VmaMap {
             return Ok(());
         }
         let aligned_len = align_up_page(len).ok_or(VmError::InvalidRange)?;
-        let end = validate_user_range(start, aligned_len)?;
+        if !(USER_MIN..USER_MAX).contains(&start) {
+            return Err(VmError::InvalidRange);
+        }
+        let end = start.checked_add(aligned_len).ok_or(VmError::InvalidRange)?;
 
-        // Verify complete coverage with zero gaps and permissions before mutating anything.
+        // Check each VMA before considering a later hole (including the
+        // upper guard) or ceiling. Commit only after the entire walk passes.
+        let mut data_bytes = None;
         let mut covered = start;
         let mut to_update = Vec::new();
         for &vma in self.overlapping(start, end) {
@@ -999,34 +1018,20 @@ impl VmaMap {
             if prot.write() && matches!(vma.backing, Backing::File(fm) if !fm.may_write) {
                 return Err(VmError::Access);
             }
-            covered = covered.max(vma.end);
+            if limits.rlimit_data_cur != u64::MAX && !is_data_vma(&vma) && is_data_mapping(prot, vma.backing, vma.stack)
+            {
+                let bytes = data_bytes.get_or_insert_with(|| self.data_bytes());
+                *bytes += vma.end.min(end) - vma.start.max(start);
+                limits.check_data(*bytes)?;
+            }
+            covered = vma.end;
             to_update.push(vma);
+        }
+        if end > USER_MAX {
+            return Err(VmError::InvalidRange);
         }
         if covered < end {
             return Err(VmError::NoMem);
-        }
-
-        // Charge pages newly becoming data mappings against `RLIMIT_DATA`
-        // (Linux v6.12 `mm/mprotect.c::mprotect_fixup` -> `may_expand_vm`).
-        let mut added_data = 0u64;
-        for &vma in &to_update {
-            let mid_start = vma.start.max(start);
-            let mid_end = vma.end.min(end);
-            let new_vma = Vma {
-                flags: crate::VmaFlags::NONE,
-                start: mid_start,
-                end: mid_end,
-                prot,
-                backing: vma.backing,
-                stack: vma.stack,
-            };
-            if is_data_vma(&new_vma) && !is_data_vma(&vma) {
-                added_data = added_data.saturating_add(mid_end - mid_start);
-            }
-        }
-        if added_data > 0 {
-            let data_only = VmLimits { rlimit_as: u64::MAX, ..limits };
-            self.check_expand(data_only, stack, added_data, true, None)?;
         }
 
         for vma in &to_update {
@@ -2930,6 +2935,14 @@ mod device_tests {
             assert_eq!(b0.advance(u64::MAX).unwrap().advance(1), None);
             assert!(!is_data_mapping(RW, b0, StackRole::None));
 
+            let mut aliases = VmaMap::new();
+            for addr in [base, base + P] {
+                aliases.map(MapPlace::Fixed(addr), P, RW, b0).unwrap();
+            }
+            assert_eq!(aliases.len(), 2);
+            assert_eq!(aliases.find(base + P).unwrap().start, base + P);
+            assert_eq!(aliases.find(base + P).unwrap().backing, b0);
+
             // Contiguous adjacent device VMAs for the exact same object never merge.
             map.map(MapPlace::FixedNoReplace(base), 2 * P, RW, b0).unwrap();
             map.map(MapPlace::FixedNoReplace(base + 2 * P), 2 * P, RW, b1).unwrap();
@@ -3022,6 +3035,44 @@ mod device_tests {
             );
             assert_eq!(map, before);
         }
+
+        let allows = |v: &Vma| !v.backing.is_device();
+        map.map(MapPlace::Fixed(USER_MAX - P), P, Prot::READ, dev).unwrap();
+        assert_eq!(
+            map.protect_with_limits_if(USER_MAX - P, 2 * P, RW, VmLimits::UNLIMITED, StackBounds::EMPTY, allows),
+            Err(VmError::Access)
+        );
+        map.map(MapPlace::Fixed(base - P), P, Prot::READ, Backing::Anonymous).unwrap();
+        let before = map.clone();
+        let exhausted = VmLimits { rlimit_data_cur: 0, rlimit_data_max: 0, ..VmLimits::UNLIMITED };
+        for (limits, error) in [(exhausted, VmError::NoMem), (VmLimits::UNLIMITED, VmError::Access)] {
+            assert_eq!(map.protect_with_limits_if(base - P, 2 * P, RW, limits, StackBounds::EMPTY, allows), Err(error));
+            assert_eq!(map, before);
+        }
+    }
+
+    #[test]
+    fn device_map_preparation_precedes_fixed_displacement() {
+        let mut map = VmaMap::new();
+        let dev = Backing::Device { object: 1, kind: DeviceKind::DmaBlock, offset: 0 };
+        map.map(MapPlace::Fixed(USER_MIN), P, RW, Backing::Anonymous).unwrap();
+        let before = map.clone();
+        assert_eq!(
+            map.map_with_limits_prepared(
+                MapPlace::Fixed(USER_MIN),
+                P + 1,
+                RW,
+                dev,
+                VmLimits::UNLIMITED,
+                StackBounds::EMPTY,
+                |start, end| {
+                    assert_eq!((start, end), (USER_MIN, USER_MIN + 2 * P));
+                    Err(VmError::NoMem)
+                }
+            ),
+            Err(VmError::NoMem)
+        );
+        assert_eq!(map, before);
     }
 
     #[test]

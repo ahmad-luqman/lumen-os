@@ -243,15 +243,7 @@ pub struct Attrs {
 
 impl Attrs {
     /// Kernel code: read and execute.
-    pub const CODE: Attrs = Attrs {
-        writable: false,
-        executable: true,
-        user: false,
-        present: true,
-        shared: false,
-        device: false,
-        cache: Cache::WriteBack,
-    };
+    pub const CODE: Attrs = Attrs { executable: true, ..Self::RODATA };
     /// Kernel read-only data.
     pub const RODATA: Attrs = Attrs {
         writable: false,
@@ -263,77 +255,21 @@ impl Attrs {
         cache: Cache::WriteBack,
     };
     /// Kernel read-write data.
-    pub const DATA: Attrs = Attrs {
-        writable: true,
-        executable: false,
-        user: false,
-        present: true,
-        shared: false,
-        device: false,
-        cache: Cache::WriteBack,
-    };
+    pub const DATA: Attrs = Attrs { writable: true, ..Self::RODATA };
     /// Device registers: read-write, uncached.
-    pub const MMIO: Attrs = Attrs {
-        writable: true,
-        executable: false,
-        user: false,
-        present: true,
-        shared: false,
-        device: false,
-        cache: Cache::Uncached,
-    };
+    pub const MMIO: Attrs = Attrs { cache: Cache::Uncached, ..Self::DATA };
     /// A framebuffer: read-write, write-combining.
-    pub const FRAMEBUFFER: Attrs = Attrs {
-        writable: true,
-        executable: false,
-        user: false,
-        present: true,
-        shared: false,
-        device: false,
-        cache: Cache::WriteCombining,
-    };
+    pub const FRAMEBUFFER: Attrs = Attrs { cache: Cache::WriteCombining, ..Self::DATA };
 
     /// User `PROT_NONE`: non-present (`PRESENT = 0`, `PTE_PROTNONE = 1`) so
     /// hardware faults on access while preserving the underlying physical frame.
-    pub const USER_NONE: Attrs = Attrs {
-        writable: false,
-        executable: false,
-        user: true,
-        present: false,
-        shared: false,
-        device: false,
-        cache: Cache::WriteBack,
-    };
+    pub const USER_NONE: Attrs = Attrs { present: false, ..Self::USER_RO };
     /// User read-only data (`PROT_READ`).
-    pub const USER_RO: Attrs = Attrs {
-        writable: false,
-        executable: false,
-        user: true,
-        present: true,
-        shared: false,
-        device: false,
-        cache: Cache::WriteBack,
-    };
+    pub const USER_RO: Attrs = Attrs { user: true, ..Self::RODATA };
     /// User read-write data (`PROT_READ | PROT_WRITE`).
-    pub const USER_RW: Attrs = Attrs {
-        writable: true,
-        executable: false,
-        user: true,
-        present: true,
-        shared: false,
-        device: false,
-        cache: Cache::WriteBack,
-    };
+    pub const USER_RW: Attrs = Attrs { writable: true, ..Self::USER_RO };
     /// User read-execute code (`PROT_READ | PROT_EXEC`).
-    pub const USER_RX: Attrs = Attrs {
-        writable: false,
-        executable: true,
-        user: true,
-        present: true,
-        shared: false,
-        device: false,
-        cache: Cache::WriteBack,
-    };
+    pub const USER_RX: Attrs = Attrs { executable: true, ..Self::USER_RO };
 
     /// Build user-mode page attributes from Linux `PROT_READ`/`PROT_WRITE`/
     /// `PROT_EXEC` flags.
@@ -345,15 +281,7 @@ impl Attrs {
         if !readable && !writable && !executable {
             Self::USER_NONE
         } else {
-            Attrs {
-                writable,
-                executable,
-                user: true,
-                present: true,
-                shared: false,
-                device: false,
-                cache: Cache::WriteBack,
-            }
+            Attrs { writable, executable, ..Self::USER_RO }
         }
     }
 
@@ -653,36 +581,18 @@ impl PathRights {
         }
     }
 
-    /// The mapping of the page starting at `virt` that present leaf `e` (of
-    /// `size`) maps, with these rights combined with `e`'s.
+    /// Present and PROT_NONE leaves retain the same frame, ownership and
+    /// cache metadata. Only a present leaf grants access.
     fn leaf(self, virt: VirtAddr, e: Entry, size: PageSize) -> Mapping {
         let rights = self.and(e);
+        let present = e.is_present();
         Mapping {
             virt,
             phys: e.page(size),
             size,
-            present: true,
-            writable: rights.writable,
-            executable: rights.executable,
-            user: rights.user,
-            shared: e.has(PTE_SHARED),
-            device: e.has(PTE_DEVICE),
-            dirty: e.has(DIRTY),
-            pat_slot: e.pat_slot(size),
-        }
-    }
-
-    /// A `PROT_NONE` leaf (`PRESENT = 0`, `PTE_PROTNONE = 1`) preserving its
-    /// backing physical frame.
-    fn prot_none_leaf(self, virt: VirtAddr, e: Entry, size: PageSize) -> Mapping {
-        let rights = self.and(e);
-        Mapping {
-            virt,
-            phys: e.page(size),
-            size,
-            present: false,
-            writable: false,
-            executable: false,
+            present,
+            writable: present && rights.writable,
+            executable: present && rights.executable,
             user: rights.user,
             shared: e.has(PTE_SHARED),
             device: e.has(PTE_DEVICE),
@@ -758,7 +668,7 @@ pub fn walk(mem: &impl TableMemory, root: PhysFrame, virt: VirtAddr) -> Walk {
             if entry.is_prot_none()
                 && let Some(size) = entry.page_size(level)
             {
-                w.end = WalkEnd::ProtNone(rights.prot_none_leaf(virt.align_down(size.bytes()), entry, size));
+                w.end = WalkEnd::ProtNone(rights.leaf(virt.align_down(size.bytes()), entry, size));
                 return w;
             }
             w.end = WalkEnd::NotPresent(level);
@@ -828,21 +738,56 @@ pub fn map(
     if !virt.is_aligned(size.bytes()) || !phys.start().is_aligned(size.bytes()) {
         return Err(MapError::Misaligned);
     }
-    if attrs.user() && !virt.is_lower_half() {
+    let level = size.level();
+    let table = ensure_leaf_table(mem, root, virt, level, attrs.user())?;
+    let index = level.index_of(virt);
+    let entry = Entry(mem.read(table, index).ok_or(MapError::Unreadable(table))?);
+    if entry.is_present() || entry.is_prot_none() {
+        return Err(MapError::AlreadyMapped);
+    }
+    mem.write(table, index, attrs.leaf(phys, size));
+    Ok(())
+}
+
+/// Ensure every 4 KiB user leaf in the page-aligned range has a table.
+/// Existing leaves (including PROT_NONE) are untouched, even on failure.
+/// Successfully linked tables remain available for subsequent mappings.
+pub fn prepare_user_tables(
+    mem: &mut impl TableMemoryMut,
+    root: PhysFrame,
+    range: core::ops::Range<u64>,
+) -> Result<(), MapError> {
+    if !range.start.is_multiple_of(Level::L1.span()) || !range.end.is_multiple_of(Level::L1.span()) {
+        return Err(MapError::Misaligned);
+    }
+    if range.is_empty() {
+        return Ok(());
+    }
+    if !VirtAddr::new(range.end - 1).is_some_and(|va| va.is_lower_half()) {
         return Err(MapError::UserInUpperHalf);
     }
-    let user_table = attrs.user() && virt.is_lower_half();
+    let span = Level::L2.span();
+    for addr in ((range.start & !(span - 1))..range.end).step_by(span as usize) {
+        let va = VirtAddr::new(addr).ok_or(MapError::UserInUpperHalf)?;
+        ensure_leaf_table(mem, root, va, Level::L1, true)?;
+    }
+    Ok(())
+}
+
+fn ensure_leaf_table(
+    mem: &mut impl TableMemoryMut,
+    root: PhysFrame,
+    virt: VirtAddr,
+    target: Level,
+    user_table: bool,
+) -> Result<PhysFrame, MapError> {
+    if user_table && !virt.is_lower_half() {
+        return Err(MapError::UserInUpperHalf);
+    }
     let (mut table, mut level) = (root, Level::L4);
-    loop {
+    while level != target {
         let index = level.index_of(virt);
         let entry = Entry(mem.read(table, index).ok_or(MapError::Unreadable(table))?);
-        if level == size.level() {
-            if entry.is_present() || entry.is_prot_none() {
-                return Err(MapError::AlreadyMapped);
-            }
-            mem.write(table, index, attrs.leaf(phys, size));
-            return Ok(());
-        }
         table = if !entry.is_present() {
             if entry.is_prot_none() && entry.is_leaf(level) {
                 return Err(MapError::AlreadyMapped);
@@ -860,6 +805,7 @@ pub fn map(
         };
         level = level.below().expect("the leaf level is L1 at the lowest");
     }
+    Ok(table)
 }
 
 /// Ensure kernel upper-half L4 entry `slot` (`256..512`) points to a present
@@ -1103,7 +1049,7 @@ pub fn for_each_leaf_in(
                     if entry.is_prot_none()
                         && let Some(size) = entry.page_size(level)
                     {
-                        (self.f)(rights.prot_none_leaf(canonical(base), entry, size));
+                        (self.f)(rights.leaf(canonical(base), entry, size));
                     }
                     continue;
                 }
@@ -1435,6 +1381,26 @@ mod tests {
         m.allocs_left = 1; // the two tables from the failed attempt are reused
         map(&mut m, root, v(KERNEL), f(0x5000), PageSize::Size4K, Attrs::DATA).unwrap();
         assert_eq!(translate(&m, root, v(KERNEL)), Some(p(0x5000)));
+    }
+
+    #[test]
+    fn preparing_user_tables_preserves_old_leaves_and_reserves_across_boundaries() {
+        let (mut m, root) = FakeMem::new();
+        let boundary = Level::L2.span();
+        let page = Level::L1.span();
+        let first = boundary - page;
+        let range = first..boundary + page;
+        map(&mut m, root, v(first), f(0), PageSize::Size4K, Attrs::USER_NONE).unwrap();
+        m.allocs_left = 0;
+        assert_eq!(prepare_user_tables(&mut m, root, range.clone()), Err(MapError::OutOfMemory));
+        assert_eq!(walk(&m, root, v(first)).prot_none_mapping().unwrap().phys, f(0));
+        m.allocs_left = 1;
+        prepare_user_tables(&mut m, root, range).unwrap();
+        assert_eq!(m.allocs_left, 0);
+        assert_eq!(unmap(&mut m, root, v(first)).unwrap().phys, f(0));
+        for addr in [first, boundary] {
+            map(&mut m, root, v(addr), f(addr), PageSize::Size4K, Attrs::USER_RW).unwrap();
+        }
     }
 
     #[test]
@@ -2029,6 +1995,7 @@ mod tests {
             let frame = f(0x80_0000);
             let attrs = Attrs::USER_RW.with_user_cache(cache).with_device(true);
             assert!(attrs.device() && !attrs.shared() && attrs.cache() == cache);
+            assert_eq!(attrs.with_device(false).leaf(frame, PageSize::Size4K) & (1 << 11), 0);
             map(&mut m, root, va, frame, PageSize::Size4K, attrs).unwrap();
 
             let w = walk(&m, root, va);

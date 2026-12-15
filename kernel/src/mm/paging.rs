@@ -528,7 +528,7 @@ pub unsafe fn map_user_page(root: PhysFrame, virt: VirtAddr, phys: PhysFrame, at
 static FAIL_TABLE_ROOT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Fail table allocation for this root and refuse heap allocations on the
-/// calling thread from that point through the end of rollback.
+/// calling thread from that point until the mapping attempt returns.
 #[cfg(feature = "ktest")]
 pub(super) fn fail_user_table_alloc<R>(root: PhysFrame, f: impl FnOnce() -> R) -> R {
     FAIL_TABLE_ROOT.store(root.as_u64(), Ordering::Release);
@@ -538,7 +538,35 @@ pub(super) fn fail_user_table_alloc<R>(root: PhysFrame, f: impl FnOnce() -> R) -
     result
 }
 
-/// Map a user leaf, charging each allocated intermediate table to `tables`.
+fn user_table_memory(_root: PhysFrame, charges: &lumen_proc::budget::PageCharges) -> impl TableMemoryMut + '_ {
+    AllocatingHhdm(move || {
+        #[cfg(feature = "ktest")]
+        if FAIL_TABLE_ROOT.load(Ordering::Acquire) == _root.as_u64() {
+            super::heap::refuse_from(1);
+            return None;
+        }
+        let table = frame::alloc_zeroed()?;
+        charges.table_allocated();
+        Some(table)
+    })
+}
+
+/// Prepare all intermediate tables without changing any user leaves.
+/// As for a normal map, linked tables remain charged even after failure.
+///
+/// # Safety
+/// The caller holds exclusive write access to the lower half of this
+/// user root, and supplies its own page charges and a validated user range.
+pub(super) unsafe fn prepare_user_tables(
+    root: PhysFrame,
+    range: core::ops::Range<u64>,
+    charges: &lumen_proc::budget::PageCharges,
+) -> Result<(), MapError> {
+    assert_ne!(root, kernel_root());
+    pt::prepare_user_tables(&mut user_table_memory(root, charges), root, range)
+}
+
+/// Map a user leaf, charging each allocated intermediate table to `charges`.
 /// Failed maps retain and charge any tables already linked into the hierarchy.
 ///
 /// # Safety
@@ -566,16 +594,7 @@ pub(in crate::mm) unsafe fn map_user_page_counted(
     assert_ne!(root, kernel_root());
     assert!(attrs.user());
     assert!(!(attrs.shared() && attrs.device()), "a user leaf cannot be both PTE_SHARED and PTE_DEVICE");
-    let mut mem = AllocatingHhdm(|| {
-        #[cfg(feature = "ktest")]
-        if FAIL_TABLE_ROOT.load(Ordering::Acquire) == root.as_u64() {
-            super::heap::refuse_from(1);
-            return None;
-        }
-        let table = frame::alloc_zeroed()?;
-        charges.table_allocated();
-        Some(table)
-    });
+    let mut mem = user_table_memory(root, charges);
     pt::map(&mut mem, root, virt, phys, PageSize::Size4K, attrs)
 }
 
@@ -1107,7 +1126,11 @@ pub(super) unsafe fn set_test_bar_uncached(first: PhysFrame, uncached: bool) {
     // SAFETY: no pages are given back with this generation. The former
     // memory type has been removed from the shared kernel tables.
     let generation = unsafe { tlb::retire() };
-    assert_eq!(tlb::sync(generation.get()), tlb::Synced::Done);
+    // A delayed vCPU can miss a sync deadline. Only completed retirement
+    // permits using the new cache type or returning the run to the allocator.
+    while tlb::sync(generation.get()) != tlb::Synced::Done {
+        crate::sched::yield_now();
+    }
 }
 
 /// Walk `virt` through the active page tables. Takes no lock.

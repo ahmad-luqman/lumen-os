@@ -344,19 +344,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mm/user_vm.rs` owns device-backed mappings (#734, X3a). `mm/mod.rs`
   re-exports `DeviceObject`, `DevicePage` and `DeviceHandle`. The unsafe
   `DeviceObject` contract covers frame ownership, stable page identity and
-  cache types. The private 10c `DEVICE_OBJECTS` registry holds objects
-  through shootdown. `AddressSpace::mmap_device` and `mmap_device_with_limits`
-  use `device_pages` to validate each page once before fixed replacement.
+  cache types. The private 10c `DEVICE_OBJECTS` registry (`DeviceRegistry`)
+  indexes live registrations by ID and Arc data pointer, fixes the access
+  ceiling and retains objects through shootdown. `AddressSpace::mmap_device`
+  and `mmap_device_with_limits` use `device_pages` for one lookup per page,
+  then `paging::prepare_user_tables` before fixed replacement.
   `has_device_mappings` reports live device VMAs. Each VMA takes one
   `DeviceUseRef` at mmap, fork or split (`munmap`, `mprotect`, `MAP_FIXED`,
   `mremap` fixed destination, `MADV_DONTFORK`) and releases it after
   shootdown. `mprotect` and `fork_copy` preserve UC/WB on `PTE_DEVICE` leaves.
-  Device sources reject `mremap` and discarding advice with `EINVAL`.
-  `mlock`, `mlockall` and `MCL_FUTURE` skip device VMAs. Shared futexes use
+  Device sources reject `mremap` and follow VM_IO | VM_PFNMAP advice
+  restrictions. `mlock` and MCL_CURRENT include device VMAs in limit checks,
+  then skip them for locking. MCL_FUTURE skips them too. Shared futexes use
   `FutexKey::Device`. Device pages contribute to `statm.size` only, outside
   `resident` and `shared`. The `*device*` ktests use `TestDeviceObject`,
   `paging::set_test_bar_uncached` for the fake BAR's owned HHDM run and
-  `paging::fail_user_table_alloc` for allocation-free rollback.
+  `paging::fail_user_table_alloc` to verify fixed targets survive table OOM.
   Permanent special frames, vDSO layout/auxv integration,
   counted read-only mappings and split-offset refaults (#718); `Backing::Special`
   never coalesces and restricts protection/remapping. `linux::exec` registers
@@ -1666,7 +1669,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   regression coverage. The first-34-LBA fixture is real sgdisk 1.0.10 output.
 
 - `crates/lumen-mm`: frame-allocator logic (bitmap), typed addresses, the
-  page-table format and mapper (`PTE_DEVICE` bit 11, `Attrs::with_device`/
+  page-table format and mapper (`prepare_user_tables` reserves intermediate
+  tables without touching user leaves, `PTE_DEVICE` bit 11, `Attrs::with_device`/
   `with_user_cache` UC/WB preserved by `Attrs::leaf`/`protect`, `Mapping::device`,
   `Entry::is_device`, `ProtectError::InvalidAttrs` before any writes, #734; host-tested, incl. a model comparison), the
   window tokens that confine `paging::map` (`Window::join`), and the
@@ -1701,7 +1705,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   device (`Backing::Device { object, kind: DeviceKind { Bar|DmaBlock|MsixShadow }, offset }`,
   never coalescing, refusing `PROT_EXEC` and `mremap`, `allows_discard() == false`,
   single-flag `set_flag(LOCKED)` skipping without splitting,
-  `protect_with_limits_if` checking ceilings and holes in address order,
+  `map_with_limits_prepared` preparing placement before displacement,
+  `protect_with_limits_if` checking holes, ceilings and limits in address order,
   shared `/proc/<pid>/maps` lines, #734), or
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`; #656's `open_id`
   prevents distinct descriptions and their mounts merging across splits/remaps), the `VmaMap` (sorted
