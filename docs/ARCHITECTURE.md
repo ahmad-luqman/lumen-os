@@ -7092,15 +7092,17 @@ added and 60 removed. BAR teardown, binary handshake output and failure
 diagnostics bring the scope to about 550 added and 80 removed.
 
 **The build.**
-- **Where it runs.** A `lkl.yml` workflow runs on pushes to `main` that
-  change `tools/lkl/**` or `tools/lkl.lock`, and by hand. It has
-  `contents: write` and runs in the pinned builder. If a release with that
-  tag already exists, it does nothing.
+- **Where it runs.** `lkl.yml` runs on pushes to `main` that change
+  `tools/lkl/**` or `tools/lkl.lock`, and on manual dispatch. PRs that
+  change those paths, the rootfs script, the LKL scenarios or the workflow
+  trigger a read-only run. If the tag is unpublished, the workflow builds
+  the archive in the pinned builder and runs both guest scenarios.
 - **What it builds:** `lkl-boot`, `lkl-disk`, `lkl-disk-vfio-pci` and
   `lkl-kunit`.
 - **What it publishes.** The workflow publishes the binaries and source
-  bundle under the tag from `tools/lkl/lock.py tag`. Publication follows on
-  `main` after merge and requires both guest scenarios to pass.
+  bundle under the tag from `tools/lkl/lock.py tag`. Only the `publish` job
+  receives `contents: write`. It runs on `main` after both guest scenarios
+  pass and never runs on PRs.
 - **Pinning the asset.** The lead or CI builds the archive reproducibly.
   The same PR that changes the inputs records its sha256 in `[asset]`.
   CI checks the archive against that pin before running the scenarios.

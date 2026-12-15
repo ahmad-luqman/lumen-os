@@ -82,19 +82,11 @@ def cli(tools: Path, *args, check=True):
     )
 
 
-def test_github_release_tag(tools):
-    tag = cli(tools, "tag").stdout.strip()
-    assert re.fullmatch(r"lkl-[0-9a-f]{64}", tag)
-    assert not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", tag)
-
-
 def test_input_only_tag(tools):
     path = tools / "lkl.lock"
     inputs = tomllib.loads(path.read_text())["inputs"]
-    expected = cli(tools, "tag").stdout.strip()
-    assert expected.removeprefix("lkl-") == digest(
-        json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
-    )
+    expected = "lkl-" + digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
+    assert cli(tools, "tag").stdout.strip() == expected
     before = cli(tools, "inputs").stdout
     assert tomllib.loads(before) == {"inputs": inputs}
     path.write_text(
@@ -395,6 +387,50 @@ def test_stage_rejects_corruption_and_symlinks(tmp_path):
     assert not list(dest.iterdir())
 
 
+RELEASE_TAG = "lkl-" + digest(b"inputs")
+
+
+def workflow_script(needle, job, workflow="ci.yml"):
+    step = ci_step(needle, job, workflow)
+    return textwrap.dedent(step.split("run: |\n", 1)[1])
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_lkl_release_check(tmp_path, exists):
+    script = workflow_script("id: pin", "build", "lkl.yml")
+    stubs = """
+    uv() { echo "$EXPECTED"; }
+    gh() { [[ "$1" == api ]] || exit 2; echo "$LISTED"; }
+    """
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "EXPECTED": RELEASE_TAG,
+        "LISTED": RELEASE_TAG if exists else RELEASE_TAG.removeprefix("lkl-"),
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": "output",
+    }
+    subprocess.run(["/bin/bash", "-ec", stubs + script], cwd=tmp_path, env=env, check=True)
+    outputs = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert outputs["tag"] == RELEASE_TAG
+    assert (outputs.get("exists") == "true") == exists
+
+
+def test_lkl_release_create(tmp_path):
+    script = workflow_script("gh release create", "publish", "lkl.yml")
+    stubs = """
+    sha256sum() { echo checksum; }
+    tee() { :; }
+    gh() { printf '%s\\n' "$@" > args; }
+    """
+    subprocess.run(
+        ["/bin/bash", "-ec", stubs + script],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "TAG": RELEASE_TAG},
+        check=True,
+    )
+    assert (tmp_path / "args").read_text().splitlines()[:3] == ["release", "create", RELEASE_TAG]
+
+
 @pytest.mark.parametrize(
     ("status", "fetch_exit", "target", "success"),
     [
@@ -405,20 +441,29 @@ def test_stage_rejects_corruption_and_symlinks(tmp_path):
     ],
 )
 def test_ci_builds_only_unpublished_releases(tmp_path, status, fetch_exit, target, success):
-    step = ci_step("id: lkl-fetch\n", "ci")
-    script = textwrap.dedent(step.split("run: |\n", 1)[1])
+    script = workflow_script("id: lkl-fetch\n", "ci")
     # Run the actual conditional with only shell functions on the search path.
     stubs = """
-    uv() { echo tag; }
-    curl() { [[ "$*" == *"/releases/tags/tag"* ]] || exit 2; echo "$STATUS"; }
+    uv() { echo "$TAG"; }
+    curl() { echo "${!#}" > url; echo "$STATUS"; }
     make() { echo "$1" >> calls; if [[ "$1" == deps-lkl ]]; then return "$FETCH_EXIT"; fi; }
     """
     result = subprocess.run(
         ["/bin/bash", "-e", "-c", stubs + script],
         cwd=tmp_path,
-        env={"PATH": str(tmp_path), "STATUS": str(status), "FETCH_EXIT": str(fetch_exit)},
+        env={
+            "PATH": str(tmp_path),
+            "STATUS": str(status),
+            "FETCH_EXIT": str(fetch_exit),
+            "TAG": RELEASE_TAG,
+            "GITHUB_API_URL": "https://api.github.com",
+            "GITHUB_REPOSITORY": "owner/lumen",
+        },
         check=False,
     )
+    assert (tmp_path / "url").read_text().splitlines() == [
+        f"https://api.github.com/repos/owner/lumen/releases/tags/{RELEASE_TAG}"
+    ]
     calls = tmp_path / "calls"
     assert (calls.read_text().strip() if calls.exists() else "") == target
     assert (result.returncode == 0) == success
@@ -465,6 +510,9 @@ def test_image_requires_current_release_and_executables(tmp_path, monkeypatch, r
         prepare(tmp_path)
     modes["RELEASE"] = "100644"
     assert prepare(tmp_path) == image
+    marker = identity.removeprefix("lkl-")
+    with pytest.raises(unavailable, match="run make rootfs-lkl"):
+        prepare(tmp_path)
     for field in identity.split():
         marker = identity.replace(field, digest(b"changed"))
         with pytest.raises(unavailable, match="run make rootfs-lkl"):

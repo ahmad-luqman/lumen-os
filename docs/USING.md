@@ -818,12 +818,11 @@ inside Linux, including on macOS. After editing the patch or build inputs,
 refresh the file hashes and build twice to confirm identical SHA-256 values.
 
 ```bash
-uv run --frozen python tools/lkl/lock.py refresh
-tag=$(uv run --frozen python tools/lkl/lock.py tag)
-make lkl-build
-shasum -a 256 "build/lkl/$tag/lkl.tar.gz"
-make lkl-build
-shasum -a 256 "build/lkl/$tag/lkl.tar.gz"
+tag=$(uv run --frozen python tools/lkl/lock.py refresh) &&
+  make lkl-build &&
+  shasum -a 256 "build/lkl/$tag/lkl.tar.gz" &&
+  make lkl-build &&
+  shasum -a 256 "build/lkl/$tag/lkl.tar.gz"
 ```
 
 Record the matching digest as `[asset].sha256` in `tools/lkl.lock` **before**
