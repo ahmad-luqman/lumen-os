@@ -245,7 +245,8 @@ def test_every_turns_every_device_on():
         # read-only option on blk; rng_rate and rng_no_msix: changes to rng;
         # restrict/services: networking policy and fixture-specific forwards.
         # *_model choose models; nvme_writable chooses NVMe write access;
-        # they do not turn devices on.
+        # they do not turn devices on. passthrough_nvme/passthrough_key take
+        # a device away from native probing (#733), so every() leaves them off.
         if f.name in (
             "blk_image",
             "blk_model",
@@ -257,6 +258,8 @@ def test_every_turns_every_device_on():
             "restrict",
             "services",
             "nvme_writable",
+            "passthrough_nvme",
+            "passthrough_key",
         ):
             continue
         assert getattr(every, f.name) != f.default, f.name

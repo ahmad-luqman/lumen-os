@@ -194,7 +194,8 @@ tests (for example `lumen-elf`, the symbol-table reader).
    each`, section 6, "Terminal"; log
    lines before it are on serial only), the PS/2 keyboard (`INFO  kbd: PS/2 keyboard
    on ISA IRQ 1 ...`, section 6, "Keyboard"), the drivers (`drivers::probe_all`:
-   each PCI function offered to the driver table, `INFO  drivers: <n>
+   each PCI function except those claimed or quarantined for passthrough
+   offered to the driver table, `INFO  drivers: <n>
    bound, ... (<rows> driver rows)`, section 7), the randomness sources
    (`INFO  rng: sources: RDRAND, virtio-rng`, or `INFO  rng: no
    randomness source ...`: section 7, "Randomness"), then `boot complete`, then the boot timeline
@@ -3245,8 +3246,11 @@ pub struct Driver {
   (guarded) at the end of boot, after the scheduler and the clocks (a
   driver may wait or start a thread) and before the shells, and is the
   only caller of `pci::claim(addr, driver) -> Result<DeviceResources,
-  ClaimError>` at boot (ktests claim devices no driver takes). It offers
-  each device to the matching rows in order, until one doesn't decline it.
+  ClaimError>` at boot (ktests claim devices no driver takes). It skips
+  `Binding::Passthrough` functions, including quarantined ones (#733).
+  Their `lspci` driver column reads `passthrough (noiommu-<n>)` or
+  `passthrough (quarantined: <why>)`. It offers each remaining device
+  to the matching rows in order, until one doesn't decline it.
   The claim is **once per claim**, whoever asks: the function's slot in
   the registry goes from free to probing under the registry's lock (with
   the command register to restore), and a second claim is
@@ -5565,7 +5569,7 @@ byte 4096). What is read:
 
 ```rust
 pub struct DmaRun { /* phys, virt (HHDM), pages, owner; private */ }
-pub enum DmaOwner { Device(PciAddr), CpuOnly }
+pub enum DmaOwner { Device(PciAddr), CpuOnly, Passthrough }
 impl DmaRun {
     pub fn alloc(pages: usize, limit: DmaLimit, owner: DmaOwner) -> Result<DmaRun, DmaError>; // zeroed, contiguous, page-aligned
     pub fn phys(&self) -> u64;
@@ -5584,6 +5588,8 @@ pub enum DmaError { ZeroPages, NoMemory, NoMemoryBelowLimit, TableFull }
   - `CpuOnly` is for a run no device sees, and for virtio's runs.
     `virtio-drivers` frees a run only after its completion or after the
     transport's reset (`virtio.rs`'s drop-order rule).
+  - `Passthrough` owns the shared boot block (#733). An unfinished drop
+    retains the frames and the slot. Quarantine leaks the block.
 - **The normal free.** The driver calls `device_done` when the device holds
   no reference to the run: after the completion that returned it (a
   per-command buffer, an NVMe PRP list, an xHCI transfer buffer), or after
@@ -5614,11 +5620,11 @@ pub enum DmaError { ZeroPages, NoMemory, NoMemoryBelowLimit, TableFull }
   exclusive end of the run (edu uses `1 << 28`). `Below4G` uses a new
   `frame::alloc_contiguous_below(count, align, limit)` (first-fit from the
   bottom, so it fails only when no low run exists).
-- **Accounting.** mm::dma keeps a fixed table of live runs, `RUNS` (256,
-  virtio's, reserved for `CpuOnly`) plus 256 reserved for native `Device`
-  drivers, so leaked native runs cannot starve virtio. Each run is tagged with the probe
-  `Attempt` that made it, so `drivers::probe_with`'s "outstanding runs"
-  warning counts native runs too.
+- **Accounting.** `mm::dma` keeps a fixed table of live runs, `RUNS`.
+  It reserves 256 slots for `CpuOnly` (virtio), 256 for native `Device`
+  drivers and one for `Passthrough`. Each owner has an independent
+  budget. Runs allocated during a probe carry its `Attempt`, so
+  `drivers::probe_with`'s "outstanding runs" warning counts native runs too.
   - **What moves.** `Attempt`, `begin_probe`, `end_probe` and the counts
     move to `mm::dma`.
   - **What virtio keeps.** Its `TABLE` (bounce runs from `share`, freed by
@@ -6518,9 +6524,15 @@ for example `lumen.passthrough=0000:00:05.0@1b36:0010`.
   through (see "Harness").
 
 **Claim.** `pci::claim_passthrough` is a new claim mode:
-- Its first act, through config space alone, is to clear Bus Master and read
-  it back. Then it maps the BARs and reads the capabilities as `claim` does,
-  so a failure anywhere after that leaves a function that can't issue DMA.
+- Read-only inspection checks the policy above. Only a policy refusal
+  returns the function to native probing.
+- The first **write** clears Bus Master, followed by a readback. Even if
+  COMMAND reads as all ones, the kernel tries to write zero and reads back,
+  keeping the function quarantined. A failed readback cannot prove DMA has
+  stopped.
+- After a successful disable the kernel revalidates the capabilities and
+  BAR snapshot before mapping the BARs. Read failures and changes during
+  revalidation quarantine the function.
 - It never sets Bus Master. Firmware may have left the function running
   (queues, MSI), so the claim then does the same steps as release (below):
   1. Bus Master off, read back.
@@ -6699,11 +6711,17 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
     - `start` and `start + count` are within the index's count, without
       overflow, by Linux's own rules (`start=8, count=0` on an 8-vector
       index is `-EINVAL`);
-    - one action and one data type.
+    - one action and one data type, with one byte per `DATA_BOOL` entry;
+    - after validating the header, copy the payload before dispatching the
+      action or checking active state. An inaccessible payload gives
+      `-EFAULT` even for a mask request or an attempt to grow an active index.
   - **Accepted:**
-    - `TRIGGER | DATA_EVENTFD`: binds `start..start+count`, and `-1` leaves
-      an entry unbound.
-      - The first bind sets the active size to `start + count`.
+    - `TRIGGER | DATA_EVENTFD` binds `start..start+count`. Any negative
+      descriptor leaves an entry unbound. Descriptor 0 is valid.
+      - The first bind sets the active size to `start + count`. With
+        `count=0` and a valid positive `start=n`, inactive MSI-X enables
+        n vectors with no bindings. An initial size of zero is invalid.
+        On the active index a zero-count bind succeeds without changes.
       - Later binds may change entries inside that size but not grow it:
         `NORESIZE` means growing needs a disable first. Entries outside the
         range keep their bindings.

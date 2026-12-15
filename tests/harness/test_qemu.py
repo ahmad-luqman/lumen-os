@@ -1185,3 +1185,63 @@ def test_nvme_writable_native_without_disk(monkeypatch, boot, tmp_path):
     monkeypatch.setitem(boot.__globals__, "Machine", machine)
     boot()
     assert machine.call_args.args[0] == iso
+
+
+def test_passthrough_rejects_nvme_root(monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    with pytest.raises(ValueError, match="NVMe root"):
+        Devices(passthrough_nvme=True, blk_model="nvme")
+    with pytest.raises(ValueError, match="passthrough_key"):
+        Devices(passthrough_nvme=True, passthrough_key="typo")
+    with pytest.raises(ValueError, match="passthrough_key"):
+        Devices().passthrough_cmdline("lumen.passthrough=0000:00:02.0@1b36:0010")
+    options = opts(blk_image=Path("root"), passthrough_image=Path("pt"))
+    monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
+    with pytest.raises(ValueError, match="NVMe root"):
+        Devices(passthrough_nvme=True)
+    # The effective profile can change between construction and launch.
+    with pytest.raises(ValueError, match="NVMe root"):
+        qemu.device_args(options)
+
+
+def test_passthrough_keys_and_memory(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    assert Devices().passthrough_cmdline(None) is None
+    for key, value in {
+        "match": "0000:00:10.0@1b36:0010",
+        "wrong-id": "0000:00:10.0@1b36:0011",
+        "wrong-bdf": "0000:00:11.0@1b36:0010",
+        "omit": None,
+    }.items():
+        d = Devices(passthrough_nvme=True, passthrough_key=key)
+        prefix = "lumen.passthrough_mem=512"
+        assert d.passthrough_cmdline(prefix) == prefix + (
+            f" lumen.passthrough={value}" if value else ""
+        )
+        for memory, expected in [
+            (None, "1024M"),
+            ("256M", "256M"),
+            ("262144K", "262144K"),
+            ("768M", "768M"),
+        ]:
+            m = Machine(Path("x.iso"), tmp_path, devices=d, memory=memory)
+            assert dash_m(qemu_args(m.options(Path("v.fd")))) == [expected]
+
+
+def test_passthrough_image_and_slot(tmp_path, monkeypatch):
+    import hashlib
+
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    monkeypatch.setattr(Machine, "_launch", lambda self: None)
+    d = Devices(blk_mib=1, passthrough_nvme=True)
+    assert d.passthrough_cmdline(None) == "lumen.passthrough=0000:00:10.0@1b36:0010"
+    m = Machine(Path("x.iso"), tmp_path, devices=d).start()
+    args = qemu_args(m.options(Path("v.fd")))
+    assert dash_m(args) == ["1024M"]
+    assert "virtio-blk-pci,id=lumen-blk,drive=lumen-disk" in args
+    assert "nvme,serial=lkl-pt0,id=lumen-pt,drive=lumen-pt-disk,addr=0x10" in args
+    assert f"if=none,id=lumen-pt-disk,format=raw,file={m.passthrough_image}" in args
+    assert m.passthrough_image != m.blk_image
+    assert m.passthrough_image.stat().st_size == 64 << 20
+    with m.passthrough_image.open("rb") as disk:
+        assert hashlib.file_digest(disk, "sha256").hexdigest() == qemu.PASSTHROUGH_SHA256

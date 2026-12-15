@@ -26,7 +26,6 @@ from lumen_harness import BUILD_DIR, REPO_ROOT, artifact_dir, artifacts_root
 from lumen_harness.crash import BEGIN, END, PROTECTION_BROKEN
 from lumen_harness.gvisor import Shard
 from lumen_harness.qemu import (
-    DEFAULT_MEMORY,
     EXIT_CRASH,
     NO_DEVICES,
     Devices,
@@ -199,8 +198,8 @@ def boot(artifacts: Path, request: pytest.FixtureRequest) -> Iterator[Callable[.
     lets a reset boot the machine again (no `-no-reboot`). `devices` attaches
     virtio devices (`Devices(rng=True)`, `Devices.every()`), `cpu` sets the
     CPU model (`cpu="max"`), `com1_irq` puts COM1 on another ISA IRQ
-    (`com1_irq=3`), `memory` sets the guest's RAM (default `DEFAULT_MEMORY`,
-    e.g. `memory="384M"`)."""
+    (`com1_irq=3`), `memory` sets the guest's RAM (e.g. `memory="384M"`).
+    None selects 1 GiB with a passthrough NVMe and 256 MiB otherwise."""
     machines: list[Machine] = []
 
     def _boot(
@@ -214,13 +213,14 @@ def boot(artifacts: Path, request: pytest.FixtureRequest) -> Iterator[Callable[.
         cpu: str | None = None,
         com1_irq: int | None = None,
         trace_events: Sequence[str] = (),
-        memory: str = DEFAULT_MEMORY,
+        memory: str | None = None,
     ) -> Machine:
         iso = ISOS[variant]
         if not iso.exists():
             pytest.fail(f"{iso} not found; run `make iso` first")
         sub = artifacts if not machines else artifacts / f"run{len(machines)}"
         cmdline = devices.writable_cmdline(cmdline)
+        cmdline = devices.passthrough_cmdline(cmdline)
         if cmdline is not None:
             iso = sub / "custom.iso"
             words = [ISO_CMDLINE, *cmdline.split()]

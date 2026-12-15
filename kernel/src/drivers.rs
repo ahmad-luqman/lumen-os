@@ -1,5 +1,5 @@
 //! Device drivers: one table, [`DRIVERS`], and [`probe_all`], which offers
-//! each PCI function to the driver rows whose `matches` accepts it, in
+//! each PCI function outside passthrough to matching driver rows, in
 //! order, until one doesn't decline it (docs/ARCHITECTURE.md, section 7). Each driver's issue adds its row
 //! (rng #97, the tablet #98, sound #99).
 
@@ -49,7 +49,7 @@ pub static DRIVERS: &[Driver] = &[
 
 static PROBED: AtomicBool = AtomicBool::new(false);
 
-/// Offer every PCI function to [`DRIVERS`]: once, at boot, after
+/// Offer PCI functions outside passthrough to [`DRIVERS`] once, at boot, after
 /// enumeration and once threads and timers run (a driver may wait or start
 /// a thread). Panics if called twice.
 pub fn probe_all() {
@@ -58,7 +58,8 @@ pub fn probe_all() {
 }
 
 /// What [`probe_all`] does, with any table (the ktests give their own).
-/// Each function is offered to the matching rows in order, until one
+/// Skip passthrough bindings, including quarantined functions. Offer
+/// every other function to the matching rows in order, until one
 /// doesn't decline it. The row's claim (`pci::claim`) can be refused (a
 /// warning; `lspci` shows `<driver>: not probed: <reason>`, or keeps the
 /// binding of a function claimed before). Before each probe it logs
@@ -81,6 +82,9 @@ pub fn probe_all() {
 fn probe_with(drivers: &[Driver]) {
     let (mut bound, mut failed, mut declined, mut refused) = (0, 0, 0, 0);
     for d in pci::devices() {
+        if matches!(pci::binding(d.addr), Some(Binding::Passthrough(_))) {
+            continue;
+        }
         for driver in drivers.iter().filter(|drv| (drv.matches)(d)) {
             let res = match pci::claim(d.addr, driver.name) {
                 Ok(res) => res,

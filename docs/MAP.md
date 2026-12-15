@@ -3202,3 +3202,33 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
+
+### PCI passthrough at boot (#733, X2)
+
+- `crates/lumen-vfio/src/lib.rs` owns `Selection`, `VALIDATED`, memory size
+  parsing, capability and BAR checks, and `Release` over `Function`.
+  `config.rs` filters config bytes and BAR sizing through `ConfigFilter`.
+  `irq.rs` validates VFIO sizes and prepares atomic IRQ binding changes.
+- `kernel/src/main.rs` calls `pci::passthrough::init` before native probes.
+  `pci/mod.rs` owns `claim_passthrough`, checked ECAM writes and the
+  `Binding::Passthrough` column. `drivers.rs` skips those functions.
+  `pci/passthrough.rs` checks the boot map, implements hardware reset,
+  reserves permanent MSI vectors and tracks groups, quarantine and the
+  shared block. `mm/dma.rs` owns the quarter-RAM cap and independent
+  `DmaOwner::Passthrough` slot.
+- `crates/lumen-vfs/src/procfs.rs` names the fixed inodes. Kernel
+  `vfs/procfs.rs` and `shell/commands.rs` share the hardware report for
+  `/proc/lumen/passthrough` and `passthrough`.
+- `tools/harness/lumen_harness/qemu.py` owns the fixed-slot NVMe, seeded
+  disk, digest and root guard. `tests/conftest.py` adds the boot option.
+  `tests/harness/test_qemu.py` checks construction and
+  `tests/scenarios/test_pci.py` compares the two disk addresses with QMP.
+- For #733, `lumen_vfio::InspectionError` separates read-only policy
+  refusals from hardware failures. `Hardware::prepare` verifies the BAR
+  snapshot and capabilities across Bus Master disable. `pci/msix.rs`
+  shares checked MSI-X table access between native drivers and reporting.
+- For #733, `lumen_vfio::Command` checks COMMAND samples and
+  `InterruptCaps` bounds MSI and MSI-X within conventional config space.
+  `SetIrqs::prepare` checks payload bytes before active bindings.
+  `pci::sample_ecam` supports reporting without ECAM, and
+  `mm::dma::passthrough_block` is the checked boot allocation entry point.
