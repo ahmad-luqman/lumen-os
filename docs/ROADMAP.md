@@ -463,6 +463,8 @@ bought.
 - then D3, a third design PR: the USB core and HID, USB mass storage, USB
   Ethernet, `make usb-image`, the installer and login, the native CI job, and
   bring-up on machine A. Its lanes follow it.
+  D3 waits for "Linux drivers in a container" below, which the owner put
+  ahead of it on 2026-12-15 (#729).
 
 | Feature | Exit criteria (tests) |
 |---|---|
@@ -472,6 +474,42 @@ bought.
 | K (heavy): 32 CPUs online, the 33rd halted | `scenario:test_smp::test_thirty_two_cpus` |
 | N: NVMe, read-only unless `lumen.writable=<serial>` names the controller | `cargo:lumen-nvme`, `ktest:lumen_kernel::blk::nvme::*`, `scenario:test_blk::test_nvme_root`, `scenario:test_blk::test_nvme_read_only_without_writable`, `harness:test_qemu::test_native_profile_nvme_writable_*`, `harness:test_qemu::test_nvme_writable_readonly_root`, `harness:test_qemu::test_nvme_writable_omit`, `harness:test_qemu::test_nvme_writable_native_without_disk`, `scenario:test_blk::test_nvme_reboot`, `scenario:test_blk::test_nvme_read_only_snapshot_store`, `ktest:lumen_kernel::blk::nvme::lost_interrupt`, `ktest:lumen_kernel::vfs::vfs_attach_store_ignores_foreign_read_only_store` |
 | The rest of the hardware half | designed in D3. The exit adds D3's native-profile scenario list on QEMU and machine A's checklist in its bring-up PR (a report, not "verified"; machine B's is a backlog issue until it is bought) |
+
+## Linux drivers in a container (ahead of M12's D3)
+
+On 2026-12-15 the owner put this ahead of the rest of M12's hardware half
+(#729). D3 and its lanes wait until it lands.
+
+**The goal:** unmodified Linux drivers run in an ordinary Lumen process and
+drive a real PCI function, the way HongMeng's Linux driver container does.
+- **The runtime:** LKL, the Linux Kernel Library, built as a static binary
+  that lives on the rootfs and never in the kernel ELF.
+- **The kernel interface:** Linux's VFIO in no-IOMMU mode, plus one Lumen
+  ioctl for the DMA block's physical address.
+- **The design:** ARCHITECTURE section 7, "Linux drivers in a container".
+
+**Phases:**
+1. **The spike** (done 2026-12-15, recorded on #729, one-off runs, not tests):
+   - LKL's boot and ext4 disk tests pass on Lumen unchanged.
+   - Upstream's VFIO NVMe test passes on real Linux with QEMU's `intel-iommu`.
+2. **This design.**
+3. **Lanes X1, X2, X3a, X3b:** a Linux NVMe driver in a Lumen process reads
+   QEMU's second NVMe.
+4. **Networking:** Lumen's `/dev/net/tun`, with LKL bridging `e1000e`. It
+   gets its own design PR.
+5. **Wi-Fi on machine A:** `iwlwifi`, its firmware and `wpa_supplicant`. A
+   checklist report, never "verified" (QEMU has no such card).
+6. **VT-d:** confines a container's DMA (the patched backend stays, since
+   Lumen has no `/sys/bus/pci`).
+
+**Waves:** X1, X2 and X3a together, then X3b. Each exit is in its row.
+
+| Feature | Exit criteria (tests) |
+|---|---|
+| X1: LKL on Lumen. The pinned LKL tree and its no-IOMMU patch (with KUnit cases for its DMA checks), a CI-built release asset tagged by its inputs and fetched by `make deps-lkl`, `make lkl-build` (Docker), `make rootfs-lkl`, the GPL and LGPL bundle | `scenario:test_lkl::test_lkl_boot_and_disk`, `scenario:test_lkl::test_lkl_pci_kunit`, `harness:test_lkl_lock::*` |
+| X2: the opt-in and the PCI side. `lumen.passthrough=<bdf>@<vendor>:<device>` (default none; validated models only, starting with QEMU's NVMe), `lumen.passthrough_mem=`, a claim that resets the function and never sets Bus Master, the DMA block reserved at boot, the config-space filter, 8 boot-reserved vectors per function, the release state machine, `/proc/lumen/passthrough` and the `passthrough` command | `cargo:lumen-vfio`, `cargo:lumen-pci`, `ktest:lumen_kernel::pci::passthrough::*`, `ktest:lumen_kernel::mm::dma::*passthrough*`, `scenario:test_pci::test_passthrough_opt_in[*]` |
+| X3a: device mappings. `Backing::Device` through an object registry, `PTE_DEVICE` leaves with a kept cache attribute, the fork, `mprotect`, `mremap`, `madvise`, `munmap`, `mlock` and futex rules | `cargo:lumen-vm`, `cargo:lumen-mm`, `ktest:lumen_kernel::mm::user_vm::*device*` |
+| X3b: the VFIO nodes. `/dev/vfio/vfio` and `/dev/vfio/noiommu-<n>` (euid 0 with `CAP_SYS_RAWIO`, checked on every descriptor use and kept while a device mapping exists; never in a sandbox; no `SCM_RIGHTS`; closed on exec), the container, group and device ioctls, MSI-X shadow pages, eventfd interrupts, release with an FLR, quarantine | `ktest:lumen_kernel::vfs::vfio::*`, `scenario:test_lkl::test_nvme_passthrough`, `scenario:test_lkl::test_nvme_passthrough_kill_and_reuse`, `scenario:test_lkl::test_vfio_access_control`, `scenario:test_lkl::test_vfio_probe` |
 
 ## M13: ARM64 port
 
