@@ -739,3 +739,50 @@ the volume as it was *before* step K ran, `all` restores before step 1, and no
 argument restores before the latest step (undoing only the last tool). Session
 numbers, sandbox ids and step mappings restart on each boot, so the persistent
 audit log's `agent` field is unique only within a boot.
+
+## Linux Kernel Library (X1, #732)
+
+LKL runs Linux 6.18 as an ordinary x86-64 program on Lumen. The optional
+Alpine image keeps its four static programs under `/opt/lkl/`. The boot,
+disk and PCI DMA tests need no passthrough device.
+
+With the regular build prerequisites and dependencies installed, use
+`make deps-lkl` to fetch the release once its checksum is pinned. For the
+first build or after editing the patch, use `make lkl-build` instead.
+It needs Docker with Linux amd64 support and the pinned builder digest.
+The case-sensitive source tree stays inside Linux, including on macOS.
+
+```bash
+make build iso rootfs-lkl
+uv run --frozen pytest tests/scenarios/test_lkl.py -x
+```
+
+Each scenario boots a private copy of `build/alpine-lkl.ext4` with 1 GiB
+of RAM. The disk test creates a fresh 10 MiB ext4 image with a directory
+that must appear in LKL's listing. To try the programs in the serial shell,
+boot a writable copy of the master image.
+
+```bash
+cp build/alpine-lkl.ext4 build/alpine-lkl-run.ext4
+PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness run \
+    --iso build/lumen.iso --rootfs build/alpine-lkl-run.ext4
+```
+
+```text
+linux /opt/lkl/lkl-boot
+linux /opt/lkl/lkl-kunit
+```
+
+`lkl-disk-vfio-pci` is for the later VFIO lane. No-IOMMU passthrough
+requires a trusted driver because a device can DMA anywhere in RAM.
+The opt-in matches a PCI address and vendor/device IDs. Another card of
+the same model in the same slot can match too.
+
+`python3 tools/lkl/lock.py tag` prints the SHA-256 of the canonical
+`[inputs]` in `tools/lkl.lock`. Update the recorded hashes of changed files
+in `tools/lkl/` before rebuilding. The release at
+`build/lkl/<tag>/lkl.tar.gz` includes the Linux archive, patch, configuration,
+build scripts, Debian glibc and libmd sources, licence texts and notices.
+Run `bash relink.sh` from its `relink/` directory with the desired libc and
+the x86-64 toolchain. Recording the published archive's SHA-256 in
+`[asset]` leaves the tag unchanged.

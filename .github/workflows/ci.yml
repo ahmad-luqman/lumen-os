@@ -316,6 +316,30 @@ jobs:
             build/deps/alpine-gui
           key: ${{ steps.apk-cache.outputs.cache-primary-key }}
 
+      # LKL (#732): the pinned release asset for test_lkl.py, keyed on its lock
+      # and inputs. A cold cache fetches the release (make deps-lkl) or, before
+      # one is published, builds it in the pinned Docker image (make lkl-build;
+      # the build is reproducible, and make rootfs-lkl checks the asset's
+      # sha256 against tools/lkl.lock, so a build that differs fails here
+      # rather than skipping the scenarios).
+      - name: Restore the LKL asset
+        id: lkl-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: build/lkl
+          key: lkl-${{ hashFiles('tools/lkl.lock', 'tools/lkl/**') }}
+      - name: Fetch or build the LKL asset
+        id: lkl-fetch
+        if: steps.lkl-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 30
+        run: make deps-lkl || make lkl-build
+      - name: Save the LKL asset
+        if: matrix.shard == 1 && steps.lkl-fetch.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: build/lkl
+          key: ${{ steps.lkl-cache.outputs.cache-primary-key }}
+
       - run: make build
       - name: Build musl libc-test with the pinned zig
         timeout-minutes: 10
@@ -326,6 +350,9 @@ jobs:
       - name: Build the Alpine GUI image
         timeout-minutes: 5
         run: make rootfs-gui
+      - name: Build the LKL image
+        timeout-minutes: 5
+        run: make rootfs-lkl
       - name: QEMU scenarios (boot, crash reports, in-kernel tests, golden images)
         id: scenarios
         env:

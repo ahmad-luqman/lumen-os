@@ -1,0 +1,494 @@
+diff --git a/arch/lkl/drivers/pci.c b/arch/lkl/drivers/pci.c
+index f4e969fb8..0935cb233 100644
+--- a/arch/lkl/drivers/pci.c
++++ b/arch/lkl/drivers/pci.c
+@@ -1,2 +1,3 @@
+ // SPDX-License-Identifier: GPL-2.0
++/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
+ #include <linux/init.h>
+@@ -43,3 +44,3 @@ static int lkl_pci_override_resource(struct pci_dev *dev, void *data)
+ {
+-	int i;
++	int i, irq, ret;
+ 	struct resource *r;
+@@ -90,6 +91,14 @@ static int lkl_pci_override_resource(struct pci_dev *dev, void *data)
+ 
+-	dev->irq = lkl_get_free_irq("pci");
+-
+-	if (lkl_ops->pci_ops->irq_init(dev->sysdata, dev->irq) < 0)
+-		return -ENOMEM;
++	irq = lkl_get_free_irq("pci");
++	dev->irq = 0;
++	if (irq < 0)
++		return irq;
++	/* Positive means no INTx. Never offer a phantom legacy fallback. */
++	ret = lkl_ops->pci_ops->irq_init(dev->sysdata, irq);
++	if (ret)
++		lkl_put_irq(irq, "pci");
++	else
++		dev->irq = irq;
++	if (ret < 0)
++		return ret;
+ 
+@@ -113,5 +122,14 @@ static void *lkl_dma_alloc(struct device *dev, size_t size,
+ {
+-	void *vaddr = page_to_virt(alloc_pages(gfp, get_order(size)));
++	struct page *page = alloc_pages(gfp | __GFP_ZERO, get_order(size));
++	void *vaddr;
++
++	if (!page)
++		return NULL;
++	vaddr = page_to_virt(page);
+ 	*dma_handle = (dma_addr_t)lkl_ops->pci_ops->map_page(
+ 		to_pci_dev(dev)->sysdata, vaddr, size);
++	if (*dma_handle == DMA_MAPPING_ERROR) {
++		__free_pages(page, get_order(size));
++		return NULL;
++	}
+ 	return vaddr;
+@@ -131,8 +149,4 @@ static dma_addr_t lkl_dma_map_page(struct device *dev, struct page *page,
+ {
+-	dma_addr_t dma_handle = (dma_addr_t)lkl_ops->pci_ops->map_page(
++	return (dma_addr_t)lkl_ops->pci_ops->map_page(
+ 		to_pci_dev(dev)->sysdata, page_to_virt(page) + offset, size);
+-	if (dma_handle == 0)
+-		return DMA_MAPPING_ERROR;
+-
+-	return dma_handle;
+ }
+@@ -154,8 +168,13 @@ static int lkl_dma_map_sg(struct device *dev, struct scatterlist *sgl,
+ 	for_each_sg(sgl, sg, nents, i) {
+-		void *va;
+-
+ 		WARN_ON(!sg_page(sg));
+-		va = sg_virt(sg);
+ 		sg_dma_address(sg) = (dma_addr_t)lkl_dma_map_page(
+ 			dev, sg_page(sg), sg->offset, sg->length, dir, attrs);
++		if (sg_dma_address(sg) == DMA_MAPPING_ERROR) {
++			int j;
++
++			for_each_sg(sgl, sg, i, j)
++				lkl_dma_unmap_page(dev, sg_dma_address(sg),
++						   sg_dma_len(sg), dir, attrs);
++			return -EIO;
++		}
+ 		sg_dma_len(sg) = sg->length;
+diff --git a/arch/lkl/drivers/pci_test.c b/arch/lkl/drivers/pci_test.c
+index 4d63bacae..906ba72c3 100644
+--- a/arch/lkl/drivers/pci_test.c
++++ b/arch/lkl/drivers/pci_test.c
+@@ -1,2 +1,3 @@
+ // SPDX-License-Identifier: GPL-2.0
++/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
+ 
+@@ -10,2 +11,3 @@
+ #include <linux/pci.h>
++#include <linux/scatterlist.h>
+ 
+@@ -20,2 +22,3 @@ struct lkl_dma_test_state {
+ 	unsigned int map_calls;
++	unsigned int fail_at;
+ 	struct lkl_pci_dev *unmapped_dev;
+@@ -36,2 +39,4 @@ static unsigned long long lkl_dma_test_map_page(struct lkl_pci_dev *dev,
+ 	lkl_dma_test_state->map_calls++;
++	if (lkl_dma_test_state->map_calls == lkl_dma_test_state->fail_at)
++		return DMA_MAPPING_ERROR;
+ 
+@@ -82,2 +87,3 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
+ 	page = virt_to_page(cpu_addr);
++	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(cpu_addr, 0, PAGE_SIZE), NULL);
+ 	KUNIT_EXPECT_EQ(test, page_count(page), 1);
+@@ -99,2 +105,9 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
+ 
++	state.fail_at = 2;
++	cpu_addr = dma_alloc_attrs(&pdev.dev, PAGE_SIZE, &dma_handle,
++				   GFP_KERNEL, 0);
++	KUNIT_EXPECT_PTR_EQ(test, cpu_addr, NULL);
++	KUNIT_EXPECT_EQ(test, state.map_calls, 2);
++	KUNIT_EXPECT_EQ(test, page_count(virt_to_page(state.mapped_vaddr)), 0);
++
+ out_restore:
+@@ -104,4 +117,48 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
+ 
++static void lkl_dma_boundary_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, lkl_dma_range(100, 800, 64, 160, 4), 860ULL);
++	KUNIT_EXPECT_EQ(test, lkl_dma_range(100, 800, 64, 160, 5), DMA_MAPPING_ERROR);
++	KUNIT_EXPECT_EQ(test, lkl_dma_range(100, 800, 64, 99, 1), DMA_MAPPING_ERROR);
++}
++
++static void lkl_dma_overflow_test(struct kunit *test)
++{
++	KUNIT_EXPECT_EQ(test, lkl_dma_range(100, 800, 64, 102, ~0ULL), DMA_MAPPING_ERROR);
++	KUNIT_EXPECT_EQ(test, lkl_dma_range(~3ULL, 800, 64, ~2ULL, 4), DMA_MAPPING_ERROR);
++	KUNIT_EXPECT_EQ(test, lkl_dma_range(100, ~3ULL, 64, 105, 1), DMA_MAPPING_ERROR);
++	KUNIT_EXPECT_EQ(test, lkl_dma_range(100, ~3ULL, 64, 102, 4), DMA_MAPPING_ERROR);
++}
++
++static void lkl_dma_sg_failure_test(struct kunit *test)
++{
++	struct lkl_dma_test_state state = { .fail_at = 2 };
++	struct lkl_dev_pci_ops *saved = lkl_ops->pci_ops;
++	struct pci_dev pdev = { .sysdata = &state };
++	struct scatterlist sg[3];
++	struct page *page = alloc_page(GFP_KERNEL);
++	int i;
++
++	KUNIT_ASSERT_NOT_NULL(test, page);
++	sg_init_table(sg, ARRAY_SIZE(sg));
++	for (i = 0; i < ARRAY_SIZE(sg); i++)
++		sg_set_page(&sg[i], page, 64, i * 64);
++	pdev.dev.dma_mask = &pdev.dma_mask;
++	pdev.dma_mask = DMA_BIT_MASK(64);
++	lkl_dma_test_state = &state;
++	lkl_ops->pci_ops = &lkl_dma_test_pci_ops;
++	KUNIT_EXPECT_EQ(test, dma_map_sg(&pdev.dev, sg, 3, DMA_TO_DEVICE), 0);
++	lkl_ops->pci_ops = saved;
++	lkl_dma_test_state = NULL;
++	__free_page(page);
++	KUNIT_EXPECT_EQ(test, state.map_calls, 2);
++	KUNIT_EXPECT_EQ(test, state.unmap_calls, 1);
++	KUNIT_EXPECT_EQ(test, state.unmapped_handle, LKL_DMA_TEST_HANDLE);
++}
++
+ static struct kunit_case lkl_pci_kunit_test_cases[] = {
+ 	KUNIT_CASE(lkl_dma_alloc_free_test),
++	KUNIT_CASE(lkl_dma_boundary_test),
++	KUNIT_CASE(lkl_dma_overflow_test),
++	KUNIT_CASE(lkl_dma_sg_failure_test),
+ 	{}
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index 0d4887974..baed9a352 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -1 +1,2 @@
++/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
+ #ifndef _ASM_UAPI_LKL_HOST_OPS_H
+@@ -13,2 +14,16 @@ struct lkl_pci_dev;
+ 
++/* Translate only complete, nonempty spans. ~0ULL is DMA_MAPPING_ERROR. */
++static inline unsigned long long lkl_dma_range(unsigned long long ram,
++		unsigned long long phys, unsigned long long bytes,
++		unsigned long long addr, unsigned long long len)
++{
++	unsigned long long off = addr - ram;
++
++	if (!len || addr < ram || off >= bytes || len > bytes - off ||
++	    len > ~0ULL - addr || off > ~0ULL - phys ||
++	    len > ~0ULL - phys - off)
++		return ~0ULL;
++	return phys + off;
++}
++
+ enum lkl_pci_irq_type {
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+index 3e4b0ed39..d0cebb47a 100644
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -1,2 +1,3 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
+ #define _GNU_SOURCE
+@@ -453,2 +454,7 @@ static void panic(void)
+ 
++#ifdef LKL_HOST_CONFIG_VFIO_PCI
++extern void *lkl_vfio_ram;
++extern void lkl_vfio_release_ram(void);
++#endif
++
+ static void *page_alloc(lkl_ulong_t size)
+@@ -457,2 +463,8 @@ static void *page_alloc(lkl_ulong_t size)
+ 
++#ifdef LKL_HOST_CONFIG_VFIO_PCI
++	/* No-MMU bootmem's one allocation was checked before startup. */
++	if (lkl_vfio_ram)
++		return lkl_vfio_ram;
++#endif
++
+ 	addr = mmap(NULL, size, PROT_READ | PROT_WRITE,
+@@ -468,2 +480,8 @@ static void page_free(void *addr, lkl_ulong_t size)
+ {
++#ifdef LKL_HOST_CONFIG_VFIO_PCI
++	if (lkl_vfio_ram && addr == lkl_vfio_ram) {
++		lkl_vfio_release_ram();
++		return;
++	}
++#endif
+ 	munmap((void *)addr, size);
+diff --git a/tools/lkl/lib/vfio_pci.c b/tools/lkl/lib/vfio_pci.c
+index 49deabd40..295a50ea3 100644
+--- a/tools/lkl/lib/vfio_pci.c
++++ b/tools/lkl/lib/vfio_pci.c
+@@ -1,2 +1,3 @@
+ // SPDX-License-Identifier: GPL-2.0
++/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
+ #include <stdlib.h>
+@@ -21,2 +22,54 @@
+ 
++struct lumen_vfio_dma_info { uint64_t phys, size; };
++#define LUMEN_VFIO_DMA_INFO _IOR('L', 0x01, struct lumen_vfio_dma_info)
++
++void *lkl_vfio_ram;
++static struct lumen_vfio_dma_info block;
++static int container = -1, group_fd_saved = -1;
++static char pci_name[64];
++int lkl_vfio_bar_fallback;
++
++void lkl_vfio_release_ram(void)
++{
++	if (lkl_vfio_ram)
++		munmap(lkl_vfio_ram, block.size);
++	if (group_fd_saved >= 0)
++		close(group_fd_saved);
++	close(container);
++	lkl_vfio_ram = NULL;
++	container = group_fd_saved = -1;
++}
++
++/* Hold the group and the complete mapping for the lifetime of this boot. */
++int lkl_vfio_noiommu_setup(unsigned int group, const char *bdf, size_t mem)
++{
++	char path[64];
++	void *ram;
++
++	if (lkl_vfio_ram || !mem || strlen(bdf) != 12)
++		return -1;
++	snprintf(path, sizeof(path), "/dev/vfio/noiommu-%u", group);
++	container = open("/dev/vfio/vfio", O_RDWR);
++	if (container < 0)
++		return -1;
++	group_fd_saved = open(path, O_RDWR);
++	if (group_fd_saved < 0 ||
++	    ioctl(container, VFIO_GET_API_VERSION) != VFIO_API_VERSION ||
++	    ioctl(container, VFIO_CHECK_EXTENSION, VFIO_NOIOMMU_IOMMU) != 1 ||
++	    ioctl(group_fd_saved, VFIO_GROUP_SET_CONTAINER, &container) ||
++	    ioctl(container, VFIO_SET_IOMMU, VFIO_NOIOMMU_IOMMU) ||
++	    ioctl(container, LUMEN_VFIO_DMA_INFO, &block) || mem > block.size)
++		goto fail;
++	ram = mmap(NULL, block.size, PROT_READ | PROT_WRITE, MAP_SHARED, container, 0);
++	if (ram == MAP_FAILED)
++		goto fail;
++	lkl_vfio_ram = ram;
++	lkl_vfio_bar_fallback = 0;
++	snprintf(pci_name, sizeof(pci_name), "vfio-noiommu%u@%s", group, bdf);
++	return 0;
++fail:
++	lkl_vfio_release_ram();
++	return -1;
++}
++
+ struct vfio_pci_msi_vector {
+@@ -83,2 +136,15 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+ 
++	if (lkl_vfio_ram || !strncmp(name, "vfio-noiommu", 12)) {
++		step = "match no-IOMMU setup";
++		if (!lkl_vfio_ram || strcmp(name, pci_name) ||
++		    kernel_ram != lkl_vfio_ram || ram_size > block.size)
++			goto error;
++		dev->dma_map.vaddr = (uintptr_t)kernel_ram;
++		dev->dma_map.iova = block.phys;
++		dev->dma_map.size = block.size;
++		group_fd = group_fd_saved;
++		strcpy(path, strchr(pci_name, '@') + 1);
++		goto get_device;
++	}
++
+ 	container_fd = open("/dev/vfio/vfio", O_RDWR);
+@@ -159,2 +225,3 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+ 		 funcn);
++get_device:
+ 	step = "get device fd";
+@@ -187,3 +254,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+ 		close(container_fd);
+-	if (group_fd >= 0)
++	if (dev->fd >= 0)
++		close(dev->fd);
++	if (group_fd >= 0 && group_fd != group_fd_saved)
+ 		close(group_fd);
+@@ -302,3 +371,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+ 	if (dev->device_info.num_irqs <= VFIO_PCI_INTX_IRQ_INDEX)
+-		return 0;
++		return 1;
+ 
+@@ -306,9 +375,6 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+ 
+-	if (ioctl(dev->fd, VFIO_DEVICE_GET_IRQ_INFO, &irq) || irq.count != 1)
+-		/*
+-		 * Some devices (e.g. QEMU's emulated NVMe) only support
+-		 * MSI/MSI-X and have no INTx. That is fine as long as the
+-		 * driver enables MSI/MSI-X, so do not fail device setup.
+-		 */
+-		return 0;
++	if (ioctl(dev->fd, VFIO_DEVICE_GET_IRQ_INFO, &irq))
++		return -1;
++	if (!irq.count)
++		return 1;
+ 
+@@ -367,4 +433,9 @@ static int vfio_pci_irq_init(struct lkl_pci_dev *dev, int irq)
+ {
++	int ret;
++
+ 	dev->irq = irq;
+-	return vfio_pci_start_intx(dev);
++	ret = vfio_pci_start_intx(dev);
++	if (ret)
++		dev->irq = 0;
++	return ret;
+ }
+@@ -609,3 +680,4 @@ static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
+ {
+-	return (unsigned long long)vaddr - dev->dma_map.vaddr;
++	return lkl_dma_range(dev->dma_map.vaddr, dev->dma_map.iova,
++			     dev->dma_map.size, (uintptr_t)vaddr, size);
+ }
+@@ -758,4 +830,6 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
+ 	 */
+-	if (mmio_addr == MAP_FAILED)
++	if (mmio_addr == MAP_FAILED) {
++		lkl_vfio_bar_fallback = 1;
+ 		mmio_addr = NULL;
++	}
+ 
+diff --git a/tools/lkl/tests/disk-vfio-pci.c b/tools/lkl/tests/disk-vfio-pci.c
+index bf5b9b7a3..07946045c 100644
+--- a/tools/lkl/tests/disk-vfio-pci.c
++++ b/tools/lkl/tests/disk-vfio-pci.c
+@@ -1,2 +1,3 @@
+ // SPDX-License-Identifier: GPL-2.0
++/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
+ #include <stdio.h>
+@@ -13,2 +14,6 @@
+ #include <inttypes.h>
++#include <sha2.h>
++
++extern int lkl_vfio_noiommu_setup(unsigned int group, const char *bdf, size_t mem);
++extern int lkl_vfio_bar_fallback;
+ 
+@@ -18,5 +23,4 @@
+ static struct {
+-	int printk;
+-	const char *fstype;
+-	const char *pciname;
++	int mmap;
++	const char *pciname, *size, *hash, *print, *loop;
+ } cla;
+@@ -24,4 +28,8 @@ static struct {
+ struct cl_arg args[] = {
+-	{ "pciname", 'n', "PCI device name (as %x:%x:%x.%x format)", 1,
+-	  CL_ARG_STR, &cla.pciname },
++	{ "pciname", 'n', "BDF or noiommu<N>@<BDF>", 1, CL_ARG_STR, &cla.pciname },
++	{ "size", 's', "Expected bytes", 1, CL_ARG_STR, &cla.size },
++	{ "hash", 'h', "Expected SHA256", 1, CL_ARG_STR, &cla.hash },
++	{ "print", 'p', "Host file to print after reads", 1, CL_ARG_STR, &cla.print },
++	{ "loop", 'l', "Loop and mark first read", 1, CL_ARG_STR, &cla.loop },
++	{ "mmap", 'm', "Require BAR mmap", 0, CL_ARG_BOOL, &cla.mmap },
+ 	{ 0 },
+@@ -97,2 +105,31 @@ static int wait_for_nvme_blkdev(unsigned int *dev)
+ 
++static int read_pass(int fd, uint64_t size, int first)
++{
++	char buffer[64*1024], hex[65];
++	SHA2_CTX ctx;
++	uint64_t pos = 0;
++
++	if (cla.loop && lkl_sys_ioctl(fd, LKL_BLKFLSBUF, 0))
++		return -1;
++	SHA256Init(&ctx);
++	while (pos < size) {
++		int n = lkl_sys_pread64(fd, buffer, min(sizeof(buffer), size - pos), pos);
++
++		if (n <= 0)
++			return -1;
++		if (cla.loop && first && !pos) {
++			int marker = open(cla.loop, O_WRONLY | O_CREAT | O_EXCL, 0600);
++
++			if (marker < 0 || close(marker))
++				return -1;
++		}
++		SHA256Update(&ctx, (unsigned char *)buffer, n);
++		pos += n;
++	}
++	SHA256End(&ctx, hex);
++	if (first)
++		lkl_test_logf("read %" PRIu64 " bytes sha256=%s\n", pos, hex);
++	return cla.hash && strcmp(cla.hash, hex) ? -1 : 0;
++}
++
+ static int lkl_test_blkdev(void)
+@@ -100,4 +137,5 @@ static int lkl_test_blkdev(void)
+ 	char dev_str[] = { "/dev/xxxxxxxx" };
+-	char buffer[64*1024];
+-	uint64_t size, read = 0;
++	char capacity[32];
++	uint64_t size;
++	int first = 1;
+ 	unsigned int dev;
+@@ -131,15 +169,26 @@ static int lkl_test_blkdev(void)
+ 
+-	while (read < size) {
+-		err = lkl_sys_read(fd, buffer,
+-				   min(sizeof(buffer), size - read));
+-		if (err <= 0) {
+-			lkl_test_logf("read failed: %s\n", lkl_strerror(err));
+-			lkl_sys_close(fd);
+-			return TEST_FAILURE;
+-		}
+-		read += err;
++	snprintf(capacity, sizeof(capacity), "%" PRIu64, size);
++	err = !size || (cla.size && strcmp(capacity, cla.size)) ||
++	      (cla.mmap && lkl_vfio_bar_fallback);
++	while (!err) {
++		err = read_pass(fd, size, first);
++		if (err || !cla.loop)
++			break;
++		first = 0;
+ 	}
+-
+ 	lkl_sys_close(fd);
+-	lkl_test_logf("read %" PRIu64 " bytes\n", read);
++	if (err)
++		return TEST_FAILURE;
++	if (cla.print) {
++		FILE *file = fopen(cla.print, "r");
++		char line[512];
++
++		if (!file)
++			return TEST_FAILURE;
++		while (fgets(line, sizeof(line), file))
++			fputs(line, stdout);
++		err = ferror(file);
++		if (fclose(file) || err || fflush(stdout))
++			return TEST_FAILURE;
++	}
+ 
+@@ -148,3 +197,3 @@ static int lkl_test_blkdev(void)
+ 
+-LKL_TEST_CALL(start_kernel, lkl_start_kernel, 0, bootparams);
++LKL_TEST_CALL(start_kernel, lkl_start_kernel, 0, "%s", bootparams);
+ LKL_TEST_CALL(stop_kernel, lkl_sys_halt, 0);
+@@ -159,5 +208,8 @@ int main(int argc, const char **argv)
+ {
+-	int ret;
++	int ret, no_iommu;
++	const char *last = argv[argc - 1];
+ 
+-	if (parse_args(argc, argv, args) < 0)
++	if (last[0] == '-' && strcmp(last, "-m") && strcmp(last, "--mmap"))
++		return -1;
++	if (parse_args(argc, argv, args) < 0 || !cla.pciname || (cla.print && cla.loop))
+ 		return -1;
+@@ -176,4 +228,13 @@ int main(int argc, const char **argv)
+ 
++	no_iommu = !strncmp(cla.pciname, "noiommu", 7);
++	if (no_iommu) {
++		unsigned int group;
++		char bdf[13], extra;
++
++		if (sscanf(cla.pciname, "noiommu%9u@%12[0-9a-f:.]%c", &group, bdf, &extra) != 2 ||
++		    lkl_vfio_noiommu_setup(group, bdf, 128UL << 20))
++			return 1;
++	}
+ 	snprintf(bootparams, sizeof(bootparams),
+-		 "mem=128M loglevel=8 lkl_pci=vfio%s", cla.pciname);
++		 "mem=128M loglevel=8 lkl_pci=vfio%s%s", no_iommu ? "-" : "", cla.pciname);
+ 

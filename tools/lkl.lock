@@ -1,0 +1,23 @@
+# Release tag = SHA256 of compact sorted JSON for [inputs] (tools/lkl/lock.py tag).
+[inputs]
+commit = "642b93a78e92460fa95bb9fab0c9ed9565f3173d"
+# git -c tar.umask=0002 archive --format=tar --prefix=linux/ <commit>
+source_sha256 = "9218d872322e12ce103c06303d7daa95d12a5e9a2da71357a02ba0d6025a1784"
+config = "defconfig"
+builder = "debian:trixie@sha256:1c2fd3096624441883bc13fd646c376664b3ee8a990fde0f6246e567349512e9"
+snapshot = "20261215T000000Z"
+SOURCE_DATE_EPOCH = "1796489027"
+KBUILD_BUILD_TIMESTAMP = "Sat Dec 5 16:43:47 UTC 2026"
+KBUILD_BUILD_USER = "lumen"
+KBUILD_BUILD_HOST = "lkl"
+KBUILD_BUILD_VERSION = "1"
+patch_sha256 = "fdec1c762ec9f722ad803556155625dfbf05980c5835606a4efb974b2218b1b2"
+fragment_sha256 = "2a8276906216721ed55368139496b7e0a4a63f06d3b6bea5e59733594d1bec94"
+build_sha256 = "5be32b4aaa0543ebcc045b56a3e62ccc0671f23e1cb241eb0c7d5a42819d53df"
+bundle_sha256 = "0f1fbe9a233b724f466174fba59668f35423023f00c2e2b5d39eac8fab8a4b03"
+relink_sha256 = "de3c71b730e49d0531ea59bc58799f52ac4418da08c1cf40415ff32d6ea11e25"
+kunit_sha256 = "9f5150d5dcce2ecf3fcd3a7af790dccb9caa4ad537b2be120d32216dac380399"
+lock_script_sha256 = "6df5a020b344aee9e0bf4853074bc91674fd132f57f658df4fe152137bccdfb5"
+
+[asset]
+sha256 = "c53cfebaf5be5dd370a5d1b65c574d07eee1ac1e54e2f65514a9de5ed9eb6eea"

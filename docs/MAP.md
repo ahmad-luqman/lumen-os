@@ -3171,3 +3171,21 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/heavy.yml` caches the SDK and builds the agent image on
   shard 4; `tests/harness/test_ci_config.py` covers its input filters, build
   ordering and the scenario's missing-image failure on Linux CI (#661).
+
+## LKL on Lumen (X1, #732)
+
+- `tools/lkl.lock` and `tools/lkl/lock.py` pin the upstream Git archive,
+  builder, build inputs and release checksum. The script derives the tag,
+  checks the inputs, runs Docker, fetches the asset and stages the binaries.
+- `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0, text alongside)
+  owns pre-boot VFIO setup, DMA translation and failure handling, the INTx
+  decision, PCI KUnit cases and the NVMe test options in the LKL tree.
+  `config.fragment` selects the no-MMU kernel and `kunit.c` runs its PCI suite.
+- `tools/lkl/build.sh`, `relink.sh` and `bundle.sh` build, statically link
+  and package the four programs, sources, notices and relink kit.
+  `.github/workflows/lkl.yml` runs the scenarios on the artifact and
+  publishes new input tags on main. `Makefile` exposes `deps-lkl`,
+  `lkl-build` and `rootfs-lkl`. `tools/rootfs-lkl.sh` builds the Alpine image.
+- `tests/harness/test_lkl_lock.py` checks the pin, download and bundle offline.
+  `tests/scenarios/test_lkl.py` runs boot, a fresh ext4 disk and the DMA
+  KUnit suite on per-test image copies. `tests/features/lkl.toml` lists the exits.
