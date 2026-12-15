@@ -48,7 +48,14 @@ pub enum DmaLimit {
 pub enum DmaOwner {
     Device(PciAddr),
     CpuOnly,
+    Passthrough(Passthrough),
 }
+
+/// Only the checked boot reservation can supply this owner to `DmaRun::alloc`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Passthrough(());
+
+const PASSTHROUGH: DmaOwner = DmaOwner::Passthrough(Passthrough(()));
 /// Why no DMA run was allocated; failed reservations release their table slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DmaError {
@@ -63,8 +70,8 @@ static PROBE: SpinLock<(u64, Option<Attempt>)> = SpinLock::new((0, None));
 // Virtio is the only production CpuOnly user: its TABLE < RUNS implies room here.
 const CPU_RUNS: usize = crate::virtio::RUNS;
 const NATIVE_RUNS: usize = 256;
-static RUNS: SpinLock<[Option<Option<Attempt>>; CPU_RUNS + NATIVE_RUNS]> =
-    SpinLock::new([None; CPU_RUNS + NATIVE_RUNS]);
+const PASSTHROUGH_SLOT: usize = CPU_RUNS + NATIVE_RUNS;
+static RUNS: SpinLock<[Option<Option<Attempt>>; PASSTHROUGH_SLOT + 1]> = SpinLock::new([None; PASSTHROUGH_SLOT + 1]);
 /// Start accounting runs made by this probing thread or its newly spawned threads.
 pub fn begin_probe(addr: PciAddr) -> Attempt {
     let mut p = PROBE.lock();
@@ -94,6 +101,7 @@ fn reserve(
     attempt: Option<Attempt>,
 ) -> Result<usize, DmaError> {
     let range = match owner {
+        DmaOwner::Passthrough(_) => PASSTHROUGH_SLOT..PASSTHROUGH_SLOT + 1,
         DmaOwner::CpuOnly => 0..CPU_RUNS,
         DmaOwner::Device(_) => CPU_RUNS..CPU_RUNS + NATIVE_RUNS,
     };
@@ -102,7 +110,8 @@ fn reserve(
     Ok(slot)
 }
 
-/// A zeroed, page-aligned run; unfinished device ownership disables bus mastering before reuse.
+/// A zeroed, page-aligned run. Drop stops unfinished native devices before
+/// reuse and retains unfinished passthrough blocks indefinitely.
 #[derive(Debug)]
 #[must_use = "dropping an unfinished Device run stops the device DMA"]
 pub struct DmaRun {
@@ -171,6 +180,10 @@ impl DmaRun {
 }
 impl Drop for DmaRun {
     fn drop(&mut self) {
+        if !self.done && self.owner == PASSTHROUGH {
+            log::warn!(target: "dma", "unfinished passthrough block dropped; keeping {} pages", self.count);
+            return;
+        }
         if !self.done
             && let DmaOwner::Device(addr) = self.owner
         {
@@ -269,13 +282,13 @@ crate::ktest!(
     fn dma_each_table_half_has_an_independent_budget() {
         let addr = PciAddr::new(0, 0x80, 31, 6).ok_or("addr")?;
         // Exercise the CPU budget on a local table: live virtio must retain its slots.
-        let mut local = [None; CPU_RUNS + NATIVE_RUNS];
+        let mut local = [None; PASSTHROUGH_SLOT + 1];
         for i in 0..CPU_RUNS {
             crate::kassert_eq!(reserve(&mut local, DmaOwner::CpuOnly, None), Ok(i));
         }
         crate::kassert_eq!(reserve(&mut local, DmaOwner::CpuOnly, None), Err(DmaError::TableFull));
         crate::kassert_eq!(reserve(&mut local, DmaOwner::Device(addr), None), Ok(CPU_RUNS));
-        let available = RUNS.lock()[CPU_RUNS..].iter().filter(|s| s.is_none()).count();
+        let available = RUNS.lock()[CPU_RUNS..PASSTHROUGH_SLOT].iter().filter(|s| s.is_none()).count();
         let mut held = alloc::vec::Vec::with_capacity(available);
         for _ in 0..available {
             let mut run = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::Device(addr)).map_err(|_| "fill native half")?;
@@ -286,7 +299,7 @@ crate::ktest!(
         let independent = DmaRun::alloc(1, DmaLimit::Any, DmaOwner::CpuOnly).map_err(|_| "virtio half starved")?;
         drop(independent);
         drop(held);
-        crate::kassert_eq!(RUNS.lock()[CPU_RUNS..].iter().filter(|s| s.is_none()).count(), available);
+        crate::kassert_eq!(RUNS.lock()[CPU_RUNS..PASSTHROUGH_SLOT].iter().filter(|s| s.is_none()).count(), available);
         Ok(())
     }
 );
@@ -329,6 +342,87 @@ crate::ktest!(
         crate::kassert!(kept_frame && kept_slot);
         crate::kassert_eq!(counted, before + 1);
         crate::kassert_eq!(outstanding_runs(), before);
+        Ok(())
+    }
+);
+
+fn passthrough_pages(mib: usize, usable: usize) -> Result<usize, &'static str> {
+    if !lumen_vfio::DMA_MIB.contains(&mib) {
+        return Err(lumen_vfio::DMA_SIZE_ERROR);
+    }
+    let pages = mib * (1024 * 1024 / FRAME_SIZE as usize);
+    if pages > usable / 4 {
+        return Err("exceeds a quarter of usable RAM");
+    }
+    Ok(pages)
+}
+
+/// One boot-lifetime block outside both driver budgets.
+pub(crate) fn passthrough_block(mib: usize) -> Result<DmaRun, &'static str> {
+    alloc_passthrough(passthrough_pages(mib, frame::usable_frames())?)
+}
+
+fn alloc_passthrough(pages: usize) -> Result<DmaRun, &'static str> {
+    DmaRun::alloc(pages, DmaLimit::Below4G, PASSTHROUGH).map_err(|_| "no contiguous DMA block below 4 GiB")
+}
+
+crate::ktest!(
+    fn passthrough_quarter_and_budget() {
+        let pages = 128 * 256;
+        crate::kassert_eq!(passthrough_pages(128, pages * 4), Ok(pages));
+        crate::kassert!(passthrough_pages(128, pages * 4 - 1).is_err());
+        crate::kassert!(passthrough_pages(512, 768 * 256).is_err());
+        let mut table = [Some(None); PASSTHROUGH_SLOT + 1];
+        table[PASSTHROUGH_SLOT] = None;
+        crate::kassert_eq!(reserve(&mut table, DmaOwner::CpuOnly, None), Err(DmaError::TableFull));
+        let addr = PciAddr::new(0, 0, 0, 0).ok_or("addr")?;
+        crate::kassert_eq!(reserve(&mut table, DmaOwner::Device(addr), None), Err(DmaError::TableFull));
+        crate::kassert_eq!(reserve(&mut table, PASSTHROUGH, None), Ok(PASSTHROUGH_SLOT));
+        table[..PASSTHROUGH_SLOT].fill(None);
+        crate::kassert_eq!(reserve(&mut table, PASSTHROUGH, None), Err(DmaError::TableFull));
+        Ok(())
+    }
+);
+crate::ktest!(
+    fn passthrough_block_owns_every_frame() {
+        // The TAP boot can be fragmented after the heap growth tests.
+        // Exercise the boot allocator with a small contiguous run.
+        let mut block = alloc_passthrough(8)?;
+        block.device_done(); // No device sees the test block.
+        crate::kassert_eq!(block.pages(), 8);
+        let end = block.phys() + block.len() as u64;
+        crate::kassert!(end <= 1 << 32);
+        // SAFETY: this test exclusively owns the run and no device sees it.
+        let bytes = unsafe { core::slice::from_raw_parts(block.as_mut_ptr(), block.len()) };
+        crate::kassert!(bytes.iter().all(|&b| b == 0));
+        for p in (block.phys()..end).step_by(FRAME_SIZE as usize) {
+            crate::kassert!(frame::is_allocated(PhysFrame::from_u64(p).ok_or("frame")?));
+        }
+        let other = DmaRun::cpu_alloc(4).map_err(|_| "cpu allocation")?;
+        crate::kassert!(other.phys() >= end || other.phys() + other.len() as u64 <= block.phys());
+        crate::kassert_eq!(DmaRun::alloc(1, DmaLimit::Below4G, PASSTHROUGH).unwrap_err(), DmaError::TableFull);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn unfinished_passthrough_drop_retains_frames_and_slot() {
+        // A synthetic run avoids dependence on a boot-sized contiguous free range.
+        let run = alloc_passthrough(8)?;
+        let (first, count, slot) = (run.first, run.count, run.slot);
+        drop(run);
+        let retained = (0..count)
+            .all(|i| PhysFrame::from_u64(first.as_u64() + i as u64 * FRAME_SIZE).is_some_and(frame::is_allocated));
+        let occupied = RUNS.lock()[PASSTHROUGH_SLOT].is_some();
+        // The fake never learned the address. Reclaim only after confirming
+        // ownership, so either test order leaves the single boot slot free.
+        if retained && occupied {
+            drop(DmaRun { first, count, slot, owner: PASSTHROUGH, done: true });
+        }
+        crate::kassert!(retained);
+        crate::kassert!(occupied);
+        crate::kassert_eq!(slot, PASSTHROUGH_SLOT);
+        crate::kassert!(RUNS.lock()[slot].is_none());
         Ok(())
     }
 );

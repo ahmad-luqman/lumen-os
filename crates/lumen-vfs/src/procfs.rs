@@ -1,7 +1,7 @@
 //! `/proc`'s node kinds, inode numbers and numeric names: the pure parts of
 //! the kernel's procfs (`kernel/src/vfs/procfs.rs`).
 //!
-//! The fixed `/proc` nodes have inode numbers 1..=16, and the shared initial
+//! The fixed `/proc` nodes have inode numbers 1..=18, and the shared initial
 //! network namespace target (`ProcKind::NetNs(0)`, on [`DevId::NSFS`]) has
 //! [`INO_INIT_NET_NS`] (`0xf000_0000`, Linux's `PROC_DYNAMIC_FIRST`). A
 //! per-process node's number is `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT`
@@ -40,6 +40,8 @@ const INO_INOTIFY_MAX_QUEUED_EVENTS: u64 = 14;
 const INO_INOTIFY_MAX_USER_WATCHES: u64 = 15;
 /// `/proc/filesystems`.
 const INO_FILESYSTEMS: u64 = 16;
+const INO_LUMEN: u64 = 17;
+const INO_PASSTHROUGH: u64 = 18;
 /// Initial network namespace inode number (`net:[4026531840]`, Linux v6.12's
 /// `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`).
 /// Only the boot network namespace uses this identity; mount and user boot
@@ -171,7 +173,7 @@ const _: () = {
     // The fixed nodes are below every per-process one, and the largest
     // per-process one is below `DETACHED_INO_BIT`.
     assert!(INO_INOTIFY_MAX_USER_WATCHES < INO_FILESYSTEMS);
-    assert!(INO_FILESYSTEMS < INO_INIT_NET_NS);
+    assert!(INO_FILESYSTEMS < INO_LUMEN && INO_LUMEN < INO_PASSTHROUGH && INO_PASSTHROUGH < INO_INIT_NET_NS);
     assert!(INO_INIT_NET_NS < pid_ino(0, 0));
     assert!(pid_ino(u32::MAX, 0xffff) < DETACHED_INO_BIT);
 };
@@ -265,6 +267,8 @@ pub enum ProcKind {
     Mounts,
     /// `/proc/filesystems`.
     Filesystems,
+    Lumen,
+    Passthrough,
     /// `/proc/version`.
     Version,
     /// `/proc/self`, a symlink to the caller's `<pid>`.
@@ -313,9 +317,10 @@ pub enum ProcKind {
 }
 
 impl ProcKind {
-    /// Parent and child `(name, kind)` list for sysctl directories under `/proc/sys`.
+    /// Parent and children of the fixed directories below the proc root.
     pub const fn sys_children(self) -> (Self, &'static [(&'static [u8], Self)]) {
         match self {
+            Self::Lumen => (Self::Root, &[(b"passthrough", Self::Passthrough)]),
             Self::Sys => (Self::Root, &[(b"fs", Self::SysFs), (b"net", Self::SysNet)]),
             Self::SysNet => (Self::Sys, &[(b"ipv4", Self::SysIpv4)]),
             Self::SysIpv4 => (Self::SysNet, &[(b"ip_local_port_range", Self::LocalPortRange)]),
@@ -349,6 +354,8 @@ impl ProcKind {
             Self::Meminfo => INO_MEMINFO,
             Self::Mounts => INO_MOUNTS,
             Self::Filesystems => INO_FILESYSTEMS,
+            Self::Lumen => INO_LUMEN,
+            Self::Passthrough => INO_PASSTHROUGH,
             Self::Version => INO_VERSION,
             Self::SelfLink => INO_SELF,
             Self::NetNs(id) => {
@@ -394,6 +401,7 @@ impl ProcKind {
     pub const fn inode_type(self) -> InodeType {
         match self {
             Self::Root
+            | Self::Lumen
             | Self::Sys
             | Self::SysNet
             | Self::SysIpv4
@@ -416,6 +424,7 @@ impl ProcKind {
             | Self::Meminfo
             | Self::Mounts
             | Self::Filesystems
+            | Self::Passthrough
             | Self::Version
             | Self::NetNs(_)
             | Self::InitMntNs
@@ -446,6 +455,7 @@ impl ProcKind {
     pub const fn cacheable(self) -> bool {
         match self {
             Self::Root
+            | Self::Lumen
             | Self::Sys
             | Self::SysNet
             | Self::SysIpv4
@@ -457,6 +467,7 @@ impl ProcKind {
             | Self::Meminfo
             | Self::Mounts
             | Self::Filesystems
+            | Self::Passthrough
             | Self::Version => true,
             Self::SelfLink
             | Self::NetNs(_)
@@ -568,6 +579,7 @@ impl ProcKind {
             | Self::PidStatm(p) => has_pid(p),
             Self::PidFdLink(p, fd) => has_fd(p, fd),
             Self::Root
+            | Self::Lumen
             | Self::Sys
             | Self::SysNet
             | Self::SysIpv4
@@ -579,6 +591,7 @@ impl ProcKind {
             | Self::Meminfo
             | Self::Mounts
             | Self::Filesystems
+            | Self::Passthrough
             | Self::Version
             | Self::SelfLink
             | Self::NetNs(_)
@@ -938,6 +951,8 @@ mod tests {
             (ProcKind::Meminfo, InodeType::File, 0o444),
             (ProcKind::Mounts, InodeType::File, 0o444),
             (ProcKind::Filesystems, InodeType::File, 0o444),
+            (ProcKind::Lumen, InodeType::Dir, 0o555),
+            (ProcKind::Passthrough, InodeType::File, 0o444),
             (ProcKind::Version, InodeType::File, 0o444),
             (ProcKind::SelfLink, InodeType::Symlink, 0o777),
             (ProcKind::NetNs(0), InodeType::File, 0o444),

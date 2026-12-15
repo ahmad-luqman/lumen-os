@@ -46,6 +46,7 @@ use lumen_pci::{ConfigSpace, command, ecam_offset, enumerate};
 use virtio_drivers::transport::pci::bus::{ConfigurationAccess, DeviceFunction};
 
 mod msix;
+pub mod passthrough;
 
 #[cfg(feature = "ktest")]
 pub use msix::ktest_control;
@@ -78,11 +79,24 @@ impl Ecam {
             offset.is_multiple_of(4) && offset < 4096,
             "PCI config offset {offset:#x} for {addr} isn't a dword below 4096"
         );
-        let at = self
-            .regions
-            .iter()
-            .find_map(|r| ecam_offset(r.mcfg.segment(), r.mcfg.buses(), addr, offset).map(|o| r.virt.as_u64() + o));
-        at.unwrap_or_else(|| panic!("PCI config of {addr} is outside every ECAM region")) as *mut u32
+        self.checked_dword(addr, offset).unwrap_or_else(|| panic!("PCI config of {addr} is outside every ECAM region"))
+    }
+
+    fn checked_dword(&self, addr: PciAddr, offset: u16) -> Option<*mut u32> {
+        self.regions.iter().find_map(|r| {
+            let delta = ecam_offset(r.mcfg.segment(), r.mcfg.buses(), addr, offset)?;
+            Some(r.virt.as_u64().checked_add(delta)? as *mut u32)
+        })
+    }
+
+    /// A checked config dword for PCI-owned operations, including MSI
+    /// control. Invalid requests fail before any access to the mapping.
+    fn raw_write(&mut self, addr: PciAddr, offset: u16, value: u32) -> bool {
+        let Some(at) = self.checked_dword(addr, offset) else { return false };
+        // SAFETY: ecam_offset confines this aligned dword to the mapped
+        // function. The ECAM lock serializes volatile register accesses.
+        unsafe { at.write_volatile(value) }
+        true
     }
 
     /// Whether `bus` of `segment` is in a mapped region.
@@ -364,6 +378,7 @@ enum SlotState {
     },
     Bound(&'static str),
     Failed(&'static str, String),
+    Passthrough(usize),
 }
 
 impl SlotState {
@@ -373,6 +388,7 @@ impl SlotState {
             SlotState::NotProbed(driver, why) => Binding::NotProbed(driver, why.clone()),
             SlotState::Probing { driver, .. } => Binding::Probing(driver),
             SlotState::Bound(driver) => Binding::Bound(driver),
+            SlotState::Passthrough(group) => Binding::Passthrough(*group),
             SlotState::Failed(driver, why) => Binding::Failed(driver, why.clone()),
         }
     }
@@ -409,6 +425,7 @@ pub enum Binding {
     /// The driver's probe failed, or the driver gave the device up after
     /// binding it (`failed_after_bind`): why.
     Failed(&'static str, String),
+    Passthrough(usize),
 }
 
 impl fmt::Display for Binding {
@@ -419,6 +436,10 @@ impl fmt::Display for Binding {
             Binding::NotProbed(driver, why) => write!(f, "{driver}: not probed: {why}"),
             Binding::Probing(driver) => write!(f, "{driver}: probing"),
             Binding::Bound(driver) => write!(f, "{driver}: bound"),
+            Binding::Passthrough(group) => match passthrough::quarantine(*group) {
+                Some(why) => write!(f, "passthrough (quarantined: {why})"),
+                None => write!(f, "passthrough (noiommu-{group})"),
+            },
             Binding::Failed(driver, why) => write!(f, "{driver}: failed: {why}"),
         }
     }
@@ -674,6 +695,21 @@ pub fn claim(addr: PciAddr, driver: &'static str) -> Result<DeviceResources, Cla
     Ok(DeviceResources { info })
 }
 
+/// Only read-only policy refusal leaves the slot free. After the first
+/// write (Bus Master off), every failure keeps the passthrough binding.
+fn claim_passthrough(group: usize, info: &'static DeviceInfo) -> Result<(), &'static str> {
+    let prepared = with_slot(info.addr, |slot| {
+        if !matches!(slot.state, SlotState::Free { .. }) || slot.dma_stopped {
+            return Err("already claimed");
+        }
+        let result = with_ecam(|e| passthrough::Hardware::prepare(info, e, passthrough::clear_master));
+        passthrough::reserve(group, &mut slot.state, result)
+    })
+    .ok_or("no such function")??;
+    passthrough::claim(group, info, prepared);
+    Ok(())
+}
+
 /// How a driver's probe of the function it claimed went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Probed {
@@ -895,6 +931,11 @@ impl FunctionConfig<'_> {
     }
 }
 
+/// A reporting sample is unavailable without ECAM or outside its mapped buses.
+fn sample_ecam<R>(addr: PciAddr, f: impl FnOnce(&mut Ecam) -> R) -> Option<R> {
+    ECAM.lock().as_mut().filter(|e| e.covers(addr.segment(), addr.bus())).map(f)
+}
+
 /// `f` on ECAM, under its lock, for a claimed function's access.
 fn with_ecam<R>(f: impl FnOnce(&mut Ecam) -> R) -> R {
     f(ECAM.lock().as_mut().expect("claimed, so ECAM is mapped"))
@@ -1002,7 +1043,7 @@ impl KtestSlotGuard {
             if s.msix != msix::MsixState::None {
                 return Err("PCI function already has MSI-X programmed");
             }
-            if matches!(s.state, SlotState::Bound(_) | SlotState::Probing { .. }) {
+            if matches!(s.state, SlotState::Bound(_) | SlotState::Passthrough(_) | SlotState::Probing { .. }) {
                 return Err("PCI function is already bound or probing");
             }
             Ok((s.state.clone(), s.dma_stopped))
