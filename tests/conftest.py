@@ -221,6 +221,7 @@ def boot(artifacts: Path, request: pytest.FixtureRequest) -> Iterator[Callable[.
             pytest.fail(f"{iso} not found; run `make iso` first")
         sub = artifacts if not machines else artifacts / f"run{len(machines)}"
         cmdline = devices.writable_cmdline(cmdline)
+        cmdline = devices.passthrough_cmdline(cmdline)
         if cmdline is not None:
             iso = sub / "custom.iso"
             words = [ISO_CMDLINE, *cmdline.split()]

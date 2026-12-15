@@ -81,6 +81,9 @@ pub fn probe_all() {
 fn probe_with(drivers: &[Driver]) {
     let (mut bound, mut failed, mut declined, mut refused) = (0, 0, 0, 0);
     for d in pci::devices() {
+        if matches!(pci::binding(d.addr), Some(Binding::Passthrough(_))) {
+            continue;
+        }
         for driver in drivers.iter().filter(|drv| (drv.matches)(d)) {
             let res = match pci::claim(d.addr, driver.name) {
                 Ok(res) => res,

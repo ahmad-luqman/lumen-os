@@ -120,7 +120,7 @@ const PID_DIR_ENTRIES: &[PidDirEntry] = &[
 ];
 
 /// Fixed mount-scoped singleton kinds in [`ProcfsShared::fixed`] index order.
-const FIXED_KINDS: [ProcKind; 16] = [
+const FIXED_KINDS: [ProcKind; 18] = [
     ProcKind::Root,
     ProcKind::Sys,
     ProcKind::SysNet,
@@ -137,6 +137,8 @@ const FIXED_KINDS: [ProcKind; 16] = [
     ProcKind::Filesystems,
     ProcKind::Version,
     ProcKind::SelfLink,
+    ProcKind::Lumen,
+    ProcKind::Passthrough,
 ];
 
 /// Index of a fixed singleton kind in [`FIXED_KINDS`], matched exhaustively.
@@ -158,6 +160,8 @@ const fn fixed_index(kind: ProcKind) -> Option<usize> {
         ProcKind::Filesystems => Some(13),
         ProcKind::Version => Some(14),
         ProcKind::SelfLink => Some(15),
+        ProcKind::Lumen => Some(16),
+        ProcKind::Passthrough => Some(17),
         ProcKind::NetNs(_)
         | ProcKind::InitMntNs
         | ProcKind::MntNs(_)
@@ -747,6 +751,8 @@ impl ProcfsInode {
             | ProcKind::Meminfo
             | ProcKind::Mounts
             | ProcKind::Filesystems
+            | ProcKind::Lumen
+            | ProcKind::Passthrough
             | ProcKind::Version
             | ProcKind::SelfLink
             | ProcKind::NetNs(_)
@@ -792,6 +798,14 @@ impl ProcfsInode {
             ProcKind::Mounts => (|_, _, ns| format_mount_view(ns.ok_or(VfsError::NoEnt)?, false), Snapshot),
             ProcKind::Filesystems => (|_, _, _| try_bytes(lumen_vfs::procfs::FILESYSTEMS_TEXT.as_bytes()), Snapshot),
             ProcKind::Version => (|_, _, _| format_version(), Snapshot),
+            ProcKind::Passthrough => (
+                |_, _, _| {
+                    let mut text = FallibleText::default();
+                    let _ = crate::pci::passthrough::report(&mut text);
+                    Ok(text.finish()?.into_bytes())
+                },
+                Snapshot,
+            ),
             // Linux pins the mount namespace at open, so an already-opened
             // `/proc/<pid>/mounts` stays readable after the process is reaped
             // (lookup still requires an active process).
@@ -1151,6 +1165,7 @@ impl VfsInode for ProcfsInode {
         match self.kind {
             ProcKind::Root => match name {
                 b"." | b".." => Ok(Arc::clone(fs.root()) as Arc<dyn VfsInode>),
+                b"lumen" => Ok(fs.fixed_inode(ProcKind::Lumen).expect("lumen") as Arc<dyn VfsInode>),
                 b"sys" => Ok(fs.fixed_inode(ProcKind::Sys).expect("sys") as Arc<dyn VfsInode>),
                 b"cpuinfo" => Ok(fs.fixed_inode(ProcKind::Cpuinfo).expect("cpuinfo") as Arc<dyn VfsInode>),
                 b"meminfo" => Ok(fs.fixed_inode(ProcKind::Meminfo).expect("meminfo") as Arc<dyn VfsInode>),
@@ -1167,14 +1182,19 @@ impl VfsInode for ProcfsInode {
                     Ok(fs.get_or_insert_pid(ProcKind::PidDir(pid), &proc)? as Arc<dyn VfsInode>)
                 }
             },
-            ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 | ProcKind::SysFs | ProcKind::SysInotify => {
+            ProcKind::Lumen
+            | ProcKind::Sys
+            | ProcKind::SysNet
+            | ProcKind::SysIpv4
+            | ProcKind::SysFs
+            | ProcKind::SysInotify => {
                 let (parent, children) = self.kind.sys_children();
                 let proc_kind = match name {
                     b"." => self.kind,
                     b".." => parent,
                     other => children.iter().find_map(|&(n, k)| (n == other).then_some(k)).ok_or(VfsError::NoEnt)?,
                 };
-                Ok(fs.fixed_inode(proc_kind).expect("fixed sysctl") as Arc<dyn VfsInode>)
+                Ok(fs.fixed_inode(proc_kind).expect("fixed proc entry") as Arc<dyn VfsInode>)
             }
             ProcKind::PidDir(pid) => {
                 let proc = process::active(pid).ok_or(VfsError::NoEnt)?;
@@ -1297,6 +1317,7 @@ impl VfsInode for ProcfsInode {
                     dir_entry(ProcKind::Version, "version"),
                     dir_entry(ProcKind::Sys, "sys"),
                     dir_entry(ProcKind::Filesystems, "filesystems"),
+                    dir_entry(ProcKind::Lumen, "lumen"),
                 ];
                 debug_assert!(fixed.len() as u64 <= PROC_PID_CURSOR);
                 entries.extend((0u64..).zip(fixed));
@@ -1305,7 +1326,12 @@ impl VfsInode for ProcfsInode {
                         .push((PROC_PID_CURSOR + u64::from(pid), dir_entry(ProcKind::PidDir(pid), format!("{pid}"))));
                 }
             }
-            ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 | ProcKind::SysFs | ProcKind::SysInotify => {
+            ProcKind::Lumen
+            | ProcKind::Sys
+            | ProcKind::SysNet
+            | ProcKind::SysIpv4
+            | ProcKind::SysFs
+            | ProcKind::SysInotify => {
                 let (parent, children) = self.kind.sys_children();
                 entries.push((0, dir_entry(self.kind, ".")));
                 entries.push((1, dir_entry(parent, "..")));
@@ -1753,7 +1779,7 @@ crate::ktest!(
         root.readdir(0, &mut entries, 64).map_err(|_| "readdir /proc")?;
         let fixed: Vec<(u64, InodeType, &str)> = entries
             .iter()
-            .take(9)
+            .take(10)
             .map(|e| (e.ino, e.inode_type, core::str::from_utf8(&e.name).unwrap_or("?")))
             .collect();
         kassert_eq!(
@@ -1768,8 +1794,17 @@ crate::ktest!(
                 (5, InodeType::File, "version"),
                 (7, InodeType::Dir, "sys"),
                 (16, InodeType::File, "filesystems"),
+                (17, InodeType::Dir, "lumen"),
             ]
         );
+        let lumen = root.lookup(b"lumen").map_err(|_| "lookup lumen")?;
+        assert_listing(
+            &*lumen,
+            &[(17, InodeType::Dir, "."), (1, InodeType::Dir, ".."), (18, InodeType::File, "passthrough")],
+        )?;
+        let status = lumen.lookup(b"passthrough").map_err(|_| "lookup passthrough")?;
+        kassert_eq!(status.read_at(0, &mut [0; 1]), Ok(0));
+        kassert_eq!(status.write_at(0, b"1"), Err(VfsError::RoFs));
         for (ino, itype, name) in fixed {
             let st =
                 root.lookup(name.as_bytes()).and_then(|n| n.stat()).map_err(|_| "lookup and stat a fixed entry")?;

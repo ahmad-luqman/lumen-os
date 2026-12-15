@@ -123,3 +123,16 @@ tests = [
     "ktest:lumen_kernel::virtio::runs_are_charged_to_a_probe_only_from_its_own_threads",
     "scenario:test_ktest::test_in_kernel_tests_pass",
 ]
+
+[[feature]]
+name = "PCI passthrough opt-in (#733) checks the slot, IDs, capabilities and BAR ranges, skips native probing on claim, reserves eight vectors and a capped DMA block, and reports reset and quarantine through lspci, passthrough and procfs. Host tests cover config filtering, IRQ validation and release order."
+milestone = "M12"
+tests = [
+    "cargo:lumen-vfio",
+    "cargo:lumen-pci",
+    "ktest:lumen_kernel::pci::passthrough::*",
+    "ktest:lumen_kernel::mm::dma::*passthrough*",
+    "ktest:lumen_kernel::vfs::procfs::procfs_root_listing_keeps_its_inodes_and_agrees_with_lookup",
+    "harness:test_qemu::test_passthrough_*",
+    "scenario:test_pci::test_passthrough_opt_in[*]",
+]

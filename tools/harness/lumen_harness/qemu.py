@@ -28,6 +28,7 @@ build/debug/.)
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
 import os
@@ -201,6 +202,8 @@ def timeout_scale() -> float:
 # `boot` fixture's).
 DEFAULT_MEMORY_MIB = 256
 DEFAULT_MEMORY = f"{DEFAULT_MEMORY_MIB}M"
+PASSTHROUGH_BDF = "0000:00:10.0"
+PASSTHROUGH_SHA256 = "d5f547370bc4cb4781bc9126df3ba8a0d1528b07f9474b10344d6e3d2451de16"
 
 
 def sets_memory(arg: str) -> bool:
@@ -262,6 +265,7 @@ class QemuOptions:
     blk_readonly: bool = False
     # Second virtio-blk drive carrying the M11 snapshot store (kept across boots).
     snapstore_image: Path | None = None
+    passthrough_image: Path | None = None
     # virtio-net on user networking: guest TCP port -> host port forwarded
     # from the host's 127.0.0.1. None: no virtio-net; {}: no forwards.
     net_forwards: dict[int, int] | None = None
@@ -442,6 +446,13 @@ def device_args(o: QemuOptions) -> list[str]:
             "-drive", f"if=none,id=lumen-disk,format=raw,file={_opt(o.blk_image)}{ro}",
             "-device", (f"nvme,serial=lumen-nvme0,id={ids['blk']},drive=lumen-disk" if blk == "nvme" else f"virtio-blk-pci,id={ids['blk']},drive=lumen-disk"),
         ]  # fmt: skip
+    if o.passthrough_image:
+        if blk == "nvme":
+            raise ValueError("passthrough is unsafe with an NVMe root")
+        args += [
+            "-drive", f"if=none,id=lumen-pt-disk,format=raw,file={_opt(o.passthrough_image)}",
+            "-device", "nvme,serial=lkl-pt0,id=lumen-pt,drive=lumen-pt-disk,addr=0x10",
+        ]  # fmt: skip
     if o.snapstore_image:
         args += [
             "-drive", f"if=none,id=lumen-snapstore-disk,format=raw,file={_opt(o.snapstore_image)}",
@@ -523,9 +534,22 @@ class Devices:
     # None authorizes the attached built-in NVMe disks; () authorizes none.
     # "omit" leaves the key absent even with a native disk.
     nvme_writable: tuple[str, ...] | Literal["omit"] | None = None
+    passthrough_nvme: bool = False
+    passthrough_key: Literal["match", "omit", "wrong-id", "wrong-bdf"] = "match"
     blk_model: str = "virtio"
     net_model: str = "virtio"
     input_model: str = "virtio"
+
+    def passthrough_cmdline(self, cmdline: str | None) -> str | None:
+        """Select only the secondary disk. Keep the memory option independent."""
+        words = (cmdline or "").split()
+        if any(w.startswith("lumen.passthrough=") for w in words):
+            raise ValueError("set Devices.passthrough_key instead of lumen.passthrough=")
+        if not self.passthrough_nvme or self.passthrough_key == "omit":
+            return cmdline
+        bdf = "0000:00:11.0" if self.passthrough_key == "wrong-bdf" else PASSTHROUGH_BDF
+        model = "1b36:0011" if self.passthrough_key == "wrong-id" else "1b36:0010"
+        return " ".join([*words, f"lumen.passthrough={bdf}@{model}"])
 
     def writable_cmdline(self, cmdline: str | None) -> str | None:
         """Add exactly one write allowlist for native disks or explicitly supplied serials."""
@@ -550,6 +574,12 @@ class Devices:
         return " ".join([*words, "lumen.writable=" + ",".join(serials)])
 
     def __post_init__(self) -> None:
+        if self.passthrough_nvme and (
+            self.blk_model == "nvme" or os.environ.get("LUMEN_HW_PROFILE") == "native"
+        ):
+            raise ValueError("passthrough is unsafe with an NVMe root")
+        if self.passthrough_key not in ("match", "omit", "wrong-id", "wrong-bdf"):
+            raise ValueError(f"invalid passthrough_key: {self.passthrough_key!r}")
         if self.nvme_writable is not None and self.nvme_writable != "omit":
             if isinstance(self.nvme_writable, str):
                 raise ValueError("nvme_writable: expected a tuple or omit")
@@ -799,7 +829,7 @@ class Machine:
         self.extra_args = list(extra_args)
         # The guest's RAM, QEMU's `-m` (e.g. "384M"; default `DEFAULT_MEMORY`):
         # set here, never with a `-m` in `extra_args` (`qemu_args` refuses one).
-        self.memory = memory
+        self.memory = "1024M" if devices.passthrough_nvme and memory == DEFAULT_MEMORY else memory
         # False: no serial port at all (`-serial none`: q35 then has no COM1),
         # so nothing from the guest arrives for expect() (QEMU's own messages
         # still do); drive it with the keyboard and read the screen through
@@ -863,6 +893,13 @@ class Machine:
         return self.artifacts / "disk.img"
 
     @property
+    def passthrough_image(self) -> Path:
+        """A fresh 64 MiB image with initial digest PASSTHROUGH_SHA256."""
+        if not self._devices.passthrough_nvme:
+            raise AttributeError("no passthrough NVMe")
+        return self.artifacts / "passthrough.img"
+
+    @property
     def snapstore_image(self) -> Path:
         """The snapshot store's raw image (`Devices.snapstore`)."""
         if self._devices.snapstore is None:
@@ -886,6 +923,10 @@ class Machine:
     # -- lifecycle -------------------------------------------------------
     def start(self) -> Self:
         self.artifacts.mkdir(parents=True, exist_ok=True)
+        if self._devices.passthrough_nvme:
+            with self.passthrough_image.open("xb") as disk:
+                for i in range(64):
+                    disk.write(hashlib.shake_256(f"lkl-pt0:{i}".encode()).digest(1 << 20))
         if self._devices.blk_mib is not None:
             with open(self.blk_image, "wb") as disk:
                 disk.truncate(self._devices.blk_mib << 20)
@@ -1027,6 +1068,7 @@ class Machine:
             sound_wav=self.wav_path if d.sound else None,
             blk_image=self.blk_image if d.wants_blk else None,
             blk_readonly=d.blk_readonly,
+            passthrough_image=self.passthrough_image if d.passthrough_nvme else None,
             snapstore_image=self.snapstore_image if d.snapstore is not None else None,
             net_forwards=dict(self.forwards) if d.wants_net else None,
             share_dir=self.share_dir if d.share else None,

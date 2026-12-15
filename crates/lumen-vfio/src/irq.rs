@@ -1,0 +1,114 @@
+//! Linux VFIO size and SET_IRQS validation. An update is returned only
+//! after every descriptor has been resolved, so errors preserve old bindings.
+use crate::VECTORS;
+
+#[derive(Clone, Copy)]
+pub enum Request {
+    GroupStatus,
+    Info,
+    RegionInfo,
+    IrqInfo,
+    SetIrqs,
+}
+
+impl Request {
+    pub fn accepts(self, argsz: u32) -> bool {
+        argsz
+            >= match self {
+                Self::GroupStatus => 8,
+                Self::Info | Self::IrqInfo => 16,
+                Self::RegionInfo => 32,
+                Self::SetIrqs => 20,
+            }
+    }
+}
+
+pub const MSI: u32 = 1;
+pub const MSIX: u32 = 2;
+pub const DATA_NONE: u32 = 1;
+pub const DATA_BOOL: u32 = 2;
+pub const DATA_EVENTFD: u32 = 4;
+pub const MASK: u32 = 8;
+pub const UNMASK: u32 = 16;
+pub const TRIGGER: u32 = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SetIrqs {
+    pub argsz: u32,
+    pub flags: u32,
+    pub index: u32,
+    pub start: u32,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Active<T> {
+    pub index: u32,
+    pub size: u32,
+    pub bindings: [Option<T>; VECTORS],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    NotTy,
+    BadFd,
+    Fault,
+}
+
+impl SetIrqs {
+    /// `advertised` is this index's count. `resolve` distinguishes a closed
+    /// descriptor (BadFd) from a file of the wrong kind (Invalid).
+    pub fn prepare<T: Clone>(
+        self,
+        advertised: u32,
+        active: Option<&Active<T>>,
+        fds: &[i32],
+        mut resolve: impl FnMut(i32) -> Result<T, Error>,
+    ) -> Result<Option<Active<T>>, Error> {
+        use Error::*;
+        let Self { argsz, flags, index, start, count } = self;
+        let limit = match index {
+            MSI => advertised.min(1),
+            MSIX => advertised.min(VECTORS as u32),
+            _ => return Err(Invalid),
+        };
+        let end = start.checked_add(count).ok_or(Invalid)?;
+        let data = flags & 7;
+        let action = flags & !7;
+        if !Request::SetIrqs.accepts(argsz)
+            || start >= limit
+            || end > limit
+            || !matches!(data, DATA_NONE | DATA_BOOL | DATA_EVENTFD)
+            || !matches!(action, MASK | UNMASK | TRIGGER)
+            || (data == DATA_EVENTFD && argsz < 20 + 4 * count)
+            || (data == DATA_BOOL && argsz < 20 + count)
+        {
+            return Err(Invalid);
+        }
+        if action != TRIGGER {
+            return Err(NotTy);
+        }
+        if active.is_some_and(|a| a.index != index) {
+            return Err(Invalid);
+        }
+        if data == DATA_NONE && count == 0 && active.is_some() {
+            return Ok(None);
+        }
+        if data != DATA_EVENTFD || count == 0 || active.is_some_and(|a| end > a.size) {
+            return Err(Invalid);
+        }
+        let fds = fds.get(..count as usize).ok_or(Fault)?;
+        let mut next =
+            active.cloned().unwrap_or_else(|| Active { index, size: end, bindings: core::array::from_fn(|_| None) });
+        for (slot, &fd) in next.bindings[start as usize..end as usize].iter_mut().zip(fds) {
+            *slot = match fd {
+                -1 => None,
+                0.. => Some(resolve(fd)?),
+                _ => return Err(BadFd),
+            };
+        }
+        Ok(Some(next))
+    }
+}

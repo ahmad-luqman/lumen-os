@@ -297,3 +297,65 @@ def test_no_acpi_means_no_pci_devices(boot):
         "name",
         "driver",
     ], out
+
+
+@pytest.mark.parametrize("case", ["omit", "wrong-id", "wrong-bdf", "match", "too-big"])
+def test_passthrough_opt_in(boot, tmp_path, case):
+    from lumen_harness.rootfs import copy_rootfs
+
+    too_big = case == "too-big"
+    devices = Devices(
+        blk_image=copy_rootfs(tmp_path),
+        passthrough_nvme=True,
+        passthrough_key="match" if too_big else case,
+    )
+    options = {"cmdline": "lumen.passthrough_mem=512", "memory": "768M"} if too_big else {}
+    m = shell(boot, devices=devices, **options)
+    rows = lspci_rows(m)
+    assert_lists_what_qemu_has(m, rows)
+    addresses = qdev_addresses(m)
+    root, pt = addresses[DEVICE_IDS["blk"]], addresses["lumen-pt"]
+    assert root != pt == qemu.PASSTHROUGH_BDF
+    assert rows[root][0] == VIRTIO_VENDOR and rows[root][4] == "virtio-blk: bound"
+    assert rows[pt][:2] == (0x1B36, 0x0010)
+    disks = {
+        b["device"]: b["inserted"]["file"]
+        for b in m.qmp().command("query-block")
+        if "inserted" in b
+    }
+    assert disks["lumen-disk"] == str(m.blk_image)
+    assert disks["lumen-pt-disk"] == str(m.passthrough_image)
+
+    warnings = re.findall(r"WARN  passthrough: (.*)", m.output)
+    errors = re.findall(r"ERROR passthrough: (.*)", m.output)
+    if case in ("wrong-id", "wrong-bdf"):
+        assert len(warnings) == 1 and devices.passthrough_cmdline(None).split("=")[1] in warnings[0]
+    else:
+        assert not warnings
+    assert errors == (
+        ["cannot reserve DMA block: exceeds a quarter of usable RAM"] if too_big else []
+    )
+    if case != "match":
+        assert run(m, "vfstest stat /dev/vfio") == "stat: NoEnt\n"
+    report = run(m, "passthrough")
+    assert run(m, "vfstest cat /proc/lumen/passthrough") == (report or "\n")
+    probe = f"INFO  drivers: probing nvme on {pt}\n"
+    if case not in ("match", "too-big"):
+        assert probe in m.output and rows[pt][4] == "nvme: bound"
+        assert report == ""
+        return
+
+    assert probe not in m.output and f"drivers: {pt}: not probed" not in m.output
+    assert rows[pt][4] == "passthrough (noiommu-0)"
+    match = re.fullmatch(
+        rf"noiommu-0 {re.escape(pt)} state=free bus_master=0 msix=0 unmasked=0 "
+        r"table=(0x[0-9a-f]+) pba=(0x[0-9a-f]+) vectors=\[([0-9, ]+)\] "
+        r"delivered=0,0,0,0,0,0,0,0 claims=1 releases=0 flrs=1 mapped=1 restored=1 "
+        + ("block=unavailable mib=0\n" if too_big else "block=free mib=128\n"),
+        report,
+    )
+    assert match, report
+    table, pba = int(match[1], 16), int(match[2], 16)
+    assert table != pba and table % 4096 == pba % 4096 == 0
+    vectors = list(map(int, match[3].split(",")))
+    assert len(vectors) == len(set(vectors)) == 8 and all(0x90 <= v <= 0xEF for v in vectors)

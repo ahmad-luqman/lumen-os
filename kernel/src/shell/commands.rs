@@ -289,6 +289,18 @@ pub static COMMANDS: Table<Run> = Table(&[
         run: sysinfo::lspci,
     },
     Command {
+        name: "passthrough",
+        args: &[],
+        usage: "",
+        about: "PCI passthrough groups, interrupt counts, resets and DMA block",
+        run: |ctx, args| {
+            if !args.is_empty() {
+                return ctx.fail("usage: passthrough");
+            }
+            let _ = crate::pci::passthrough::report(ctx.out);
+        },
+    },
+    Command {
         name: "blk",
         args: &[&["read", "write", "flush"]],
         usage: "[read <id> <lba> [sectors] | write <id> <lba> <hex> [sectors] | flush <id>]",
