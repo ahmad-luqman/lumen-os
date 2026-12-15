@@ -695,23 +695,18 @@ pub fn claim(addr: PciAddr, driver: &'static str) -> Result<DeviceResources, Cla
     Ok(DeviceResources { info })
 }
 
-/// Boot-only alternative to a native claim. The first hardware operation
-/// fences DMA. Policy refusals leave the function available to native probe,
-/// whereas setup or reset failure commits a quarantined binding.
+/// Only read-only policy refusal leaves the slot free. After the first
+/// write (Bus Master off), every failure keeps the passthrough binding.
 fn claim_passthrough(group: usize, info: &'static DeviceInfo) -> Result<(), &'static str> {
-    let addr = info.addr;
-    let stopped = with_slot(addr, |slot| {
+    let prepared = with_slot(info.addr, |slot| {
         if !matches!(slot.state, SlotState::Free { .. }) || slot.dma_stopped {
             return Err("already claimed");
         }
-        slot.state = SlotState::Passthrough(group);
-        Ok(passthrough::stop_dma(addr))
+        let result = with_ecam(|e| passthrough::Hardware::prepare(info, e, passthrough::clear_master));
+        passthrough::reserve(group, &mut slot.state, result)
     })
     .ok_or("no such function")??;
-    if let Err(reason) = passthrough::claim(group, info, stopped) {
-        with_slot(addr, |slot| slot.state = SlotState::Free { declined_by: None });
-        return Err(reason);
-    }
+    passthrough::claim(group, info, prepared);
     Ok(())
 }
 

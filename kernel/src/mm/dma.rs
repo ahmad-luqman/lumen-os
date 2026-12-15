@@ -341,8 +341,8 @@ crate::ktest!(
 );
 
 fn passthrough_pages(mib: usize, usable: usize) -> Result<usize, &'static str> {
-    if !(16..=512).contains(&mib) {
-        return Err("expected 16..512 MiB");
+    if !lumen_vfio::DMA_MIB.contains(&mib) {
+        return Err(lumen_vfio::DMA_SIZE_ERROR);
     }
     let pages = mib * (1024 * 1024 / FRAME_SIZE as usize);
     if pages > usable / 4 {

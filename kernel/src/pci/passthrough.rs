@@ -15,7 +15,8 @@ use core::{
 };
 use limine::memory_map::{Entry, EntryType};
 use lumen_pci::{cap::id, msix, reg};
-use lumen_vfio::{Function, GROUPS, Release, Selection, VECTORS};
+use lumen_vfio::InspectionError::{Quarantined, Refused};
+use lumen_vfio::{Function, GROUPS, InspectionError, Release, Selection, VECTORS};
 
 const PCIE: u8 = 0x10;
 const DECODE: u16 = command::MEMORY_SPACE | command::INTX_DISABLE;
@@ -25,7 +26,7 @@ type Reason = &'static str;
 struct Claim {
     info: &'static DeviceInfo,
     state: Release,
-    hardware: Option<Hardware>,
+    hardware: Option<Hardware<'static>>,
     vectors: [u8; VECTORS],
     claims: u64,
     releases: u64,
@@ -69,7 +70,7 @@ pub fn init() {
         return;
     }
     let result = lumen_vfio::memory_mib(cmdline::value("lumen.passthrough_mem"))
-        .ok_or("expected 16..512 MiB")
+        .ok_or(lumen_vfio::DMA_SIZE_ERROR)
         .and_then(dma::passthrough_block);
     match result {
         Ok(run) => {
@@ -87,6 +88,7 @@ fn select(group: usize, entry: &str) -> Result<(), Reason> {
     let key = Selection::parse(group, entry).ok_or("invalid entry or more than four functions")?;
     let d = device(key.addr).ok_or("no such BDF")?;
     key.check(d)?;
+    check_ranges(d, devices(), boot::MEMMAP.get_response().ok_or("no boot map")?.entries())?;
     super::claim_passthrough(group, d)
 }
 
@@ -98,12 +100,12 @@ fn check_ranges(d: &DeviceInfo, all: &[DeviceInfo], map: &[&Entry]) -> Result<()
     )
 }
 
-/// The first transaction of the claim and of every reset.
-pub(super) fn stop_dma(addr: PciAddr) -> bool {
+/// The first write of the claim and of every reset.
+fn stop_dma(addr: PciAddr) -> bool {
     with_ecam(|e| clear_master(e, addr))
 }
 
-fn clear_master(e: &mut super::Ecam, addr: PciAddr) -> bool {
+pub(super) fn clear_master(e: &mut super::Ecam, addr: PciAddr) -> bool {
     let before = e.read16(addr, reg::COMMAND);
     before != u16::MAX
         && e.raw_write(addr, reg::COMMAND, u32::from(before & !command::BUS_MASTER))
@@ -111,67 +113,73 @@ fn clear_master(e: &mut super::Ecam, addr: PciAddr) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Hardware {
-    info: &'static DeviceInfo,
+pub(super) struct Hardware<'a> {
+    info: &'a DeviceInfo,
     pcie: u16,
     msix: msix::Capability,
     bars: [u32; 6],
     flrs: u64,
 }
 
-impl Hardware {
-    fn inspect(info: &'static DeviceInfo) -> Result<Self, Reason> {
-        check_ranges(info, devices(), boot::MEMMAP.get_response().ok_or("no boot map")?.entries())?;
+impl<'a> Hardware<'a> {
+    fn inspect(info: &'a DeviceInfo, e: &mut impl ConfigSpace) -> Result<Self, InspectionError> {
         let addr = info.addr;
-        let pcie = info.caps.find(PCIE).filter(|c| c.offset <= 0xf4).ok_or("no PCIe capability")?.offset as u16;
-        with_ecam(|e| {
-            let header = e.read8(addr, reg::HEADER_TYPE + 2);
-            let msix = info
-                .caps
-                .find(id::MSIX)
-                .filter(|c| c.offset <= 0xf4)
-                .and_then(|c| msix::Capability::read(e, addr, c).ok());
-            let msix = lumen_vfio::check_capabilities(
-                header,
-                Some(e.read(addr, pcie + 4)),
-                lumen_vfio::no_vfs(|at| e.read(addr, at)),
-                msix,
-                &info.bars,
-            )?;
-            let bars = core::array::from_fn(|i| e.read(addr, reg::BAR0 + 4 * i as u16));
-            Ok(Self { info, pcie, msix, bars, flrs: 0 })
-        })
-    }
-
-    fn bars_restored(&self) -> bool {
-        with_ecam(|e| {
-            self.bars
-                .iter()
-                .enumerate()
-                .all(|(i, &saved)| saved != u32::MAX && e.read(self.info.addr, reg::BAR0 + 4 * i as u16) == saved)
-        })
-    }
-
-    fn unmasked(&self) -> Option<usize> {
-        let loc = self.msix.table;
-        let bar = mapped_bar(self.info.addr, loc.bir as usize).ok()?;
-        let table = bar.virt_of(bar.phys().as_u64() + u64::from(loc.offset), self.msix.table_len())?;
-        let mut count = 0;
-        for i in 0..self.msix.table_size() {
-            let offset = u64::from(i) * msix::ENTRY_LEN + msix::ENTRY_VECTOR_CONTROL;
-            // SAFETY: the full table fits the permanent uncached BAR mapping,
-            // the page-aligned base and each Vector Control are dword aligned.
-            let control = unsafe { ((table.as_u64() + offset) as *const u32).read_volatile() };
-            if control == u32::MAX {
-                return None;
-            }
-            count += usize::from(control & msix::VECTOR_MASKED == 0);
+        let pcie =
+            info.caps.find(PCIE).filter(|c| c.offset <= 0xf4).ok_or(Refused("no PCIe capability"))?.offset as u16;
+        let cap = info.caps.find(id::MSIX).filter(|c| c.offset <= 0xf4).ok_or(Refused("no MSI-X capability"))?;
+        let header = e.read8(addr, reg::HEADER_TYPE + 2);
+        let dev_caps = e.read(addr, pcie + 4);
+        let msix = msix::Capability::read(e, addr, cap).map_err(|_| Quarantined("unreadable MSI-X capability"))?;
+        if msix.control == u16::MAX {
+            return Err(Quarantined("unreadable MSI-X capability"));
         }
-        Some(count)
+        let bars = read_bars(e, addr);
+        lumen_vfio::check_snapshot(&info.bars, &bars)?;
+        let no_vfs = lumen_vfio::no_vfs(|at| e.read(addr, at));
+        let msix = lumen_vfio::check_capabilities(header, Some(dev_caps), no_vfs, Some(msix), &info.bars)?;
+        Ok(Self { info, pcie, msix, bars, flrs: 0 })
+    }
+
+    /// Policy can refuse only during read-only preflight. The first write
+    /// stops DMA even on a read fault. Revalidate after readback so a changed
+    /// or disappearing device can never fall back to native probing.
+    pub(super) fn prepare<C: ConfigSpace>(
+        info: &'a DeviceInfo,
+        e: &mut C,
+        stop: impl FnOnce(&mut C, PciAddr) -> bool,
+    ) -> Result<Self, InspectionError> {
+        let before = Self::inspect(info, e);
+        if let Err(Refused(why)) = before {
+            return Err(Refused(why));
+        }
+        if !stop(e, info.addr) {
+            return Err(Quarantined("bus master"));
+        }
+        let before = before?;
+        let after = Self::inspect(info, e).map_err(|err| match err {
+            Quarantined(why) | Refused(why) => Quarantined(why),
+        })?;
+        if before.bars != after.bars || before.msix != after.msix {
+            return Err(Quarantined("configuration changed"));
+        }
+        Ok(after)
+    }
+
+    fn bars_restored(&self) -> Option<bool> {
+        let bars = with_ecam(|e| read_bars(e, self.info.addr));
+        (!bars.contains(&u32::MAX)).then_some(bars == self.bars)
     }
 }
 
-impl Function for Hardware {
+fn read_bars(e: &mut impl ConfigSpace, addr: PciAddr) -> [u32; 6] {
+    core::array::from_fn(|i| e.read(addr, reg::BAR0 + 4 * i as u16))
+}
+
+fn memory_bars(info: &DeviceInfo) -> impl Iterator<Item = usize> {
+    info.bars.iter().enumerate().filter_map(|(i, bar)| bar.as_ref().is_some_and(Bar::is_memory).then_some(i))
+}
+
+impl Function for Hardware<'_> {
     fn stop_dma(&mut self) -> bool {
         stop_dma(self.info.addr)
     }
@@ -233,7 +241,7 @@ impl Function for Hardware {
                     .iter()
                     .enumerate()
                     .all(|(i, &saved)| saved != u32::MAX && e.raw_write(addr, reg::BAR0 + 4 * i as u16, saved))
-        }) && self.bars_restored()
+        }) && self.bars_restored() == Some(true)
     }
     fn enable_memory(&mut self) -> bool {
         let addr = self.info.addr;
@@ -263,38 +271,62 @@ const fn handlers<const G: usize>() -> [fn(); VECTORS] {
 }
 const HANDLERS: [[fn(); VECTORS]; GROUPS] = [handlers::<0>(), handlers::<1>(), handlers::<2>(), handlers::<3>()];
 
-pub(super) fn claim(group: usize, info: &'static DeviceInfo, stopped: bool) -> Result<(), Reason> {
-    let mut c = Claim {
-        info,
-        state: Release::Quarantined("bus master"),
-        hardware: None,
-        vectors: [0; VECTORS],
-        claims: 0,
-        releases: 0,
-    };
-    if stopped {
-        let mut hw = Hardware::inspect(info)?;
-        let mapped = info
-            .bars
-            .iter()
-            .enumerate()
-            .all(|(i, bar)| !matches!(bar, Some(Bar::Memory { .. })) || map_bar(info.addr, i).is_ok());
-        c.state = if mapped { Release::run(&mut hw) } else { Release::Quarantined("BAR mapping") };
-        c.hardware = Some(hw);
+fn claim_vectors(group: usize, vectors: &mut [u8; VECTORS]) -> Result<(), idt::NoMsiVector> {
+    for (vector, handler) in vectors.iter_mut().zip(HANDLERS[group]) {
+        *vector = idt::claim_msi_vector(handler)?;
     }
-    for (vector, handler) in c.vectors.iter_mut().zip(HANDLERS[group]) {
-        let Ok(v) = idt::claim_msi_vector(handler) else {
-            c.state = Release::Quarantined("no MSI vector");
-            break;
-        };
-        *vector = v;
+    Ok(())
+}
+
+pub(super) enum Prepared<'a> {
+    Ready(Hardware<'a>),
+    Quarantined(Reason),
+}
+
+pub(super) fn reserve<'a>(
+    group: usize,
+    slot: &mut super::SlotState,
+    result: Result<Hardware<'a>, InspectionError>,
+) -> Result<Prepared<'a>, Reason> {
+    let owned = match result {
+        Err(Refused(why)) => return Err(why),
+        Err(Quarantined(why)) => Prepared::Quarantined(why),
+        Ok(hw) => Prepared::Ready(hw),
+    };
+    *slot = super::SlotState::Passthrough(group);
+    Ok(owned)
+}
+
+pub(super) fn claim(group: usize, info: &'static DeviceInfo, prepared: Prepared<'static>) {
+    let (state, hardware) = match prepared {
+        Prepared::Ready(mut hw) => {
+            let mapped = memory_bars(info).all(|i| map_bar(info.addr, i).is_ok());
+            let state = if mapped { Release::run(&mut hw) } else { Release::Quarantined("BAR mapping") };
+            (state, Some(hw))
+        }
+        Prepared::Quarantined(why) => (Release::Quarantined(why), None),
+    };
+    let mut c = Claim { info, state, hardware, vectors: [0; VECTORS], claims: 0, releases: 0 };
+    if claim_vectors(group, &mut c.vectors).is_err() && c.state == Release::Free {
+        c.state = Release::Quarantined("no MSI vector");
     }
     match c.state {
         Release::Free => c.claims += 1,
         Release::Quarantined(why) => log::error!(target: "passthrough", "{} quarantined: {why}", info.addr),
     }
     CLAIMS.lock()[group] = Some(c);
-    Ok(())
+}
+
+fn flag(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "unknown",
+    }
+}
+
+fn register_bit(value: u16, mask: u16) -> Option<bool> {
+    (value != u16::MAX).then_some(value & mask != 0)
 }
 
 /// A fresh hardware sample for both procfs and the shell. A quarantined
@@ -314,23 +346,27 @@ pub fn report(out: &mut dyn fmt::Write) -> fmt::Result {
             Release::Free => out.write_str("free")?,
             Release::Quarantined(why) => write!(out, "quarantined:{why}")?,
         }
-        let cmd = with_ecam(|e| e.read16(addr, reg::COMMAND));
-        let enabled =
-            c.info.caps.find(id::MSIX).is_some_and(|cap| {
-                with_ecam(|e| e.read16(addr, u16::from(cap.offset) + 2) & msix::CONTROL_ENABLE != 0)
-            });
-        write!(out, " bus_master={} msix={} unmasked=", u8::from(cmd & command::BUS_MASTER != 0), u8::from(enabled))?;
-        let mapped = c
-            .info
-            .bars
-            .iter()
-            .enumerate()
-            .all(|(i, b)| !matches!(b, Some(Bar::Memory { .. })) || mapped_bar(addr, i).is_ok());
-        let restored = c.hardware.is_some_and(|hw| hw.bars_restored());
-        if let Some(hw) = c
-            .hardware
-            .filter(|_| restored && c.state == Release::Free && cmd != u16::MAX && cmd & command::MEMORY_SPACE != 0)
-            && let Some(count) = hw.unmasked()
+        let (cmd, enabled) = with_ecam(|e| {
+            if !e.covers(addr.segment(), addr.bus()) {
+                return (u16::MAX, None);
+            }
+            let cmd = e.read16(addr, reg::COMMAND);
+            let enabled = c
+                .info
+                .caps
+                .find(id::MSIX)
+                .and_then(|cap| register_bit(e.read16(addr, u16::from(cap.offset) + 2), msix::CONTROL_ENABLE));
+            (cmd, enabled)
+        });
+        write!(out, " bus_master={} msix={} unmasked=", flag(register_bit(cmd, command::BUS_MASTER)), flag(enabled))?;
+        let mapped = memory_bars(c.info).all(|i| mapped_bar(addr, i).is_ok());
+        let restored = c.hardware.and_then(|hw| hw.bars_restored());
+        if let Some(hw) = c.hardware
+            && restored == Some(true)
+            && c.state == Release::Free
+            && register_bit(cmd, command::MEMORY_SPACE) == Some(true)
+            && let Ok(table) = super::msix::table(addr, hw.msix)
+            && let Some(count) = table.unmasked()
         {
             write!(out, "{count} table={:#x} pba={:#x}", hw.msix.table.offset, hw.msix.pba.offset)?;
         } else {
@@ -350,14 +386,14 @@ pub fn report(out: &mut dyn fmt::Write) -> fmt::Result {
             c.releases,
             c.hardware.map_or(0, |hw| hw.flrs),
             u8::from(mapped),
-            u8::from(restored)
+            flag(restored)
         )?;
     }
     Ok(())
 }
 
 #[cfg(feature = "ktest")]
-fn test_device() -> DeviceInfo {
+const fn test_device() -> DeviceInfo {
     let mut bars = [None; 6];
     bars[0] = Some(Bar::Memory { phys: 0x10000, size: 0x8000, is_64: true, prefetchable: false });
     DeviceInfo {
@@ -402,6 +438,7 @@ crate::ktest!(
             kassert!(memory_mib(Some(bad)).is_none());
         }
         kassert!(key.check(&DeviceInfo { addr: PciAddr::new(0, 0, 6, 0).unwrap(), ..d }).is_err());
+        kassert_eq!(key.check(&DeviceInfo { vendor: 0x1234, ..d }), Err("BDF or ID mismatch"));
         d.device += 1;
         kassert_eq!(key.check(&d), Err("BDF or ID mismatch"));
         let other = Selection { id: (d.vendor, d.device), ..key };
@@ -426,10 +463,11 @@ crate::ktest!(
             table: msix::Location { bir: 0, offset: 0x1000 },
             pba: msix::Location { bir: 0, offset: 0x4000 },
         };
-        let ok = |header, bits, vfs, cap| lumen_vfio::check_capabilities(header, bits, vfs, cap, &d.bars).is_ok();
+        let ok = |header, bits, vfs, cap| lumen_vfio::check_capabilities(header, bits, Ok(vfs), cap, &d.bars).is_ok();
         let flr = Some(1 << 28);
         kassert!(ok(0x80, flr, true, Some(cap)));
         kassert!(!ok(1, flr, true, Some(cap)));
+        kassert!(!ok(2, flr, true, Some(cap)));
         for bits in [None, Some(1 << 27), Some(u32::MAX)] {
             kassert!(!ok(0, bits, true, Some(cap)));
         }
@@ -438,7 +476,7 @@ crate::ktest!(
             0x110 => 1,
             _ => 0,
         });
-        kassert!(!ok(0, flr, clean, Some(cap)));
+        kassert!(!ok(0, flr, clean.map_err(|_| "bad VF capability")?, Some(cap)));
         kassert!(!ok(0, flr, true, None));
         for offset in [8, 0x1180, 0x8000] {
             let bad = msix::Location { bir: 0, offset };
@@ -455,6 +493,8 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let d = test_device();
         let mut other = DeviceInfo { addr: PciAddr::new(0, 0, 4, 0).unwrap(), ..d };
+        kassert_eq!(check_ranges(&d, &[d, other], &[]), Err("BAR overlaps another function"));
+        other.bars[0] = Some(Bar::Memory { phys: 0x14000, size: 4096, is_64: false, prefetchable: false });
         kassert_eq!(check_ranges(&d, &[d, other], &[]), Err("BAR overlaps another function"));
         other.bars[0] = Some(Bar::Memory { phys: 0x18000, size: 4096, is_64: false, prefetchable: false });
         let reserved = Entry { base: 0x10000, length: 1, entry_type: EntryType::RESERVED };
@@ -528,26 +568,31 @@ crate::ktest!(
     }
 );
 
+#[cfg(feature = "ktest")]
+struct Failed {
+    flr: bool,
+}
+#[cfg(feature = "ktest")]
+impl Function for Failed {
+    fn stop_dma(&mut self) -> bool {
+        true
+    }
+    fn disable_irqs(&mut self) -> bool {
+        true
+    }
+    fn flr(&mut self) -> bool {
+        self.flr
+    }
+    fn restore_bars(&mut self) -> bool {
+        false
+    }
+    fn enable_memory(&mut self) -> bool {
+        true
+    }
+}
+
 crate::ktest!(
     fn failed_flr_quarantines_and_keeps_frames() {
-        struct Failed;
-        impl Function for Failed {
-            fn stop_dma(&mut self) -> bool {
-                true
-            }
-            fn disable_irqs(&mut self) -> bool {
-                true
-            }
-            fn flr(&mut self) -> bool {
-                false
-            }
-            fn restore_bars(&mut self) -> bool {
-                true
-            }
-            fn enable_memory(&mut self) -> bool {
-                true
-            }
-        }
         // A deliberate one-page leak, charged to the fake device so the
         // single boot slot stays available to other tests in either order.
         let owner = dma::DmaOwner::Device(PciAddr::new(0, 0x80, 31, 4).ok_or("addr")?);
@@ -555,11 +600,125 @@ crate::ktest!(
         let frame = lumen_mm::PhysFrame::from_u64(run.phys()).ok_or("frame")?;
         run.device_done(); // The fake sees no address. An ordinary drop would free the page.
         let mut block = Block::Free(run);
-        let state = Release::run(&mut Failed);
+        let state = Release::run(&mut Failed { flr: false });
         block.finish(state);
         crate::kassert_eq!(state, Release::Quarantined("FLR"));
         crate::kassert!(matches!(block, Block::Leaked));
         crate::kassert!(crate::mm::frame::is_allocated(frame));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn inspection_faults_keep_the_passthrough_binding() {
+        use super::{Binding, SlotState};
+        use crate::{kassert, kassert_eq};
+        struct Fake([u32; 128]);
+        impl ConfigSpace for Fake {
+            fn read(&mut self, addr: PciAddr, at: u16) -> u32 {
+                if addr == test_device().addr { self.0[usize::from(at / 4)] } else { u32::MAX }
+            }
+            fn write(&mut self, _: PciAddr, at: u16, value: u32) {
+                self.0[usize::from(at / 4)] = value;
+            }
+        }
+        let mut d = test_device();
+        let mut e = Fake([0; 128]);
+        e.0[0] = 0x00101b36;
+        e.0[1] = (u32::from(lumen_pci::STATUS_CAP_LIST) << 16) | 0x406;
+        e.0[0x10 / 4] = 0x10004;
+        e.0[0x34 / 4] = 0x40;
+        e.0[0x40 / 4] = 0x5010;
+        e.0[0x44 / 4] = 1 << 28;
+        e.0[0x50 / 4] = 0x400011;
+        e.0[0x54 / 4] = 0x2000;
+        e.0[0x58 / 4] = 0x3000;
+        lumen_pci::enumerate(&mut e, 0, 0..=0, |info| d.caps = info.caps);
+        let baseline = e.0;
+        let free = SlotState::Free { declined_by: None };
+        let mut slot = free.clone();
+        e.0[0x44 / 4] = 0;
+        let refused = Hardware::prepare(&d, &mut e, |_, _| panic!("policy refusal wrote config"));
+        kassert!(matches!(reserve(0, &mut slot, refused), Err("no FLR")));
+        kassert_eq!(slot, free);
+        for (offset, value, why) in [
+            (0x44, u32::MAX, "unreadable PCIe capability"),
+            (0x50, u32::MAX, "unreadable MSI-X capability"),
+            (0x54, u32::MAX, "unreadable MSI-X capability"),
+            (0x58, u32::MAX, "unreadable MSI-X capability"),
+            (0x100, u32::MAX, "unreadable extended capability"),
+            (0x10, u32::MAX, "unreadable BAR"),
+            (0x10, 0x18004, "BAR changed"),
+            (0x14, 1, "BAR changed"),
+            (0x44, 0, "no FLR"),
+        ] {
+            e.0 = baseline;
+            let mut slot = free.clone();
+            let result = Hardware::prepare(&d, &mut e, |e, addr| {
+                e.write_command(addr, DECODE);
+                e.0[offset / 4] = value;
+                true
+            });
+            kassert_eq!(e.0[1], u32::from(DECODE));
+            kassert!(matches!(reserve(2, &mut slot, result), Ok(Prepared::Quarantined(reason)) if reason == why));
+            kassert_eq!(slot.binding(), Binding::Passthrough(2));
+        }
+        e.0 = baseline;
+        e.0[0x44 / 4] = u32::MAX;
+        let failed = Hardware::prepare(&d, &mut e, |e, addr| {
+            e.write_command(addr, DECODE);
+            true
+        });
+        kassert!(matches!(failed, Err(Quarantined("unreadable PCIe capability"))));
+        kassert_eq!(e.0[1], u32::from(DECODE));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn quarantine_reports_the_reset_failure() {
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::{DevId, FileSystem};
+        // No ECAM mapping for this made-up segment. Read through the same
+        // procfs inode and Binding display used by the shell.
+        static DEVICE: DeviceInfo = DeviceInfo { addr: PciAddr::new(0xffff, 0, 5, 0).unwrap(), ..test_device() };
+        let fs = crate::vfs::procfs::Procfs::new(DevId::makedev(0, 140));
+        let status =
+            fs.root_inode().lookup(b"lumen").and_then(|dir| dir.lookup(b"passthrough")).map_err(|_| "status")?;
+        kassert_eq!(flag(register_bit(u16::MAX, msix::CONTROL_ENABLE)), "unknown");
+        kassert_eq!(flag(register_bit(u16::MAX, command::BUS_MASTER)), "unknown");
+        for (flr, why) in [(false, "FLR"), (true, "BAR restore")] {
+            let state = Release::run(&mut Failed { flr });
+            let claim = Claim { info: &DEVICE, state, hardware: None, vectors: [0; VECTORS], claims: 0, releases: 0 };
+            let prior = CLAIMS.lock()[3].replace(claim);
+            let mut bytes = [0; 1024];
+            let result = status.read_at(0, &mut bytes);
+            let driver = alloc::format!("{}", super::Binding::Passthrough(3));
+            CLAIMS.lock()[3] = prior;
+            let n = result.map_err(|_| "read status")?;
+            let line = core::str::from_utf8(&bytes[..n]).map_err(|_| "status encoding")?;
+            kassert!(line.starts_with(&alloc::format!(
+                "noiommu-3 ffff:00:05.0 state=quarantined:{why} bus_master=unknown msix=unknown unmasked=unknown "
+            )));
+            kassert_eq!(driver, alloc::format!("passthrough (quarantined: {why})"));
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn boot_vectors_register_eight_distinct_handlers() {
+        use crate::{kassert, kassert_eq};
+        let claimed: [bool; 256] = core::array::from_fn(|v| idt::msi_claimed(v as u8));
+        let mut vectors = [0; VECTORS];
+        claim_vectors(3, &mut vectors).map_err(|_| "out of vectors")?;
+        kassert_eq!(vectors.len(), 8);
+        for (i, &v) in vectors.iter().enumerate() {
+            kassert!(!claimed[usize::from(v)]);
+            kassert!(!vectors[..i].contains(&v));
+            // msi_claimed looks up the installed handler in MSI_HANDLERS.
+            kassert!(idt::msi_claimed(v));
+        }
         Ok(())
     }
 );

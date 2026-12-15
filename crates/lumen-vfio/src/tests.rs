@@ -4,13 +4,16 @@ use irq::*;
 fn filter() -> ConfigFilter {
     let mut layout = [None; 6];
     layout[0] = Some(Bar::Memory { phys: 0x10000, size: 8192, prefetchable: false, is_64: false });
-    layout[2] = Some(Bar::Memory { phys: 0x400000000, size: 0x200000000, prefetchable: true, is_64: true });
+    layout[2] = Some(Bar::Memory { phys: 0x400000000, size: 0x200000, prefetchable: true, is_64: true });
     ConfigFilter::new([0x10000, 0, 12, 4, 0, 0], &layout, Some(0x40), Some(0x70))
 }
 
 fn read(f: &mut ConfigFilter, at: u16, real: u32, irq: IrqState) -> u32 {
     let mut out = [0; 4];
-    assert!(f.read(at, &mut out, irq, |_| real));
+    assert!(f.read(at, &mut out, irq, |offset| {
+        assert_eq!(offset, at);
+        real
+    }));
     u32::from_le_bytes(out)
 }
 
@@ -28,6 +31,7 @@ fn filter_register_table() {
         assert_eq!(f.write(at, &[255; 4], 0), None)
     }
     assert_eq!(read(&mut f, 4, 0xdead0004, irq), 0xdead0406);
+    assert_eq!(f.write(4, &[0], 0x507), Some(0x503));
     assert_eq!(f.write(4, &[0; 4], 0x507), Some(0x503));
     assert_eq!(f.write(4, &[255; 4], 0), Some(0xf9000406));
     assert_eq!(f.write(6, &[255], 0x406), None);
@@ -48,32 +52,55 @@ fn bar_sizing_is_one_shot_and_never_writes_hardware() {
     assert_eq!(f.write(0xf, &[255; 5], 0), None);
     assert_eq!(get(&mut f, 16), 0xffffe000);
     assert_eq!(get(&mut f, 16), 0x10000);
+    assert_eq!(f.write(16, &[0; 4], 0), None);
+    assert_eq!(get(&mut f, 16), 0x10000);
     assert_eq!(f.write(24, &[255; 8], 0), None);
+    assert_eq!(get(&mut f, 24), 0xffe0000c);
     assert_eq!(get(&mut f, 24), 12);
-    assert_eq!(get(&mut f, 28), 0xfffffffe);
+    assert_eq!(get(&mut f, 28), 0xffffffff);
     assert_eq!(get(&mut f, 28), 4);
     f.write(16, &[255; 8], 0);
     f.write(17, &[0], 0);
     assert_eq!(get(&mut f, 16), 0x10000);
     assert_eq!(get(&mut f, 20), 0);
+    // Above 4 GiB the upper sizing mask can itself have zero bits.
+    let mut bars = [None; 6];
+    bars[0] = Some(Bar::Memory { phys: 0x400000000, size: 0x200000000, prefetchable: true, is_64: true });
+    let mut large = ConfigFilter::new([12, 4, 0, 0, 0, 0], &bars, None, None);
+    assert_eq!(large.write(16, &[255; 8], 0), None);
+    assert_eq!(get(&mut large, 20), 0xfffffffe);
+    assert_eq!(get(&mut large, 20), 4);
 }
 
 #[test]
 fn irq_fields_follow_bindings() {
     let mut f = filter();
     let off = IrqState::default();
-    let on = IrqState { msi: Some(msix::Message { address: 0x12345678_fee00000, data: 0xaa }), ..off };
+    let on = IrqState::Msi(msix::Message { address: 0x12345678_fee00000, data: 0xaa });
     assert_eq!(read(&mut f, 0x40, 0x8f0005, off), 0x800005);
     assert_eq!(read(&mut f, 0x40, 0x8e0005, on), 0x810005);
     assert_eq!(read(&mut f, 0x44, 123, off), 0);
     assert_eq!(read(&mut f, 0x44, 123, on), 0xfee00000);
-    assert_eq!(read(&mut f, 0x48, 0x800000, on), 0x12345678);
-    assert_eq!(read(&mut f, 0x4c, 0x800000, on), 0x8000aa);
-    assert_eq!(read(&mut f, 0x48, 0, on), 0xaa);
-    assert_eq!(read(&mut f, 0x4c, 0x12, on), 0x12);
+    let mut payload = |header, upper, state| {
+        let mut bytes = [0; 8];
+        assert!(f.read(0x48, &mut bytes, state, |at| match at {
+            0x40 => header,
+            0x48 => upper,
+            0x4c => 0x12340012,
+            _ => panic!(),
+        }));
+        u64::from_le_bytes(bytes)
+    };
+    assert_eq!(payload(0x800005, 0, on), 0x123400aa_12345678);
+    let low = IrqState::Msi(msix::Message { address: 0xfee00000, data: 0xbb });
+    assert_eq!(payload(0x800005, 0, low), 0x123400bb_00000000);
+    assert_eq!(payload(5, 0x00800011, on), 0x12340012_008000aa);
     assert_eq!(read(&mut f, 0x70, 0xc0400011, off), 0x70011);
-    let x = IrqState { msix_enabled: true, function_mask: true, ..off };
+    assert_eq!(read(&mut f, 0x70, 0xc0400011, on), 0x70011);
+    let x = IrqState::MsiX { function_mask: true };
+    assert_eq!(read(&mut f, 0x40, 0x8f0005, x), 0x800005);
     assert_eq!(read(&mut f, 0x70, 0x30011, x), 0xc0030011);
+    assert_eq!(read(&mut f, 0x70, 0x40030011, IrqState::MsiX { function_mask: false }), 0x80030011);
 }
 
 #[test]
@@ -86,8 +113,8 @@ fn argsz_minimums_accept_extensions() {
     }
 }
 
-const BIND: SetIrqs = SetIrqs { argsz: 32, flags: TRIGGER | DATA_EVENTFD, index: MSIX, start: 2, count: 3 };
-const OFF: SetIrqs = SetIrqs { argsz: 20, flags: TRIGGER | DATA_NONE, index: MSIX, start: 0, count: 0 };
+const BIND: SetIrqs = SetIrqs { argsz: 32, flags: TRIGGER | DATA_EVENTFD, index: 2, start: 2, count: 3 };
+const OFF: SetIrqs = SetIrqs { argsz: 20, flags: TRIGGER | DATA_NONE, index: 2, start: 0, count: 0 };
 
 #[test]
 fn irq_validation_edges() {
@@ -96,7 +123,7 @@ fn irq_validation_edges() {
         SetIrqs { count: u32::MAX, ..BIND },
         SetIrqs { start: u32::MAX, ..BIND },
         SetIrqs { start: 6, ..BIND },
-        SetIrqs { index: MSI, ..BIND },
+        SetIrqs { index: 1, ..BIND },
         SetIrqs { index: 3, ..BIND },
         SetIrqs { count: 0, ..BIND },
         SetIrqs { flags: TRIGGER, ..BIND },
@@ -110,40 +137,57 @@ fn irq_validation_edges() {
     ] {
         assert_eq!(r.prepare(8, None, &[0; 8], Ok), Err(Error::Invalid))
     }
-    for action in [MASK, UNMASK] {
-        assert_eq!(SetIrqs { flags: action | DATA_NONE, ..OFF }.prepare(8, None, &[], Ok), Err(Error::NotTy));
+    assert_eq!((MSI, MSIX), (1, 2));
+    for index in [1, 2] {
+        for action in [MASK, UNMASK] {
+            let request = SetIrqs { index, flags: action | DATA_NONE, ..OFF };
+            assert_eq!(request.prepare(8, None, &[], Ok), Err(Error::NotTy));
+        }
+    }
+    for (n, start) in [(4, 4), (65, 8)] {
+        let request = SetIrqs { start, count: 1, ..BIND };
+        assert_eq!(request.prepare(n, None, &[3], Ok), Err(Error::Invalid));
     }
     assert_eq!(BIND.prepare(8, None, &[0; 2], Ok), Err(Error::Fault));
     let active = SetIrqs { start: 5, ..BIND }.prepare(65, None, &[0; 3], Ok).unwrap().unwrap();
-    assert_eq!(active.size, 8);
+    assert_eq!((active.index(), active.size()), (2, 8));
+    for req in [SetIrqs { argsz: 19, ..OFF }, SetIrqs { index: 1, ..OFF }] {
+        assert_eq!(req.prepare(8, Some(&active), &[], Ok), Err(Error::Invalid));
+    }
+    assert_eq!(SetIrqs { start: 4, ..OFF }.prepare(4, Some(&active), &[], Ok), Err(Error::Invalid));
     assert_eq!(SetIrqs { start: 8, ..OFF }.prepare(8, Some(&active), &[], Ok), Err(Error::Invalid));
+    assert_eq!(SetIrqs { start: 8, ..OFF }.prepare(65, Some(&active), &[], Ok), Err(Error::Invalid));
     assert_eq!(SetIrqs { start: 7, ..OFF }.prepare(8, Some(&active), &[], Ok), Ok(None));
 }
 
 #[test]
 fn irq_holes_noresize_and_atomic_rebind() {
     let a = BIND.prepare(8, None, &[10, -1, 12], Ok).unwrap().unwrap();
-    assert_eq!(a.size, 5);
-    assert_eq!(a.bindings, [None, None, Some(10), None, Some(12), None, None, None]);
+    assert_eq!(a.size(), 5);
+    assert_eq!(a.bindings(), &[None, None, Some(10), None, Some(12), None, None, None]);
     let one = SetIrqs { start: 3, count: 1, ..BIND };
     let b = one.prepare(8, Some(&a), &[11], Ok).unwrap().unwrap();
-    assert_eq!(&b.bindings[2..5], &[Some(10), Some(11), Some(12)]);
-    assert_eq!(one.prepare(8, Some(&b), &[-1], Ok), Ok(Some(a.clone())));
-    assert_eq!(one.prepare(8, Some(&b), &[-2], Ok), Err(Error::BadFd));
+    assert_eq!(&b.bindings()[2..5], &[Some(10), Some(11), Some(12)]);
+    for fd in [-1, -2, i32::MIN] {
+        assert_eq!(one.prepare(8, Some(&b), &[fd], |_| panic!()), Ok(Some(a.clone())));
+    }
+    let noop = SetIrqs { argsz: 20, count: 0, start: 7, ..one };
+    assert_eq!(noop.prepare(8, Some(&b), &[], |_| panic!()), Ok(Some(b.clone())));
+    assert_eq!(SetIrqs { index: 1, start: 0, ..noop }.prepare(1, Some(&b), &[], Ok), Err(Error::Invalid));
     assert_eq!(SetIrqs { start: 7, ..OFF }.prepare(8, Some(&b), &[], Ok), Ok(None));
     for err in [Error::BadFd, Error::Invalid] {
         assert_eq!(BIND.prepare(8, Some(&b), &[1, 2, 3], |fd| if fd == 3 { Err(err) } else { Ok(fd) }), Err(err));
-        assert_eq!(&b.bindings[2..5], &[Some(10), Some(11), Some(12)]);
+        assert_eq!(&b.bindings()[2..5], &[Some(10), Some(11), Some(12)]);
     }
-    let msi = SetIrqs { index: MSI, start: 0, ..one };
+    let msi = SetIrqs { index: 1, start: 0, ..one };
     for r in [msi, SetIrqs { start: 5, ..one }] {
         assert_eq!(r.prepare(8, Some(&b), &[1], Ok), Err(Error::Invalid))
     }
     let off = OFF.prepare(8, Some(&b), &[], Ok).unwrap();
     assert_eq!(off, None);
     let larger = SetIrqs { start: 5, ..one }.prepare(8, off.as_ref(), &[2], Ok).unwrap().unwrap();
-    assert_eq!(larger.size, 6);
-    assert_eq!(msi.prepare(1, off.as_ref(), &[1], Ok).unwrap().unwrap().size, 1);
+    assert_eq!(larger.size(), 6);
+    assert_eq!(msi.prepare(1, off.as_ref(), &[1], Ok).unwrap().unwrap().size(), 1);
 }
 
 #[test]
@@ -175,12 +219,20 @@ fn release_stops_at_each_failure_and_keeps_the_block() {
             self.record(5)
         }
     }
-    for (fail, expected) in [12345, 1, 12, 123, 1234, 12345].into_iter().enumerate() {
+    let outcomes = [
+        (12345, Release::Free),
+        (1, Release::Quarantined("bus master")),
+        (12, Release::Quarantined("interrupts")),
+        (123, Release::Quarantined("FLR")),
+        (1234, Release::Quarantined("BAR restore")),
+        (12345, Release::Quarantined("command")),
+    ];
+    for (fail, (expected, outcome)) in outcomes.into_iter().enumerate() {
         let mut f = Fake { fail: fail as u8, order: 0 };
         let state = Release::run(&mut f);
         assert_eq!(f.order, expected);
         assert_eq!(state.keeps_block(), fail != 0);
-        assert_eq!(matches!(state, Release::Quarantined(_)), fail != 0);
+        assert_eq!(state, outcome);
     }
 }
 
@@ -195,12 +247,12 @@ fn sriov_walk_is_bounded_and_checks_num_vfs() {
             _ => panic!(),
         })
     };
-    assert!(check(0, 0));
-    assert!(!check(2, 0));
-    assert!(!check(0, 1));
-    assert!(!no_vfs(|_| 0x10010001));
-    assert!(!no_vfs(|_| u32::MAX));
-    assert!(!no_vfs(|_| 0xfff10001));
+    assert_eq!(check(0, 0), Ok(true));
+    assert_eq!(check(2, 0), Ok(false));
+    assert_eq!(check(0, 1), Ok(false));
+    assert!(no_vfs(|_| 0x10010001).is_err());
+    assert!(no_vfs(|_| u32::MAX).is_err());
+    assert!(no_vfs(|_| 0xfff10001).is_err());
 }
 
 #[test]
@@ -234,4 +286,76 @@ fn the_whole_hardware_table_must_fit_even_when_only_eight_vectors_are_visible() 
     assert!(dedicated_pages(cap, &bars));
     cap.table.offset = 0x3000;
     assert!(!dedicated_pages(cap, &bars));
+}
+
+#[test]
+fn msix_pages_must_be_physically_exclusive() {
+    let mut bars = [None; 6];
+    let memory = |phys, size| Some(Bar::Memory { phys, size, prefetchable: false, is_64: false });
+    bars[0] = memory(0x10000, 0x4000);
+    bars[2] = bars[0];
+    let mut cap = msix::Capability {
+        offset: 0x40,
+        control: 7,
+        table: msix::Location { bir: 0, offset: 0 },
+        pba: msix::Location { bir: 2, offset: 0 },
+    };
+    assert!(!dedicated_pages(cap, &bars));
+    cap.table.offset = 0x2000;
+    bars[2] = memory(0x12000, 4096);
+    assert!(!dedicated_pages(cap, &bars));
+    bars[2] = memory(0x14000, 4096);
+    assert!(dedicated_pages(cap, &bars));
+    for alias in [0x12f00, 0x14f00] {
+        bars[4] = memory(alias, 256);
+        assert!(!dedicated_pages(cap, &bars));
+    }
+}
+
+#[test]
+fn identity_header_and_overlapping_bar_policy() {
+    let key = Selection::parse(0, "0000:00:05.0@1b36:0010").unwrap();
+    let mut d = DeviceInfo {
+        addr: key.addr,
+        vendor: 0x1b36,
+        device: 0x10,
+        class: 1,
+        subclass: 8,
+        prog_if: 2,
+        revision: 1,
+        subsystem: (0, 0),
+        bars: [None; 6],
+        caps: lumen_pci::CapList::EMPTY,
+        irq_pin: 0,
+        buses: None,
+    };
+    assert_eq!(key.check(&d), Ok(()));
+    assert_eq!(Selection { id: (0x1234, 0x10), ..key }.check(&d), Err("BDF or ID mismatch"));
+    d.bars[0] = Some(Bar::Memory { phys: 0x10000, size: 0x8000, is_64: false, prefetchable: false });
+    let cap = msix::Capability {
+        offset: 0x40,
+        control: 7,
+        table: msix::Location { bir: 0, offset: 0x2000 },
+        pba: msix::Location { bir: 0, offset: 0x3000 },
+    };
+    let check = |header| check_capabilities(header, Some(1 << 28), Ok(true), Some(cap), &d.bars);
+    assert_eq!(check(0), Ok(cap));
+    assert_eq!(check(2), Err(Refused("not a type-0 header")));
+    let mut other = DeviceInfo { addr: PciAddr::new(0, 0, 6, 0).unwrap(), ..d };
+    other.bars[0] = Some(Bar::Memory { phys: 0x14000, size: 4096, is_64: false, prefetchable: false });
+    assert_eq!(check_bars(&d, &[d, other], core::iter::empty()), Err("BAR overlaps another function"));
+}
+
+#[test]
+fn bar_snapshot_must_match_enumeration() {
+    let mut bars = [None; 6];
+    bars[0] = Some(Bar::Memory { phys: 0x1_00010000, size: 0x8000, is_64: true, prefetchable: false });
+    bars[2] = Some(Bar::Io { port: 0x80, size: 8 });
+    let words = [0x10004, 1, 0x81, 0, 0, 0];
+    assert_eq!(check_snapshot(&bars, &words), Ok(()));
+    for (slot, value) in [(0, 0x18004), (0, 0x10000), (1, 0), (2, 0x89), (3, 0x1000), (5, u32::MAX)] {
+        let mut changed = words;
+        changed[slot] = value;
+        assert!(matches!(check_snapshot(&bars, &changed), Err(Quarantined(_))));
+    }
 }

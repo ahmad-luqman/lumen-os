@@ -3192,3 +3192,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   disk, digest and root guard. `tests/conftest.py` adds the boot option.
   `tests/harness/test_qemu.py` checks construction and
   `tests/scenarios/test_pci.py` compares the two disk addresses with QMP.
+- For #733, `lumen_vfio::InspectionError` separates read-only policy
+  refusals from hardware failures. `Hardware::prepare` verifies the BAR
+  snapshot and capabilities across Bus Master disable. `pci/msix.rs`
+  shares checked MSI-X table access between native drivers and reporting.

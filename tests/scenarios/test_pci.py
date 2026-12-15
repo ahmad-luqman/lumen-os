@@ -299,21 +299,28 @@ def test_no_acpi_means_no_pci_devices(boot):
     ], out
 
 
-@pytest.mark.parametrize("case", ["omit", "wrong-id", "wrong-bdf", "match", "too-big"])
+@pytest.mark.parametrize(
+    "case", ["omit", "wrong-id", "wrong-bdf", "match", "small-block", "too-big"]
+)
 def test_passthrough_opt_in(boot, tmp_path, case):
     from lumen_harness.rootfs import copy_rootfs
 
     too_big = case == "too-big"
+    claimed = case in ("match", "small-block", "too-big")
+    mib = 64 if case == "small-block" else 128
     devices = Devices(
         blk_image=copy_rootfs(tmp_path),
         passthrough_nvme=True,
-        passthrough_key="match" if too_big else case,
+        passthrough_key="match" if claimed else case,
     )
-    options = {"cmdline": "lumen.passthrough_mem=512", "memory": "768M"} if too_big else {}
-    m = shell(boot, devices=devices, **options)
+    options = {
+        "too-big": {"cmdline": "lumen.passthrough_mem=512", "memory": "768M"},
+        "small-block": {"cmdline": "lumen.passthrough_mem=64"},
+    }
+    m = shell(boot, devices=devices, **options.get(case, {}))
     rows = lspci_rows(m)
-    assert_lists_what_qemu_has(m, rows)
-    addresses = qdev_addresses(m)
+    inventory = assert_lists_what_qemu_has(m, rows)
+    addresses = {d["qdev_id"]: pci_address(d) for d in inventory if d.get("qdev_id")}
     root, pt = addresses[DEVICE_IDS["blk"]], addresses["lumen-pt"]
     assert root != pt == qemu.PASSTHROUGH_BDF
     assert rows[root][0] == VIRTIO_VENDOR and rows[root][4] == "virtio-blk: bound"
@@ -335,12 +342,12 @@ def test_passthrough_opt_in(boot, tmp_path, case):
     assert errors == (
         ["cannot reserve DMA block: exceeds a quarter of usable RAM"] if too_big else []
     )
-    if case != "match":
+    if not claimed or too_big:
         assert run(m, "vfstest stat /dev/vfio") == "stat: NoEnt\n"
     report = run(m, "passthrough")
     assert run(m, "vfstest cat /proc/lumen/passthrough") == (report or "\n")
     probe = f"INFO  drivers: probing nvme on {pt}\n"
-    if case not in ("match", "too-big"):
+    if not claimed:
         assert probe in m.output and rows[pt][4] == "nvme: bound"
         assert report == ""
         return
@@ -351,7 +358,7 @@ def test_passthrough_opt_in(boot, tmp_path, case):
         rf"noiommu-0 {re.escape(pt)} state=free bus_master=0 msix=0 unmasked=0 "
         r"table=(0x[0-9a-f]+) pba=(0x[0-9a-f]+) vectors=\[([0-9, ]+)\] "
         r"delivered=0,0,0,0,0,0,0,0 claims=1 releases=0 flrs=1 mapped=1 restored=1 "
-        + ("block=unavailable mib=0\n" if too_big else "block=free mib=128\n"),
+        + ("block=unavailable mib=0\n" if too_big else f"block=free mib={mib}\n"),
         report,
     )
     assert match, report

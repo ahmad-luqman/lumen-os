@@ -2,10 +2,13 @@ use lumen_pci::{Bar, command, msix, reg};
 
 /// What SET_IRQS has programmed, independent of what userspace writes to config.
 #[derive(Clone, Copy, Default)]
-pub struct IrqState {
-    pub msi: Option<msix::Message>,
-    pub msix_enabled: bool,
-    pub function_mask: bool,
+pub enum IrqState {
+    #[default]
+    Off,
+    Msi(msix::Message),
+    MsiX {
+        function_mask: bool,
+    },
 }
 
 /// The BAR shadow lasts across accesses. Each dword's sizing latch is
@@ -54,15 +57,21 @@ impl ConfigFilter {
         if self.msix.map(u16::from) == Some(at) {
             let ctl = (real >> 16) as u16;
             let size = (ctl & msix::CONTROL_TABLE_SIZE).min(crate::VECTORS as u16 - 1);
-            return msix::with_control(
-                real,
-                (ctl & 0x3800) | size | ((irq.msix_enabled as u16) << 15) | ((irq.function_mask as u16) << 14),
-            );
+            let flags = match irq {
+                IrqState::MsiX { function_mask } => {
+                    msix::CONTROL_ENABLE | if function_mask { msix::CONTROL_FUNCTION_MASK } else { 0 }
+                }
+                _ => 0,
+            };
+            return msix::with_control(real, (ctl & 0x3800) | size | flags);
         }
         if let Some(base) = self.msi {
-            let msg = irq.msi.unwrap_or(msix::Message { address: 0, data: 0 });
+            let msg = match irq {
+                IrqState::Msi(msg) => msg,
+                _ => msix::Message { address: 0, data: 0 },
+            };
             match at.checked_sub(u16::from(base)) {
-                Some(0) => return (real & !0xf0000) | ((irq.msi.is_some() as u32) << 16),
+                Some(0) => return (real & !0xf0000) | ((matches!(irq, IrqState::Msi(_)) as u32) << 16),
                 Some(4) => return msg.address as u32,
                 Some(8) if wide => return (msg.address >> 32) as u32,
                 Some(8 | 12) if at == u16::from(base) + if wide { 12 } else { 8 } => {

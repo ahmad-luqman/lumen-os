@@ -44,9 +44,23 @@ pub struct SetIrqs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Active<T> {
-    pub index: u32,
-    pub size: u32,
-    pub bindings: [Option<T>; VECTORS],
+    index: u32,
+    size: u32,
+    bindings: [Option<T>; VECTORS],
+}
+
+impl<T> Active<T> {
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn bindings(&self) -> &[Option<T>; VECTORS] {
+        &self.bindings
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,21 +107,21 @@ impl SetIrqs {
         if active.is_some_and(|a| a.index != index) {
             return Err(Invalid);
         }
-        if data == DATA_NONE && count == 0 && active.is_some() {
-            return Ok(None);
+        if count == 0 {
+            return match (data, active) {
+                (DATA_NONE, Some(_)) => Ok(None),
+                (DATA_EVENTFD, Some(a)) => Ok(Some(a.clone())),
+                _ => Err(Invalid),
+            };
         }
-        if data != DATA_EVENTFD || count == 0 || active.is_some_and(|a| end > a.size) {
+        if data != DATA_EVENTFD || active.is_some_and(|a| end > a.size) {
             return Err(Invalid);
         }
         let fds = fds.get(..count as usize).ok_or(Fault)?;
         let mut next =
             active.cloned().unwrap_or_else(|| Active { index, size: end, bindings: core::array::from_fn(|_| None) });
         for (slot, &fd) in next.bindings[start as usize..end as usize].iter_mut().zip(fds) {
-            *slot = match fd {
-                -1 => None,
-                0.. => Some(resolve(fd)?),
-                _ => return Err(BadFd),
-            };
+            *slot = if fd < 0 { None } else { Some(resolve(fd)?) };
         }
         Ok(Some(next))
     }

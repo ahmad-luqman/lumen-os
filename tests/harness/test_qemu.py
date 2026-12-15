@@ -1218,8 +1218,14 @@ def test_passthrough_keys_and_memory(tmp_path, monkeypatch):
         assert d.passthrough_cmdline(prefix) == prefix + (
             f" lumen.passthrough={value}" if value else ""
         )
-        m = Machine(Path("x.iso"), tmp_path, devices=d, memory="768M")
-        assert dash_m(qemu_args(m.options(Path("v.fd")))) == ["768M"]
+        for memory, expected in [
+            (None, "1024M"),
+            ("256M", "256M"),
+            ("262144K", "262144K"),
+            ("768M", "768M"),
+        ]:
+            m = Machine(Path("x.iso"), tmp_path, devices=d, memory=memory)
+            assert dash_m(qemu_args(m.options(Path("v.fd")))) == [expected]
 
 
 def test_passthrough_image_and_slot(tmp_path, monkeypatch):

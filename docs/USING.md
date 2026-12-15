@@ -607,13 +607,18 @@ Only QEMU NVMe is validated. The slot and IDs identify a model at a location.
 the wrong slot can pass through the root disk and bypass `lumen.writable=`.
 Keep the root disk on virtio-blk, as the harness does.
 
-An invalid or unmatched entry warns and leaves native probing in place.
-A match resets the controller and keeps it out of native probing. Check
-`lspci` for `passthrough (noiommu-0)` (the number is the zero-based entry
-position) and run `passthrough` to check the reset and reservation. A failed
-reset quarantines the controller. A failed reservation logs an error and
-shows `block=unavailable`. Both keep the controller claimed. This boot
-support creates no `/dev/vfio` nodes.
+Matching the address and IDs establishes identity only. An invalid entry,
+an identity mismatch or a policy refusal (for example, no FLR support)
+logs a warning and leaves the controller available to native drivers.
+A successful claim resets the controller. A hardware read failure, a
+changed BAR or a failed reset quarantines it. Both successful and
+quarantined claims exclude native probing.
+
+Check `lspci` for `passthrough (noiommu-0)` (the number is the zero-based
+entry position) or `passthrough (quarantined: <why>)`. Run `passthrough`
+to check the reset and reservation. Unreadable registers show `unknown`.
+A failed reservation logs an error and shows `block=unavailable` while
+the controller stays claimed. This boot support creates no `/dev/vfio` nodes.
 
 **NVMe write authorization (#725).** Use the `serial` column in `blk`.
 Partitions inherit the controller serial. Only the first `lumen.writable=`

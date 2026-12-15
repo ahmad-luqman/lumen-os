@@ -75,47 +75,112 @@ impl Selection {
     }
 }
 
+pub const DMA_MIB: core::ops::RangeInclusive<usize> = 16..=512;
+pub const DMA_SIZE_ERROR: &str = "expected 16..512 MiB";
+
 pub fn memory_mib(value: Option<&str>) -> Option<usize> {
     let Some(s) = value else { return Some(128) };
     if !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    s.parse().ok().filter(|m| (16..=512).contains(m))
+    s.parse().ok().filter(|m| DMA_MIB.contains(m))
 }
 
 /// Reject partial pages and aliases before any table access. The full real table
 /// and PBA matter, including entries beyond the eight advertised to the guest.
 pub fn dedicated_pages(cap: msix::Capability, bars: &[Option<Bar>; 6]) -> bool {
-    let regions = cap.regions();
-    let [(a, x, n), (b, y, m)] = regions;
-    (a != b || x + n <= y || y + m <= x)
-        && regions.into_iter().all(|(bir, start, len)| {
-            let Some(Some(Bar::Memory { phys, size, .. })) = bars.get(bir as usize) else { return false };
-            phys.is_multiple_of(4096) && start.is_multiple_of(4096) && start + len.next_multiple_of(4096) <= *size
-        })
+    // The full pages are reserved, even when only part of the last
+    // page holds entries. Another BAR can decode the same physical bytes.
+    let pages = cap.regions().map(|(bir, offset, len)| {
+        let Some(Bar::Memory { phys, size, .. }) = bars.get(bir as usize)? else { return None };
+        let start = phys.checked_add(offset)?;
+        let span = len.next_multiple_of(4096);
+        if !start.is_multiple_of(4096) || !offset.is_multiple_of(4096) || offset + span > *size {
+            return None;
+        }
+        let end = start.checked_add(span)?;
+        for (i, bar) in bars.iter().enumerate() {
+            if i != usize::from(bir)
+                && let Some(Bar::Memory { phys, size, .. }) = bar
+                && *phys < end
+                && phys.checked_add(*size)? > start
+            {
+                return None;
+            }
+        }
+        Some(start..end)
+    });
+    let [Some(table), Some(pba)] = pages else { return false };
+    table.end <= pba.start || pba.end <= table.start
+}
+
+/// Only a policy refusal can leave a function available for native probing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InspectionError {
+    Refused(&'static str),
+    Quarantined(&'static str),
+}
+
+use InspectionError::{Quarantined, Refused};
+
+/// Compare both halves of each memory address and the port of each I/O
+/// BAR. A newly decoding slot would also invalidate the registry's ranges.
+pub fn check_snapshot(layout: &[Option<Bar>; 6], words: &[u32; 6]) -> Result<(), InspectionError> {
+    if words.contains(&u32::MAX) {
+        return Err(Quarantined("unreadable BAR"));
+    }
+    let mut i = 0;
+    while i < words.len() {
+        let low = words[i];
+        let matches = match layout[i] {
+            Some(Bar::Memory { phys, is_64, .. }) => {
+                let high = if is_64 {
+                    i += 1;
+                    u64::from(*words.get(i).ok_or(Quarantined("missing upper BAR"))?) << 32
+                } else {
+                    0
+                };
+                low & 1 == 0 && ((low & 6) == 4) == is_64 && high | u64::from(low & !15) == phys
+            }
+            Some(Bar::Io { port, .. }) => low & 1 == 1 && low & !3 == port,
+            None => low == 0,
+            _ => return Err(Refused("invalid BAR")),
+        };
+        if !matches {
+            return Err(Quarantined("BAR changed"));
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 /// The extended capability chain may be sparse or cyclic. Only a clean
 /// termination proves there are no active VFs.
-pub fn no_vfs(mut read: impl FnMut(u16) -> u32) -> bool {
+pub fn no_vfs(mut read: impl FnMut(u16) -> u32) -> Result<bool, InspectionError> {
+    let mut checked = |at| {
+        let value = read(at);
+        if value == u32::MAX { Err(Quarantined("unreadable extended capability")) } else { Ok(value) }
+    };
     let mut at = 0x100;
     for _ in 0..(4096 - 256) / 4 {
         if !(0x100..=0xffc).contains(&at) || at & 3 != 0 {
-            return false;
+            return Err(Refused("bad extended capability"));
         }
-        let header = read(at);
-        if header == u32::MAX {
-            return false;
-        }
-        if header as u16 == 0x10 && (at > 0xfe8 || read(at + 0x10) as u16 != 0 || read(at + 8) & 1 != 0) {
-            return false;
+        let header = checked(at)?;
+        if header as u16 == 0x10 {
+            if at > 0xfec {
+                return Err(Refused("short SR-IOV capability"));
+            }
+            if checked(at + 0x10)? as u16 != 0 || checked(at + 8)? & 1 != 0 {
+                return Ok(false);
+            }
         }
         at = (header >> 20) as u16;
         if at == 0 {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Err(Refused("cyclic extended capabilities"))
 }
 
 /// Each operation includes its readback. Reset waits for config access to
@@ -130,6 +195,7 @@ pub trait Function {
 
 /// Only a completed reset permits reuse. Quarantine retains the block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a failed reset must quarantine the device and retain the DMA block"]
 pub enum Release {
     Free,
     Quarantined(&'static str),
@@ -195,20 +261,24 @@ pub fn check_bars(
 pub fn check_capabilities(
     header: u8,
     device_caps: Option<u32>,
-    no_vfs: bool,
+    no_vfs: Result<bool, InspectionError>,
     msix: Option<msix::Capability>,
     bars: &[Option<Bar>; 6],
-) -> Result<msix::Capability, &'static str> {
-    if header & 0x7f != 0 {
-        return Err("not a type-0 header");
+) -> Result<msix::Capability, InspectionError> {
+    if header == u8::MAX || device_caps == Some(u32::MAX) {
+        return Err(Quarantined("unreadable PCIe capability"));
     }
-    if !device_caps.is_some_and(|bits| bits != u32::MAX && bits & (1 << 28) != 0) {
-        return Err("no FLR");
+    let no_vfs = no_vfs?;
+    if header & 0x7f != 0 {
+        return Err(Refused("not a type-0 header"));
+    }
+    if !device_caps.is_some_and(|bits| bits & (1 << 28) != 0) {
+        return Err(Refused("no FLR"));
     }
     if !no_vfs {
-        return Err("active VFs or bad extended capabilities");
+        return Err(Refused("active VFs"));
     }
-    msix.filter(|cap| dedicated_pages(*cap, bars)).ok_or("invalid MSI-X pages")
+    msix.filter(|cap| dedicated_pages(*cap, bars)).ok_or(Refused("invalid MSI-X pages"))
 }
 
 #[cfg(test)]

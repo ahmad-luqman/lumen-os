@@ -3240,8 +3240,11 @@ pub struct Driver {
   (guarded) at the end of boot, after the scheduler and the clocks (a
   driver may wait or start a thread) and before the shells, and is the
   only caller of `pci::claim(addr, driver) -> Result<DeviceResources,
-  ClaimError>` at boot (ktests claim devices no driver takes). It offers
-  each device to the matching rows in order, until one doesn't decline it.
+  ClaimError>` at boot (ktests claim devices no driver takes). It skips
+  `Binding::Passthrough` functions, including quarantined ones (#733).
+  Their `lspci` driver column reads `passthrough (noiommu-<n>)` or
+  `passthrough (quarantined: <why>)`. It offers each remaining device
+  to the matching rows in order, until one doesn't decline it.
   The claim is **once per claim**, whoever asks: the function's slot in
   the registry goes from free to probing under the registry's lock (with
   the command register to restore), and a second claim is
@@ -5560,7 +5563,7 @@ byte 4096). What is read:
 
 ```rust
 pub struct DmaRun { /* phys, virt (HHDM), pages, owner; private */ }
-pub enum DmaOwner { Device(PciAddr), CpuOnly }
+pub enum DmaOwner { Device(PciAddr), CpuOnly, Passthrough }
 impl DmaRun {
     pub fn alloc(pages: usize, limit: DmaLimit, owner: DmaOwner) -> Result<DmaRun, DmaError>; // zeroed, contiguous, page-aligned
     pub fn phys(&self) -> u64;
@@ -5579,6 +5582,8 @@ pub enum DmaError { ZeroPages, NoMemory, NoMemoryBelowLimit, TableFull }
   - `CpuOnly` is for a run no device sees, and for virtio's runs.
     `virtio-drivers` frees a run only after its completion or after the
     transport's reset (`virtio.rs`'s drop-order rule).
+  - `Passthrough` owns the shared boot block (#733). An unfinished drop
+    retains the frames and the slot. Quarantine leaks the block.
 - **The normal free.** The driver calls `device_done` when the device holds
   no reference to the run: after the completion that returned it (a
   per-command buffer, an NVMe PRP list, an xHCI transfer buffer), or after
@@ -5609,11 +5614,11 @@ pub enum DmaError { ZeroPages, NoMemory, NoMemoryBelowLimit, TableFull }
   exclusive end of the run (edu uses `1 << 28`). `Below4G` uses a new
   `frame::alloc_contiguous_below(count, align, limit)` (first-fit from the
   bottom, so it fails only when no low run exists).
-- **Accounting.** mm::dma keeps a fixed table of live runs, `RUNS` (256,
-  virtio's, reserved for `CpuOnly`) plus 256 reserved for native `Device`
-  drivers, so leaked native runs cannot starve virtio. Each run is tagged with the probe
-  `Attempt` that made it, so `drivers::probe_with`'s "outstanding runs"
-  warning counts native runs too.
+- **Accounting.** `mm::dma` keeps a fixed table of live runs, `RUNS`.
+  It reserves 256 slots for `CpuOnly` (virtio), 256 for native `Device`
+  drivers and one for `Passthrough`. Each owner has an independent
+  budget. Runs allocated during a probe carry its `Attempt`, so
+  `drivers::probe_with`'s "outstanding runs" warning counts native runs too.
   - **What moves.** `Attempt`, `begin_probe`, `end_probe` and the counts
     move to `mm::dma`.
   - **What virtio keeps.** Its `TABLE` (bounce runs from `share`, freed by
