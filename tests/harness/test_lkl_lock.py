@@ -82,11 +82,19 @@ def cli(tools: Path, *args, check=True):
     )
 
 
+def test_github_release_tag(tools):
+    tag = cli(tools, "tag").stdout.strip()
+    assert re.fullmatch(r"lkl-[0-9a-f]{64}", tag)
+    assert not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", tag)
+
+
 def test_input_only_tag(tools):
     path = tools / "lkl.lock"
     inputs = tomllib.loads(path.read_text())["inputs"]
-    expected = digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
-    assert cli(tools, "tag").stdout.strip() == expected
+    expected = cli(tools, "tag").stdout.strip()
+    assert expected.removeprefix("lkl-") == digest(
+        json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
+    )
     before = cli(tools, "inputs").stdout
     assert tomllib.loads(before) == {"inputs": inputs}
     path.write_text(
@@ -367,7 +375,7 @@ def test_stage_uses_verified_descriptor(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hashlib, "file_digest", replace_after_hash)
     dest = tmp_path / "bin"
-    lock.stage(path, dest, digest(b"inputs"), digest(path.read_bytes()))
+    lock.stage(path, dest, lock.tag({}), digest(path.read_bytes()))
     assert not other.exists()
     assert all((dest / name).read_text() == path.name for name in BINS)
 
@@ -381,9 +389,9 @@ def test_stage_rejects_corruption_and_symlinks(tmp_path):
         link.linkname = "../../unexpected"
         archive.addfile(link)
     with pytest.raises(ValueError, match="sha256 mismatch"):
-        lock.stage(path, dest, digest(b"inputs"), digest(b"wrong"))
+        lock.stage(path, dest, lock.tag({}), digest(b"wrong"))
     with pytest.raises(ValueError, match="missing regular bin/lkl-boot"):
-        lock.stage(path, dest, digest(b"inputs"), digest(path.read_bytes()))
+        lock.stage(path, dest, lock.tag({}), digest(path.read_bytes()))
     assert not list(dest.iterdir())
 
 

@@ -7019,9 +7019,8 @@ for machine A's checklist.
   - `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST`,
     fixed so the build embeds nothing host- or time-dependent.
 - **`[asset]`:** the release asset's sha256.
-- **The release tag** is the sha256 of `[inputs]` alone. Recording the asset
-  hash in the lock therefore doesn't change the tag `make deps-lkl`
-  derives.
+- **The release tag** is `lkl-<sha256>`. `tools/lkl/lock.py tag` hashes only
+  `[inputs]`, so recording the asset hash leaves the tag unchanged.
 
 **The patch,** `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0; the
 repo marks it so; offered upstream). Its nine files cover the following areas.
@@ -7099,10 +7098,9 @@ diagnostics bring the scope to about 550 added and 80 removed.
   tag already exists, it does nothing.
 - **What it builds:** `lkl-boot`, `lkl-disk`, `lkl-disk-vfio-pci` and
   `lkl-kunit`.
-- **What it publishes:** a release whose tag is the sha256 of the inputs
-  (lock, patch, config fragment), with the binaries plus the source bundle
-  (below). Publication follows on `main` after merge and requires both
-  guest scenarios to pass.
+- **What it publishes.** The workflow publishes the binaries and source
+  bundle under the tag from `tools/lkl/lock.py tag`. Publication follows on
+  `main` after merge and requires both guest scenarios to pass.
 - **Pinning the asset.** The lead or CI builds the archive reproducibly.
   The same PR that changes the inputs records its sha256 in `[asset]`.
   CI checks the archive against that pin before running the scenarios.

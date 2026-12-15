@@ -818,7 +818,8 @@ inside Linux, including on macOS. After editing the patch or build inputs,
 refresh the file hashes and build twice to confirm identical SHA-256 values.
 
 ```bash
-tag=$(uv run --frozen python tools/lkl/lock.py refresh)
+uv run --frozen python tools/lkl/lock.py refresh
+tag=$(uv run --frozen python tools/lkl/lock.py tag)
 make lkl-build
 shasum -a 256 "build/lkl/$tag/lkl.tar.gz"
 make lkl-build
@@ -827,8 +828,8 @@ shasum -a 256 "build/lkl/$tag/lkl.tar.gz"
 
 Record the matching digest as `[asset].sha256` in `tools/lkl.lock` **before**
 running `make rootfs-lkl`. Include the pin in the same PR as the input
-changes. `uv run --frozen python tools/lkl/lock.py tag` hashes only
-`[inputs]`, so recording the digest leaves the tag unchanged. The release at
+changes. The tag is `lkl-<sha256>`, where the hash covers only `[inputs]`.
+Recording the asset digest leaves the tag unchanged. The release at
 `build/lkl/<tag>/lkl.tar.gz` includes the Linux archive, patch, configuration,
 build scripts, Debian glibc and libmd sources, licence texts and notices.
 To relink on Debian amd64, install `gcc`, `libc6-dev` and `libmd-dev`.

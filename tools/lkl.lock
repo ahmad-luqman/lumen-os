@@ -1,4 +1,4 @@
-# Release tag = SHA256 of compact sorted JSON for [inputs] (tools/lkl/lock.py tag).
+# Release tag = "lkl-" + SHA256 of compact sorted JSON for [inputs] (tools/lkl/lock.py tag).
 [inputs]
 commit = "642b93a78e92460fa95bb9fab0c9ed9565f3173d"
 # git -c tar.umask=0002 archive --format=tar --prefix=linux/ <commit>
@@ -17,7 +17,7 @@ build_sha256 = "5be32b4aaa0543ebcc045b56a3e62ccc0671f23e1cb241eb0c7d5a42819d53df
 bundle_sha256 = "0f1fbe9a233b724f466174fba59668f35423023f00c2e2b5d39eac8fab8a4b03"
 relink_sha256 = "de3c71b730e49d0531ea59bc58799f52ac4418da08c1cf40415ff32d6ea11e25"
 kunit_sha256 = "9f5150d5dcce2ecf3fcd3a7af790dccb9caa4ad537b2be120d32216dac380399"
-lock_script_sha256 = "e20ee15d31cee9e8380b786aa41321241db88ffd0fd536ed87db1b94aa8cea9e"
+lock_script_sha256 = "5c120a340dc93e6ec2a40411af9dd7a5520fbd9864be0744324a74ad35fbdfaf"
 
 [asset]
-sha256 = "bcb3d6fbe36da83c5054dfa83dea16a8dce99936dbaff3cc3ddfa05ed6fdf242"
+sha256 = "a414b740b51dd17d7616ebcd9c3820e25a786f219a9d04f6ef57153b3b5eb150"
