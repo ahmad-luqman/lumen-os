@@ -5,13 +5,16 @@
 //! `epoll` (`anon_inode:[eventpoll]`), `eventfd` (`anon_inode:[eventfd]`) and
 //! `timerfd` (`anon_inode:[timerfd]`). Following Linux v6.12's
 //! `alloc_anon_inode`, `alloc_file_pseudo` and
-//! `eventpoll_fops`/`eventfd_fops`/`timerfd_fops`, every anonymous file shares
+//! `eventpoll_fops`/`eventfd_fops`/`timerfd_fops`, these anonymous files share
 //! one inode number ([`ANON_INO`]) on device `0:9`, reports `st_mode == 0o600`
 //! (`InodeType::Anon`, `st_mode & S_IFMT == 0`), bypasses the VFS caches,
 //! treats `lseek` as `noop_llseek`, refuses `pread64`/`pwrite64` with
 //! `-ESPIPE`, refuses `/proc/<pid>/fd/N` reopen with `-ENXIO` unless `O_PATH`
 //! is set, and refuses `mmap` with `-ENODEV`. `KernelFile::new_anon` attaches
 //! the kernel object (`AnonObj`) to the description.
+//!
+//! VFIO devices use a private anonymous inode per open, with their own
+//! positional I/O and mmap handlers and independent record locks.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -27,7 +30,7 @@ use crate::time;
 /// Device identifier for the internal `anon_inodefs` (`0:9`, never mounted).
 pub const ANON_DEV: DevId = DevId::makedev(0, 9);
 
-/// Shared inode number reported by every anonymous file (matching Linux's
+/// Shared inode number reported by ordinary anonymous files (matching Linux's
 /// shared `anon_inode_inode`).
 pub const ANON_INO: Ino = 1;
 
@@ -43,6 +46,8 @@ pub enum AnonKind {
     TimerFd,
     /// `inotify` instance (`anon_inode:inotify`, Linux v6.12 `fs/notify/inotify/inotify_user.c`).
     Inotify,
+    /// Private device description returned by `VFIO_GROUP_GET_DEVICE_FD`.
+    VfioDevice,
 }
 
 impl AnonKind {
@@ -53,6 +58,7 @@ impl AnonKind {
             Self::EventFd => "anon_inode:[eventfd]",
             Self::TimerFd => "anon_inode:[timerfd]",
             Self::Inotify => "anon_inode:inotify",
+            Self::VfioDevice => "anon_inode:[vfio-device]",
         }
     }
 }
@@ -76,8 +82,7 @@ pub struct AnonInode {
 }
 
 impl AnonInode {
-    /// Allocate an anonymous inode of `kind` on [`ANON_DEV`] with shared
-    /// [`ANON_INO`] and `0o600` mode (no `S_IFMT` bits).
+    /// Allocate an anonymous inode of `kind` on [`ANON_DEV`] with `0o600` mode (no `S_IFMT` bits).
     pub fn new(kind: AnonKind) -> Self {
         let now = time::realtime_timespec();
         Self {
@@ -96,7 +101,7 @@ impl AnonInode {
         }
     }
 
-    /// The anonymous inode's kind (`eventpoll`, `eventfd`, or `timerfd`).
+    /// The anonymous inode's kind.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // inspected by ktests / B5
     pub const fn kind(&self) -> AnonKind {
         self.kind
@@ -118,7 +123,7 @@ impl VfsInode for AnonInode {
     }
 
     fn ino(&self) -> Ino {
-        ANON_INO
+        if self.kind == AnonKind::VfioDevice { ANON_INO + self.lock_id } else { ANON_INO }
     }
 
     fn inode_type(&self) -> InodeType {
@@ -145,7 +150,7 @@ impl VfsInode for AnonInode {
         let meta = self.meta.lock();
         Ok(Metadata {
             dev: ANON_DEV,
-            ino: ANON_INO,
+            ino: self.ino(),
             inode_type: InodeType::Anon,
             mode: meta.mode,
             nlink: 1,

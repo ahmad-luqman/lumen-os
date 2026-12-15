@@ -208,6 +208,15 @@ fn memory_bars(info: &DeviceInfo) -> impl Iterator<Item = usize> {
     info.bars.iter().enumerate().filter_map(|(i, bar)| bar.as_ref().is_some_and(Bar::is_memory).then_some(i))
 }
 
+fn write_control(e: &mut super::Ecam, addr: PciAddr, at: u16, mask: u16, bits: u16) -> bool {
+    let header = e.read(addr, at);
+    let value = msix::with_control(header, ((header >> 16) as u16 & !mask) | bits);
+    header != u32::MAX && e.raw_write(addr, at, value) && {
+        let read = e.read16(addr, at + 2);
+        read != u16::MAX && read & mask == bits
+    }
+}
+
 impl Function for Hardware<'_> {
     fn stop_dma(&mut self) -> bool {
         stop_dma(self.info.addr)
@@ -221,12 +230,7 @@ impl Function for Hardware<'_> {
                     id::MSIX => msix::CONTROL_ENABLE,
                     _ => continue,
                 };
-                let at = u16::from(cap.offset);
-                let value = e.read(addr, at);
-                if value == u32::MAX
-                    || !e.raw_write(addr, at, value & !(u32::from(mask) << 16))
-                    || e.read16(addr, at + 2) & mask != 0
-                {
+                if !write_control(e, addr, u16::from(cap.offset), mask, 0) {
                     return false;
                 }
             }
@@ -914,7 +918,7 @@ impl Group {
             return Err(errno::EIO);
         }
         let hw = c.hardware.ok_or(errno::EIO)?;
-        let shadow_len = hw.msix.regions().iter().map(|r| r.2.next_multiple_of(abi::PAGE)).sum::<u64>();
+        let shadow_len = abi::shadow_regions(hw.msix).iter().map(|r| r.2).sum::<u64>();
         let shadow = match c.shadow {
             Some(start) => start,
             None => {
@@ -950,6 +954,10 @@ impl Group {
         let worker = sched::spawn(name, move || irq.deliver(seen)).map_err(|_| errno::ENOMEM)?;
         *session.worker.lock() = Some(worker);
         let owner = session.clone();
+        // A failed spawn drops its closure before returning. Keep the
+        // reservation here too until the IRQ worker has been joined.
+        let reservation = Arc::new(token);
+        let token = reservation.clone();
         match sched::spawn("vfio-release", move || {
             owner.release.wait_until(|| owner.closing.load(Ordering::Acquire));
             owner.reset();
@@ -1017,6 +1025,7 @@ impl Drop for Lease {
 }
 
 type Bindings = irq::Active<Arc<EventFd>>;
+type Update = irq::Prepared<Arc<EventFd>>;
 enum Routing {
     Verified(Option<Bindings>),
     Unverified,
@@ -1030,25 +1039,24 @@ impl Routing {
         }
     }
 
-    fn msix(
-        &mut self,
-        table: &impl irq::MsixTable,
-        real: u16,
-        change: Option<(irq::SetIrqs, Bindings)>,
-    ) -> Result<(), u32> {
+    fn msix(&mut self, table: &impl irq::MsixTable, real: u16, change: Option<Update>) -> Result<(), u32> {
         let result = match (self.active()?, &change) {
-            (None, Some((_, next))) => irq::enable_msix(table, real, next),
-            (Some(old), Some((r, next))) => irq::rebind_msix(table, old, next, *r),
+            (None, Some(next)) => irq::enable_msix(table, real, next.active()),
+            (Some(old), Some(next)) => irq::rebind_msix(table, old, next),
             (Some(old), None) => irq::disable_msix(table, old),
             (None, None) => return Ok(()),
         };
+        self.publish(result, change)
+    }
+
+    fn publish(&mut self, result: Result<(), irq::UpdateError>, change: Option<Update>) -> Result<(), u32> {
         match result {
             Ok(()) => {
-                *self = Self::Verified(change.map(|(_, next)| next));
+                *self = Self::Verified(change.map(Update::into_active));
                 Ok(())
             }
-            Err(irq::MsixError::Reverted) => Err(errno::EIO),
-            Err(irq::MsixError::Unverified) => {
+            Err(irq::UpdateError::Reverted) => Err(errno::EIO),
+            Err(irq::UpdateError::Unverified) => {
                 *self = Self::Unverified;
                 Err(errno::EIO)
             }
@@ -1088,32 +1096,20 @@ impl Drop for Device {
 crate::ktest!(
     fn pending_interrupts_follow_rebind() {
         use crate::kassert_eq;
-        use core::cell::Cell;
-        // No VFIO loopback trigger is exposed. Drive the permanent handler
-        // and the worker's pending-count drain with a synthetic table.
-        struct FakeTable(Cell<u8>);
-        impl irq::MsixTable for FakeTable {
-            fn disable_msi(&self) -> bool {
-                true
-            }
-            fn control(&self, _: bool, _: bool) -> bool {
-                true
-            }
-            fn program_and_verify(&self, _: u16) -> bool {
-                true
-            }
-            fn mask(&self, _: u16, masked: bool) -> bool {
-                if !masked && self.0.get() != 0 {
-                    self.0.set(self.0.get() - 1);
-                    return false;
-                }
-                true
-            }
-        }
+        // Seed an active route without touching ECAM, then run rebinds
+        // through the production adapter down to the RAM-backed entries.
+        use irq::MsixTable;
         if CLAIMS.lock()[3].is_some() {
             return Err("test requires idle group");
         }
-        let table = FakeTable(Cell::new(0));
+        let (d, mut e) = fake_config();
+        let hw = Hardware::inspect(&d, &mut e).map_err(|_| "inspect")?;
+        let table = Table {
+            hw: &hw,
+            messages: &[msix::Message::fixed(0, 64); VECTORS],
+            hardware: super::msix::Table::ram(hw.msix),
+        };
+        crate::kassert!(table.mask(0, false) && table.mask(1, false));
         let events = [EventFd::new(0, false), EventFd::new(0, false), EventFd::new(0, false)];
         let caps = InterruptCaps::new(None, Some(0x50)).ok_or("caps")?;
         let irq = SpinLock::new(Interrupts {
@@ -1131,12 +1127,16 @@ crate::ktest!(
             let payload: alloc::vec::Vec<u8> = fds.iter().flat_map(|fd| fd.to_le_bytes()).collect();
             let mut state = irq.lock();
             let next = r
-                .prepare(2, state.routing.active()?, &payload, |n| {
+                .prepare(2, state.routing.active()?.cloned(), &payload, |n| {
                     events.get(n as usize).cloned().ok_or(irq::Error::BadFd)
                 })
                 .map_err(|_| errno::EBADF)?
                 .ok_or(errno::EINVAL)?;
-            state.routing.msix(&table, 2, Some((r, next)))
+            if state.routing.active()?.is_none() {
+                state.routing = Routing::Verified(Some(next.into_active()));
+                return Ok(());
+            }
+            state.routing.msix(&table, 2, Some(next))
         };
         let mut seen = core::array::from_fn(|i| PENDING[3][i].load(Ordering::Acquire));
         let mut check = || {
@@ -1154,10 +1154,11 @@ crate::ktest!(
         check()?;
         kassert_eq!(bind(&[0, 99]), Err(errno::EBADF));
         check()?;
-        table.0.set(1);
+        table.hardware.fail_unmasks(1);
         kassert_eq!(bind(&[0]), Err(errno::EIO));
         check()?;
-        table.0.set(2);
+        kassert_eq!(table.hardware.unmasked(), Some(2));
+        table.hardware.fail_unmasks(2);
         kassert_eq!(bind(&[0]), Err(errno::EIO));
         kassert_eq!(bind(&[0]), Err(errno::EIO));
         Ok(())
@@ -1278,7 +1279,7 @@ impl Device {
         let count = self.irq_count(request.index)?;
         let _update = self.0.update.lock();
         let active = self.0.irq.lock().routing.active()?.cloned();
-        let next = request.prepare(count, active.as_ref(), payload, resolve).map_err(|e| match e {
+        let next = request.prepare(count, active, payload, resolve).map_err(|e| match e {
             irq::Error::BadFd => errno::EBADF,
             irq::Error::NotTy => errno::ENOTTY,
             irq::Error::Fault => errno::EFAULT,
@@ -1287,7 +1288,7 @@ impl Device {
         let mut irq = self.0.irq.lock();
         let result = match next {
             None => self.0.disable(&mut irq),
-            Some(next) => self.0.bind(&mut irq, request, next),
+            Some(next) => self.0.bind(&mut irq, next),
         };
         let active = irq.routing.active();
         let unverified = active.is_err();
@@ -1307,14 +1308,24 @@ impl Device {
         let Some(Bar::Memory { phys, .. }) = self.bars()[bar as usize] else { return None };
         Some((PhysFrame::from_u64(shadow.unwrap_or(phys + off))?, shadow.is_some()))
     }
-    pub fn transfer(&self, pos: u64, bytes: &mut [u8], write: bool) -> Result<(), u32> {
+    pub fn transfer(
+        &self,
+        pos: u64,
+        bytes: &mut [u8],
+        write: bool,
+        copy_out: impl FnOnce(&[u8]) -> Result<(), u32>,
+    ) -> Result<(), u32> {
         let len = bytes.len() as u64;
         let (index, off) = abi::Region::access(self.bars(), pos, len, false).ok_or(errno::EINVAL)?;
         let addr = self.0.hw.info.addr;
         if index == abi::CONFIG {
+            // Serialize config accesses through copyout. A fault even on the
+            // last user page must leave every one-shot sizing latch intact.
+            // Never touch user memory under the IRQ or ECAM spin locks.
+            let _update = self.0.update.lock();
             let mut irq = self.0.irq.lock();
-            return with_ecam(|e| {
-                if write {
+            if write {
+                return with_ecam(|e| {
                     let value =
                         irq.filter.write(off as u16, bytes, e.read16(addr, reg::COMMAND)).map_err(|_| errno::EIO)?;
                     if let Some(value) = value
@@ -1322,19 +1333,28 @@ impl Device {
                     {
                         return Err(errno::EIO);
                     }
-                } else {
-                    let state = match irq.routing.active()? {
-                        Some(a) if a.index() == irq::MSIX => IrqState::MsiX { function_mask: false },
-                        Some(a) if a.bindings()[0].is_some() || self.0.msi_maskable() => {
-                            IrqState::Msi(self.0.messages[0])
-                        }
-                        _ => IrqState::Off,
-                    };
-                    irq.filter.read(off as u16, bytes, state, |at| e.read(addr, at));
-                }
-                Ok(())
-            });
+                    Ok(())
+                });
+            }
+            let state = match irq.routing.active()? {
+                Some(a) if a.index() == irq::MSIX => IrqState::MsiX { function_mask: false },
+                Some(a) if a.bindings()[0].is_some() || self.0.msi_maskable() => IrqState::Msi(self.0.messages[0]),
+                _ => IrqState::Off,
+            };
+            let mut filter = irq.filter.clone();
+            with_ecam(|e| filter.read(off as u16, bytes, state, |at| e.read(addr, at)));
+            drop(irq);
+            copy_out(bytes)?;
+            self.0.irq.lock().filter = filter;
+            return Ok(());
         }
+        self.transfer_bar(index, off, bytes, write)?;
+        if write { Ok(()) } else { copy_out(bytes) }
+    }
+
+    fn transfer_bar(&self, index: u32, off: u64, bytes: &mut [u8], write: bool) -> Result<(), u32> {
+        let addr = self.0.hw.info.addr;
+        let len = bytes.len() as u64;
         // As for shared page-cache RAM, serialize all kernel accesses.
         // Ring-3 loads and stores through a mapping remain ordinary memory.
         let shadow;
@@ -1373,47 +1393,42 @@ impl Device {
 
 /// The whole real table is inside a permanently mapped memory BAR.
 struct Table<'a> {
-    session: &'a Session,
+    hw: &'a Hardware<'a>,
+    messages: &'a [msix::Message; VECTORS],
     hardware: super::msix::Table,
 }
 
 impl irq::MsixTable for Table<'_> {
     fn disable_msi(&self) -> bool {
-        self.session.hw.interrupts.msi().is_none_or(|(at, _)| self.session.control(at.into(), 1, 0))
+        self.hw
+            .interrupts
+            .msi()
+            .is_none_or(|(at, _)| with_ecam(|e| write_control(e, self.hw.info.addr, at.into(), 1, 0)))
     }
     fn control(&self, enable: bool, masked: bool) -> bool {
         let ctrl = if enable { msix::CONTROL_ENABLE } else { 0 } | if masked { msix::CONTROL_FUNCTION_MASK } else { 0 };
-        self.session.control(
-            u16::from(self.session.hw.msix.offset),
-            msix::CONTROL_ENABLE | msix::CONTROL_FUNCTION_MASK,
-            ctrl,
-        )
+        with_ecam(|e| {
+            write_control(
+                e,
+                self.hw.info.addr,
+                u16::from(self.hw.msix.offset),
+                msix::CONTROL_ENABLE | msix::CONTROL_FUNCTION_MASK,
+                ctrl,
+            )
+        })
     }
     fn mask(&self, index: u16, masked: bool) -> bool {
         self.hardware.set_mask(index, masked)
     }
     fn program_and_verify(&self, index: u16) -> bool {
-        self.hardware.program_and_verify(index, self.session.messages[index as usize])
+        self.hardware.program_and_verify(index, self.messages[index as usize])
     }
 }
 
 impl Session {
     fn table(&self) -> Result<Table<'_>, u32> {
         let hardware = super::msix::table(self.hw.info.addr, self.hw.msix).map_err(|_| errno::EIO)?;
-        Ok(Table { session: self, hardware })
-    }
-
-    fn control(&self, at: u16, mask: u16, bits: u16) -> bool {
-        let addr = self.hw.info.addr;
-        with_ecam(|e| {
-            let header = e.read(addr, at);
-            let value = msix::with_control(header, ((header >> 16) as u16 & !mask) | bits);
-
-            header != u32::MAX && e.raw_write(addr, at, value) && {
-                let read = e.read16(addr, at + 2);
-                read != u16::MAX && read & mask == bits
-            }
-        })
+        Ok(Table { hw: &self.hw, messages: &self.messages, hardware })
     }
 
     fn disable(&self, irq: &mut Interrupts) -> Result<(), u32> {
@@ -1421,89 +1436,73 @@ impl Session {
         if active.index() == irq::MSIX {
             return irq.routing.msix(&self.table()?, self.hw.msix.table_size(), None);
         }
-        self.set_msi(Some(active.bindings()[0].is_some()), None)?;
-        irq.routing = Routing::Verified(None);
-        Ok(())
+        self.set_msi(&mut irq.routing, None)
     }
 
-    fn bind(&self, irq: &mut Interrupts, r: irq::SetIrqs, next: Bindings) -> Result<(), u32> {
-        let active = irq.routing.active()?;
-        if active.is_some() && r.count == 0 {
+    fn bind(&self, irq: &mut Interrupts, next: Update) -> Result<(), u32> {
+        if irq.routing.active()?.is_some() && next.is_empty() {
             return Ok(());
         }
-        if r.index == irq::MSIX {
-            return irq.routing.msix(&self.table()?, self.hw.msix.table_size(), Some((r, next)));
+        if next.active().index() == irq::MSIX {
+            return irq.routing.msix(&self.table()?, self.hw.msix.table_size(), Some(next));
         }
-        let previous = active.map(|a| a.bindings()[0].is_some());
-        self.set_msi(previous, Some(next.bindings()[0].is_some()))?;
-        irq.routing = Routing::Verified(Some(next));
-        Ok(())
+        self.set_msi(&mut irq.routing, Some(next))
     }
 
     fn msi_maskable(&self) -> bool {
         self.hw.interrupts.msi().is_some_and(|(_, ctl)| ctl & (1 << 8) != 0)
     }
 
-    /// None disables the index. Some(false) keeps an unbound slot, masked
-    /// where possible and otherwise with Enable clear. A live-to-live swap
-    /// has no hardware effects.
-    fn set_msi(&self, old: Option<bool>, next: Option<bool>) -> Result<(), u32> {
-        if old == next {
-            return Ok(());
-        }
-        let first = old.is_none();
-        let addr = self.hw.info.addr;
+    fn set_msi(&self, routing: &mut Routing, change: Option<Update>) -> Result<(), u32> {
+        let old = routing.active()?.map(|a| a.bindings()[0].is_some());
+        let next = change.as_ref().map(|u| u.active().bindings()[0].is_some());
         let (at, ctl) = self.hw.interrupts.msi().ok_or(errno::EINVAL)?;
-        let at = u16::from(at);
-        let wide = ctl & 128 != 0;
-        let data = at + if wide { 12 } else { 8 };
-        let mask = data + 4;
-        let pvm = self.msi_maskable();
-        let set_mask = |on: bool| {
-            with_ecam(|e| {
-                let old = e.read(addr, mask);
-                e.raw_write(addr, mask, (old & !1) | u32::from(on)) && e.read(addr, mask) & 1 == u32::from(on)
-            })
-        };
-        if pvm
-            && !first
-            && let Some(bound) = next
-        {
-            if !set_mask(!bound) {
-                set_mask(bound);
-                return Err(errno::EIO);
+        let hw = Msi { addr: self.hw.info.addr, at: at.into(), wide: ctl & 128 != 0, msg: self.messages[0] };
+        routing.publish(irq::set_msi(&hw, self.msi_maskable(), old, next), change)
+    }
+}
+
+struct Msi {
+    addr: PciAddr,
+    at: u16,
+    wide: bool,
+    msg: msix::Message,
+}
+
+impl Msi {
+    fn data(&self) -> u16 {
+        self.at + if self.wide { 12 } else { 8 }
+    }
+}
+
+impl irq::Msi for Msi {
+    fn control(&self, enabled: bool) -> bool {
+        with_ecam(|e| write_control(e, self.addr, self.at, 0x71, u16::from(enabled)))
+    }
+    fn mask(&self, masked: bool) -> bool {
+        let mask = self.data() + 4;
+        with_ecam(|e| {
+            let old = e.read(self.addr, mask);
+            let bit = u32::from(masked);
+            old != u32::MAX && e.raw_write(self.addr, mask, (old & !1) | bit) && {
+                let read = e.read(self.addr, mask);
+                read != u32::MAX && read & 1 == bit
             }
-            return Ok(());
-        }
-        if first && !self.control(at, 0x71, 0) {
-            return Err(errno::EIO);
-        }
-        if pvm && !set_mask(true) {
-            return Err(errno::EIO);
-        }
-        if first {
-            let msg = self.messages[0];
-            if !with_ecam(|e| {
-                let old = e.read(addr, data);
-                e.raw_write(addr, at + 4, msg.address as u32)
-                    && (!wide || e.raw_write(addr, at + 8, (msg.address >> 32) as u32))
-                    && e.raw_write(addr, data, (old & 0xffff0000) | msg.data)
-                    && e.read(addr, at + 4) == msg.address as u32
-                    && (!wide || e.read(addr, at + 8) == (msg.address >> 32) as u32)
-                    && e.read16(addr, data) == msg.data as u16
-            }) {
-                return Err(errno::EIO);
-            }
-        }
-        let enabled = |slot: Option<bool>| u16::from(slot.is_some_and(|bound| pvm || bound));
-        if !self.control(at, 0x71, enabled(next)) || (next == Some(true) && pvm && !set_mask(false)) {
-            self.control(at, 0x71, enabled(old));
-            if pvm {
-                set_mask(old != Some(true));
-            }
-            return Err(errno::EIO);
-        }
-        Ok(())
+        })
+    }
+    fn program_and_verify(&self) -> bool {
+        let Self { addr, at, wide, msg } = *self;
+        let data = self.data();
+        with_ecam(|e| {
+            let old = e.read(addr, data);
+            old != u32::MAX
+                && e.raw_write(addr, at + 4, msg.address as u32)
+                && (!wide || e.raw_write(addr, at + 8, (msg.address >> 32) as u32))
+                && e.raw_write(addr, data, (old & 0xffff0000) | msg.data)
+                && e.read(addr, at + 4) == msg.address as u32
+                && (!wide || e.read(addr, at + 8) == (msg.address >> 32) as u32)
+                && e.read16(addr, data) == msg.data as u16
+        })
     }
 }
 

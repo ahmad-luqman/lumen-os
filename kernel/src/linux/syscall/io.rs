@@ -41,13 +41,15 @@ fn nonnegative(offset: u64) -> Result<u64, u32> {
 
 /// The open file on `fd` for a positional transfer: `EBADF` if it isn't
 /// open or is `O_PATH`, `ESPIPE` if it has no position (a terminal, pipe,
-/// FIFO, socket, or anonymous inode). Before the access mode's check, so
+/// FIFO, socket, or anonymous inode other than a VFIO device).
+/// This check precedes the access mode check, so
 /// a `pread64` on the write-only fd 1 is `ESPIPE`, not `EBADF`.
 fn positional_file(fd: Fd) -> Result<IoFile, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
     if file.inode().is_tty()
-        || matches!(file.inode().inode_type(), InodeType::Fifo | InodeType::Socket | InodeType::Anon)
+        || matches!(file.inode().inode_type(), InodeType::Fifo | InodeType::Socket)
+        || (file.inode().inode_type() == InodeType::Anon && !file.is_vfio())
     {
         return Err(errno::ESPIPE);
     }
@@ -83,7 +85,9 @@ fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     if let Ok(file) = &file
         && let Some(vfio) = file.vfio()
     {
-        return vfio.transfer(offset, buf.addr(), count, false);
+        let n = vfio.transfer(offset, buf.addr(), count, false)?;
+        crate::vfs::inotify::notify_fd(file, lumen_inotify::IN_ACCESS);
+        return Ok(n);
     }
     let pos = nonnegative(offset)?;
     let file = file?;
@@ -149,7 +153,9 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     if let Ok(file) = &file
         && let Some(vfio) = file.vfio()
     {
-        return vfio.transfer(offset, buf.addr(), count, true);
+        let n = vfio.transfer(offset, buf.addr(), count, true)?;
+        crate::vfs::inotify::notify_fd(file, lumen_inotify::IN_MODIFY);
+        return Ok(n);
     }
     let pos = nonnegative(offset)?;
     let file = file?;

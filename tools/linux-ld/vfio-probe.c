@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -75,10 +76,19 @@ static void select_iommu(void) {
     CHECK(WEXITSTATUS(status) == (rc == 0 ? 1 : 0));
 }
 
+static void immutable_node(const char *path) {
+    struct stat before, after;
+    CHECK(!stat(path, &before) && (before.st_mode & 0777) == 0600 && !before.st_uid && !before.st_gid);
+    FAILS(chmod(path, 0666), EROFS);
+    FAILS(chown(path, 1000, 1000), EROFS);
+    CHECK(!stat(path, &after) && after.st_mode == before.st_mode);
+    CHECK(after.st_uid == before.st_uid && after.st_gid == before.st_gid);
+    CHECK(after.st_ctim.tv_sec == before.st_ctim.tv_sec && after.st_ctim.tv_nsec == before.st_ctim.tv_nsec);
+}
+
 static void setup(void) {
-    struct stat st;
-    CHECK(!stat(CONTAINER, &st) && (st.st_mode & 0777) == 0600 && !st.st_uid && !st.st_gid);
-    CHECK(!stat(GROUP, &st) && (st.st_mode & 0777) == 0600 && !st.st_uid && !st.st_gid);
+    immutable_node(CONTAINER);
+    immutable_node(GROUP);
     container = open(CONTAINER, O_RDWR);
     group = open(GROUP, O_RDWR);
     CHECK(container >= 0 && group >= 0);
@@ -105,6 +115,7 @@ static void setup(void) {
     FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &ordinary), EINVAL);
     FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &path), EBADF);
     CHECK(!close(path) && !close(ordinary));
+    FAILS(ioctl(group, VFIO_GROUP_GET_DEVICE_FD, "0000:00:00.0"), ENODEV);
     FAILS(ioctl(group, VFIO_GROUP_GET_DEVICE_FD, bdf), EINVAL);
     FAILS(ioctl(container, VFIO_SET_IOMMU, 1), ENODEV);
     select_iommu();
@@ -113,6 +124,8 @@ static void setup(void) {
     CHECK(!ioctl(container, DMA_INFO, &dma));
     CHECK(dma.size == (128u << 20) && dma.phys + dma.size <= (1ULL << 32));
     FAILS(ioctl(group, VFIO_GROUP_GET_DEVICE_FD, "0000:00:00.0"), ENODEV);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    CHECK(!fcntl(group, F_SETLK, &lock));
     device = ioctl(group, VFIO_GROUP_GET_DEVICE_FD, bdf);
     CHECK(device >= 0 && (fcntl(device, F_GETFL) & O_ACCMODE) == O_RDWR);
     FAILS(ioctl(group, VFIO_GROUP_GET_DEVICE_FD, bdf), EBUSY);
@@ -177,8 +190,23 @@ static void probe(void) {
     FAILS(ioctl(device, VFIO_DEVICE_GET_REGION_INFO, &cfg), EINVAL);
     CHECK(config(0) == 0x00101b36 && (config(4) & 0x406) == 0x402);
     uint32_t original = config(0x10), sizing = UINT32_MAX;
+    int watch = inotify_init1(IN_NONBLOCK);
+    char path_fd[64];
+    snprintf(path_fd, sizeof(path_fd), "/proc/self/fd/%d", device);
+    int wd = inotify_add_watch(watch, path_fd, IN_ACCESS | IN_MODIFY);
+    CHECK(watch >= 0 && wd >= 0);
     CHECK(pwrite(device, &sizing, 4, CONFIG+0x10) == 4);
+    struct inotify_event event;
+    CHECK(read(watch, &event, sizeof(event)) == sizeof(event) && event.wd == wd && event.mask == IN_MODIFY);
+    FAILS(syscall(SYS_pread64, device, NULL, 4, CONFIG+0x10), EFAULT);
+    void *bad_out = mmap(NULL, 4096, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    CHECK(bad_out != MAP_FAILED);
+    FAILS(pread(device, bad_out, 4, CONFIG+0x10), EFAULT);
+    CHECK(!munmap(bad_out, 4096));
+    FAILS(read(watch, &event, sizeof(event)), EAGAIN);
     CHECK(config(0x10) == ((uint32_t)-bar.size | (original & 15)));
+    CHECK(read(watch, &event, sizeof(event)) == sizeof(event) && event.wd == wd && event.mask == IN_ACCESS);
+    CHECK(!close(watch));
     CHECK(config(0x10) == original);
     uint16_t command = 0;
     CHECK(pwrite(device, &command, 2, CONFIG+4) == 2 && (config(4) & 0x406) == 0x402);
@@ -209,7 +237,8 @@ static void probe(void) {
     CHECK(ram != MAP_FAILED && !ram[0] && !ram[dma.size-1]);
     ram[0] = ram[dma.size-1] = 1;
     CHECK(!munmap(ram, dma.size));
-    volatile uint32_t *regs = mmap(NULL, bar.size, RW, MAP_SHARED, device, 0);
+    CHECK(mmap(NULL, 4096, RW, MAP_SHARED_VALIDATE|MAP_SYNC, device, 0) == MAP_FAILED && errno == EOPNOTSUPP);
+    volatile uint32_t *regs = mmap(NULL, bar.size, RW, MAP_SHARED_VALIDATE, device, 0);
     CHECK(regs != MAP_FAILED);
     uint32_t table = config(msix+4), pba = config(msix+8), value;
     CHECK(table != pba && !((table | pba) & 4095) && table+4096 <= bar.size && pba+4096 <= bar.size);
@@ -259,9 +288,13 @@ static void probe(void) {
     CHECK(pid >= 0);
     if (!pid) {
         CHECK(!close(ready[0]) && !close(go[1]));
-        CHECK(!close(device) && !close(group) && !close(container));
+        CHECK(!close(device) && !close(container));
         send_byte(ready[1]);
         receive(go[0]);
+        // Parent closed only the device. Its group record lock must survive.
+        struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        CHECK(!fcntl(group, F_GETLK, &lock) && lock.l_type == F_WRLCK && lock.l_pid == getppid());
+        CHECK(!close(group));
         CHECK(regs[table/4+3] == 1);
         _exit(0);
     }
@@ -319,9 +352,16 @@ static void access_checks(void) {
                 if (test) CHECK(!caps(1, CAP_SYS_RAWIO));
                 FAILS(open(CONTAINER, O_RDWR), test ? EPERM : EACCES);
             } else if (test == 3) {
-                struct rlimit limit = {0,0};
+                struct rlimit limit = {4096,4096};
                 CHECK(!setrlimit(RLIMIT_MEMLOCK, &limit));
                 CHECK(!caps(0, CAP_IPC_LOCK));
+                CHECK(mmap(NULL, 8192, RW, MAP_SHARED|MAP_LOCKED, device, 0) == MAP_FAILED && errno == EAGAIN);
+                // The first admitted BAR must leave the whole budget available.
+                for (int i = 0; i < 2; i++)
+                    CHECK(mmap(NULL, 4096, RW, MAP_SHARED|MAP_LOCKED, device, 0) != MAP_FAILED);
+                limit.rlim_cur = 0;
+                CHECK(!setrlimit(RLIMIT_MEMLOCK, &limit));
+                CHECK(mmap(NULL, dma.size, RW, MAP_SHARED|MAP_LOCKED, container, 0) == MAP_FAILED && errno == EINVAL);
                 CHECK(mmap(NULL, bar.size, RW, MAP_SHARED|MAP_LOCKED, device, 0) == MAP_FAILED && errno == EPERM);
             } else {
                 CHECK(!caps(0, CAP_SYS_RAWIO));
@@ -329,6 +369,9 @@ static void access_checks(void) {
                 FAILS(ioctl(container, VFIO_GET_API_VERSION), EPERM);
                 FAILS(ioctl(group, VFIO_GROUP_GET_STATUS, NULL), EPERM);
                 FAILS(ioctl(device, VFIO_DEVICE_GET_INFO, NULL), EPERM);
+                int on = 1;
+                FAILS(ioctl(device, FIONBIO, &on), EPERM);
+                FAILS(ioctl(device, FIONCLEX), EPERM);
                 CHECK(mmap(NULL, bar.size, RW, MAP_SHARED, device, 0) == MAP_FAILED && errno == EPERM);
                 CHECK(mmap(NULL, dma.size, RW, MAP_SHARED, container, 0) == MAP_FAILED && errno == EPERM);
                 int word = 0;
@@ -408,7 +451,7 @@ int main(int argc, char **argv) {
         CHECK(!mount("none", "/tmp/dev", "devfs", 0, "nodes=full"));
         int full = open("/tmp/dev/full", O_WRONLY);
         CHECK(full >= 0 && dup2(full, 1) == 1);
-        fprintf(stderr, "handshake on full\n");
+        fprintf(stderr, "stdout on full\n");
         execv(argv[2], &argv[2]);
         CHECK(0);
     } else {

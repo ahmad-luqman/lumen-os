@@ -447,7 +447,7 @@ fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
     file.require_non_path().map_err(vfs)?;
     if let Some(vfio) = file.vfio() {
         if !matches!(cmd, ioctl::FIOCLEX | ioctl::FIONCLEX | ioctl::FIONBIO) {
-            return vfio.ioctl(&file, cmd, arg);
+            return vfio.ioctl(cmd, arg);
         }
         crate::vfs::vfio::check()?;
     }

@@ -59,6 +59,7 @@ impl Command {
 
 /// The BAR shadow lasts across accesses. Each dword's sizing latch is
 /// consumed once per read, including partial and unaligned reads.
+#[derive(Clone)]
 pub struct ConfigFilter {
     bars: [u32; 6],
     masks: [u32; 6],

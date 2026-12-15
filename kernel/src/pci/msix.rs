@@ -158,6 +158,15 @@ impl fmt::Display for MsiError {
 pub(super) struct Table {
     base: VirtAddr,
     cap: Capability,
+    #[cfg(feature = "ktest")]
+    fixture: Option<RamTable>,
+}
+
+#[cfg(feature = "ktest")]
+struct RamTable {
+    // Keep the allocation behind Table::base alive.
+    _entries: alloc::vec::Vec<[u32; 4]>,
+    fail_unmask: core::cell::Cell<u8>,
 }
 
 pub(super) fn table(addr: PciAddr, cap: Capability) -> Result<Table, MsiError> {
@@ -166,16 +175,42 @@ pub(super) fn table(addr: PciAddr, cap: Capability) -> Result<Table, MsiError> {
     let bar = super::mapped_bar(addr, usize::from(loc.bir)).map_err(|_| err)?;
     let phys = bar.phys().as_u64().checked_add(u64::from(loc.offset)).ok_or(err)?;
     let base = bar.virt_of(phys, cap.table_len()).ok_or(err)?;
-    Ok(Table { base, cap })
+    Ok(Table {
+        base,
+        cap,
+        #[cfg(feature = "ktest")]
+        fixture: None,
+    })
 }
 
 impl Table {
+    #[cfg(feature = "ktest")]
+    pub(super) fn ram(cap: Capability) -> Self {
+        let mut entries = alloc::vec![[0, 0, 0, m::VECTOR_MASKED]; usize::from(cap.table_size())];
+        let base = VirtAddr::new(entries.as_mut_ptr() as u64).expect("table");
+        Self { base, cap, fixture: Some(RamTable { _entries: entries, fail_unmask: core::cell::Cell::new(0) }) }
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(super) fn fail_unmasks(&self, n: u8) {
+        self.fixture.as_ref().expect("RAM table").fail_unmask.set(n);
+    }
+
     fn entry(&self, index: u16) -> Option<VirtAddr> {
         VirtAddr::new(self.base.as_u64() + self.cap.entry_offset(index)?)
     }
 
+    #[must_use]
     pub(super) fn set_mask(&self, index: u16, masked: bool) -> bool {
         let Some(entry) = self.entry(index) else { return false };
+        #[cfg(feature = "ktest")]
+        if !masked
+            && let Some(ram) = &self.fixture
+            && ram.fail_unmask.get() != 0
+        {
+            ram.fail_unmask.set(ram.fail_unmask.get() - 1);
+            return false;
+        }
         let value = if masked { m::VECTOR_MASKED } else { 0 };
         write_entry(entry, m::ENTRY_VECTOR_CONTROL, value);
         let read = read_entry(entry, m::ENTRY_VECTOR_CONTROL);
@@ -639,15 +674,13 @@ crate::ktest!(
 
 crate::ktest!(
     fn passthrough_counts_unmasked_entries_beyond_the_guest_limit() {
-        let mut entries = [[0u32, 0, 0, m::VECTOR_MASKED]; 10];
-        let base = VirtAddr::new(entries.as_mut_ptr() as u64).ok_or("table")?;
         let cap = Capability {
             offset: 0x40,
             control: 9,
             table: m::Location { bir: 0, offset: 0 },
             pba: m::Location { bir: 0, offset: 4096 },
         };
-        let table = Table { base, cap };
+        let table = Table::ram(cap);
         crate::kassert_eq!(table.unmasked(), Some(0));
         crate::kassert!(!table.set_mask(10, false));
         crate::kassert!(table.program_and_verify(9, Message::fixed(1, 64)));

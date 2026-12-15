@@ -6621,7 +6621,10 @@ config filter and the shadow layout.
 **File integration.** VFIO descriptors are a new open-file kind with their
 own `ioctl`, `mmap`, `pread` and `pwrite`:
 - `pread`/`pwrite` take the offset (no `-ESPIPE`).
-- The device descriptor is opened `O_RDWR`.
+- Each device open gets an `O_RDWR` description on a private anonymous
+  inode. Closing it leaves the group's POSIX record locks intact. A watch
+  on the device via `/proc/self/fd/N` receives `IN_ACCESS` and `IN_MODIFY`
+  for successful positional reads and writes, respectively.
 - The final release runs from a kernel worker thread, never from `close` in
   the process's context, because release can wait for an FLR (below). It
   takes no lock above the PCI and frame levels (ARCHITECTURE's lock levels).
@@ -6670,8 +6673,8 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
     devices;
   - with no container: `-EINVAL`.
 - `VFIO_GROUP_GET_DEVICE_FD("<bdf>")` errors:
+  - an unknown BDF gives `-ENODEV` before the container type check;
   - container type not set: `-EINVAL`;
-  - not the group's function: `-ENODEV`;
   - a device already open or still releasing: `-EBUSY`;
   - quarantined: `-EIO`.
 
@@ -6743,11 +6746,12 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
     Each vector-control write is read back. Only after all checks pass
     does the kernel publish the new bindings. Other entries are untouched.
   - Validation errors and successful rollback preserve the old bindings.
-    If the disable control write or readback fails, the kernel restores and
-    verifies Enable and Function Mask before restoring entry masks. A failed
-    first enable rolls back to disabled. If recovery cannot be verified,
-    the session stops delivery and rejects further IRQ updates and filtered
-    config reads with `-EIO` until release.
+    If the MSI-X disable control write or readback fails, the kernel
+    restores and verifies Enable and Function Mask before restoring entry
+    masks. A failed first enable attempts a verified disable. An MSI
+    disable or mask failure, or any unverified rollback, stops delivery
+    and causes further IRQ updates and filtered config reads to return
+    `-EIO` until release.
 - **`VFIO_DEVICE_RESET`** gives `-EINVAL`. The kernel does the FLR on
   release, and v1 offers no mid-session reset.
 - **`pread`/`pwrite`**:
@@ -6757,10 +6761,14 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
   - the MSI-X table and PBA ranges go to the shadow (below);
   - anything else gives `-EINVAL`.
 
-**Lifetime.** Each object holds the one above it:
-- a device holds its group, and a group holds its container;
-- a mapping holds a use reference on its device or leased DMA block through a
-  registry keyed by object id, not only the file (see "Mappings").
+**Lifetime.** The group reserves the session before starting either
+worker. If the release worker fails to start, the opener keeps the
+reservation until the IRQ worker has joined. After a successful start
+the release worker holds it through reset.
+
+A device holds its group, and a group holds its container. A mapping holds
+a use reference on its device or leased DMA block through a registry keyed
+by object id (see "Mappings").
 
 So a device is released only when its descriptor is closed and its last
 mapping is gone, including after `SIGKILL`. The block is released only when
@@ -6779,7 +6787,7 @@ filter is a pure function over a per-device shadow and the real space.
 | Vendor, device, class, revision, header type, subsystem, cache line, latency, BIST | real | dropped |
 | Command | real, with Memory Space and INTx Disable always shown set | **Bus Master** goes through, serialized with interrupt programming (below). Everything else is dropped: Memory Space stays on while the kernel owns the MSI-X table, and INTx stays disabled |
 | Status | real | the write-1-to-clear error bits go through |
-| BAR 0–5 | the shadow, which starts at the real value | writing all ones arms sizing (the next read gives the size mask), and anything else resets the shadow. The real BAR is never written |
+| BAR 0–5 | the shadow, which starts at the real value | writing all ones arms sizing (the next successful read gives the size mask, even after a copy fault), and anything else resets the shadow. The real BAR is never written |
 | Expansion ROM | 0 | dropped |
 | Interrupt line / pin | line real, pin 0 | dropped |
 | MSI capability | real, except Multiple Message Capable (0, one vector), Enable, and the address/data, which reflect `SET_IRQS` | dropped |
@@ -6856,17 +6864,28 @@ failure, syscall errors, accounting and futex keys across fork.
 - **Locking.** Without `CAP_IPC_LOCK`, `mlock` checks existing locks plus
   the requested range excluding already locked pages against `RLIMIT_MEMLOCK`.
   `mlockall(MCL_CURRENT)` checks total virtual memory. Both checks include
-  device pages. Locking then skips device VMAs, as does `MCL_FUTURE`, so
-  they never add to `VmLck`. A BAR mapping requested with `MAP_LOCKED`
-  still requires a nonzero soft limit or `CAP_IPC_LOCK` for admission.
-  Otherwise `mmap` returns `-EPERM`.
+  device pages. For BAR mappings without `CAP_IPC_LOCK`, an explicit
+  `MAP_LOCKED` with a zero soft limit gives `-EPERM`. With `MAP_LOCKED` or
+  `MCL_FUTURE`, existing locked bytes plus the page-rounded BAR request
+  must fit the soft limit or `mmap` returns `-EAGAIN`. Device VMAs
+  themselves stay unlocked and never add to `VmLck`. The DMA block
+  requires exactly `MAP_SHARED`, so adding `MAP_LOCKED` gives `-EINVAL`
+  even with a zero limit.
 
 The rules for each kind of page:
 - **BAR pages:** only BARs of at least 4 KiB may be mapped, and only after
   the claim's overlap check, so a mapping never exposes another function's
   registers.
-  - `MAP_PRIVATE`, an offset or length past the BAR, or an invalid index
-    gives `-EINVAL` at `mmap` time, as on Linux.
+  - Both `MAP_SHARED` and `MAP_SHARED_VALIDATE` work. The latter uses the
+    same flag checks as ordinary file mappings, including `-EOPNOTSUPP`
+    for `MAP_SYNC` and unknown flags. `MAP_PRIVATE`, an offset or length
+    past the BAR, or an invalid index gives `-EINVAL`.
+  - Lumen eagerly installs the pages and refuses executable mappings.
+    Sub-page BARs remain positional-only even where Linux can reserve
+    the rest of the page. As with ordinary files, Lumen ignores
+    `MAP_32BIT` and `MAP_ABOVE4G` and checks placement after validating
+    the mapping. Authority and BAR bounds are checked before memlock
+    admission, which can change the error for multiply invalid requests.
 - **MSI-X table and PBA pages:** each page that holds any part of either
   maps a **separate** shadow frame, a zeroed copy of the table's layout.
   - Linux's MSI code writes vector masks there and reads them back, so it
@@ -6928,13 +6947,17 @@ A `-1` hole stays masked.
   X3b adds the device's interrupt lock to ARCHITECTURE's lock table, above
   the PCI registry's level.
 
-**Disabling** (count 0, or release):
-1. Mask the entries.
+**Disabling** an active index takes a zero-count `TRIGGER | DATA_NONE`
+request or device release. A zero-count `TRIGGER | DATA_EVENTFD` request
+on an active index keeps its bindings.
+1. Mask the entries where supported.
 2. Clear Enable.
 3. Unbind the eventfds.
 
-A pending count left behind belongs to the same function's next binding, so
-it is a spurious interrupt to the same driver, which Linux tolerates.
+The worker advances its per-vector count even when no eventfd is bound.
+An interrupt drained while unbound is never redelivered. A count still
+pending at rebind can reach the new eventfd. Each new session starts
+from the current counts.
 
 #### Release (hard rule 2)
 
@@ -7210,7 +7233,10 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
     - the vector that served I/O with a delivered count above 0. This is
       the vector NVMe uses after it reallocates; entry 0 alone doesn't
       count.
-  - **Afterwards,** `passthrough` shows:
+  - A second run redirects stdout to `/dev/full`. It checks for an I/O
+    interrupt, nonzero exit and release. The failing output operation
+    cannot be identified from the exit status.
+  - After each run, `passthrough` shows:
     - the state `free`, Bus Master off and every entry masked;
     - one more release and one more FLR than before;
     - the block `free`;
@@ -7234,9 +7260,13 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
     The helper sets `PR_SET_KEEPCAPS`, changes uid, then uses `capset` to
     make both capabilities effective again (keepcaps only keeps the
     permitted set).
+  - Root gets `EROFS` from `chmod` and `chown` on both VFIO nodes.
+    Mode, owner, group and change time stay unchanged.
   - **Root after a `capset` that drops `CAP_SYS_RAWIO`:** `EPERM` at open,
-    and on `ioctl`, `mmap`, `pread` and `pwrite` of descriptors opened
-    before the drop.
+    and on `ioctl` (including `FIONBIO` and `FIONCLEX`), `mmap`, `pread`
+    and `pwrite` of descriptors opened before the drop.
+  - Without `CAP_IPC_LOCK`, the probe checks BAR admission at and above
+    the memlock limit and distinguishes BAR and DMA errors at zero.
   - **Root holding a BAR mapping:** `EPERM` from `capset` dropping RAWIO,
     from `setuid(1000)`, from `clone(CLONE_NEWUSER)` with and without
     `CLONE_VM`, and from mapping a BAR while a `CLONE_VM` thread has dropped
@@ -7250,8 +7280,12 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
   through VFIO directly:
   - `GET_INFO`, region and IRQ info match the documented values, including
     the encodings in config space.
-  - A BAR `mmap` succeeds; `MAP_PRIVATE` and an overlong length give
-    `EINVAL`.
+  - A BAR `mmap` succeeds with `MAP_SHARED_VALIDATE`. Adding `MAP_SYNC`
+    gives `EOPNOTSUPP`. `MAP_PRIVATE` and an overlong length give `EINVAL`.
+  - Faulting config reads preserve the sizing mask. Successful positional
+    I/O delivers inotify events on the device inode.
+  - After the parent closes the device, a child still sees the parent's
+    record lock on the group.
   - A mask written into the MSI-X shadow by `mmap` reads back through
     `pread`, while `passthrough` shows the real table unchanged.
   - `UNSET_CONTAINER` gives `EBUSY` while a forked child still holds a BAR
@@ -7260,7 +7294,8 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
     `EBUSY` (release is asynchronous); it must then succeed, with
     `passthrough` showing one more release.
   - The probe checks mask counts across rebinds and `EINVAL` on growth.
-    A ktest checks eventfd identity with pending interrupts.
+    A ktest forces an unmask failure beneath the MSI-X table adapter and
+    checks `EIO`, the restored hardware mask count and eventfd delivery.
   - Three open/close cycles leave the same vectors and no `vfio-irq`
     thread.
 
@@ -17246,7 +17281,11 @@ charges with atomics and drops retired snapshots after both guards.
        User copies happen outside it. The separate per-device interrupt
        lock precedes PCI `REGISTRY` at 10c.
        It serializes COMMAND, IRQ programming and eventfd binding snapshots.
-       Resolve descriptors before locking. Signal eventfds and join workers
+       The outer per-session update mutex serializes SET_IRQS with config
+       accesses. Config reads hold that sleeping mutex across user copyout
+       and commit the sizing latches only on success. They release both
+       the interrupt and ECAM spin locks before the copy.
+       Resolve descriptors before taking the interrupt lock. Signal eventfds and join workers
        with no lock held.
        PCI `REGISTRY` is also at this level, above 10i and ECAM; it may nest
        heap, page-table/frame allocation and ECAM accesses. Never take it

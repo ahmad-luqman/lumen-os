@@ -5,7 +5,7 @@ use crate::{
         errno, general,
         process::{self, AnonObj, KernelFile, Process},
     },
-    mm::user_vm::{DeviceHandle, DeviceObject, DevicePage, map_place},
+    mm::user_vm::{DeviceHandle, DeviceObject, DevicePage, MapLock, map_place},
     pci::passthrough::{self, Device, Lease},
     sched,
     sync::{SleepMutex, SpinLock},
@@ -45,10 +45,17 @@ struct State {
 struct Container {
     state: SpinLock<State>,
     selection: SleepMutex<()>,
+    #[cfg(feature = "ktest")]
+    selection_held: core::sync::atomic::AtomicBool,
 }
 impl Container {
     fn new() -> Self {
-        Self { state: SpinLock::new(State { groups: 0, typed: false, lease: None }), selection: SleepMutex::new(()) }
+        Self {
+            state: SpinLock::new(State { groups: 0, typed: false, lease: None }),
+            selection: SleepMutex::new(()),
+            #[cfg(feature = "ktest")]
+            selection_held: core::sync::atomic::AtomicBool::new(false),
+        }
     }
     fn block(&self) -> Result<Arc<Lease>, u32> {
         let state = self.state.lock();
@@ -79,6 +86,10 @@ impl Container {
         }
         // Zeroing can take many ticks. No spin lock spans it.
         let lease = Arc::new(Lease::take()?);
+        // Probe the second selector's acquisition at the exact point the
+        // block is held but the type is still unpublished. No timing race.
+        #[cfg(feature = "ktest")]
+        self.selection_held.store(self.selection.try_lock().is_none(), Ordering::Relaxed);
         let mut state = self.state.lock();
         if state.groups == 0 {
             return Err(errno::EINVAL);
@@ -193,7 +204,7 @@ impl Drop for SessionToken {
 }
 
 impl Group {
-    fn ioctl(self: &Arc<Self>, file: &KernelFile, cmd: u32, arg: u64) -> Result<u64, u32> {
+    fn ioctl(self: &Arc<Self>, cmd: u32, arg: u64) -> Result<u64, u32> {
         match cmd {
             GROUP_STATUS => {
                 let [size, _] = header(arg, Request::GroupStatus)?;
@@ -226,21 +237,22 @@ impl Group {
                     _ => errno::EFAULT,
                 })?;
                 let expected = alloc::format!("{}", self.claim.addr());
+                if name != expected.as_bytes() {
+                    return Err(errno::ENODEV);
+                }
                 {
                     let mut s = self.state.lock();
                     if s.busy {
                         return Err(errno::EBUSY);
                     }
                     s.attached.as_ref().ok_or(errno::EINVAL)?.0.block()?;
-                    if name != expected.as_bytes() {
-                        return Err(errno::ENODEV);
-                    }
                     s.busy = true;
                 }
                 let token = SessionToken(self.clone());
                 let slot = process::reserve_current_fd().map_err(VfsError::to_errno)?;
                 let device = passthrough::Group::start(token)?;
-                let opened = file.vfio_device(File(Object::Device(Arc::new(device)))).map_err(VfsError::to_errno)?;
+                let opened =
+                    KernelFile::vfio_device(File(Object::Device(Arc::new(device)))).map_err(VfsError::to_errno)?;
                 Ok(slot.install(opened, true) as u64)
             }
             _ => Err(errno::ENOTTY),
@@ -266,11 +278,11 @@ impl File {
             })),
         }))
     }
-    pub fn ioctl(&self, file: &KernelFile, cmd: u32, arg: u64) -> Result<u64, u32> {
+    pub fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64, u32> {
         check()?;
         match &self.0 {
             Object::Container(c) => c.ioctl(cmd, arg),
-            Object::Group(g) => g.ioctl(file, cmd, arg),
+            Object::Group(g) => g.ioctl(cmd, arg),
             Object::Device(d) => device_ioctl(d, cmd, arg),
         }
     }
@@ -279,15 +291,15 @@ impl File {
         check()?;
         let Object::Device(device) = &self.0 else { return Err(errno::EINVAL) };
         Region::access(device.bars(), off, len, false).ok_or(errno::EINVAL)?;
+        if !crate::user::user_range_valid(ptr, len as usize) {
+            return Err(errno::EFAULT);
+        }
         // Config transfers are bounded by the ECAM page, BAR transfers by 8.
         let mut bytes = vec![0; len as usize];
         if write {
             copy_from_user(&mut bytes, ptr).map_err(|_| errno::EFAULT)?;
         }
-        device.transfer(off, &mut bytes, write)?;
-        if !write {
-            copy_to_user(ptr, &bytes).map_err(|_| errno::EFAULT)?;
-        }
+        device.transfer(off, &mut bytes, write, |out| copy_to_user(ptr, out).map_err(|_| errno::EFAULT))?;
         Ok(len)
     }
 
@@ -301,7 +313,7 @@ impl File {
         if mode != AccessMode::ReadWrite {
             return Err(errno::EACCES);
         }
-        let object: Arc<dyn DeviceObject> = match &self.0 {
+        let (object, lock): (Arc<dyn DeviceObject>, MapLock) = match &self.0 {
             Object::Container(c) => {
                 let lease = c.block()?;
                 if off != 0
@@ -311,16 +323,16 @@ impl File {
                 {
                     return Err(errno::EINVAL);
                 }
-                lease
+                (lease, MapLock::UNLIMITED)
             }
             Object::Device(d) => {
-                if flags & u64::from(general::MAP_TYPE) != u64::from(general::MAP_SHARED)
-                    || flags & u64::from(general::MAP_HUGETLB | general::MAP_GROWSDOWN) != 0
+                let lock = crate::linux::syscall::bar_map_lock(flags)?;
+                if flags & u64::from(general::MAP_HUGETLB | general::MAP_GROWSDOWN) != 0
                     || Region::access(d.bars(), off, len, true).is_none()
                 {
                     return Err(errno::EINVAL);
                 }
-                d.clone()
+                (d.clone(), lock)
             }
             _ => return Err(errno::EINVAL),
         };
@@ -333,6 +345,7 @@ impl File {
                 &handle,
                 off,
                 process::current_process().vm_limits(),
+                lock,
             )
             .map_err(|e| e.to_errno())
     }
@@ -507,7 +520,6 @@ crate::ktest!(
             kassert!(authorized(&p, &root));
             kassert!(!authorized(&p, &reduced));
             kassert!(!authorized(&p, &root.new_user_namespace(123).map_err(|_| "namespace")?));
-            let inode = process::open_kernel_file(b"/dev/null", general::O_RDWR, 0).map_err(|_| "inode")?;
             let file = File::open(None).map_err(|_| "open")?;
             let space = p.address_space().ok_or("missing mm")?;
             let object = Arc::new(Shadow(mm::frame::alloc_zeroed().ok_or("allocate shadow")?));
@@ -528,12 +540,26 @@ crate::ktest!(
             }
             space.munmap(va, PAGE).map_err(|_| "unmap")?;
             p.update_creds(|_| Ok((reduced.clone(), ()))).map_err(|_| "drop after unmap")?;
-            kassert_eq!(file.ioctl(&inode, API_VERSION, 0), Err(errno::EPERM));
+            kassert_eq!(file.ioctl(API_VERSION, 0), Err(errno::EPERM));
             kassert_eq!(file.transfer(0, 0, 4, false), Err(errno::EPERM));
             kassert_eq!(file.transfer(0, 0, 4, true), Err(errno::EPERM));
             kassert_eq!(file.mmap(0, PAGE, Prot::READ, 1, 0, AccessMode::ReadWrite), Err(errno::EPERM));
             Ok(())
         })?
+    }
+);
+
+crate::ktest!(
+    fn set_iommu_excludes_another_selector_until_publication() {
+        passthrough::with_test_block(|| {
+            let c = Arc::new(Container::new());
+            let mut group = GroupState { attached: None, busy: false };
+            group.attach(c.clone()).map_err(|_| "attach")?;
+            crate::kassert_eq!(c.set(NOIOMMU), Ok(0));
+            crate::kassert!(c.selection_held.load(Ordering::Relaxed));
+            crate::kassert_eq!(c.set(NOIOMMU), Err(errno::EINVAL));
+            Ok(())
+        })
     }
 );
 
@@ -554,8 +580,7 @@ crate::ktest!(
                 let _second = group(&other)?;
                 // The synthetic description has the same counted file lifetime
                 // as GET_DEVICE_FD. No boot device or devfs VFIO node is needed.
-                let inode = process::open_kernel_file(b"/dev/null", general::O_RDWR, 0).map_err(|_| "inode")?;
-                let opened = inode.vfio_device(File(Object::Container(c))).map_err(|_| "description")?;
+                let opened = KernelFile::vfio_device(File(Object::Container(c))).map_err(|_| "description")?;
                 let fd = process::install_current_fd(opened, false).map_err(|_| "install")?;
                 let ioctl = |cmd, arg| syscall(general::__NR_ioctl, [fd as u64, u64::from(cmd), arg, 0, 0, 0]);
                 kassert_eq!(ioctl(SET_IOMMU, NOIOMMU), 0);

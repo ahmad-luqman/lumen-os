@@ -284,12 +284,10 @@ impl KernelFile {
         matches!(&self.obj, Some(FileObj::Vfio(_)))
     }
 
-    pub(crate) fn vfio_device(&self, device: crate::vfs::vfio::File) -> Result<Self, VfsError> {
-        let mut file = Self::from_open_file(OpenFile::new_unchecked_flags(
-            self.inode().clone(),
-            self.path.clone(),
-            OpenFlags::from_bits(OpenFlags::O_RDWR),
-        )?);
+    pub(crate) fn vfio_device(device: crate::vfs::vfio::File) -> Result<Self, VfsError> {
+        let (inode, path) = crate::vfs::anon::new_inode(crate::vfs::anon::AnonKind::VfioDevice);
+        let mut file =
+            Self::from_open_file(OpenFile::new_unchecked_flags(inode, path, OpenFlags::from_bits(OpenFlags::O_RDWR))?);
         file.obj = Some(FileObj::Vfio(SpinLock::new(Some(Arc::new(device)))));
         Ok(file)
     }

@@ -784,6 +784,8 @@ use `uv run --frozen python` to select the project's Python (currently 3.12+).
 For a published release, fetch and verify the archive before staging it.
 
 ```bash
+make deps
+make deps-zig
 make deps-lkl
 make build iso rootfs-lkl
 uv run --frozen pytest tests/scenarios/test_lkl.py -x

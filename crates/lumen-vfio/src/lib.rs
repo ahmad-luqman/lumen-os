@@ -92,11 +92,10 @@ pub fn memory_mib(value: Option<&str>) -> Option<usize> {
 pub fn dedicated_pages(cap: msix::Capability, bars: &[Option<Bar>; 6]) -> bool {
     // The full pages are reserved, even when only part of the last
     // page holds entries. Another BAR can decode the same physical bytes.
-    let pages = cap.regions().map(|(bir, offset, len)| {
+    let pages = abi::shadow_regions(cap).map(|(bir, offset, span)| {
         let Some(Bar::Memory { phys, size, .. }) = bars.get(bir as usize)? else { return None };
         let start = phys.checked_add(offset)?;
-        let span = len.next_multiple_of(4096);
-        if !start.is_multiple_of(4096) || !offset.is_multiple_of(4096) || offset + span > *size {
+        if !start.is_multiple_of(abi::PAGE) || !offset.is_multiple_of(abi::PAGE) || offset + span > *size {
             return None;
         }
         let end = start.checked_add(span)?;

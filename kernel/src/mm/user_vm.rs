@@ -2722,7 +2722,7 @@ impl AddressSpace {
         handle: &DeviceHandle,
         offset: u64,
     ) -> Result<u64, UserVmError> {
-        self.mmap_device_with_limits(place, len, prot, handle, offset, VmLimits::UNLIMITED)
+        self.mmap_device_with_limits(place, len, prot, handle, offset, VmLimits::UNLIMITED, MapLock::UNLIMITED)
     }
 
     /// Eagerly map `[offset, offset + aligned_len)` of the registered device
@@ -2735,6 +2735,7 @@ impl AddressSpace {
     /// registry entry. Page lookup and table allocation precede displacement,
     /// so failure preserves a fixed target. MCL_FUTURE leaves these VMAs unlocked.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+    #[allow(clippy::too_many_arguments)]
     pub fn mmap_device_with_limits(
         &self,
         place: MapPlace,
@@ -2743,6 +2744,7 @@ impl AddressSpace {
         handle: &DeviceHandle,
         offset: u64,
         limits: VmLimits,
+        lock: MapLock,
     ) -> Result<u64, UserVmError> {
         if len == 0 {
             return Err(UserVmError::InvalidArg);
@@ -2772,7 +2774,18 @@ impl AddressSpace {
             return Err(UserVmError::OutOfMemory);
         }
         let stack = inner.stack_bounds();
-        // Device mappings skip `MCL_FUTURE` (`inner.lock_future`): never locked or counted.
+        // Check the rounded request against existing locks before any
+        // fixed replacement. Device VMAs themselves never add to VmLck.
+        if kind == DeviceKind::Bar {
+            if lock.requested && lock.limit == 0 {
+                return Err(UserVmError::LockPermission);
+            }
+            if (lock.requested || inner.lock_future)
+                && inner.vmas.locked_bytes().saturating_add(aligned_len) > lock.limit
+            {
+                return Err(UserVmError::LockedLimit);
+            }
+        }
         let mapped =
             inner.vmas.map_with_limits_prepared(place, aligned_len, prot, backing, limits, stack, |start, end| {
                 // SAFETY: Lock 1 excludes lower-half writers. Placement validated

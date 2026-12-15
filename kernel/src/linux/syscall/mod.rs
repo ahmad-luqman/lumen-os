@@ -106,6 +106,7 @@ use crate::linux::process::{ConsoleIo, KernelSigaction, current_process};
 use crate::linux::{Utsname, errno, general};
 use crate::user::{CopyError, copy_from_user, copy_to_user, user_range_valid};
 use at::reg;
+pub(crate) use mem::bar_map_lock;
 
 /// Maximum `iovec` count accepted by `readv`/`writev` (POSIX `UIO_MAXIOV`).
 const UIO_MAXIOV: isize = 1024;

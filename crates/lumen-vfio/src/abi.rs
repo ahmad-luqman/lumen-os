@@ -86,12 +86,16 @@ impl Region {
     }
 }
 
+/// (BAR, byte offset, full page span) in shadow allocation order.
+pub fn shadow_regions(cap: Capability) -> [(u8, u64, u64); 2] {
+    cap.regions().map(|(bar, off, len)| (bar, off, len.next_multiple_of(PAGE)))
+}
+
 /// The table and PBA each occupy whole private pages, including padding
 /// and real entries beyond the guest's vector count. Table pages come first.
 pub fn shadow_offset(cap: Capability, bar: u32, off: u64) -> Option<u64> {
     let mut base = 0;
-    for (bir, start, len) in cap.regions() {
-        let span = len.next_multiple_of(PAGE);
+    for (bir, start, span) in shadow_regions(cap) {
         if bar == u32::from(bir) && (start..start + span).contains(&off) {
             return Some(base + (off - start));
         }
@@ -158,6 +162,10 @@ mod tests {
         }
         assert_eq!(Region::access(&bars, PAGE, PAGE, true), None);
         assert_eq!(Region::access(&bars, PAGE, u64::MAX, true), None);
+        bars[2] = Some(Bar::Memory { size: 8192, phys: 8192, is_64: false, prefetchable: false });
+        for (len, map) in [(PAGE, true), (4, false)] {
+            assert_eq!(Region::access(&bars, (2 << 40) + 4096, len, map), Some((2, 4096)));
+        }
         let boundary = 1 << 40;
         bars[0] = Some(Bar::Memory { size: boundary * 2, phys: 0, is_64: true, prefetchable: false });
         assert_eq!(Region::access(&bars, boundary - PAGE, PAGE, true), Some((0, boundary - PAGE)));
@@ -176,6 +184,8 @@ mod tests {
             pba: Location { bir: 2, offset: 4096 },
         };
         let exact = Capability { control: 255, ..c };
+        assert_eq!(shadow_regions(exact), [(0, 4096, 4096), (2, 4096, 4096)]);
+        assert_eq!(shadow_regions(c), [(0, 4096, 8192), (2, 4096, 4096)]);
         assert_eq!(shadow_offset(exact, 0, 8192), None);
         assert_eq!(shadow_offset(exact, 2, 4096), Some(4096));
         for (bar, off, expected) in [

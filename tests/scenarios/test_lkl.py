@@ -213,12 +213,12 @@ def _hash_pass(m: Machine, before: dict[str, str]) -> dict[str, str]:
 
 
 def test_nvme_passthrough(boot, tmp_path, lkl_disk):
-    """LKL drives the attached controller, then releases it even on a failed handshake."""
+    """LKL drives the attached controller, then releases it even on nonzero exit with stdout on /dev/full."""
     _nvme_script(tmp_path, lkl_disk)
     m = _passthrough_guest(boot, lkl_disk)
     after = _hash_pass(m, _sample(run(m, "passthrough")))
     full = run(m, "linux /bin/sh /opt/lkl/nvme.sh full", timeout=300)
-    assert "handshake on full" in full and "FAIL line" not in full, full
+    assert "stdout on full" in full and "FAIL line" not in full, full
     assert re.search(r"linux: /bin/sh exit=[1-9]\d* leaked_frames=", full), full
     failed = _idle(m, after)
     assert int(failed["delivered"].split(",")[1]) > int(after["delivered"].split(",")[1])

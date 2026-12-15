@@ -140,7 +140,7 @@ tests = [
 ]
 
 [[feature]]
-name = "VFIO no-IOMMU nodes (#735) require initial-namespace RAWIO, root and an unsandboxed caller. Device mappings pin authority across shared address spaces. Exec closes descriptions and SCM_RIGHTS refuses them. The probe checks DMA and BAR mappings, filtered config, MSI-X shadows, mask counts and last-mapping release. Host tests check atomic rebind and rollback. A ktest checks pending interrupt delivery to the expected eventfd."
+name = "VFIO no-IOMMU nodes (#735) require initial-namespace RAWIO, root and an unsandboxed caller. Device mappings pin authority across shared address spaces. Exec closes descriptions and SCM_RIGHTS refuses them. The probe checks DMA and BAR mappings, filtered config, MSI-X shadows, mask counts and last-mapping release. Host tests check atomic rebind and rollback. Kernel tests check SET_IOMMU serialization and delivery to the old eventfd after a failed MSI-X unmask."
 milestone = "M12"
 tests = [
     "cargo:lumen-vfio",
@@ -153,7 +153,7 @@ tests = [
 ]
 
 [[feature]]
-name = "LKL reads the passthrough NVMe by MSI-X (#735), verifies its digest and reports live vectors. Normal exit, a failed handshake and SIGKILL leave the controller reset, its block free and its vectors reusable."
+name = "LKL reads the passthrough NVMe by MSI-X (#735), verifies its digest and reports live vectors. Normal exit, a nonzero exit with stdout on /dev/full and SIGKILL leave the controller reset, its block free and its vectors reusable."
 milestone = "M12"
 tests = [
     "scenario:test_lkl::test_nvme_passthrough",
