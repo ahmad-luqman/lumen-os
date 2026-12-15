@@ -3419,7 +3419,9 @@ impl DeviceResources {
 - **Ownership, not confinement.** A driver only reaches its own registers
   and config space, but DMA isn't scoped per device in M3: without an
   IOMMU a device can write any physical memory. Moving a driver out of the
-  kernel later would require explicit MMIO/IRQ/DMA isolation and an IOMMU.
+  kernel *and confining it* would require explicit MMIO/IRQ/DMA isolation
+  and an IOMMU. "Linux drivers in a container" (below) moves drivers out
+  without confining them: a trusted, kernel-equivalent exception.
 
 ### virtio: the adapter for `virtio-drivers` (built, #95)
 
@@ -6387,10 +6389,10 @@ I2C-HID touchpad; USB hubs; UAS; Wi-Fi; Intel and NVIDIA graphics beyond
 GOP; audio on real hardware; interrupt remapping; machine B's checklist
 (until it is bought).
 
-### Linux drivers in a container (designed in #729's design PR)
+### Linux drivers in a container (designed in #731)
 
 **Goal.** Unmodified Linux drivers run in an ordinary Lumen process and
-drive real PCI devices. This is the shape of HongMeng's Linux driver
+drive a real PCI function. This is the shape of HongMeng's Linux driver
 container (OSDI '24, section 5.2). The owner put it ahead of the rest of
 M12's hardware half on 2026-12-15 (#729), and D3 waits for it.
 
@@ -6404,47 +6406,58 @@ M12's hardware half on 2026-12-15 (#729), and D3 waits for it.
   runs the drivers; Lumen gives it threads, memory, and controlled access
   to one PCI function.
 
+**A trusted exception, not confinement.** Section 7's "Ownership, not
+confinement" says that moving a driver out of the kernel needs an IOMMU to
+confine it. This design moves drivers out without confining them:
+- A passthrough process is as trusted as the kernel: its device can write
+  any physical memory.
+- The rules below limit who can become one, and keep the kernel's own
+  structures consistent while it runs. They don't contain its DMA.
+- Confinement is phase 6 (VT-d).
+
 **What #729's phase 1 established.** These are one-off local runs, recorded
 on #729, not tests:
-- LKL `642b93a7` (Linux 6.18, no-MMU `ARCH=lkl`): its `tests/boot` gives 35/35
-  and `tests/disk -t ext4` gives 10/10 on Lumen `2eb3a377`, with no change to
-  either side. The results are identical to a stock Alpine 6.12 kernel in
-  QEMU.
-- Upstream `tests/disk-vfio-pci` passes 3/3 on Alpine 6.12 `lts` with QEMU's
-  `intel-iommu` and a second NVMe bound to `vfio-pci`.
-  - Its first read timed out at 30 s and succeeded only after a controller
-    reset at 60 s (a completion interrupt was lost).
-  - Lumen's scenario asserts that this doesn't happen (the
-    `timeout, aborting` line is absent).
+- **LKL on Lumen.** LKL `642b93a7` (Linux 6.18, no-MMU `ARCH=lkl`):
+  - `tests/boot` gives 35/35 on Lumen `2eb3a377`;
+  - `tests/disk -d <fresh 10 MB ext4 image> -t ext4` gives 10/10;
+  - neither side was changed, and the results are identical to a stock
+    Alpine 6.12 kernel in QEMU.
+- **Passthrough on Linux.** Upstream `tests/disk-vfio-pci` passes 3/3 on
+  Alpine 6.12 `lts`, with QEMU's `intel-iommu` and a second NVMe bound to
+  `vfio-pci`.
+  - Its first read was aborted at 30 s, and it succeeded only after a
+    controller reset at 60 s. The cause (which interrupt mode, and whether
+    the interrupt was lost or not raised) wasn't established.
+- **Reset.** QEMU's NVMe reports `reset_method=flr` under Linux.
 
 #### The shape
 
 ```
-  Lumen process (root, outside any sandbox)        Lumen kernel
+  Lumen process (euid 0 + CAP_SYS_RAWIO,           Lumen kernel
+                 never in a sandbox)
  ┌──────────────────────────────────────────┐
- │ LKL test or bridge program               │
- │  └─ liblkl.a: Linux 6.18 (nvme, e1000e…) │
+ │ LKL program (test, check or bridge)      │
+ │  └─ liblkl.a: Linux 6.18 (nvme, ...)     │
  │      └─ lkl_dev_pci_ops (patched         │ ioctl/pread/   ┌──────────────────────┐
  │         vfio_pci.c, no-IOMMU path) ──────┼─ pwrite/mmap ─▶│ /dev/vfio/vfio       │
  │                                          │                │ /dev/vfio/noiommu-<n>│
- │  RAM: one pinned contiguous DMA block ◀──┼─ mmap ─────────│ container, group,    │
- │  IRQ thread: read(eventfd) ◀─────────────┼─ eventfd ──────│ device objects       │
+ │  RAM: the pinned contiguous DMA block ◀──┼─ mmap ─────────│ container, group,    │
+ │  IRQ threads: read(eventfd) ◀────────────┼─ eventfd ──────│ device objects       │
  └──────────────────────────────────────────┘                └──────────┬───────────┘
-                                                                        │ config filter,
-                                                                        │ BAR pages, MSI-X
-                                                              the PCI function (passthrough)
+                                                      config filter,    │
+                                                      BAR pages, MSI-X, │ FLR
+                                                            the PCI function
 ```
 
 **ABI: Linux's VFIO in no-IOMMU mode, plus one Lumen ioctl.**
 - Linux already has this mode: `vfio.enable_unsafe_noiommu_mode`,
   `/dev/vfio/noiommu-<n>` and container type `VFIO_NOIOMMU_IOMMU` (8). It is
-  for exactly this case, a root user driving DMA with no IOMMU.
-- Reusing it keeps LKL's backend nearly unchanged, and keeps the interface a
-  documented one rather than a new design.
-- The constants and structure layouts come from Linux's
-  `include/uapi/linux/vfio.h` (GPL-2.0 WITH Linux-syscall-note). Lumen uses
-  them as interface facts in a new MIT crate, `crates/lumen-vfio`, and
-  copies no code.
+  for exactly this case.
+- The constants and layouts come from Linux's `include/uapi/linux/vfio.h`
+  (GPL-2.0 WITH Linux-syscall-note). Lumen uses them as interface facts in a
+  new MIT crate, `crates/lumen-vfio`, and copies no code.
+- Where Lumen differs from Linux, the passage says so and why. Every
+  difference is stricter: it refuses something Linux allows.
 
 #### The opt-in: `lumen.passthrough=`
 
@@ -6452,237 +6465,482 @@ on #729, not tests:
 for example `lumen.passthrough=0000:00:05.0@1b36:0010`.
 - **Default: none.** Without the key there is no `/dev/vfio` node, and every
   function is probed as today.
-- **Both parts must match.** A function matches only if its address and its
-  IDs both agree, so a moved card or a different machine never hands the
-  wrong device to userspace.
+- **Both parts must match.** This selects a location and a model, not one
+  physical device: another card of the same model in that slot matches too.
   - A malformed entry, or one that matches nothing, gives one `WARN` line and
     is ignored.
-  - An entry for a mass-storage function (class `0x01`) is refused with a
-    `WARN` unless its IDs are QEMU's NVMe (`1b36:0010`). This is the same
-    rule as D2's installer.
-  - The reason: on machine A the internal NVMe is the only disk, and
-    passthrough would bypass `lumen.writable=<serial>`, because the serial
-    can't be read without driving the controller.
-- **The function is never probed.** `drivers::probe_all` skips a matching
-  function, which gets a new state, `Binding::Passthrough(group)`. `lspci`
-  shows `passthrough (noiommu-<n>)` in its driver column.
-  - The claim (`pci::claim`) still maps its BARs and reads its capabilities.
-  - The command register is left with Memory Space on and Bus Master off
-    until a container opens the group.
-- **DMA memory is reserved at boot.** If any entry matches, the kernel
-  reserves one block at boot, before memory fragments:
-  - its size is `lumen.passthrough_mem=<MiB>`, default 128 and at most 512;
-  - it is physically contiguous, zeroed, below 4 GiB (`DmaLimit::Below4G`),
-    and an `mm::dma` run owned by the passthrough table;
-  - if it can't be allocated, one `ERROR` line is printed, and the functions
-    stay `Passthrough` with no group node, so nothing else probes them either.
-  - Hard rule 2: the frame allocator never hands these frames out while the
-    block is live (a ktest).
+- **What is refused** (one `WARN` each, after which the function is probed
+  natively as if unnamed):
+  - Anything but a type-0 header, so bridges (and the host bridge) are never
+    eligible.
+  - Class `0x06` (bridge) and class `0x03` (display: the boot framebuffer
+    may live in its BAR).
+  - Mass storage (class `0x01`) unless its IDs are QEMU's NVMe
+    (`1b36:0010`). This is D2's installer rule: on machine A the internal
+    NVMe is the only disk, and passthrough bypasses `lumen.writable=<serial>`
+    (the serial can't be read without driving the controller).
+  - A function without FLR (PCIe Device Capabilities bit 28): release needs
+    it (see "Release").
+- **Two QEMU NVMe controllers with the same IDs.** The check can't tell them
+  apart, so naming the wrong slot passes the root disk through. `USING.md`
+  says so, and the harness never puts the root on NVMe when it passes one
+  through (see "Harness").
+
+**Claim.** `pci::claim_passthrough` is a new claim mode:
+- It maps the BARs and reads the capabilities as `claim` does.
+- It sets Memory Space and INTx Disable, and never sets Bus Master: the
+  function can't issue DMA before a container owns it. If the function is
+  found with Bus Master already set (by firmware), the claim clears it and
+  reads it back.
+- The function gets `Binding::Passthrough(<n>)`, `drivers::probe_all` never
+  offers it to a driver, and `lspci` shows `passthrough (noiommu-<n>)`.
+
+**The DMA block.** If any entry matched, the kernel reserves one block at
+boot, after `mm::init` and before `drivers::probe_all`:
+- **Size:** `lumen.passthrough_mem=<MiB>`, default 128, from 16 to 512.
+- **Kind:** contiguous, zeroed and below 4 GiB, owned by a new
+  `DmaOwner::Passthrough`.
+  - It has its own single-slot budget, outside the CPU and native budgets,
+    so virtio's bounce buffers can never be starved by it.
+- **Hard rule 2:** the frame allocator never hands these frames out while
+  the block is reserved or quarantined (a ktest).
+- **If it can't be allocated:** one `ERROR` line is printed. The claimed
+  functions stay `Passthrough`, so nothing else drives them, and no
+  `/dev/vfio` node is made.
+
+#### Who may use it
+
+Every one of these operations checks the caller, not just `open`:
+- open, `VFIO_GROUP_SET_CONTAINER`, `VFIO_SET_IOMMU` and
+  `VFIO_GROUP_GET_DEVICE_FD`;
+- each later `ioctl`, `mmap`, `pread` and `pwrite` on any VFIO descriptor.
+
+The caller must pass all three of these checks, or the operation returns
+`-EPERM`:
+- effective uid 0;
+- `Creds::capable(CAP_SYS_RAWIO)`, in the initial user namespace
+  (`lumen_cred` gains the named constant, 17);
+- not inside a sandbox.
+
+So a descriptor that leaks out (through `SCM_RIGHTS` or inheritance) is
+useless to anyone who couldn't have opened it.
+- **Descriptor transfer is refused too.** `sendmsg` with `SCM_RIGHTS`
+  carrying a VFIO descriptor fails with `-EPERM`. This differs from Linux,
+  which allows it.
+- **Close on exec.** Device descriptors are always `O_CLOEXEC`, as on Linux.
+- **The nodes** are mode `0600`, root-owned, and a sandbox's devfs mount
+  never lists them. They are made only when the opt-in matched.
+- **Linux difference:** Linux's container node is `0666` and checks
+  `CAP_SYS_RAWIO` only when selecting the no-IOMMU backend. Lumen checks the
+  container too.
 
 #### Kernel objects
 
-New code goes in `kernel/src/pci/passthrough.rs` (the objects) and
-`kernel/src/vfs/vfio.rs` (the devfs nodes and file operations). The pure
-logic goes in `crates/lumen-vfio`, which is host-tested.
+New code goes in `kernel/src/pci/passthrough.rs` (the table, the claim, the
+interrupts and release) and `kernel/src/vfs/vfio.rs` (the nodes and file
+operations). The pure logic goes in `crates/lumen-vfio`, which is
+host-tested: ioctl structures, `argsz` rules, `SET_IRQS` validation, the
+config filter and the shadow layout.
 
-- **The nodes.**
-  - `/dev/vfio/vfio` (char 10:196) and `/dev/vfio/noiommu-<n>` (`<n>` = the
-    entry's position in `lumen.passthrough=`) are mode `0600`, root-owned.
-  - Opening either also requires `CAP_SYS_RAWIO`, as on Linux.
-  - A sandbox's devfs mount never lists them (section 8's sandboxes).
-  - They exist only when the opt-in matched.
-- **Container** (one per open of `/dev/vfio/vfio`):
-  - `VFIO_GET_API_VERSION` → `VFIO_API_VERSION` (0).
-  - `VFIO_CHECK_EXTENSION`: 1 for `VFIO_NOIOMMU_IOMMU`, 0 for everything
-    else, including `VFIO_TYPE1_IOMMU`.
-  - `VFIO_SET_IOMMU(VFIO_NOIOMMU_IOMMU)` works once a group is attached.
-    Every `VFIO_IOMMU_*` ioctl gives `-EINVAL`, as Linux's no-IOMMU mode does.
-  - **`mmap(fd, offset 0, len ≤ block)`** maps the boot-reserved DMA block,
-    shared and read-write. Only one container may hold it at a time; a
-    second one gets `-EBUSY`.
-  - **`LUMEN_VFIO_DMA_INFO`**, `_IOR('L', 0x01, struct { u64 phys; u64 size; })`,
-    returns the block's physical base and size. It is the one Lumen-only
-    call: Linux's no-IOMMU users read `/proc/self/pagemap` instead, but
-    contiguity is what LKL needs.
-- **Group** (`/dev/vfio/noiommu-<n>`, one open at a time, `-EBUSY` otherwise):
-  - `VFIO_GROUP_GET_STATUS` reports `VIABLE`, plus `CONTAINER_SET` once one
-    is set.
-  - `VFIO_GROUP_SET_CONTAINER(fd)` / `UNSET_CONTAINER`.
-  - `VFIO_GROUP_GET_DEVICE_FD("<bdf>")` works once the container's IOMMU type
-    is set.
-- **Device** (the fd that `GET_DEVICE_FD` returns):
-  - `VFIO_DEVICE_GET_INFO`: flags `PCI`, 9 regions, 5 IRQ indexes.
-  - `VFIO_DEVICE_GET_REGION_INFO`: BARs 0–5 at their real sizes, each with
-    `READ | WRITE`, plus `MMAP` for memory BARs. I/O BARs have size 0 (as
-    today, Lumen only maps memory BARs). The ROM and VGA regions have size 0.
-    The config region (index 7) is `READ | WRITE`, 4 KiB with extended
-    config, 256 bytes without.
-  - Region offsets are Linux's: `index << 40`.
-  - `VFIO_DEVICE_GET_IRQ_INFO`:
-    - INTx has count 0: LKL's backend then skips INTx, as it does for QEMU's
-      NVMe on Linux;
-    - MSI has count 1 if the capability exists;
-    - MSI-X has count `min(table size, 8)`;
-    - ERR and REQ have count 0.
-    - `EVENTFD` is set on MSI and MSI-X.
-  - `VFIO_DEVICE_SET_IRQS`, `ACTION_TRIGGER` with `DATA_EVENTFD`
-    (`DATA_NONE` and count 0 disable): see "Interrupts".
-  - `VFIO_DEVICE_RESET` gives `-ENOTTY`: there is no FLR in v1.
-  - `pread`/`pwrite` go to config through the filter and to BARs as MMIO,
-    1, 2, 4 or 8 bytes, aligned. `mmap` of a memory BAR is covered in
-    "BAR pages".
-- **Lifetime.**
-  - A device holds the group, and the group holds the container. So the DMA
-    block outlives every device that could aim DMA at it.
-  - Every mapping holds its open file description, as a file mapping does.
-    So a device or block is released only after its last `close` and
-    `munmap`, which includes a process killed with `SIGKILL`.
+**File integration.** VFIO descriptors are a new open-file kind with their
+own `ioctl`, `mmap`, `pread` and `pwrite`:
+- `pread`/`pwrite` take the offset (no `-ESPIPE`).
+- The device descriptor is opened `O_RDWR`.
+- The final release runs from a kernel worker thread, never from `close` in
+  the process's context, because release can wait for an FLR (below). It
+  takes no lock above the PCI and frame levels (ARCHITECTURE's lock levels).
+
+**Container** (one per open of `/dev/vfio/vfio`):
+- `VFIO_GET_API_VERSION` → 0.
+- `VFIO_CHECK_EXTENSION`: 1 for `VFIO_NOIOMMU_IOMMU`, 0 for everything
+  else.
+- `VFIO_SET_IOMMU(VFIO_NOIOMMU_IOMMU)`:
+  - needs a group attached;
+  - a second call gives `-EINVAL`;
+  - any other type gives `-EINVAL`.
+- Other `VFIO_IOMMU_*` calls give `-EINVAL` before the type is set and
+  `-ENOTTY` after, as Linux does.
+- **The block.** `mmap(fd, offset 0, length == block size, PROT_READ|PROT_WRITE,
+  MAP_SHARED)`, once the type is set, maps the whole block. Any other
+  offset, length or flags give `-EINVAL`.
+  - One container holds the block at a time; another gets `-EBUSY`.
+  - The block is zeroed before each new holder maps it.
+- **`LUMEN_VFIO_DMA_INFO`**, `_IOR('L', 0x01, struct lumen_vfio_dma_info { u64 phys; u64 size; })`,
+  gives the block's physical base and size (`-EINVAL` before the type is
+  set). It is the one Lumen-only call: Linux's no-IOMMU users read
+  `/proc/self/pagemap`, but LKL needs the block to be contiguous.
+
+**Group** (`/dev/vfio/noiommu-<n>`, where `<n>` is the entry's position in
+`lumen.passthrough=`; one open at a time, `-EBUSY` otherwise):
+- `VFIO_GROUP_GET_STATUS` (`argsz ≥ 8`): `VIABLE`, plus `CONTAINER_SET`
+  once one is set.
+- `VFIO_GROUP_SET_CONTAINER(int *fd)` errors:
+  - an unreadable pointer: `-EFAULT`;
+  - not an open descriptor: `-EBADF`;
+  - not a container: `-EBADFD`;
+  - already set: `-EINVAL`.
+- `VFIO_GROUP_UNSET_CONTAINER`:
+  - while any device descriptor or device mapping from the group is alive:
+    `-EBUSY`, as Linux does;
+  - with no container: `-EINVAL`.
+- `VFIO_GROUP_GET_DEVICE_FD("<bdf>")`:
+  - needs the container's type set (`-EINVAL` otherwise);
+  - a name that isn't the group's function gives `-ENODEV`;
+  - a second open device gives `-EBUSY`.
+
+**Device** (the descriptor that `GET_DEVICE_FD` returns):
+- **`argsz` rules** (`-EINVAL` if too small, `-EFAULT` for copy faults, and
+  larger values accepted, as on Linux): `GET_INFO` ≥ 16, `GET_REGION_INFO` ≥
+  32, `GET_IRQ_INFO` ≥ 16, `SET_IRQS` ≥ 20.
+- **`VFIO_DEVICE_GET_INFO`**: flags `PCI`, 9 regions, 5 IRQ indexes.
+- **`VFIO_DEVICE_GET_REGION_INFO`**:
+  - **BARs 0–5:**
+    - a memory BAR gives its real size with `READ | WRITE`;
+    - it gets `MMAP` only if it is at least 4 KiB, since then it is
+      naturally aligned and owns its pages;
+    - a smaller BAR is positional I/O only, which LKL's backend already
+      falls back to;
+    - an I/O BAR, an absent BAR and the upper half of a 64-bit BAR have size
+      0 and no flags.
+  - **ROM and VGA:** ROM has size 0; VGA gives `-EINVAL`, as on Linux.
+  - **Config (index 7):** `READ | WRITE`, 4 KiB with extended config and 256
+    bytes without.
+  - **Offsets:** Linux's `index << 40`.
+- **`VFIO_DEVICE_GET_IRQ_INFO`** (an index above 4 gives `-EINVAL`). Each
+  count matches what the filtered config space advertises:
+  - INTx: count 0. Lumen routes no PCI INTx, and LKL's backend then skips it.
+  - MSI: count 1 if the capability exists (its Multiple Message Capable
+    field reads as 1).
+  - MSI-X: count `min(table size, 8)` (its Table Size field reads the same).
+  - ERR and REQ: count 0. This differs from Linux, which reports 1 for each.
+  - `EVENTFD | NORESIZE` is set on MSI and MSI-X.
+- **`VFIO_DEVICE_SET_IRQS`** follows Linux's
+  `vfio_pci_set_irqs_ioctl`:
+  - `argsz ≥ 20 + 4 × count` for `DATA_EVENTFD`;
+  - `start + count` must be within the index's count, without overflow;
+  - exactly one action (`TRIGGER`) and one data type (`NONE` or `EVENTFD`).
+  - Then, in "Interrupts":
+    - `TRIGGER | DATA_EVENTFD` with fds, where `-1` leaves an entry unbound;
+    - `TRIGGER | DATA_NONE` with count 0 disables the index;
+    - MSI and MSI-X are mutually exclusive (`-EINVAL` while the other is
+      on);
+    - a bad descriptor anywhere fails the whole call and changes nothing.
+- **`VFIO_DEVICE_RESET`** gives `-EINVAL`. The kernel does the FLR on
+  release, and v1 offers no mid-session reset.
+- **`pread`/`pwrite`**:
+  - config goes through the filter;
+  - BARs do MMIO of 1, 2, 4 or 8 bytes, aligned;
+  - the MSI-X table and PBA ranges go to the shadow (below);
+  - anything else gives `-EINVAL`.
+
+**Lifetime.** Each object holds the one above it:
+- a device holds its group, and a group holds its container;
+- a mapping holds a use reference on its device or container, not only the
+  file (a new `Backing::Device` reference, see "Mappings").
+
+So a device is released only when its descriptor is closed and its last
+mapping is gone, including after `SIGKILL`. The block is released only when
+its container's last reference is gone.
 
 #### The config-space filter (`lumen_vfio::ConfigFilter`, host-tested)
 
 LKL's Linux sends every config read and write to the backend
 (`arch/lkl/drivers/pci.c`). On Linux, `vfio-pci` filters them; on Lumen the
-filter is a pure function over a shadow and the real space. Nothing a user
-writes can panic the kernel: this path never calls `FunctionConfig`'s
-panicking writes, only a filtered raw-write helper.
+filter is a pure function over a per-device shadow and the real space.
+- It writes only through a new raw-write helper that can't panic, never
+  through `FunctionConfig`'s writes, which panic on the MSI capability.
 
 | Register | Read | Write |
 |---|---|---|
-| Vendor, device, class, revision, header type, subsystem | real | dropped |
-| Command | real | Memory Space, Bus Master and INTx Disable go through. I/O Space and the rest are dropped |
+| Vendor, device, class, revision, header type, subsystem, cache line, latency, BIST | real | dropped |
+| Command | real, with Memory Space and INTx Disable always shown set | **Bus Master** goes through, serialized with interrupt programming (below). Everything else is dropped: Memory Space stays on while the kernel owns the MSI-X table, and INTx stays disabled |
 | Status | real | the write-1-to-clear error bits go through |
-| BAR 0–5 | a shadow that starts at the real value | writing all ones arms sizing (the next read returns the size mask), and anything else resets the shadow. The real BAR is never written |
+| BAR 0–5 | the shadow, which starts at the real value | writing all ones arms sizing (the next read gives the size mask), and anything else resets the shadow. The real BAR is never written |
 | Expansion ROM | 0 | dropped |
 | Interrupt line / pin | line real, pin 0 | dropped |
-| MSI capability | real, except Enable and the address/data, which reflect `SET_IRQS` | dropped (`SET_IRQS` is the only path) |
-| MSI-X capability | real, except Enable and Function Mask, which reflect `SET_IRQS` | dropped |
-| Other capabilities and the rest of the header | real | dropped |
+| MSI capability | real, except Multiple Message Capable (1), Enable, and the address/data, which reflect `SET_IRQS` | dropped |
+| MSI-X capability | real, except Table Size (`min(n, 8) - 1`), Enable and Function Mask, which reflect `SET_IRQS` | dropped |
+| Power management, PCIe and every other capability | real | dropped (so no D-state change, no link or FLR control from userspace) |
 | Extended config (PCIe) | real | dropped |
 
-A host-tested table covers every row, including BAR sizing on 32- and 64-bit
-BARs and writes that straddle a register.
+A host-tested table covers every row. It includes BAR sizing on 32- and
+64-bit BARs, writes that straddle registers, and a command write that tries
+to clear Memory Space.
 
-#### BAR pages and the MSI-X table
+#### Mappings (`lumen_vm`, `mm::user_vm`)
 
-- **Plain BAR pages.** `mmap` of a memory BAR maps its pages uncached into the
-  process, as a new `lumen_vm::Backing::Device`: no frame counts, never on the
-  LRU, not swappable. MMIO isn't RAM (section 5: "Kernel frames ... never
-  have a count").
-- **The MSI-X table and PBA pages.** The page or pages holding these map a
-  per-device shadow frame (zeroed RAM) instead of the hardware.
+There are three device-backed mapping kinds, under a new
+`Backing::Device { object, kind, offset }`:
+- **BAR pages:** the function's MMIO, mapped uncacheable;
+- **the DMA block:** RAM, write-back;
+- **MSI-X shadow pages:** RAM, write-back.
+
+Their user leaves are **uncounted**:
+- the frames are owned by the device or container object, not by the page
+  tables;
+- teardown and fork never touch frame counts for them;
+- they are never on the LRU or in the page cache.
+
+What `lumen_vm` must preserve and refuse (each with a host test):
+- **Cache attribute:** user leaves gain an explicit attribute, so UC survives
+  `mprotect` and fork. Today user leaves are always write-back.
+- **fork:** the child shares the same leaves and takes another use reference.
+- **`mprotect`:** may lower or restore access within the mapping's maximum,
+  and keeps the attribute.
+- **Refused:**
+  - `mremap`: `-EINVAL`;
+  - `MADV_DONTNEED`/`MADV_FREE`: `-EINVAL`;
+  - a partial `munmap`: allowed, but only whole pages go.
+- **`mlock` and `mlockall(MCL_FUTURE)`:** they succeed and skip these
+  mappings. The pages are already resident, and they count neither toward
+  `RLIMIT_MEMLOCK` nor `VmLck`.
+
+The rules for each kind of page:
+- **BAR pages:** only BARs of at least 4 KiB may be mapped (above), so a
+  mapping never exposes another function's registers. A BAR's pages are
+  mapped as the device's object range, and a fault outside the BAR gives
+  `SIGBUS`.
+- **MSI-X table and PBA pages:** each page that holds any part of either
+  maps a **separate** shadow frame, a zeroed copy of the table's layout.
   - Linux's MSI code writes vector masks there and reads them back, so it
     sees consistent values.
-  - The hardware table is programmed only by `SET_IRQS`, so userspace can
-    never write an MSI address or data. Without interrupt remapping, that
-    would let it inject any vector into the kernel.
-  - `pread`/`pwrite` of those pages hit the shadow too.
-- **Shared pages.** If a table or PBA page also holds other registers (the
-  table isn't page-aligned), the function isn't offered: its group gets no
-  node, and one `WARN` line says why. QEMU's NVMe keeps them on their own
-  pages; the lane's ktest checks the layout on the harness's NVMe.
-- **Fork.** A `Device` mapping is inherited as shared, holding the same file
-  reference, like `MAP_SHARED` file mappings. LKL doesn't fork; a ktest pins
-  the rule.
+  - The hardware table is never mapped to userspace, so no user write can
+    forge an MSI address or data. Without interrupt remapping, a forged MSI
+    could inject any vector into the kernel.
+  - `pread`/`pwrite` there hit the shadow too.
+- **A table or PBA that shares a page with other registers.** If the table
+  isn't on pages of its own, the function is refused at claim time (one
+  `WARN` line), because shadowing that page would hide live registers. QEMU's
+  NVMe keeps them apart, which the ktest checks.
 
 #### Interrupts
 
-- **Vectors.** `SET_IRQS` on MSI-X with `n ≤ 8` eventfds claims `n` IDT
-  vectors (`idt::MSI_BASE..=MSI_LAST`) and programs table entries `0..n`
-  masked, then unmasks them. This extends `DeviceResources::msix`, which
-  programs only entry 0 today, to an entry count; the extension is host-tested
-  in `lumen-pci`. MSI with one eventfd is the fallback.
-- **Delivery.** Each vector's handler rings a `virtio::Doorbell`, which is
-  safe in an interrupt. One kernel thread per open device, `vfio-irq/<n>`,
-  waits on the device's doorbells and signals the matching eventfd with a
-  new `EventFd::signal(1)`.
-  - It runs in thread context, because `EventFd`'s counter lock isn't
-    taken with interrupts off.
-  - Overflow saturates as Linux's `eventfd_signal` does.
-- **Teardown.** Disabling (count 0, or the device's release) masks the
-  entries, clears MSI-X Enable, frees the vectors and stops the thread.
+**Vectors are reserved at boot.**
+- For each claimed function, the kernel claims 8 IDT vectors at boot (at
+  most 32 of the 96 in `idt::MSI_BASE..=MSI_LAST`), with permanent handlers.
+- IDT handlers are permanent (`kernel/src/arch/x86_64/idt.rs`), so these vectors are never
+  freed. `SET_IRQS` only binds and unbinds eventfds to them, so a second run
+  never hits `AlreadyAllocated`.
+- A handler increments its vector's pending count and wakes the device's
+  wait queue. It never touches an eventfd.
+
+**Enabling MSI-X**, under the device's interrupt lock, which also serializes
+the Bus Master path of the command filter:
+1. Write the real table: mask **every** entry, not only the `n` requested.
+2. Program entries `0..n` with their vectors' address and data, still
+   masked.
+3. Set MSI-X Enable with Function Mask, then clear Function Mask.
+4. Unmask the entries that have an eventfd.
+
+A `-1` hole stays masked. MSI (one vector) is the fallback, with the same
+shape.
+
+**Delivery.**
+- One kernel thread per open device, `vfio-irq/<n>`, sleeps on the device's
+  wait queue.
+- For each vector whose pending count moved, it signals the bound eventfd
+  with a new `EventFd::signal(k)`.
+- A wake for shutdown stops it.
+- `signal` adds as Linux's `eventfd_signal` does: if the counter can't
+  take the whole amount, the remainder stays in the vector's pending count
+  and is delivered after a read makes room. No interrupt is dropped.
+- `vfio-irq` threads run in thread context. That keeps eventfd's wait-queue
+  wakes out of interrupt handlers, as everywhere else in Lumen.
+
+**Disabling** (count 0, a rebind, or release):
+1. Mask the entries.
+2. Clear Enable.
+3. Unbind the eventfds.
+
+A pending count left behind belongs to the same function's next binding, so
+it is a spurious interrupt to the same driver, which Linux tolerates.
 
 #### Release (hard rule 2)
 
-On a device's last release, in this order:
-1. Clear Bus Master in the real command register, then read it back.
-2. Mask and disable MSI/MSI-X, free the vectors, stop the IRQ thread.
-3. Free the shadow frame, and drop the group and the container references.
+A device's last reference goes from the `vfio-irq` thread's shutdown to a
+release worker, which:
+1. Clears Bus Master in the real command register and reads it back.
+2. Disables interrupts (above) and stops `vfio-irq/<n>`.
+3. **Function Level Reset.**
+   - It sets Initiate FLR, waits 100 ms (a floor, as the PCIe spec
+     requires), and polls until the function answers config reads.
+   - Then it restores Memory Space and INTx Disable, with Bus Master off.
+   - The FLR clears the device's queues, so a stale command can't run when
+     the next owner sets Bus Master. That is why functions without FLR are
+     refused at claim time.
+4. Frees nothing: the shadow frames and vectors stay with the function for
+   its next open.
 
-The DMA block returns to the passthrough table only when its container is
-released. That can happen only after every device in it has done step 1, so
-no device can still write it when the next container zeroes it.
-- **The device stops on its own if userspace never reaches release:** if a
-  process's last thread exits, its descriptors are closed and the same path
-  runs.
-- **Known limit.** A device that keeps issuing DMA after Bus Master is cleared
-  is broken hardware. Without an IOMMU that can't be contained (see below).
+**If release fails:**
+- **What counts as a failure:** Bus Master still reads set, the function
+  doesn't come back from FLR within 1 s (a floor), or reads give all ones.
+- **What happens:** the function is **quarantined**.
+  - It shows `passthrough (quarantined: <why>)` in `lspci`.
+  - Its group node returns `-EIO` on open.
+  - Its block is never reused: the container's release leaks it, through
+    `DmaRun::leak_for_failed_device`, as native drivers do (section 7,
+    "Native devices: shared groundwork").
+
+The container's last reference returns the block for reuse only if every
+device that was in it finished release without quarantine.
+
+#### Observability: the `passthrough` shell command
+
+`passthrough` prints one line per claimed function, read from the hardware
+at the time it runs:
+- the group, and its state: `free`, `open`, `releasing` or `quarantined`;
+- Bus Master;
+- MSI-X Enable;
+- how many real table entries are unmasked;
+- each bound vector's delivered count;
+- the block's state (`free`, `held` or `leaked`).
+
+This is the effect the scenarios confirm before each next step, and the
+machine A checklist reads it too.
 
 #### Security, stated plainly
 
-- A process holding a device fd can make that device write any physical
-  memory. That is the kernel, every process, and the DMA block of any other
-  container.
-- So passthrough needs root, `CAP_SYS_RAWIO`, an opt-in on the kernel command
-  line and a matching ID. It never reaches a sandbox, and M11's sandbox
-  guarantees don't hold for a passthrough process.
-- Confinement needs VT-d (#729 phase 6). With it, the container type becomes
-  `VFIO_TYPE1_IOMMU`, and upstream's unpatched backend can run.
+- A process holding a device descriptor can make that device write any
+  physical memory: the kernel, every process, and the DMA block.
+- So passthrough needs:
+  - root with `CAP_SYS_RAWIO`, checked on every operation;
+  - an opt-in on the kernel command line, and a matching ID;
+  - no sandbox, enforced on transfer and on every use.
+- M11's sandbox guarantees don't hold for a passthrough process.
+- Confinement needs VT-d (phase 6). With it:
+  - the container type becomes `VFIO_TYPE1_IOMMU`, with numbered groups;
+  - the patched backend keeps its group argument, because Lumen has no
+    `/sys/bus/pci` (upstream's unpatched discovery needs it).
 
 #### LKL itself: the pin, the patch and the build
 
-- **The pin.** `tools/lkl.lock` names the commit
-  (`642b93a78e92460fa95bb9fab0c9ed9565f3173d`), the source tarball's sha256,
-  the `defconfig` and the patch's sha256.
-- **The patch.** `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` is GPL-2.0
-  (it changes LKL files; the repo marks it so) and is offered upstream. It
-  touches `tools/lkl/lib/vfio_pci.c` and `posix-host.c`:
-  - when the group path is `noiommu-*`, the backend uses
-    `VFIO_NOIOMMU_IOMMU`, skips `VFIO_IOMMU_MAP_DMA` and reads the group from
-    the `lkl_pci=` argument instead of `/sys`;
-  - `page_alloc` returns the container's mapped block for LKL's RAM, sized by
-    `mem=`;
-  - `map_page` returns `phys + (vaddr - ram)`.
-  The lane keeps it under about 200 lines.
-- **The build.**
-  - CI builds the static binaries (`lkl-boot`, `lkl-disk`,
-    `lkl-disk-vfio-pci`) on Linux in a workflow keyed by `tools/lkl.lock`.
-  - It uploads them as a release asset whose sha256 goes into the lock.
-  - `make deps-lkl` fetches and checks that asset, the same as the other
-    pinned dependencies (hard rule 7).
-  - `make lkl-build` rebuilds locally in a pinned `debian:trixie` container
-    for those changing the patch. Docker is needed only for that target.
-  - A macOS checkout can't hold the kernel tree (it is case-insensitive),
-    which is why the build runs on Linux.
-- **Where the binaries go.** `make rootfs-lkl` copies the binaries into a
-  copy of the minirootfs under `/opt/lkl/` (`build/alpine-lkl.ext4`). They
-  never go in the kernel ELF.
-- **Licence.** The asset carries LKL's `COPYING` and the commit URL.
+**The pin.** `tools/lkl.lock` names:
+- the commit (`642b93a78e92460fa95bb9fab0c9ed9565f3173d`) and the source
+  tarball's sha256;
+- the config: `defconfig` plus a committed fragment;
+- the builder image by digest (`debian:trixie@sha256:...`), and its
+  packages pinned through a snapshot.debian.org date;
+- the patch's sha256;
+- the asset's sha256.
+
+**The patch,** `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0; the
+repo marks it so; offered upstream). It changes `tools/lkl/lib/vfio_pci.c`,
+`posix-host.c`, `arch/lkl/drivers/pci.c` and `tools/lkl/tests/disk-vfio-pci.c`:
+- **Setup before boot.** A new `lkl_vfio_noiommu_setup(group, bdf, mem)`
+  runs before `lkl_start_kernel`:
+  - it opens the container and the group, sets the container, sets
+    `VFIO_NOIOMMU_IOMMU`, then maps the block and reads `DMA_INFO`;
+  - it fails cleanly, before boot, if `mem` is larger than the block.
+  - Then `page_alloc` returns the block for LKL's RAM, so its `bootmem_init`
+    can't hit `BUG_ON`.
+- **Probing.** `vfio_pci_add` then reuses that container and group when
+  `lkl_pci=vfio-noiommu<n>@<bdf>` names them:
+  - it checks for the no-IOMMU mode before any type1 check;
+  - it skips `VFIO_IOMMU_GET_INFO` and `MAP_DMA`;
+  - it reads no `/sys`.
+- **DMA mapping.** `map_page` returns `phys + (vaddr - ram)` after checking
+  that the whole range lies in the block, without overflow, and returns
+  `DMA_MAPPING_ERROR` otherwise. `arch/lkl/drivers/pci.c` then propagates
+  that failure through the coherent and scatterlist paths, which today
+  report success.
+- **No INTx.** If INTx count is 0, `irq_init` reports it and
+  `arch/lkl/drivers/pci.c` leaves `dev->irq` at 0. Linux's
+  `pci_alloc_irq_vectors` then can't fall back to an interrupt that would
+  never arrive.
+- **Data check.** `disk-vfio-pci` gains `-s <bytes> -h <sha256>`: it asserts
+  the device's capacity and the hash of its whole contents.
+
+The lane keeps the patch under about 300 lines.
+
+**The build.**
+- **Where it runs.** A `lkl.yml` workflow runs on pushes to `main` that
+  change `tools/lkl*`, and by hand. It has `contents: write` and runs in the
+  pinned builder.
+- **What it builds:** `lkl-boot`, `lkl-disk` and `lkl-disk-vfio-pci`.
+- **What it publishes:** a release whose tag is the sha256 of the inputs
+  (lock, patch, config fragment), with the binaries plus the source bundle
+  (below). A follow-up commit records the asset's sha256 in the lock.
+- **Bootstrapping X1.** X1's PR runs the same build in CI as an artifact, and
+  its scenario uses that artifact. After merge, the workflow publishes, and
+  a one-line PR pins the hash.
+- **Fetching.** `make deps-lkl` fetches the asset and checks its sha256,
+  as the other pinned dependencies do (hard rule 7).
+- **Rebuilding locally.** `make lkl-build` rebuilds in the same pinned image
+  for those changing the patch. Docker is needed only for that target. A
+  macOS checkout can't hold the kernel tree (it is case-insensitive), so the
+  build runs in Linux.
+- **The image.** `make rootfs-lkl` copies the minirootfs plus the binaries
+  under `/opt/lkl/` into `build/alpine-lkl.ext4`. They never go in the
+  kernel ELF.
+- **GPL-2.0, complete.** Each release carries the full GPL-2.0 text
+  (`LICENSES/preferred/GPL-2.0`), LKL's `COPYING`, a dated notice listing
+  the modified files, and the corresponding source: the upstream tarball,
+  the patch, the config fragment and the build script.
 
 #### Harness
 
-- `Devices(passthrough_nvme=True)` adds a second QEMU NVMe:
-  - `serial=lkl-pt0`, a fresh 64 MiB image per test, at a fixed slot;
-  - plus the `lumen.passthrough=` entry that names it.
-- The rootfs stays on virtio-blk, so the native driver and the container
-  never share a controller.
+- **Attaching the device:** `Devices(passthrough_nvme=True)` adds a second
+  QEMU NVMe at a fixed slot, `serial=lkl-pt0`, with a fresh 64 MiB image
+  per test filled with a seeded, non-uniform pattern. Its sha256 is known to
+  the test.
+- **The opt-in:** `Devices(passthrough_key=...)` makes the key on its own:
+  `"match"` (default), `"omit"`, `"wrong-id"` or `"wrong-bdf"`.
+- **The root disk:** stays on virtio-blk. Passthrough together with
+  `LUMEN_HW_PROFILE=native` (whose root is NVMe) is a `ValueError`, so the
+  root disk can never be the one passed through.
+- **Memory:** a passthrough boot gets 1 GiB, so the 128 MiB block is
+  reserved alongside a normal boot.
 
 #### Lanes and exits
 
 | Lane | Contents | Exit (tests) |
 |---|---|---|
-| X1: LKL on Lumen | `tools/lkl.lock`, the patch, the build workflow, `make deps-lkl`/`lkl-build`/`rootfs-lkl` | `scenario:test_lkl::test_lkl_boot_and_disk` (LKL's own boot and ext4 disk tests pass on Lumen), `harness:test_lkl_lock::*` |
-| X2: the opt-in and the PCI side | `lumen.passthrough=`, `lumen.passthrough_mem=`, `Binding::Passthrough`, the boot-time block, `ConfigFilter`, MSI-X with several entries | `cargo:lumen-vfio`, `cargo:lumen-pci`, `ktest:lumen_kernel::pci::passthrough::*` (parse, the refusal of mass storage, the block never handed out, the table and PBA layout), `scenario:test_pci::test_passthrough_opt_in` (default none; a match shows in `lspci`; a mismatch warns and probes natively) |
-| X3: the VFIO nodes | the container, group and device objects, `Backing::Device`, the IRQ thread, release | `ktest:lumen_kernel::vfs::vfio::*`, `cargo:lumen-vm`, `scenario:test_lkl::test_nvme_passthrough` (the patched `disk-vfio-pci` reads the second NVMe 3/3, with no `timeout, aborting` line; then `SIGKILL` during I/O and a second run passes, with Bus Master off in between; `leaked_frames` floor), `scenario:test_lkl::test_vfio_needs_root_and_no_sandbox` |
+| X1: LKL on Lumen | `tools/lkl.lock`, the patch, `lkl.yml`, `make deps-lkl`/`lkl-build`/`rootfs-lkl`; `USING.md` and `MAP.md` | `scenario:test_lkl::test_lkl_boot_and_disk` (LKL's boot test, and its disk test on a fresh staged ext4 image, pass on Lumen), `harness:test_lkl_lock::*` (the lock's fields, the asset check, the GPL bundle's contents) |
+| X2: the opt-in and the PCI side | `lumen.passthrough=`, `lumen.passthrough_mem=`, `claim_passthrough`, the refusals, `DmaOwner::Passthrough` and the boot block, `ConfigFilter`, the boot vectors, the `passthrough` command; `USING.md` (including the same-ID caveat) and `MAP.md` | `cargo:lumen-vfio`, `cargo:lumen-pci`, `ktest:lumen_kernel::pci::passthrough::*` (made-up inputs: parsing, refusals, the filter's use of the raw writer), `ktest:lumen_kernel::mm::dma::*passthrough*` (the block never handed out), `scenario:test_pci::test_passthrough_opt_in[*]` (with `omit`: probed natively, no `/dev/vfio`; with `wrong-id`/`wrong-bdf`: a `WARN`, probed natively; with `match`: no native probe line for the BDF, `lspci` shows passthrough, `passthrough` shows Bus Master off and the block free; with the block too big to reserve: the `ERROR`, still not probed, no node) |
+| X3a: device mappings | `Backing::Device`, uncounted leaves with a cache attribute, the fork, `mprotect`, `mremap`, `madvise`, `munmap` and `mlock` rules | `cargo:lumen-vm`, `cargo:lumen-mm`, `ktest:lumen_kernel::mm::user_vm::*device*` (UC kept across fork and `mprotect`; refusals; no count changes; the use reference held until the last unmap) |
+| X3b: the VFIO nodes | the container, group and device objects; file integration; the caller checks; `SCM_RIGHTS` refusal; `SET_IRQS`; MSI-X shadow pages; `vfio-irq`; release and quarantine | `ktest:lumen_kernel::vfs::vfio::*`, `scenario:test_lkl::test_nvme_passthrough`, `scenario:test_lkl::test_nvme_passthrough_kill_and_reuse`, `scenario:test_lkl::test_vfio_access_control`, `scenario:test_lkl::test_vfio_unset_container_busy` |
 
-**Waves.** X1 and X2 can run together, since neither needs the other. X3
-follows X2.
+**What X3b's scenarios assert:**
+- **`test_nvme_passthrough`:**
+  - the patched `disk-vfio-pci -s 67108864 -h <sha256>` passes 3/3;
+  - the log has neither `timeout, aborting` nor `timeout, completion polled`
+    (so a delivery fault can't hide behind Linux's polling);
+  - `passthrough` shows MSI-X on, with at least one vector delivered.
+  - Afterwards: Bus Master off, the state `free`, the block `free`, every
+    real table entry masked, and the frame floor (`assert_frame_floor`)
+    restored.
+- **`test_nvme_passthrough_kill_and_reuse`:**
+  - A busybox script starts the patched test in a loop mode. The loop
+    creates `/tmp/io-started` after its first completed read and keeps
+    submitting.
+  - The script waits for that file, then sends `kill -9`.
+  - `passthrough` is then polled until the state is `free`, which is an
+    effect, not a time. It must show Bus Master off and the FLR counted.
+  - A second run then passes with the hash check.
+- **`test_vfio_access_control`.** All four of these must fail with `EPERM`
+  (or `ENOENT` in the sandbox); a small static C helper in
+  `tools/linux-ld/` does the opens and `capset`:
+  - a non-root uid opening each node;
+  - root after dropping `CAP_SYS_RAWIO` with `capset`, both at open and on
+    an ioctl of a descriptor opened before the drop;
+  - a sandbox listing `/dev/vfio`, or looking a node up directly;
+  - `SCM_RIGHTS` sending a device descriptor.
+- **`test_vfio_unset_container_busy`:** `UNSET_CONTAINER` with a device open
+  gives `EBUSY`; with no device open, it succeeds.
+
+**Waves.**
+- X1, X2 and X3a are independent and run together, at most two heavy jobs at
+  a time.
+- X3b follows all three: it needs X1's binary and image, X2's claim and
+  filter, and X3a's mappings.
 
 **Not covered here:**
 - **Phase 4 (networking):** Lumen's `/dev/net/tun` (TAP), with LKL bridging
   `e1000e` to a TAP-backed interface. This needs its own design PR.
 - **Phase 5 (Wi-Fi on machine A):** a checklist report, never "verified".
 - **Phase 6 (VT-d).**
-- INTx, FLR, I/O BARs, several devices in one container, hotplug.
+- INTx, I/O BARs, functions without FLR, several devices in one container,
+  hotplug, ERR/REQ interrupts.
 
 ## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647, B3 built in #649; M11 designed in #651)
 

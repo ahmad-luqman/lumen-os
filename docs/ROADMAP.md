@@ -493,22 +493,23 @@ drive a real PCI function, the way HongMeng's Linux driver container does.
    - LKL's boot and ext4 disk tests pass on Lumen unchanged.
    - Upstream's VFIO NVMe test passes on real Linux with QEMU's `intel-iommu`.
 2. **This design.**
-3. **Lanes X1, X2, X3:** a Linux NVMe driver in a Lumen process reads QEMU's
-   second NVMe.
+3. **Lanes X1, X2, X3a, X3b:** a Linux NVMe driver in a Lumen process reads
+   QEMU's second NVMe.
 4. **Networking:** Lumen's `/dev/net/tun`, with LKL bridging `e1000e`. It
    gets its own design PR.
 5. **Wi-Fi on machine A:** `iwlwifi`, its firmware and `wpa_supplicant`. A
    checklist report, never "verified" (QEMU has no such card).
-6. **VT-d:** confines a container's DMA, and lets upstream's unpatched
-   backend run.
+6. **VT-d:** confines a container's DMA (the patched backend stays, since
+   Lumen has no `/sys/bus/pci`).
 
-**Waves:** X1 and X2 together, then X3. Each exit is in its row.
+**Waves:** X1, X2 and X3a together, then X3b. Each exit is in its row.
 
 | Feature | Exit criteria (tests) |
 |---|---|
 | X1: LKL on Lumen. The pinned LKL tree and its no-IOMMU patch, a CI-built release asset fetched by `make deps-lkl`, `make lkl-build` (Docker), `make rootfs-lkl` | `scenario:test_lkl::test_lkl_boot_and_disk`, `harness:test_lkl_lock::*` |
-| X2: the opt-in and the PCI side. `lumen.passthrough=<bdf>@<vendor>:<device>` (default none; mass storage refused unless it is QEMU's NVMe), `lumen.passthrough_mem=`, `Binding::Passthrough` in `lspci`, the DMA block reserved at boot, the config-space filter, MSI-X with up to 8 entries | `cargo:lumen-vfio`, `cargo:lumen-pci`, `ktest:lumen_kernel::pci::passthrough::*`, `scenario:test_pci::test_passthrough_opt_in` |
-| X3: the VFIO nodes. `/dev/vfio/vfio` and `/dev/vfio/noiommu-<n>` (root with `CAP_SYS_RAWIO`, never in a sandbox), the container, group and device ioctls, BAR mappings with the MSI-X table on a shadow page, eventfd interrupts, ordered release | `ktest:lumen_kernel::vfs::vfio::*`, `cargo:lumen-vm`, `scenario:test_lkl::test_nvme_passthrough`, `scenario:test_lkl::test_vfio_needs_root_and_no_sandbox` |
+| X2: the opt-in and the PCI side. `lumen.passthrough=<bdf>@<vendor>:<device>` (default none; endpoints with FLR only; bridges, displays and mass storage other than QEMU's NVMe refused), `lumen.passthrough_mem=`, `Binding::Passthrough` in `lspci`, the DMA block reserved at boot, the config-space filter, 8 boot-reserved vectors per function, the `passthrough` command | `cargo:lumen-vfio`, `cargo:lumen-pci`, `ktest:lumen_kernel::pci::passthrough::*`, `scenario:test_pci::test_passthrough_opt_in` |
+| X3a: device mappings. `Backing::Device` with uncounted leaves and a kept cache attribute; the fork, `mprotect`, `mremap`, `madvise`, `munmap` and `mlock` rules | `cargo:lumen-vm`, `cargo:lumen-mm`, `ktest:lumen_kernel::mm::user_vm::*device*` |
+| X3b: the VFIO nodes. `/dev/vfio/vfio` and `/dev/vfio/noiommu-<n>` (euid 0 with `CAP_SYS_RAWIO`, checked on every use; never in a sandbox; no `SCM_RIGHTS`), the container, group and device ioctls, MSI-X shadow pages, eventfd interrupts, release with an FLR, quarantine | `ktest:lumen_kernel::vfs::vfio::*`, `scenario:test_lkl::test_nvme_passthrough`, `scenario:test_lkl::test_nvme_passthrough_kill_and_reuse`, `scenario:test_lkl::test_vfio_access_control`, `scenario:test_lkl::test_vfio_unset_container_busy` |
 
 ## M13: ARM64 port
 
