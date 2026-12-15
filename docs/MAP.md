@@ -3232,3 +3232,30 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `SetIrqs::prepare` checks payload bytes before active bindings.
   `pci::sample_ecam` supports reporting without ECAM, and
   `mm::dma::passthrough_block` is the checked boot allocation entry point.
+
+### LKL on Lumen (#732, X1)
+
+- `tools/lkl.lock` and `tools/lkl/lock.py` pin the upstream Git archive,
+  builder, build inputs and release checksum. The script derives the tag,
+  checks the inputs, runs Docker, fetches the asset and stages the binaries.
+- `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0, text alongside)
+  owns pre-boot VFIO setup, DMA translation and failure handling, the INTx
+  decision, PCI KUnit cases and the NVMe test options in the LKL tree.
+  `config.fragment` selects the no-MMU kernel and `kunit.c` runs its PCI suite.
+- `tools/lkl/build.sh`, `relink.sh` and `bundle.sh` build, statically link
+  and package the four programs, sources, notices and relink kit.
+  `.github/workflows/lkl.yml` runs the scenarios on the artifact and
+  publishes new input tags on main. `Makefile` exposes `deps-lkl`,
+  `lkl-build` and `rootfs-lkl`. `tools/rootfs-lkl.sh` builds the Alpine image.
+- `tests/harness/test_lkl_lock.py` checks the pin, download and bundle offline.
+  `tests/scenarios/test_lkl.py` runs boot, a fresh ext4 disk and the DMA
+  KUnit suite on per-test image copies. `tests/features/lkl.toml` lists the exits.
+- For #732, `tools/alpine-image-lib.sh` shares minirootfs preparation with
+  `tools/rootfs-lkl.sh`. `tools/lkl/lock.py` refreshes input hashes and writes
+  the verified tag and digest to `/opt/lkl/RELEASE`. Both scenarios check
+  that marker and all four executables before boot. The scenario shards in
+  `.github/workflows/ci.yml` build locally only for an unpublished release.
+- The #732 release job sets `LUMEN_LKL_REQUIRED=1` for both guest scenarios.
+  `tests/scenarios/test_lkl.py` fails on missing or stale inputs in that job
+  and skips them for optional runs. `tests/harness/test_lkl_lock.py` exercises
+  both modes, the fetch CLI and source archive checks offline.

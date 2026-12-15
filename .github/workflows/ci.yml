@@ -316,6 +316,46 @@ jobs:
             build/deps/alpine-gui
           key: ${{ steps.apk-cache.outputs.cache-primary-key }}
 
+      # LKL (#732): the pinned release asset for test_lkl.py, keyed on its lock
+      # and inputs. A cold cache fetches the release (make deps-lkl) or, before
+      # one is published, builds it in the pinned Docker image (make lkl-build;
+      # the build is reproducible, and make rootfs-lkl checks the asset's
+      # sha256 against tools/lkl.lock, so a build that differs fails here
+      # rather than skipping the scenarios).
+      - name: Restore the LKL asset
+        id: lkl-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/lkl
+          key: lkl-${{ hashFiles('tools/lkl.lock', 'tools/lkl/**') }}
+      - name: Fetch or build the LKL asset
+        id: lkl-fetch
+        if: steps.lkl-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(uv run --frozen python tools/lkl/lock.py tag)
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          case "$status" in
+            200) make deps-lkl ;;
+            404) make lkl-build ;;
+            *) echo "::error::LKL release lookup returned HTTP $status"; exit 1 ;;
+          esac
+      - name: Build the LKL image
+        timeout-minutes: 5
+        run: make rootfs-lkl
+      - name: Save the LKL asset
+        if: matrix.shard == 1 && steps.lkl-fetch.outcome == 'success' && steps.lkl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/lkl
+          key: ${{ steps.lkl-cache.outputs.cache-primary-key }}
+
       - run: make build
       - name: Build musl libc-test with the pinned zig
         timeout-minutes: 10

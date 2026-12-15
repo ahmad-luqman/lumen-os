@@ -1,0 +1,10 @@
+# The no-MMU boot and disk programs leave the PCI tests to lkl-kunit.
+# CONFIG_MMU is not set
+CONFIG_PCI=y
+CONFIG_PCI_MSI=y
+CONFIG_BLK_DEV_NVME=y
+CONFIG_EXT4_FS=y
+CONFIG_KUNIT=y
+# CONFIG_KUNIT_DEFAULT_ENABLED is not set
+CONFIG_KUNIT_AUTORUN_ENABLED=y
+CONFIG_LKL_PCI_KUNIT_TEST=y

@@ -486,3 +486,15 @@ vdso-fmt-check:
 
 # Harness vDSO audit tests inspect the linked artifact, just as the flag audit does.
 test-host: $(VDSO_IMAGE)
+
+# X1 (#732). Docker and the release download are opt-in.
+LKL_LOCK := uv run --frozen python tools/lkl/lock.py
+.PHONY: deps-lkl lkl-build rootfs-lkl
+deps-lkl: ## Fetch and verify the LKL release pinned in tools/lkl.lock
+	$(LKL_LOCK) fetch
+
+lkl-build: ## Rebuild the LKL release locally in the pinned Linux Docker image
+	$(LKL_LOCK) build
+
+rootfs-lkl: ## Stage the four LKL programs in build/alpine-lkl.ext4
+	bash tools/rootfs-lkl.sh

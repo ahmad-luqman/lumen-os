@@ -1,0 +1,98 @@
+name: LKL
+on:
+  pull_request:
+    paths: ['tools/lkl/**', 'tools/lkl.lock', 'tools/rootfs-lkl.sh', 'tests/scenarios/test_lkl.py', '.github/workflows/lkl.yml']
+  push:
+    branches: [main]
+    paths: ['tools/lkl/**', 'tools/lkl.lock']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lkl-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.pin.outputs.tag }}
+      built: ${{ steps.archive.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
+      - id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(uv run --frozen python tools/lkl/lock.py tag)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > "$RUNNER_TEMP/releases"
+          if grep -Fxq "$tag" "$RUNNER_TEMP/releases"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.pin.outputs.exists != 'true'
+        run: make lkl-build
+      - id: archive
+        if: steps.pin.outputs.exists != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: lkl
+          path: build/lkl/${{ steps.pin.outputs.tag }}/lkl.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  scenarios:
+    needs: build
+    if: needs.build.outputs.built == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: lkl
+          path: build/lkl/${{ needs.build.outputs.tag }}
+      - uses: astral-sh/setup-uv@v10.3.2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso e2fsprogs
+          if test -c /dev/kvm; then sudo chmod 666 /dev/kvm; fi
+          rustup toolchain install
+          make deps deps-zig build iso rootfs-lkl
+          test -s build/alpine-lkl.ext4
+          test -s "build/lkl/$(uv run --frozen python tools/lkl/lock.py tag)/lkl.tar.gz"
+          uv run --frozen pytest tests/harness/test_lkl_lock.py -x
+          LUMEN_LKL_REQUIRED=1 uv run --frozen pytest -x --junitxml=build/lkl-guests.xml \
+            tests/scenarios/test_lkl.py::test_lkl_boot_and_disk \
+            tests/scenarios/test_lkl.py::test_lkl_pci_kunit
+          uv run --frozen python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("build/lkl-guests.xml").findall(".//testcase")
+          passed = {case.get("name") for case in cases
+                    if not any(case.find(tag) is not None for tag in ("skipped", "error", "failure"))}
+          if passed != {"test_lkl_boot_and_disk", "test_lkl_pci_kunit"}:
+              raise SystemExit(f"Both LKL guest scenarios must pass, got {sorted(passed)}")
+          PY
+
+  publish:
+    needs: [build, scenarios]
+    if: needs.build.outputs.built == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: lkl
+      - env:
+          TAG: ${{ needs.build.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum lkl.tar.gz | tee -a "$GITHUB_STEP_SUMMARY"
+          gh release create "$TAG" lkl.tar.gz --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest=false --title "LKL $TAG" \
+            --notes "Static x86-64 LKL tests with GPL and LGPL sources, notices and relink kit."

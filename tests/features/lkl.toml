@@ -1,0 +1,14 @@
+[[feature]]
+name = "Pinned LKL release, corresponding sources and relink kit (#732)"
+milestone = "M12"
+tests = ["harness:test_lkl_lock::*"]
+
+[[feature]]
+name = "LKL boot and ext4 disk tests in a Lumen process (#732)"
+milestone = "M12"
+tests = ["scenario:test_lkl::test_lkl_boot_and_disk"]
+
+[[feature]]
+name = "LKL PCI DMA bounds and mapping errors under KUnit (#732)"
+milestone = "M12"
+tests = ["scenario:test_lkl::test_lkl_pci_kunit"]

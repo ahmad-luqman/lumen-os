@@ -1,0 +1,89 @@
+#!/bin/bash
+# Pack the four static programs together with their sources and relink kit.
+set -euo pipefail
+tools=$(cd "$(dirname "$0")" && pwd)
+out=$2
+root=$1
+mkdir -p "$root/source/tools/lkl"
+cp "$tools"/{build.sh,bundle.sh,relink.sh,config.fragment,lock.py,kunit.c,0001-*.patch,GPL-2.0} "$root/source/tools/lkl/"
+cp "$tools/relink.sh" "$root/relink/"
+cp "$tools/GPL-2.0" "$root/"
+# Keep the asset digest out of its own archive.
+python3 "$tools/lock.py" inputs > "$root/source/tools/lkl.lock"
+python3 - "$root" "$out" <<'PY'
+import gzip
+import hashlib
+import re
+import sys
+import tarfile
+import tomllib
+from pathlib import Path
+
+root, out = map(Path, sys.argv[1:])
+src = root / "source"
+inputs = tomllib.loads((src / "tools/lkl.lock").read_text())["inputs"]
+for test in ("boot", "disk", "disk-vfio-pci", "kunit"):
+    for name in (f"bin/lkl-{test}", f"relink/{test}-in.o"):
+        if not (root / name).stat().st_size:
+            sys.exit(f"empty {name}")
+for name in ("relink/liblkl.a", "relink/tests-common-in.o", "source/kernel.config"):
+    if not (root / name).stat().st_size:
+        sys.exit(f"empty {name}")
+
+# A .dsc alone is not the source. Include and verify every referenced file.
+for package in ("glibc", "libmd"):
+    folder = src / package
+    dsc, = folder.glob("*.dsc")
+    version = (folder / "version").read_text().strip()
+    fields = dsc.read_text().splitlines()
+    if (f"Source: {package}" not in fields or
+        f"Version: {version.removeprefix(package + '=')}" not in fields or
+        not (folder / "copyright").stat().st_size):
+        sys.exit(f"wrong source for {version}")
+    entries = fields[fields.index("Checksums-Sha256:") + 1:]
+    if not entries or not entries[0].startswith(" "):
+        sys.exit(f"no checksums in {dsc}")
+    for entry in entries:
+        if not entry.startswith(" "):
+            break
+        digest, size, name = entry.split()
+        path = folder / name
+        with path.open("rb") as data:
+            if path.stat().st_size != int(size) or hashlib.file_digest(data, "sha256").hexdigest() != digest:
+                sys.exit(f"bad source file {name}")
+
+with (src / "linux.tar").open("rb") as data:
+    if hashlib.file_digest(data, "sha256").hexdigest() != inputs["source_sha256"]:
+        sys.exit("wrong LKL source")
+with tarfile.open(src / "linux.tar") as linux:
+    for name in ("COPYING", "LICENSES/preferred/GPL-2.0", "LICENSES/preferred/LGPL-2.1"):
+        content = linux.extractfile("linux/" + name).read()
+        dest = root / Path(name).name
+        if dest.name == "GPL-2.0" and content != dest.read_bytes():
+            sys.exit("GPL text differs from upstream")
+        dest.write_bytes(content)
+
+patch, = (src / "tools/lkl").glob("0001-*.patch")
+changed = re.findall(r"^\+\+\+ b/(.+)$", patch.read_text(), re.M)
+(root / "NOTICE").write_text(
+    "LKL and Linux are distributed under GPL-2.0. See COPYING and GPL-2.0.\n"
+    "Modified for Lumen, 2026-12-15, for no-IOMMU VFIO, DMA checks and tests\n"
+    + "\n".join(changed) + "\n"
+    "The programs statically link glibc under LGPL-2.1. See LGPL-2.1 and source/glibc.\n"
+    "The NVMe check uses libmd. See source/libmd/copyright.\n"
+    "To relink with a modified libc, install it in your compiler's search path,\n"
+    "then run bash relink.sh in relink/. See source/tools/lkl/build.sh for the build.\n"
+)
+epoch = int(inputs["SOURCE_DATE_EPOCH"])
+with out.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=epoch) as gz:
+    with tarfile.open(fileobj=gz, mode="w|") as tar:
+        for path in sorted(root.rglob("*"), key=str):
+            if path.is_dir():
+                continue
+            info = tarfile.TarInfo(path.relative_to(root).as_posix())
+            info.size = path.stat().st_size
+            info.mtime = epoch
+            info.mode = 0o755 if path.parent.name == "bin" or path.suffix == ".sh" else 0o644
+            with path.open("rb") as data:
+                tar.addfile(info, data)
+PY
