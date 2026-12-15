@@ -164,6 +164,7 @@ fn run_test(t: &KTest, out: &mut impl Write) -> TestResult {
 /// least one test ran and every one that ran passed.
 #[cfg(feature = "ktest")]
 pub fn run_all() -> bool {
+    crate::mm::user_vm::reserve_test_bar();
     let only = crate::cmdline::value("lumen.ktest");
     let all = registered();
     let tests = || in_run_order(all).filter(move |t| selected(t.name, only));

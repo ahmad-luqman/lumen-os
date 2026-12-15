@@ -10448,8 +10448,22 @@ crate::ktest!(
 );
 
 #[cfg(feature = "ktest")]
+pub(crate) use device_ktest_helpers::reserve_test_bar;
+
+#[cfg(feature = "ktest")]
 mod device_ktest_helpers {
     use super::*;
+
+    // Tests run serially and need at most one live BAR. Take the run out of
+    // the slot while in use so cache switches can yield without the lock.
+    static FREE_BAR: SpinLock<Option<PhysFrame>> = SpinLock::new(None);
+
+    /// Called once before any ktest can fragment the frame allocator.
+    pub(crate) fn reserve_test_bar() {
+        let first = frame::alloc_contiguous(paging::TEST_BAR_FRAMES, paging::TEST_BAR_FRAMES)
+            .expect("ktest: cannot reserve aligned 2 MiB test BAR");
+        assert!(FREE_BAR.lock().replace(first).is_none());
+    }
 
     /// A RAM-backed device. A BAR owns a full aligned HHDM leaf, even
     /// when only a few of its pages are exposed to userspace.
@@ -10486,19 +10500,20 @@ mod device_ktest_helpers {
         ) -> Result<TestDeviceParts, &'static str> {
             assert!((1..=paging::TEST_BAR_FRAMES).contains(&pages));
             assert!(lumen_vm::is_page_aligned(offset) && offset.checked_add(pages as u64 * PAGE_SIZE).is_some());
-            let first = if kind.is_uncached() {
-                frame::alloc_contiguous(paging::TEST_BAR_FRAMES, paging::TEST_BAR_FRAMES)
+            let (first, count) = if kind.is_uncached() {
+                let first = FREE_BAR.lock().take().ok_or("test BAR already in use")?;
+                (first, paging::TEST_BAR_FRAMES)
             } else {
-                frame::alloc_contiguous(pages, 1)
-            }
-            .ok_or("out of frames for TestDeviceObject")?;
+                let first = frame::alloc_contiguous(pages, 1).ok_or("out of frames for TestDeviceObject")?;
+                (first, pages)
+            };
             // SAFETY: this private run is mapped only through the writable
             // HHDM. A BAR owns a whole aligned 2 MiB run for the cache switch.
             unsafe {
                 core::ptr::write_bytes(
                     crate::mm::phys_to_virt(first.start()).as_mut_ptr::<u8>(),
                     0,
-                    pages * PAGE_SIZE as usize,
+                    count * PAGE_SIZE as usize,
                 );
                 if kind.is_uncached() {
                     paging::set_test_bar_uncached(first, true);
@@ -10556,16 +10571,14 @@ mod device_ktest_helpers {
                     release_order::record(self.first.as_u64() + i as u64 * PAGE_SIZE, release_order::Step::Released);
                 }
             }
-            // SAFETY: all user mappings and translations are gone. Restore
-            // the direct map before returning the entire original allocation.
-            unsafe {
-                let count = if self.kind.is_uncached() {
-                    paging::set_test_bar_uncached(self.first, false);
-                    paging::TEST_BAR_FRAMES
-                } else {
-                    self.pages
-                };
-                frame::free_contiguous(self.first, count).expect("owned device run");
+            if self.kind.is_uncached() {
+                // SAFETY: all user translations are gone. We still own the
+                // entire aligned run until the HHDM is back to WB on every CPU.
+                unsafe { paging::set_test_bar_uncached(self.first, false) };
+                assert!(FREE_BAR.lock().replace(self.first).is_none());
+            } else {
+                // SAFETY: all mappings are gone and this is the original WB allocation.
+                unsafe { frame::free_contiguous(self.first, self.pages) }.expect("owned device run");
             }
             self.dropped.store(true, Ordering::Release);
         }
@@ -10948,11 +10961,15 @@ crate::ktest!(
         drop(wb);
         kassert!(uc_dropped.load(Ordering::Acquire));
         kassert!(wb_dropped.load(Ordering::Acquire));
-        kassert_eq!(frame::free_frames(), free_before + paging::TEST_BAR_FRAMES + wb_frames.len());
-        for f in uc_frames {
+        // Only the WB allocation returns to the allocator. The BAR stays reserved.
+        kassert_eq!(frame::free_frames(), free_before + wb_frames.len());
+        for &f in &uc_frames {
+            kassert!(frame::is_allocated(f));
             let alias = paging::walk(crate::mm::phys_to_virt(f.start())).mapping().ok_or("missing HHDM alias")?;
             kassert_eq!(alias.cache(), Some(Cache::WriteBack));
         }
+        let (_bar, _, reused) = TestDeviceObject::new(2, DeviceKind::Bar, rw, false)?;
+        kassert_eq!(reused, uc_frames);
         Ok(())
     }
 );
