@@ -157,6 +157,9 @@ fn mmap_fd(addr: u64, len: u64, prot: lumen_vm::Prot, flags: u64, fd: Fd, off: u
     if file.is_path() {
         return Err(errno::EBADF);
     }
+    if let Some(vfio) = file.vfio() {
+        return vfio.mmap(addr, len, prot, flags, off, file.access_mode());
+    }
     if flags & u64::from(general::MAP_HUGETLB) != 0 || len == 0 {
         return Err(errno::EINVAL);
     }

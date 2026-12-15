@@ -445,6 +445,12 @@ pub(super) fn sys_ioctl(fd: Fd, req: u32, arg: u64) -> u64 {
 fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
+    if let Some(vfio) = file.vfio() {
+        crate::vfs::vfio::check()?;
+        if !matches!(cmd, ioctl::FIOCLEX | ioctl::FIONCLEX | ioctl::FIONBIO) {
+            return vfio.ioctl(&file, cmd, arg);
+        }
+    }
     match cmd {
         ioctl::FIOCLEX | ioctl::FIONCLEX => {
             let cloexec = cmd == ioctl::FIOCLEX;

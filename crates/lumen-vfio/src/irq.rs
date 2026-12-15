@@ -78,18 +78,9 @@ pub enum Error {
 }
 
 impl SetIrqs {
-    /// `payload` contains the accessible bytes following the header. Validate
-    /// its size before dispatching the action or inspecting active bindings.
-    /// `advertised` is this index's count. `resolve` distinguishes a closed
-    /// descriptor (BadFd) from a file of the wrong kind (Invalid).
-    pub fn prepare<T: Clone>(
-        self,
-        advertised: u32,
-        active: Option<&Active<T>>,
-        payload: &[u8],
-        mut resolve: impl FnMut(i32) -> Result<T, Error>,
-    ) -> Result<Option<Active<T>>, Error> {
-        use Error::*;
+    /// Validate the fixed header before touching any trailing user bytes.
+    pub fn payload_len(self, advertised: u32) -> Result<usize, Error> {
+        use Error::Invalid;
         let Self { argsz, flags, index, start, count } = self;
         let limit = match index {
             MSI => advertised.min(1),
@@ -116,7 +107,27 @@ impl SetIrqs {
         if argsz < SET_IRQS_HEADER_SIZE + bytes {
             return Err(Invalid);
         }
-        let payload = payload.get(..bytes as usize).ok_or(Fault)?;
+        Ok(bytes as usize)
+    }
+
+    /// `payload` contains the accessible bytes following the header. Validate
+    /// its size before dispatching the action or inspecting active bindings.
+    /// `advertised` is this index's count. `resolve` distinguishes a closed
+    /// descriptor (BadFd) from a file of the wrong kind (Invalid).
+    pub fn prepare<T: Clone>(
+        self,
+        advertised: u32,
+        active: Option<&Active<T>>,
+        payload: &[u8],
+        mut resolve: impl FnMut(i32) -> Result<T, Error>,
+    ) -> Result<Option<Active<T>>, Error> {
+        use Error::*;
+        let bytes = self.payload_len(advertised)?;
+        let Self { flags, index, start, count, .. } = self;
+        let data = flags & 7;
+        let action = flags & !7;
+        let end = start + count;
+        let payload = payload.get(..bytes).ok_or(Fault)?;
         if action != TRIGGER {
             return Err(NotTy);
         }
@@ -140,5 +151,66 @@ impl SetIrqs {
             *slot = if fd < 0 { None } else { Some(resolve(fd)?) };
         }
         Ok(Some(next))
+    }
+}
+
+/// Checked hardware operations for the first MSI-X enable. The caller
+/// holds the interrupt lock and unmasks bound entries only after success.
+pub trait MsixTable {
+    fn disable_msi(&self) -> bool;
+    fn control(&self, enable: bool, masked: bool) -> bool;
+    fn mask(&self, index: u16);
+    fn program_and_verify(&self, index: u16) -> bool;
+}
+
+pub fn enable_msix(hw: &impl MsixTable, real: u16, active: u16) -> bool {
+    if !hw.disable_msi() {
+        return false;
+    }
+    if hw.control(true, true) {
+        for i in 0..real {
+            hw.mask(i);
+        }
+        if (0..active).all(|i| hw.program_and_verify(i)) && hw.control(true, false) {
+            return true;
+        }
+    }
+    hw.control(false, true);
+    false
+}
+
+#[cfg(test)]
+mod programming {
+    extern crate std;
+    use super::*;
+    use core::cell::RefCell;
+    use std::vec::Vec;
+    struct Table(RefCell<Vec<u16>>, bool);
+    impl MsixTable for Table {
+        fn disable_msi(&self) -> bool {
+            self.0.borrow_mut().push(100);
+            true
+        }
+        fn control(&self, e: bool, m: bool) -> bool {
+            self.0.borrow_mut().push(200 + 2 * u16::from(e) + u16::from(m));
+            true
+        }
+        fn mask(&self, i: u16) {
+            self.0.borrow_mut().push(i)
+        }
+        fn program_and_verify(&self, i: u16) -> bool {
+            self.0.borrow_mut().push(300 + i);
+            i != 1 || self.1
+        }
+    }
+    #[test]
+    fn all_entries_masked_before_programming_and_bad_readback_disables() {
+        for success in [false, true] {
+            let table = Table(RefCell::default(), success);
+            assert_eq!(enable_msix(&table, 5, 3), success);
+            let log = table.0.into_inner();
+            assert_eq!(&log[..9], &[100, 203, 0, 1, 2, 3, 4, 300, 301]);
+            assert_eq!(&log[9..], if success { &[302, 202][..] } else { &[201][..] });
+        }
     }
 }

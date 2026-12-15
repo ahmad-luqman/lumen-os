@@ -3260,3 +3260,26 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/scenarios/test_lkl.py` fails on missing or stale inputs in that job
   and skips them for optional runs. `tests/harness/test_lkl_lock.py` exercises
   both modes, the fetch CLI and source archive checks offline.
+
+### VFIO no-IOMMU descriptions and interrupts (#735, X3b)
+
+- `crates/lumen-vfio/src/abi.rs` owns the fixed ioctl prefixes, PCI region
+  offsets, MMIO bounds and MSI-X shadow layout. `irq.rs` validates the
+  payload length and orders masked table programming and read-back.
+- `kernel/src/vfs/devfs.rs` publishes the opt-in nodes. `vfs/vfio.rs`
+  owns caller checks, the container and group attachment, descriptor
+  dispatch and device mappings. `mm/user_vm.rs` validates WB shadow pages
+  within a UC BAR mapping.
+- `kernel/src/linux/process.rs` owns counted VFIO descriptions, exec close
+  and the shared address space checks at credential and clone publication.
+  `linux/sandbox.rs` marks sandbox processes. `linux/syscall/{cred,fd,io,mem,socket}.rs`
+  enforce user namespace, ioctl, positional I/O, mmap and SCM_RIGHTS rules.
+  `crates/lumen-cred/src/caps.rs` names `CAP_SYS_RAWIO`.
+- `kernel/src/pci/passthrough.rs` owns the DMA `Lease`, exclusive group
+  opens, filtered config and BAR I/O, interrupt bindings, `vfio-irq/<n>`
+  and asynchronous reset or quarantine. `linux/evfd.rs` signals waiters
+  using the saturating counter in `crates/lumen-eventfd/src/eventfd.rs`.
+- `Makefile` builds `tools/linux-ld/vfio-probe.c` and `tools/rootfs-lkl.sh`
+  installs it in the guest. `tests/scenarios/test_lkl.py` checks access,
+  the device ABI, NVMe reads and reuse after SIGKILL. `tests/features/dev.toml`
+  lists the host, kernel and scenario exits.

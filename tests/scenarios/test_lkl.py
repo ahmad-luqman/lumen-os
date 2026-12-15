@@ -102,3 +102,175 @@ def test_lkl_pci_kunit(boot, lkl_disk):
         "ok 4 lkl_dma_sg_failure_test",
         "ok 1 lkl_pci",
     ], output
+
+
+def _passthrough_guest(boot, disk: Path, *, small=False) -> Machine:
+    from lumen_harness.qemu import DEVICE_IDS, PASSTHROUGH_BDF
+    from test_pci import lspci_rows, qdev_addresses
+
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        devices=Devices(blk_image=disk, rng=True, passthrough_nvme=True),
+        cmdline="lumen.passthrough_mem=64" if small else None,
+    )
+    m.expect(PROMPT, 60)
+    addresses = qdev_addresses(m)
+    root, pt = addresses[DEVICE_IDS["blk"]], addresses["lumen-pt"]
+    assert root != pt == PASSTHROUGH_BDF
+    rows = lspci_rows(m)
+    assert rows[root][4] == "virtio-blk: bound"
+    assert rows[pt][4] == "passthrough (noiommu-0)"
+    return m
+
+
+def _sample(output: str) -> dict[str, str]:
+    from lumen_harness.qemu import PASSTHROUGH_BDF
+
+    lines = [
+        line for line in output.splitlines() if line.startswith(f"noiommu-0 {PASSTHROUGH_BDF} ")
+    ]
+    assert len(lines) == 1, output
+    return dict(re.findall(r"(\w+)=(\[[^\]]+\]|\S+)", lines[0]))
+
+
+def _idle(m: Machine, before: dict[str, str]) -> dict[str, str]:
+    # The shell can return before the worker finishes FLR. Wait for the
+    # observable transition, with the harness watchdog guarding a hung guest.
+    wait = 'while ! grep -q "state=free .*block=free" /proc/lumen/passthrough; do :; done'
+    output = run(m, f"linux /bin/sh -c '{wait}'", timeout=120)
+    assert "linux: /bin/sh exit=0 " in output, output
+    after = _sample(run(m, "passthrough"))
+    for field in ("bus_master", "msix", "unmasked"):
+        assert after[field] == "0", after
+    for field in ("state", "block"):
+        assert after[field] == "free", after
+    for field in ("flrs", "releases"):
+        assert int(after[field]) == int(before[field]) + 1, after
+    assert after["vectors"] == before["vectors"]
+    assert after["restored"] == "1"
+    assert "vfio-irq/" not in run(m, "ps")
+    # Kernel workers appear in the scheduler listing.
+    threads = run(m, "threads")
+    assert "shell" in threads and "vfio-irq/" not in threads, threads
+    return after
+
+
+def _nvme_script(tmp_path: Path, disk: Path) -> None:
+    # The serial shell has a 160-byte line limit. Stage the long command
+    # in the scenario's private copy, including the expected digest.
+    from lumen_harness.qemu import PASSTHROUGH_BDF, PASSTHROUGH_SHA256
+
+    script = tmp_path / "nvme.sh"
+    script.write_text(
+        f"""set -eu
+mode=${{1:-run}}
+set -- /opt/lkl/lkl-disk-vfio-pci -n noiommu0@{PASSTHROUGH_BDF} -s 67108864 -h {PASSTHROUGH_SHA256} -m
+case "$mode" in
+    kill)
+        "$@" -l /tmp/io-started &
+        pid=$!
+        while ! test -f /tmp/io-started; do kill -0 "$pid" || exit 2; done
+        kill -9 "$pid"
+        status=0
+        wait "$pid" || status=$?
+        test "$status" = 137
+        echo KILLED_AFTER_READ
+        ;;
+    full)
+        exec /opt/lkl/vfio-probe full "$@" -p /proc/lumen/passthrough
+        ;;
+    *) exec "$@" -p /proc/lumen/passthrough ;;
+esac
+"""
+    )
+    debugfs(disk, f'write "{script}" /opt/lkl/nvme.sh', write=True)
+
+
+def _hash_pass(m: Machine, before: dict[str, str]) -> dict[str, str]:
+    from lumen_harness.qemu import PASSTHROUGH_SHA256
+
+    output = run(m, "linux /bin/sh /opt/lkl/nvme.sh", timeout=300)
+    assert "linux: /bin/sh exit=0 " in output, output
+    assert "Bail out!" not in output and "not ok " not in output, output
+    assert re.search(r"^1\.\.3\b", output, re.MULTILINE), output
+    assert re.findall(r"^ok (\d+) (\w+)$", output, re.MULTILINE) == [
+        ("1", "start_kernel"),
+        ("2", "blkdev"),
+        ("3", "stop_kernel"),
+    ], output
+    assert f"read 67108864 bytes sha256={PASSTHROUGH_SHA256}" in output
+    assert "timeout, aborting" not in output and "timeout, completion polled" not in output
+    during = _sample(output)
+    assert during["state"] == "open" and during["block"] == "held"
+    assert during["msix"] == during["mapped"] == during["bus_master"] == "1"
+    assert int(during["unmasked"]) == int(during["bound"]) >= 2
+    # Admin completions alone must not satisfy the I/O interrupt check.
+    old = list(map(int, before["delivered"].split(",")))
+    new = list(map(int, during["delivered"].split(",")))
+    assert len(old) == len(new) == 8 and new[1] > old[1], (before, during)
+    return _idle(m, before)
+
+
+def test_nvme_passthrough(boot, tmp_path, lkl_disk):
+    """LKL drives the attached controller, then releases it even on a failed handshake."""
+    _nvme_script(tmp_path, lkl_disk)
+    m = _passthrough_guest(boot, lkl_disk)
+    after = _hash_pass(m, _sample(run(m, "passthrough")))
+    full = run(m, "linux /bin/sh /opt/lkl/nvme.sh full", timeout=300)
+    assert "handshake on full" in full and "FAIL line" not in full, full
+    assert re.search(r"linux: /bin/sh exit=[1-9]\d* leaked_frames=", full), full
+    failed = _idle(m, after)
+    assert int(failed["delivered"].split(",")[1]) > int(after["delivered"].split(",")[1])
+
+    # This binary hardcodes 128 MiB. Its pre-boot size check runs before TAP.
+    small = copy_dev_rootfs(tmp_path, src=BUILD_DIR / "alpine-lkl.ext4", name="small.ext4")
+    other = _passthrough_guest(boot, small, small=True)
+    from lumen_harness.qemu import PASSTHROUGH_BDF
+
+    path = "/opt/lkl/lkl-disk-vfio-pci"
+    output = run(other, f"linux {path} -n noiommu0@{PASSTHROUGH_BDF}", timeout=120)
+    assert "RAM size 134217728 exceeds DMA block 67108864" in output, output
+    assert f"linux: {path} exit=1 leaked_frames=" in output and "blkdev" not in output
+    assert _sample(run(other, "passthrough"))["block"] == "free"
+
+
+def test_nvme_passthrough_kill_and_reuse(boot, tmp_path, lkl_disk):
+    """SIGKILL after the first completed read, then verify a fresh full-device read."""
+    _nvme_script(tmp_path, lkl_disk)
+    m = _passthrough_guest(boot, lkl_disk)
+    before = _sample(run(m, "passthrough"))
+    output = run(m, "linux /bin/sh /opt/lkl/nvme.sh kill", timeout=300)
+    assert "KILLED_AFTER_READ" in output and "linux: /bin/sh exit=0 " in output, output
+    assert "timeout, aborting" not in output and "timeout, completion polled" not in output
+    _hash_pass(m, _idle(m, before))
+
+
+def _probe(m: Machine, mode: str, before: dict[str, str]) -> dict[str, str]:
+    from lumen_harness.qemu import PASSTHROUGH_BDF
+
+    path = "/opt/lkl/vfio-probe"
+    output = run(m, f"linux {path} {mode} {PASSTHROUGH_BDF}", timeout=180)
+    assert f"linux: {path} exit=0 " in output and f"PASS {mode}" in output, output
+    if mode == "access":
+        assert "PASS exec" in output
+    else:
+        last = _sample([line for line in output.splitlines() if line.startswith("noiommu-0 ")][-1])
+        assert int(last["releases"]) == int(before["releases"]) + 1
+    return _idle(m, before)
+
+
+def test_vfio_access_control(boot, lkl_disk):
+    """Check DAC, RAWIO, shared-mm authority, rights transfer, exec and sandbox devfs."""
+    m = _passthrough_guest(boot, lkl_disk)
+    _probe(m, "access", _sample(run(m, "passthrough")))
+    output = run(m, "sandbox --bind /opt/lkl:/probe:ro -- /probe/vfio-probe sandbox", timeout=120)
+    assert "PASS sandbox" in output and "sandbox: exit=0" in output, output
+
+
+def test_vfio_probe(boot, lkl_disk):
+    """Repeat the direct ABI, shadow, rebind and forked last-mapping checks."""
+    m = _passthrough_guest(boot, lkl_disk)
+    state = _sample(run(m, "passthrough"))
+    for _ in range(3):
+        state = _probe(m, "device", state)

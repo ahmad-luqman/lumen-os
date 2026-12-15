@@ -1,6 +1,7 @@
 //! PCI passthrough policy. No device access, user copies or descriptor ownership.
 #![no_std]
 
+pub mod abi;
 mod config;
 pub mod irq;
 pub use config::{Command, ConfigFilter, InterruptCaps, IrqState, UnreadableCommand};

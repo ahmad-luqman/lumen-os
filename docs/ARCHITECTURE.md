@@ -17234,6 +17234,10 @@ charges with atomics and drops retired snapshots after both guards.
        counter), the one nesting among these (section 10); from M12 (#716):
        the block registry (entries cloned out; replaced entries and caches
        dropped after release; no I/O under it; it allocates on push).
+       VFIO's per-device interrupt lock precedes PCI `REGISTRY` at 10c.
+       It serializes COMMAND, IRQ programming and eventfd binding snapshots.
+       Resolve descriptors before locking. Signal eventfds and join workers
+       with no lock held.
        PCI `REGISTRY` is also at this level, above 10i and ECAM; it may nest
        heap, page-table/frame allocation and ECAM accesses. Never take it
        under 10f, 10i, ECAM or dma RUNS. Never drop an unfinished `Device`

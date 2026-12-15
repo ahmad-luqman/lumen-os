@@ -81,6 +81,9 @@ pub(super) fn sys_pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> u64 
 fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
+    if let Some(vfio) = file.vfio() {
+        return vfio.transfer(pos, buf.addr(), count, false);
+    }
     file.require_readable().map_err(vfs)?;
     // Linux v6.12 `fs/nsfs.c`: `nsfs` has no `llseek`, so `do_dentry_open`
     // clears only `FMODE_LSEEK` and keeps `FMODE_PREAD`; `vfs_read` then
@@ -141,6 +144,9 @@ pub(super) fn sys_pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> u64
 fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
+    if let Some(vfio) = file.vfio() {
+        return vfio.transfer(pos, buf.addr(), count, true);
+    }
     // Linux v6.12 `fs/proc/base.c::comm_open` (`seq_open`) clears `FMODE_PWRITE`,
     // so positional writes to single-shot control files return `-ESPIPE`.
     if matches!(file.inode().write_shape(), WriteShape::SingleShot { .. }) {

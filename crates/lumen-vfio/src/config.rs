@@ -20,6 +20,11 @@ pub struct InterruptCaps {
 }
 
 impl InterruptCaps {
+    /// The checked capability offset and Message Control from claim time.
+    pub fn msi(self) -> Option<(u8, u16)> {
+        self.msi
+    }
+
     /// Supply the MSI offset and Message Control, and the MSI-X offset.
     pub fn new(msi: Option<(u8, u16)>, msix: Option<u8>) -> Option<Self> {
         let fits = |at: u8, len: u8| at >= 0x40 && at.is_multiple_of(4) && u16::from(at) + u16::from(len) <= 256;

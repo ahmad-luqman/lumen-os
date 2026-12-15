@@ -531,11 +531,18 @@ pub struct DevicePage {
 ///
 /// The kind is fixed. `page_at` is pure: the same offset always yields the
 /// same result, including physical frame and cache type. All aliases must
-/// agree with the kind: UC for BARs, WB for DMA and MSI-X shadow memory.
+/// agree on the cache type. BAR pages use UC except for dedicated RAM
+/// reported by `is_msix_shadow`. Shadow and DMA pages use WB.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
 pub unsafe trait DeviceObject: Send + Sync {
     /// Mapping kind recorded in `lumen_vm::Backing::Device`.
     fn kind(&self) -> DeviceKind;
+
+    /// A BAR may substitute dedicated write-back MSI-X shadow pages.
+    /// This decision must be stable for the object's lifetime.
+    fn is_msix_shadow(&self, _offset: u64) -> bool {
+        false
+    }
 
     /// Total mappable byte length (must be a non-zero multiple of `PAGE_SIZE`).
     fn len(&self) -> u64;
@@ -559,16 +566,16 @@ pub unsafe trait DeviceObject: Send + Sync {
 
 /// Resolve every page once, before a fixed map can displace any old leaves.
 fn device_pages(
-    kind: DeviceKind,
+    kind_at: impl Fn(u64) -> DeviceKind,
     offsets: core::ops::Range<u64>,
     mut lookup: impl FnMut(u64) -> Option<DevicePage>,
 ) -> Result<Vec<DevicePage>, UserVmError> {
-    let cache = if kind.is_uncached() { Cache::Uncached } else { Cache::WriteBack };
     let mut pages = Vec::new();
     pages
         .try_reserve_exact(((offsets.end - offsets.start) / PAGE_SIZE) as usize)
         .map_err(|_| UserVmError::OutOfMemory)?;
     for offset in offsets.step_by(PAGE_SIZE as usize) {
+        let cache = if kind_at(offset).is_uncached() { Cache::Uncached } else { Cache::WriteBack };
         let page = lookup(offset).filter(|page| page.cache == cache).ok_or(UserVmError::InvalidArg)?;
         pages.push(page);
     }
@@ -2752,7 +2759,11 @@ impl AddressSpace {
             return Err(UserVmError::Vm(VmError::Access));
         }
         let kind = obj.kind();
-        let pages = device_pages(kind, offset..obj_end, |off| obj.page_at(off))?;
+        let pages = device_pages(
+            |off| if kind == DeviceKind::Bar && obj.is_msix_shadow(off) { DeviceKind::MsixShadow } else { kind },
+            offset..obj_end,
+            |off| obj.page_at(off),
+        )?;
         let backing = Backing::Device { object: handle.id(), kind, offset };
         // The old reference must outlive shootdown and Lock 1.
         let _replaced_at_start;
@@ -11155,10 +11166,14 @@ crate::ktest!(
         ] {
             let (object, _, frames) = TestDeviceObject::new(3, kind, RW, false)?;
             let mut calls = Vec::new();
-            let pages = device_pages(kind, PAGE_SIZE..3 * PAGE_SIZE, |offset| {
-                calls.push(offset);
-                object.page_at(offset)
-            })
+            let pages = device_pages(
+                |_| kind,
+                PAGE_SIZE..3 * PAGE_SIZE,
+                |offset| {
+                    calls.push(offset);
+                    object.page_at(offset)
+                },
+            )
             .map_err(|_| "valid device pages")?;
             kassert_eq!(calls.as_slice(), &[PAGE_SIZE, 2 * PAGE_SIZE]);
             kassert_eq!(pages.len(), 2);
@@ -11169,17 +11184,21 @@ crate::ktest!(
             // No unsafe implementation promises ownership of mismatched aliases.
             for cache in [Cache::WriteBack, Cache::Uncached, Cache::WriteCombining] {
                 if cache != expected {
-                    let result = device_pages(kind, 0..2 * PAGE_SIZE, |offset| {
-                        let mut page = object.page_at(offset)?;
-                        if offset != 0 {
-                            page.cache = cache;
-                        }
-                        Some(page)
-                    });
+                    let result = device_pages(
+                        |_| kind,
+                        0..2 * PAGE_SIZE,
+                        |offset| {
+                            let mut page = object.page_at(offset)?;
+                            if offset != 0 {
+                                page.cache = cache;
+                            }
+                            Some(page)
+                        },
+                    );
                     kassert_eq!(result.map_err(UserVmError::to_errno), Err(errno::EINVAL));
                 }
             }
-            kassert!(matches!(device_pages(kind, 0..PAGE_SIZE, |_| None), Err(UserVmError::InvalidArg)));
+            kassert!(matches!(device_pages(|_| kind, 0..PAGE_SIZE, |_| None), Err(UserVmError::InvalidArg)));
         }
         Ok(())
     }
@@ -11545,8 +11564,18 @@ crate::ktest!(
             current_process()
                 .rlimit(RlimitKind::Memlock, Some(Rlimit::new(PAGE_SIZE, u64::MAX).unwrap()))
                 .map_err(|_| "set memlock")?;
-            kassert_eq!(syscall(general::__NR_setuid, 1000, 0, 0, 0, 0), 0);
-            kassert!(!crate::vfs::cred::current().capable(lumen_cred::CAP_IPC_LOCK));
+            current_process()
+                .update_creds(|c| {
+                    let caps = c.caps();
+                    let effective = caps.effective & !(1 << lumen_cred::CAP_IPC_LOCK);
+                    let reduced = c.capset(effective, caps.permitted, caps.inheritable).map_err(|_| errno::EINVAL)?;
+                    Ok((reduced, ()))
+                })
+                .map_err(|_| "drop effective CAP_IPC_LOCK")?;
+            let creds = crate::vfs::cred::current();
+            kassert_eq!(creds.uids().effective, 0);
+            kassert!(creds.capable(lumen_cred::CAP_SYS_RAWIO));
+            kassert!(!creds.capable(lumen_cred::CAP_IPC_LOCK));
             kassert_eq!(syscall(general::__NR_mlock, base, 3 * PAGE_SIZE, 0, 0, 0), neg(errno::ENOMEM));
             kassert_eq!(syscall(general::__NR_mlock, base, PAGE_SIZE, 0, 0, 0), 0);
             kassert_eq!(space.vm_status().locked_bytes, 0);

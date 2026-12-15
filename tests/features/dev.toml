@@ -138,3 +138,22 @@ tests = [
     "ktest:lumen_kernel::pci::msix::passthrough_counts_unmasked_entries_beyond_the_guest_limit",
     "scenario:test_pci::test_passthrough_report_without_ecam",
 ]
+
+[[feature]]
+name = "VFIO no-IOMMU nodes (#735) require initial-namespace RAWIO, root and an unsandboxed caller. Device mappings pin authority across shared address spaces. Exec closes descriptions and SCM_RIGHTS refuses them. The probe checks DMA and BAR mappings, filtered config, MSI-X shadows, atomic rebind and last-mapping release."
+milestone = "M12"
+tests = [
+    "cargo:lumen-vfio",
+    "cargo:lumen-eventfd",
+    "ktest:lumen_kernel::vfs::vfio::*",
+    "scenario:test_lkl::test_vfio_access_control",
+    "scenario:test_lkl::test_vfio_probe",
+]
+
+[[feature]]
+name = "LKL reads the passthrough NVMe by MSI-X (#735), verifies its digest and reports live vectors. Normal exit, a failed handshake and SIGKILL leave the controller reset, its block free and its vectors reusable."
+milestone = "M12"
+tests = [
+    "scenario:test_lkl::test_nvme_passthrough",
+    "scenario:test_lkl::test_nvme_passthrough_kill_and_reuse",
+]

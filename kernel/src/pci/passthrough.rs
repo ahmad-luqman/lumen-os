@@ -11,14 +11,22 @@ use crate::{
     time,
     virtio::Doorbell,
 };
+use crate::{
+    linux::{errno, evfd::EventFd},
+    mm, sched,
+    sync::SleepMutex,
+};
+use alloc::sync::Arc;
 use core::{
     fmt,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use limine::memory_map::{Entry, EntryType};
+use lumen_mm::{PhysFrame, VirtAddr};
 use lumen_pci::{cap::id, msix, reg};
 use lumen_vfio::InspectionError::{Quarantined, Refused};
 use lumen_vfio::{Command, Function, GROUPS, InspectionError, InterruptCaps, Release, Selection, VECTORS};
+use lumen_vfio::{ConfigFilter, IrqState, abi, irq};
 
 const PCIE: u8 = 0x10;
 const DECODE: u16 = command::MEMORY_SPACE | command::INTX_DISABLE;
@@ -32,12 +40,17 @@ struct Claim {
     vectors: [u8; VECTORS],
     claims: u64,
     releases: u64,
+    open: bool,
+    releasing: bool,
+    bound: usize,
+    shadow: Option<PhysFrame>,
 }
 
 static CLAIMS: SpinLock<[Option<Claim>; GROUPS]> = SpinLock::new([None; GROUPS]);
 enum Block {
     Missing,
     Free(DmaRun),
+    Held(DmaRun),
     Leaked,
 }
 static BLOCK: SpinLock<Block> = SpinLock::new(Block::Missing);
@@ -45,8 +58,8 @@ static BLOCK: SpinLock<Block> = SpinLock::new(Block::Missing);
 impl Block {
     fn finish(&mut self, state: Release) {
         if state.keeps_block()
-            && matches!(self, Self::Free(_))
-            && let Self::Free(run) = core::mem::replace(self, Self::Leaked)
+            && matches!(self, Self::Free(_) | Self::Held(_))
+            && let Self::Free(run) | Self::Held(run) = core::mem::replace(self, Self::Leaked)
         {
             run.leak_for_failed_device("passthrough quarantine");
         }
@@ -324,7 +337,18 @@ pub(super) fn claim(group: usize, info: &'static DeviceInfo, prepared: Prepared<
         }
         Prepared::Quarantined(why) => (Release::Quarantined(why), None),
     };
-    let mut c = Claim { info, state, hardware, vectors: [0; VECTORS], claims: 0, releases: 0 };
+    let mut c = Claim {
+        info,
+        state,
+        hardware,
+        vectors: [0; VECTORS],
+        claims: 0,
+        releases: 0,
+        open: false,
+        releasing: false,
+        bound: 0,
+        shadow: None,
+    };
     if claim_vectors(group, &mut c.vectors).is_err() && c.state == Release::Free {
         c.state = Release::Quarantined("no MSI vector");
     }
@@ -363,6 +387,7 @@ pub fn report(out: &mut dyn fmt::Write) -> fmt::Result {
     let claims = *CLAIMS.lock();
     let (block, mib) = match &*BLOCK.lock() {
         Block::Free(run) => ("free", run.len() >> 20),
+        Block::Held(run) => ("held", run.len() >> 20),
         Block::Missing => ("unavailable", 0),
         Block::Leaked => ("leaked", 0),
     };
@@ -371,6 +396,8 @@ pub fn report(out: &mut dyn fmt::Write) -> fmt::Result {
         let addr = c.info.addr;
         write!(out, "noiommu-{group} {addr} state=")?;
         match c.state {
+            Release::Free if c.releasing => out.write_str("releasing")?,
+            Release::Free if c.open => out.write_str("open")?,
             Release::Free => out.write_str("free")?,
             Release::Quarantined(why) => write!(out, "quarantined:{why}")?,
         }
@@ -389,11 +416,14 @@ pub fn report(out: &mut dyn fmt::Write) -> fmt::Result {
             && c.state == Release::Free
             && register_bit(cmd, command::MEMORY_SPACE) == Some(true)
             && let Ok(table) = super::msix::table(addr, hw.msix)
-            && let Some(count) = table.unmasked()
+            && let Some(count) = sample_table(group, &table)
         {
             write!(out, "{count} table={:#x} pba={:#x}", hw.msix.table.offset, hw.msix.pba.offset)?;
         } else {
             out.write_str("unknown")?
+        }
+        if c.open {
+            write!(out, " bound={}", c.bound)?;
         }
         write!(out, " vectors={:?} delivered=", c.vectors)?;
         for (i, count) in PENDING[group].iter().enumerate() {
@@ -759,7 +789,18 @@ crate::ktest!(
         kassert_eq!(flag(register_bit(u16::MAX, command::BUS_MASTER)), "unknown");
         for (flr, why) in [(false, "FLR"), (true, "BAR restore")] {
             let state = Release::run(&mut Failed { flr });
-            let claim = Claim { info: &DEVICE, state, hardware: None, vectors: [0; VECTORS], claims: 0, releases: 0 };
+            let claim = Claim {
+                info: &DEVICE,
+                state,
+                hardware: None,
+                vectors: [0; VECTORS],
+                claims: 0,
+                releases: 0,
+                open: false,
+                releasing: false,
+                bound: 0,
+                shadow: None,
+            };
             let prior = CLAIMS.lock()[3].replace(claim);
             let mut bytes = [0; 1024];
             let result = status.read_at(0, &mut bytes);
@@ -792,3 +833,581 @@ crate::ktest!(
         Ok(())
     }
 );
+
+fn sample_table(group: usize, table: &super::msix::Table) -> Option<usize> {
+    // Release announces itself under this lock before it can turn decoding off.
+    let claims = CLAIMS.lock();
+    let c = claims[group]?;
+    if c.releasing || c.state.keeps_block() {
+        return None;
+    }
+    table.unmasked()
+}
+
+pub fn groups() -> [bool; GROUPS] {
+    if matches!(*BLOCK.lock(), Block::Missing) {
+        return [false; GROUPS];
+    }
+    CLAIMS.lock().map(|c| c.is_some())
+}
+
+/// A unique open of a claimed group. The release worker retains this
+/// ownership until the final hardware readback.
+pub struct Group(usize);
+
+impl Group {
+    pub fn open(index: usize) -> Result<Self, lumen_vfs::VfsError> {
+        use lumen_vfs::VfsError;
+        let mut claims = CLAIMS.lock();
+        let claim = claims.get_mut(index).and_then(Option::as_mut).ok_or(VfsError::NoDev)?;
+        if claim.state.keeps_block() {
+            return Err(VfsError::Io);
+        }
+        if claim.open {
+            return Err(VfsError::Busy);
+        }
+        claim.open = true;
+        Ok(Self(index))
+    }
+
+    pub fn addr(&self) -> PciAddr {
+        CLAIMS.lock()[self.0].unwrap().info.addr
+    }
+
+    /// The caller reserves the device slot until completion. Neither thread
+    /// depends on allocating a stack in the final close or VMA teardown path.
+    pub fn start(&self, complete: impl FnOnce() + Send + 'static) -> Result<Device, u32> {
+        let group = self.0;
+        let c = CLAIMS.lock()[group].unwrap();
+        if c.state.keeps_block() {
+            return Err(errno::EIO);
+        }
+        let hw = c.hardware.ok_or(errno::EIO)?;
+        let shadow_len = hw.msix.regions().iter().map(|r| r.2.next_multiple_of(abi::PAGE)).sum::<u64>();
+        let shadow = match c.shadow {
+            Some(start) => start,
+            None => {
+                // The claim permanently owns these frames, like the boot vectors.
+                let start = mm::frame::alloc_contiguous((shadow_len / abi::PAGE) as usize, 1).ok_or(errno::ENOMEM)?;
+                CLAIMS.lock()[group].as_mut().unwrap().shadow = Some(start);
+                start
+            }
+        };
+        // SAFETY: open is exclusive through the previous release and shootdown.
+        // All shadow pages are allocator RAM covered by the direct map.
+        unsafe { mm::phys_to_virt(shadow.start()).as_mut_ptr::<u8>().write_bytes(0, shadow_len as usize) };
+        let apic = u8::try_from(crate::smp::online_lapic_id(0).ok_or(errno::EIO)?).map_err(|_| errno::EIO)?;
+        let session = Arc::new(Session {
+            group,
+            hw,
+            shadow,
+            messages: c.vectors.map(|v| msix::Message::fixed(apic, v)),
+            update: SleepMutex::new(()),
+            irq: SpinLock::new(Interrupts {
+                active: None,
+                filter: ConfigFilter::new(hw.bars, &hw.info.bars, hw.interrupts),
+            }),
+            closing: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            release: sched::WaitQueue::new(),
+            worker: SpinLock::new(None),
+        });
+        let seen = core::array::from_fn(|i| PENDING[group][i].load(Ordering::Acquire));
+        let irq = session.clone();
+        let name = ["vfio-irq/0", "vfio-irq/1", "vfio-irq/2", "vfio-irq/3"][group];
+        let worker = sched::spawn(name, move || irq.deliver(seen)).map_err(|_| errno::ENOMEM)?;
+        *session.worker.lock() = Some(worker);
+        let owner = session.clone();
+        match sched::spawn("vfio-release", move || {
+            owner.release.wait_until(|| owner.closing.load(Ordering::Acquire));
+            owner.reset();
+            complete();
+        }) {
+            Ok(handle) => drop(handle),
+            Err(_) => {
+                session.join();
+                return Err(errno::ENOMEM);
+            }
+        }
+        Ok(Device(session))
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        CLAIMS.lock()[self.0].as_mut().unwrap().open = false;
+    }
+}
+
+/// A container's exclusive lease. A quarantined run remains allocated even
+/// after this token and all of the container's mappings go away.
+pub struct Lease {
+    phys: u64,
+    len: u64,
+}
+impl Lease {
+    pub fn extent(&self) -> (u64, u64) {
+        (self.phys, self.len)
+    }
+
+    pub fn take() -> Result<Self, u32> {
+        let (lease, ptr) = {
+            let mut block = BLOCK.lock();
+            match &*block {
+                Block::Free(_) => {}
+                Block::Held(_) => return Err(errno::EBUSY),
+                _ => return Err(errno::EIO),
+            }
+            let Block::Free(run) = core::mem::replace(&mut *block, Block::Missing) else { unreachable!() };
+            let lease = Self { phys: run.phys(), len: run.len() as u64 };
+            let ptr = run.as_mut_ptr();
+            *block = Block::Held(run);
+            (lease, ptr)
+        };
+        // SAFETY: the boot allocation is permanently reserved. A Free block
+        // has no aliases in userspace and all previous resets have completed.
+        unsafe { ptr.write_bytes(0, lease.len as usize) };
+        Ok(lease)
+    }
+    pub fn valid(&self) -> bool {
+        matches!(*BLOCK.lock(), Block::Held(_))
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut block = BLOCK.lock();
+        if matches!(*block, Block::Held(_))
+            && let Block::Held(run) = core::mem::replace(&mut *block, Block::Missing)
+        {
+            *block = Block::Free(run);
+        }
+    }
+}
+
+type Bindings = irq::Active<Arc<EventFd>>;
+struct Interrupts {
+    active: Option<Bindings>,
+    filter: ConfigFilter,
+}
+
+struct Session {
+    group: usize,
+    hw: Hardware<'static>,
+    shadow: PhysFrame,
+    messages: [msix::Message; VECTORS],
+    update: SleepMutex<()>,
+    irq: SpinLock<Interrupts>,
+    closing: AtomicBool,
+    release: sched::WaitQueue,
+    stop: AtomicBool,
+    worker: SpinLock<Option<sched::JoinHandle>>,
+}
+
+/// Only descriptions and device VMAs own a Device. Worker references
+/// point at its inner session so they cannot delay the last-use notification.
+pub struct Device(Arc<Session>);
+impl Drop for Device {
+    fn drop(&mut self) {
+        CLAIMS.lock()[self.0.group].as_mut().unwrap().releasing = true;
+        self.0.closing.store(true, Ordering::Release);
+        self.0.release.wake_all();
+    }
+}
+
+impl Session {
+    fn deliver(&self, mut seen: [u64; VECTORS]) {
+        let bell = &BELLS[self.group];
+        loop {
+            let rings = bell.rings();
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            for (i, last) in seen.iter_mut().enumerate() {
+                let count = PENDING[self.group][i].load(Ordering::Acquire);
+                let delta = count.wrapping_sub(*last);
+                if delta == 0 {
+                    continue;
+                }
+                *last = count;
+                let event = self.irq.lock().active.as_ref().and_then(|a| a.bindings()[i].clone());
+                if let Some(event) = event {
+                    event.signal(delta);
+                }
+            }
+            let _ = bell.wait_after(rings, u64::MAX);
+        }
+    }
+    fn join(&self) {
+        let handle = self.worker.lock().take();
+        if let Some(handle) = handle {
+            self.stop.store(true, Ordering::Release);
+            BELLS[self.group].ring();
+            handle.join();
+        }
+    }
+
+    fn reset(&self) {
+        let mut reset = Reset { session: self, hw: self.hw };
+        let result = Release::run(&mut reset);
+        // Release stops at a failed COMMAND readback. Retire the software
+        // handler even in that case, without attempting another reset.
+        self.join();
+        if let Release::Quarantined(why) = result {
+            BLOCK.lock().finish(result);
+            log::error!(target: "passthrough", "{} quarantined: {why}", self.hw.info.addr);
+        }
+        let mut claims = CLAIMS.lock();
+        let c = claims[self.group].as_mut().unwrap();
+        c.state = result;
+        c.hardware = Some(reset.hw);
+        c.releases += 1;
+        c.releasing = false;
+        c.bound = 0;
+    }
+}
+
+struct Reset<'a> {
+    session: &'a Session,
+    hw: Hardware<'static>,
+}
+impl Function for Reset<'_> {
+    fn stop_dma(&mut self) -> bool {
+        self.hw.stop_dma()
+    }
+    fn disable_irqs(&mut self) -> bool {
+        let mut irq = self.session.irq.lock();
+        let ok = self.session.disable(&mut irq).is_ok() && self.hw.disable_irqs();
+        drop(irq);
+        self.session.join();
+        ok
+    }
+    fn flr(&mut self) -> bool {
+        self.hw.flr()
+    }
+    fn restore_bars(&mut self) -> bool {
+        self.hw.restore_bars()
+    }
+    fn enable_memory(&mut self) -> bool {
+        self.hw.enable_memory()
+    }
+}
+
+impl Device {
+    pub fn bars(&self) -> &[Option<Bar>; 6] {
+        &self.0.hw.info.bars
+    }
+    pub fn irq_info(&self, argsz: u32, index: u32) -> Result<[u32; 4], u32> {
+        let hw = self.0.hw;
+        abi::irq_info(argsz, index, hw.info.caps.find(id::MSI).is_some(), hw.msix.table_size()).ok_or(errno::EINVAL)
+    }
+    pub fn set_irqs(
+        &self,
+        request: irq::SetIrqs,
+        payload: &[u8],
+        resolve: impl FnMut(i32) -> Result<Arc<EventFd>, irq::Error>,
+    ) -> Result<(), u32> {
+        let count = self.irq_info(16, request.index)?[3];
+        let _update = self.0.update.lock();
+        let active = self.0.irq.lock().active.clone();
+        let next = request.prepare(count, active.as_ref(), payload, resolve).map_err(|e| match e {
+            irq::Error::BadFd => errno::EBADF,
+            irq::Error::NotTy => errno::ENOTTY,
+            irq::Error::Fault => errno::EFAULT,
+            irq::Error::Invalid => errno::EINVAL,
+        })?;
+        let mut irq = self.0.irq.lock();
+        match next {
+            None => self.0.disable(&mut irq)?,
+            Some(next) => self.0.bind(&mut irq, request, next)?,
+        }
+        let bound = irq.active.as_ref().map_or(0, |a| a.bindings().iter().flatten().count());
+        drop(irq);
+        CLAIMS.lock()[self.0.group].as_mut().unwrap().bound = bound;
+        Ok(())
+    }
+    fn shadow(&self, bar: u32, off: u64) -> Option<u64> {
+        abi::shadow_offset(self.0.hw.msix, bar, off).map(|delta| self.0.shadow.as_u64() + delta)
+    }
+    /// Resolve a validated BAR page, substituting RAM for the entire
+    /// page of every table and pending-bit entry.
+    pub fn page(&self, pos: u64) -> Option<(PhysFrame, bool)> {
+        let (bar, off) = abi::Region::access(self.bars(), pos, abi::PAGE, true)?;
+        let shadow = self.shadow(bar, off);
+        let Some(Bar::Memory { phys, .. }) = self.bars()[bar as usize] else { return None };
+        Some((PhysFrame::from_u64(shadow.unwrap_or(phys + off))?, shadow.is_some()))
+    }
+    pub fn transfer(&self, pos: u64, bytes: &mut [u8], write: bool) -> Result<(), u32> {
+        let len = bytes.len() as u64;
+        let (index, off) = abi::Region::access(self.bars(), pos, len, false).ok_or(errno::EINVAL)?;
+        let addr = self.0.hw.info.addr;
+        if index == abi::CONFIG {
+            let mut irq = self.0.irq.lock();
+            return with_ecam(|e| {
+                if write {
+                    let value =
+                        irq.filter.write(off as u16, bytes, e.read16(addr, reg::COMMAND)).map_err(|_| errno::EIO)?;
+                    if let Some(value) = value
+                        && !e.raw_write(addr, reg::COMMAND, value)
+                    {
+                        return Err(errno::EIO);
+                    }
+                } else {
+                    let state = match &irq.active {
+                        Some(a) if a.index() == irq::MSIX => IrqState::MsiX { function_mask: false },
+                        Some(a) if a.bindings()[0].is_some() || self.0.msi_maskable() => {
+                            IrqState::Msi(self.0.messages[0])
+                        }
+                        _ => IrqState::Off,
+                    };
+                    irq.filter.read(off as u16, bytes, state, |at| e.read(addr, at));
+                }
+                Ok(())
+            });
+        }
+        let at = if let Some(phys) = self.shadow(index, off) {
+            mm::phys_to_virt(lumen_mm::PhysAddr::new(phys).ok_or(errno::EIO)?)
+        } else {
+            let bar = mapped_bar(addr, index as usize).map_err(|_| errno::EIO)?;
+            bar.virt_of(bar.phys().as_u64() + off, len).ok_or(errno::EIO)?
+        };
+        macro_rules! access {
+            ($t:ty) => {{
+                let ptr = at.as_mut_ptr::<$t>();
+                // SAFETY: Region::access checked width, alignment and extent.
+                // Both the UC mapping and dedicated shadow live for the claim.
+                unsafe {
+                    if write {
+                        ptr.write_volatile(<$t>::from_le_bytes(bytes.try_into().unwrap()));
+                    } else {
+                        bytes.copy_from_slice(&ptr.read_volatile().to_le_bytes());
+                    }
+                }
+            }};
+        }
+        match len {
+            1 => access!(u8),
+            2 => access!(u16),
+            4 => access!(u32),
+            8 => access!(u64),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+/// The whole real table is inside a permanently mapped memory BAR.
+struct Table<'a> {
+    session: &'a Session,
+    base: VirtAddr,
+}
+impl Table<'_> {
+    fn word(&self, index: u16, offset: u64) -> *mut u32 {
+        let entry = self.session.hw.msix.entry_offset(index).expect("validated vector");
+        self.base.as_mut_ptr::<u32>().wrapping_byte_add((entry + offset) as usize)
+    }
+    fn masked(&self, i: u16, mask: bool) {
+        // SAFETY: index is within the checked table and the control
+        // dword is aligned inside a permanently mapped 16-byte entry.
+        unsafe { self.word(i, msix::ENTRY_VECTOR_CONTROL).write_volatile(u32::from(mask)) };
+    }
+}
+
+impl irq::MsixTable for Table<'_> {
+    fn disable_msi(&self) -> bool {
+        self.session.hw.interrupts.msi().is_none_or(|(at, _)| self.session.control(at.into(), 1, 0))
+    }
+    fn control(&self, enable: bool, masked: bool) -> bool {
+        let ctrl = if enable { msix::CONTROL_ENABLE } else { 0 } | if masked { msix::CONTROL_FUNCTION_MASK } else { 0 };
+        self.session.control(
+            u16::from(self.session.hw.msix.offset),
+            msix::CONTROL_ENABLE | msix::CONTROL_FUNCTION_MASK,
+            ctrl,
+        )
+    }
+    fn mask(&self, index: u16) {
+        self.masked(index, true);
+    }
+    fn program_and_verify(&self, index: u16) -> bool {
+        let message = self.session.messages[index as usize];
+        for (offset, value) in message.masked_writes() {
+            // SAFETY: each aligned dword is inside the checked permanent UC table.
+            unsafe { self.word(index, offset).write_volatile(value) };
+        }
+        message.masked_writes().into_iter().all(|(offset, value)| {
+            // SAFETY: read back the same four mapped dwords before unmasking.
+            unsafe { self.word(index, offset).read_volatile() == value }
+        })
+    }
+}
+
+impl Session {
+    fn table(&self) -> Result<Table<'_>, u32> {
+        let cap = self.hw.msix;
+        let bar = mapped_bar(self.hw.info.addr, usize::from(cap.table.bir)).map_err(|_| errno::EIO)?;
+        let base = bar.virt_of(bar.phys().as_u64() + u64::from(cap.table.offset), cap.table_len()).ok_or(errno::EIO)?;
+        Ok(Table { session: self, base })
+    }
+
+    fn control(&self, at: u16, mask: u16, bits: u16) -> bool {
+        let addr = self.hw.info.addr;
+        with_ecam(|e| {
+            let header = e.read(addr, at);
+            let value = msix::with_control(header, ((header >> 16) as u16 & !mask) | bits);
+
+            header != u32::MAX && e.raw_write(addr, at, value) && {
+                let read = e.read16(addr, at + 2);
+                read != u16::MAX && read & mask == bits
+            }
+        })
+    }
+
+    fn disable(&self, irq: &mut Interrupts) -> Result<(), u32> {
+        use irq::MsixTable;
+        let Some(active) = &irq.active else { return Ok(()) };
+        if active.index() == irq::MSIX {
+            let table = self.table()?;
+            for i in 0..active.size() {
+                table.mask(i as u16);
+            }
+            if !table.control(false, true) {
+                for (i, event) in active.bindings().iter().enumerate() {
+                    if event.is_some() {
+                        table.masked(i as u16, false);
+                    }
+                }
+                return Err(errno::EIO);
+            }
+        } else {
+            self.set_msi(Some(active.bindings()[0].is_some()), None)?;
+        }
+        irq.active = None;
+        Ok(())
+    }
+
+    fn bind(&self, irq: &mut Interrupts, r: irq::SetIrqs, next: Bindings) -> Result<(), u32> {
+        let first = irq.active.is_none();
+        if !first && r.count == 0 {
+            return Ok(());
+        }
+        if r.index == irq::MSIX {
+            let table = self.table()?;
+            if first {
+                if !irq::enable_msix(&table, self.hw.msix.table_size(), next.size() as u16) {
+                    return Err(errno::EIO);
+                }
+            } else {
+                for i in r.start..r.start + r.count {
+                    table.masked(i as u16, true);
+                }
+            }
+            irq.active = Some(next);
+            for i in r.start..r.start + r.count {
+                if irq.active.as_ref().unwrap().bindings()[i as usize].is_some() {
+                    table.masked(i as u16, false);
+                }
+            }
+        } else {
+            let bound = next.bindings()[0].is_some();
+            let old = irq.active.replace(next);
+            let previous = old.as_ref().map(|a| a.bindings()[0].is_some());
+            if let Err(e) = self.set_msi(previous, Some(bound)) {
+                irq.active = old;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn msi_maskable(&self) -> bool {
+        self.hw.interrupts.msi().is_some_and(|(_, ctl)| ctl & (1 << 8) != 0)
+    }
+
+    /// None disables the index. Some(false) keeps an unbound slot, masked
+    /// where possible and otherwise with Enable clear. A live-to-live swap
+    /// has no hardware effects.
+    fn set_msi(&self, old: Option<bool>, next: Option<bool>) -> Result<(), u32> {
+        if old == next {
+            return Ok(());
+        }
+        let first = old.is_none();
+        let addr = self.hw.info.addr;
+        let (at, ctl) = self.hw.interrupts.msi().ok_or(errno::EINVAL)?;
+        let at = u16::from(at);
+        let wide = ctl & 128 != 0;
+        let data = at + if wide { 12 } else { 8 };
+        let mask = data + 4;
+        let pvm = self.msi_maskable();
+        let set_mask = |on: bool| {
+            with_ecam(|e| {
+                let old = e.read(addr, mask);
+                e.raw_write(addr, mask, (old & !1) | u32::from(on)) && e.read(addr, mask) & 1 == u32::from(on)
+            })
+        };
+        if pvm
+            && !first
+            && let Some(bound) = next
+        {
+            if !set_mask(!bound) {
+                set_mask(bound);
+                return Err(errno::EIO);
+            }
+            return Ok(());
+        }
+        if first && !self.control(at, 0x71, 0) {
+            return Err(errno::EIO);
+        }
+        if pvm && !set_mask(true) {
+            return Err(errno::EIO);
+        }
+        if first {
+            let msg = self.messages[0];
+            if !with_ecam(|e| {
+                let old = e.read(addr, data);
+                e.raw_write(addr, at + 4, msg.address as u32)
+                    && (!wide || e.raw_write(addr, at + 8, (msg.address >> 32) as u32))
+                    && e.raw_write(addr, data, (old & 0xffff0000) | msg.data)
+                    && e.read(addr, at + 4) == msg.address as u32
+                    && (!wide || e.read(addr, at + 8) == (msg.address >> 32) as u32)
+                    && e.read16(addr, data) == msg.data as u16
+            }) {
+                return Err(errno::EIO);
+            }
+        }
+        let enabled = |slot: Option<bool>| u16::from(slot.is_some_and(|bound| pvm || bound));
+        if !self.control(at, 0x71, enabled(next)) || (next == Some(true) && pvm && !set_mask(false)) {
+            self.control(at, 0x71, enabled(old));
+            if pvm {
+                set_mask(old != Some(true));
+            }
+            return Err(errno::EIO);
+        }
+        Ok(())
+    }
+}
+
+/// Supply one CPU-only page on the ktest boot, where no PCI device can
+/// address it. Only a returned lease may be reclaimed after the test.
+#[cfg(feature = "ktest")]
+pub(crate) fn with_test_block(test: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    let page = DmaRun::cpu_alloc(1).map_err(|_| "test block")?;
+    if CLAIMS.lock().iter().any(Option::is_some) {
+        return Err("test requires a boot without PCI passthrough");
+    }
+    {
+        let mut block = BLOCK.lock();
+        if !matches!(*block, Block::Missing) {
+            return Err("existing DMA reservation");
+        }
+        *block = Block::Free(page);
+    }
+    let result = test();
+    let page = {
+        let mut block = BLOCK.lock();
+        if !matches!(*block, Block::Free(_)) {
+            return Err("test left a DMA holder");
+        }
+        core::mem::replace(&mut *block, Block::Missing)
+    };
+    drop(page);
+    result
+}

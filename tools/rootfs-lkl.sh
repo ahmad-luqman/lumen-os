@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage only the LKL programs in an isolated Alpine image (#732).
+# Stage the LKL programs and the VFIO probe in an isolated Alpine image.
 set -euo pipefail
 umask 022
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,6 +14,7 @@ trap 'chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"' EXIT
 stage_minirootfs
 set_mount_modes
 lumen_py lkl/lock.py stage "$STAGE/opt/lkl"
+install -m 0755 build/lkl/vfio-probe "$STAGE/opt/lkl/vfio-probe"
 read_image_size
 tools/ext4-image.sh "$STAGE" build/alpine-lkl.ext4 "$IMAGE_NAME" \
     4c756d65-6e2d-4c4b-8000-000000000001 "${SIZE_MIB}M" "$INODES"
