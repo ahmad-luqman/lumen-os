@@ -26,7 +26,7 @@ use lumen_vfs::{InodeType, OpenFlags, VfsCacheOps, VfsInode, VfsLock, WriteShape
 
 // A positional transfer's checks come in Linux's order (`ksys_pread64`,
 // `vfs_read`; `pwrite64` the same, without the last):
-// 1. a negative offset: `EINVAL`, before the fd is looked up;
+// 1. a negative offset: `EINVAL`, except that VFIO checks authority first;
 // 2. the fd not open, or `O_PATH`: `EBADF`;
 // 3. no position (a terminal, FIFO or socket): `ESPIPE`;
 // 4. the wrong access mode: `EBADF`;
@@ -34,20 +34,22 @@ use lumen_vfs::{InodeType, OpenFlags, VfsCacheOps, VfsInode, VfsLock, WriteShape
 // 6. the end past `i64::MAX`: `EINVAL`;
 // 7. a directory (`pread64`): `EISDIR`, even for 0 bytes.
 
-/// `EINVAL` for an offset negative as an `loff_t`: checked before the fd.
+/// `EINVAL` for an offset negative as an `loff_t`.
 fn nonnegative(offset: u64) -> Result<u64, u32> {
     if offset > i64::MAX as u64 { Err(errno::EINVAL) } else { Ok(offset) }
 }
 
 /// The open file on `fd` for a positional transfer: `EBADF` if it isn't
 /// open or is `O_PATH`, `ESPIPE` if it has no position (a terminal, pipe,
-/// FIFO, socket, or anonymous inode). Before the access mode's check, so
+/// FIFO, socket, or anonymous inode other than a VFIO device).
+/// This check precedes the access mode check, so
 /// a `pread64` on the write-only fd 1 is `ESPIPE`, not `EBADF`.
 fn positional_file(fd: Fd) -> Result<IoFile, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
     if file.inode().is_tty()
-        || matches!(file.inode().inode_type(), InodeType::Fifo | InodeType::Socket | InodeType::Anon)
+        || matches!(file.inode().inode_type(), InodeType::Fifo | InodeType::Socket)
+        || (file.inode().inode_type() == InodeType::Anon && !file.is_vfio())
     {
         return Err(errno::ESPIPE);
     }
@@ -79,8 +81,16 @@ pub(super) fn sys_pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> u64 
 }
 
 fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
+    let file = positional_file(fd);
+    if let Ok(file) = &file
+        && let Some(vfio) = file.vfio()
+    {
+        let n = vfio.transfer(offset, buf.addr(), count, false)?;
+        crate::vfs::inotify::notify_fd(file, lumen_inotify::IN_ACCESS);
+        return Ok(n);
+    }
     let pos = nonnegative(offset)?;
-    let file = positional_file(fd)?;
+    let file = file?;
     file.require_readable().map_err(vfs)?;
     // Linux v6.12 `fs/nsfs.c`: `nsfs` has no `llseek`, so `do_dentry_open`
     // clears only `FMODE_LSEEK` and keeps `FMODE_PREAD`; `vfs_read` then
@@ -139,8 +149,16 @@ pub(super) fn sys_pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> u64
 }
 
 fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
+    let file = positional_file(fd);
+    if let Ok(file) = &file
+        && let Some(vfio) = file.vfio()
+    {
+        let n = vfio.transfer(offset, buf.addr(), count, true)?;
+        crate::vfs::inotify::notify_fd(file, lumen_inotify::IN_MODIFY);
+        return Ok(n);
+    }
     let pos = nonnegative(offset)?;
-    let file = positional_file(fd)?;
+    let file = file?;
     // Linux v6.12 `fs/proc/base.c::comm_open` (`seq_open`) clears `FMODE_PWRITE`,
     // so positional writes to single-shot control files return `-ESPIPE`.
     if matches!(file.inode().write_shape(), WriteShape::SingleShot { .. }) {

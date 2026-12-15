@@ -512,6 +512,8 @@ pub fn prot_from_linux(raw: u64) -> Option<Prot> {
 pub struct DevicePage {
     pub phys: PhysFrame,
     pub cache: Cache,
+    /// Only a BAR may substitute WB RAM for a hardware page.
+    pub msix_shadow: bool,
 }
 
 /// A kernel object (PCI BAR, passthrough DMA block, or MSI-X shadow) whose
@@ -531,7 +533,8 @@ pub struct DevicePage {
 ///
 /// The kind is fixed. `page_at` is pure: the same offset always yields the
 /// same result, including physical frame and cache type. All aliases must
-/// agree with the kind: UC for BARs, WB for DMA and MSI-X shadow memory.
+/// agree on the cache type. BAR pages use UC except for dedicated RAM
+/// reported by `DevicePage::msix_shadow`. Shadow and DMA pages use WB.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
 pub unsafe trait DeviceObject: Send + Sync {
     /// Mapping kind recorded in `lumen_vm::Backing::Device`.
@@ -563,13 +566,20 @@ fn device_pages(
     offsets: core::ops::Range<u64>,
     mut lookup: impl FnMut(u64) -> Option<DevicePage>,
 ) -> Result<Vec<DevicePage>, UserVmError> {
-    let cache = if kind.is_uncached() { Cache::Uncached } else { Cache::WriteBack };
     let mut pages = Vec::new();
     pages
         .try_reserve_exact(((offsets.end - offsets.start) / PAGE_SIZE) as usize)
         .map_err(|_| UserVmError::OutOfMemory)?;
     for offset in offsets.step_by(PAGE_SIZE as usize) {
-        let page = lookup(offset).filter(|page| page.cache == cache).ok_or(UserVmError::InvalidArg)?;
+        let page = lookup(offset).ok_or(UserVmError::InvalidArg)?;
+        let expected = match (kind, page.msix_shadow) {
+            (DeviceKind::Bar, false) => Cache::Uncached,
+            (DeviceKind::Bar, true) | (_, false) => Cache::WriteBack,
+            (_, true) => return Err(UserVmError::InvalidArg),
+        };
+        if page.cache != expected {
+            return Err(UserVmError::InvalidArg);
+        }
         pages.push(page);
     }
     Ok(pages)
@@ -2712,7 +2722,7 @@ impl AddressSpace {
         handle: &DeviceHandle,
         offset: u64,
     ) -> Result<u64, UserVmError> {
-        self.mmap_device_with_limits(place, len, prot, handle, offset, VmLimits::UNLIMITED)
+        self.mmap_device_with_limits(place, len, prot, handle, offset, VmLimits::UNLIMITED, MapLock::UNLIMITED)
     }
 
     /// Eagerly map `[offset, offset + aligned_len)` of the registered device
@@ -2725,6 +2735,7 @@ impl AddressSpace {
     /// registry entry. Page lookup and table allocation precede displacement,
     /// so failure preserves a fixed target. MCL_FUTURE leaves these VMAs unlocked.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+    #[allow(clippy::too_many_arguments)]
     pub fn mmap_device_with_limits(
         &self,
         place: MapPlace,
@@ -2733,6 +2744,7 @@ impl AddressSpace {
         handle: &DeviceHandle,
         offset: u64,
         limits: VmLimits,
+        lock: MapLock,
     ) -> Result<u64, UserVmError> {
         if len == 0 {
             return Err(UserVmError::InvalidArg);
@@ -2762,7 +2774,18 @@ impl AddressSpace {
             return Err(UserVmError::OutOfMemory);
         }
         let stack = inner.stack_bounds();
-        // Device mappings skip `MCL_FUTURE` (`inner.lock_future`): never locked or counted.
+        // Check the rounded request against existing locks before any
+        // fixed replacement. Device VMAs themselves never add to VmLck.
+        if kind == DeviceKind::Bar {
+            if lock.requested && lock.limit == 0 {
+                return Err(UserVmError::LockPermission);
+            }
+            if (lock.requested || inner.lock_future)
+                && inner.vmas.locked_bytes().saturating_add(aligned_len) > lock.limit
+            {
+                return Err(UserVmError::LockedLimit);
+            }
+        }
         let mapped =
             inner.vmas.map_with_limits_prepared(place, aligned_len, prot, backing, limits, stack, |start, end| {
                 // SAFETY: Lock 1 excludes lower-half writers. Placement validated
@@ -10437,8 +10460,22 @@ crate::ktest!(
 );
 
 #[cfg(feature = "ktest")]
+pub(crate) use device_ktest_helpers::reserve_test_bar;
+
+#[cfg(feature = "ktest")]
 mod device_ktest_helpers {
     use super::*;
+
+    // Tests run serially and need at most one live BAR. Take the run out of
+    // the slot while in use so cache switches can yield without the lock.
+    static FREE_BAR: SpinLock<Result<Option<PhysFrame>, &'static str>> = SpinLock::new(Err("test BAR not reserved"));
+
+    /// Called once before any ktest can fragment the frame allocator.
+    pub(crate) fn reserve_test_bar() {
+        *FREE_BAR.lock() = frame::alloc_contiguous(paging::TEST_BAR_FRAMES, paging::TEST_BAR_FRAMES)
+            .map(Some)
+            .ok_or("cannot reserve aligned 2 MiB test BAR");
+    }
 
     /// A RAM-backed device. A BAR owns a full aligned HHDM leaf, even
     /// when only a few of its pages are exposed to userspace.
@@ -10475,19 +10512,20 @@ mod device_ktest_helpers {
         ) -> Result<TestDeviceParts, &'static str> {
             assert!((1..=paging::TEST_BAR_FRAMES).contains(&pages));
             assert!(lumen_vm::is_page_aligned(offset) && offset.checked_add(pages as u64 * PAGE_SIZE).is_some());
-            let first = if kind.is_uncached() {
-                frame::alloc_contiguous(paging::TEST_BAR_FRAMES, paging::TEST_BAR_FRAMES)
+            let (first, count) = if kind.is_uncached() {
+                let first = FREE_BAR.lock().as_mut().map_err(|e| *e)?.take().ok_or("test BAR already in use")?;
+                (first, paging::TEST_BAR_FRAMES)
             } else {
-                frame::alloc_contiguous(pages, 1)
-            }
-            .ok_or("out of frames for TestDeviceObject")?;
+                let first = frame::alloc_contiguous(pages, 1).ok_or("out of frames for TestDeviceObject")?;
+                (first, pages)
+            };
             // SAFETY: this private run is mapped only through the writable
             // HHDM. A BAR owns a whole aligned 2 MiB run for the cache switch.
             unsafe {
                 core::ptr::write_bytes(
                     crate::mm::phys_to_virt(first.start()).as_mut_ptr::<u8>(),
                     0,
-                    pages * PAGE_SIZE as usize,
+                    count * PAGE_SIZE as usize,
                 );
                 if kind.is_uncached() {
                     paging::set_test_bar_uncached(first, true);
@@ -10529,7 +10567,7 @@ mod device_ktest_helpers {
             }
             let phys = self.first.checked_add(offset.checked_sub(self.offset)? / PAGE_SIZE)?;
             let cache = if self.kind.is_uncached() { Cache::Uncached } else { Cache::WriteBack };
-            Some(DevicePage { phys, cache })
+            Some(DevicePage { phys, cache, msix_shadow: false })
         }
 
         fn max_prot(&self) -> Prot {
@@ -10545,16 +10583,14 @@ mod device_ktest_helpers {
                     release_order::record(self.first.as_u64() + i as u64 * PAGE_SIZE, release_order::Step::Released);
                 }
             }
-            // SAFETY: all user mappings and translations are gone. Restore
-            // the direct map before returning the entire original allocation.
-            unsafe {
-                let count = if self.kind.is_uncached() {
-                    paging::set_test_bar_uncached(self.first, false);
-                    paging::TEST_BAR_FRAMES
-                } else {
-                    self.pages
-                };
-                frame::free_contiguous(self.first, count).expect("owned device run");
+            if self.kind.is_uncached() {
+                // SAFETY: all user translations are gone. We still own the
+                // entire aligned run until the HHDM is back to WB on every CPU.
+                unsafe { paging::set_test_bar_uncached(self.first, false) };
+                assert!(FREE_BAR.lock().as_mut().expect("reserved BAR").replace(self.first).is_none());
+            } else {
+                // SAFETY: all mappings are gone and this is the original WB allocation.
+                unsafe { frame::free_contiguous(self.first, self.pages) }.expect("owned device run");
             }
             self.dropped.store(true, Ordering::Release);
         }
@@ -10933,15 +10969,28 @@ crate::ktest!(
         kassert!(!wb_dropped.load(Ordering::Acquire));
         kassert_eq!(frame::free_frames(), free_before);
 
+        // SAFETY: both user spaces have been torn down. The live UC
+        // object owns the whole aligned run, including its final page.
+        let tail = crate::mm::phys_to_virt(uc_frames[0].start())
+            .as_mut_ptr::<u8>()
+            .wrapping_add(paging::TEST_BAR_FRAMES * PAGE_SIZE as usize - 1);
+        // SAFETY: the run remains exclusively owned until drop below.
+        unsafe { tail.write_volatile(0xa5) };
         drop(uc);
         drop(wb);
         kassert!(uc_dropped.load(Ordering::Acquire));
         kassert!(wb_dropped.load(Ordering::Acquire));
-        kassert_eq!(frame::free_frames(), free_before + paging::TEST_BAR_FRAMES + wb_frames.len());
-        for f in uc_frames {
+        // Only the WB allocation returns to the allocator. The BAR stays reserved.
+        kassert_eq!(frame::free_frames(), free_before + wb_frames.len());
+        for &f in &uc_frames {
+            kassert!(frame::is_allocated(f));
             let alias = paging::walk(crate::mm::phys_to_virt(f.start())).mapping().ok_or("missing HHDM alias")?;
             kassert_eq!(alias.cache(), Some(Cache::WriteBack));
         }
+        let (_bar, _, reused) = TestDeviceObject::new(2, DeviceKind::Bar, rw, false)?;
+        kassert_eq!(reused, uc_frames);
+        // SAFETY: the same run is again exclusively held with a UC alias.
+        kassert_eq!(unsafe { tail.read_volatile() }, 0);
         Ok(())
     }
 );
@@ -11545,8 +11594,18 @@ crate::ktest!(
             current_process()
                 .rlimit(RlimitKind::Memlock, Some(Rlimit::new(PAGE_SIZE, u64::MAX).unwrap()))
                 .map_err(|_| "set memlock")?;
-            kassert_eq!(syscall(general::__NR_setuid, 1000, 0, 0, 0, 0), 0);
-            kassert!(!crate::vfs::cred::current().capable(lumen_cred::CAP_IPC_LOCK));
+            current_process()
+                .update_creds(|c| {
+                    let caps = c.caps();
+                    let effective = caps.effective & !(1 << lumen_cred::CAP_IPC_LOCK);
+                    let reduced = c.capset(effective, caps.permitted, caps.inheritable).map_err(|_| errno::EINVAL)?;
+                    Ok((reduced, ()))
+                })
+                .map_err(|_| "drop effective CAP_IPC_LOCK")?;
+            let creds = crate::vfs::cred::current();
+            kassert_eq!(creds.uids().effective, 0);
+            kassert!(creds.capable(lumen_cred::CAP_SYS_RAWIO));
+            kassert!(!creds.capable(lumen_cred::CAP_IPC_LOCK));
             kassert_eq!(syscall(general::__NR_mlock, base, 3 * PAGE_SIZE, 0, 0, 0), neg(errno::ENOMEM));
             kassert_eq!(syscall(general::__NR_mlock, base, PAGE_SIZE, 0, 0, 0), 0);
             kassert_eq!(space.vm_status().locked_bytes, 0);

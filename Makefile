@@ -496,5 +496,9 @@ deps-lkl: ## Fetch and verify the LKL release pinned in tools/lkl.lock
 lkl-build: ## Rebuild the LKL release locally in the pinned Linux Docker image
 	$(LKL_LOCK) build
 
-rootfs-lkl: ## Stage the four LKL programs in build/alpine-lkl.ext4
+$(BUILD)/lkl/vfio-probe: tools/linux-ld/vfio-probe.c
+	@mkdir -p $(BUILD)/lkl
+	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
+
+rootfs-lkl: $(BUILD)/lkl/vfio-probe ## Stage LKL and the VFIO probe in build/alpine-lkl.ext4
 	bash tools/rootfs-lkl.sh

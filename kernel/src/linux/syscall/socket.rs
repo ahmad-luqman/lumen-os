@@ -377,7 +377,11 @@ fn parse_send_cmsgs(
                     return Err(errno::EINVAL);
                 }
                 for raw_fd in fds {
-                    rights.push(InFlightFile::from_fd(raw_fd)?);
+                    let right = InFlightFile::from_fd(raw_fd)?;
+                    if right.file().is_vfio() {
+                        return Err(errno::EPERM);
+                    }
+                    rights.push(right);
                 }
             }
             SCM_CREDENTIALS => {

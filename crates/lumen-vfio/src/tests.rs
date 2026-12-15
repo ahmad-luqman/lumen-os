@@ -71,6 +71,7 @@ fn interrupt_capabilities_fit_conventional_config() {
             assert!(InterruptCaps::new(Some((bad, control)), None).is_none());
         }
         let caps = InterruptCaps::new(Some((last, control)), None).unwrap();
+        assert_eq!(caps.msi(), Some((last, control)));
         let mut f = ConfigFilter::new([0; 6], &[None; 6], caps);
         assert_eq!(read(&mut f, 0x100, 0x10001, IrqState::Off), 0x10001);
     }
@@ -199,27 +200,30 @@ fn irq_validation_edges() {
         assert_eq!(request.prepare(n, None, &fds(&[3]), Ok), Err(Error::Invalid));
     }
     assert_eq!(BIND.prepare(8, None, &fds(&[0; 2]), Ok), Err(Error::Fault));
-    let active = SetIrqs { start: 5, ..BIND }.prepare(65, None, &fds(&[0; 3]), Ok).unwrap().unwrap();
+    let active = SetIrqs { start: 5, ..BIND }.prepare(65, None, &fds(&[0; 3]), Ok).unwrap().unwrap().into_active();
     assert_eq!((active.index(), active.size()), (2, 8));
     for req in [SetIrqs { argsz: 19, ..OFF }, SetIrqs { index: 1, ..OFF }] {
-        assert_eq!(req.prepare(8, Some(&active), &[], Ok), Err(Error::Invalid));
+        assert_eq!(req.prepare(8, Some(active.clone()), &[], Ok), Err(Error::Invalid));
     }
-    assert_eq!(SetIrqs { start: 4, ..OFF }.prepare(4, Some(&active), &[], Ok), Err(Error::Invalid));
-    assert_eq!(SetIrqs { start: 8, ..OFF }.prepare(8, Some(&active), &[], Ok), Err(Error::Invalid));
-    assert_eq!(SetIrqs { start: 8, ..OFF }.prepare(65, Some(&active), &[], Ok), Err(Error::Invalid));
-    assert_eq!(SetIrqs { start: 7, ..OFF }.prepare(8, Some(&active), &[], Ok), Ok(None));
+    assert_eq!(SetIrqs { start: 4, ..OFF }.prepare(4, Some(active.clone()), &[], Ok), Err(Error::Invalid));
+    assert_eq!(SetIrqs { start: 8, ..OFF }.prepare(8, Some(active.clone()), &[], Ok), Err(Error::Invalid));
+    assert_eq!(SetIrqs { start: 8, ..OFF }.prepare(65, Some(active.clone()), &[], Ok), Err(Error::Invalid));
+    assert_eq!(SetIrqs { start: 7, ..OFF }.prepare(8, Some(active.clone()), &[], Ok), Ok(None));
 }
 
 #[test]
 fn irq_payload_follows_header_and_precedes_dispatch() {
+    let two = SetIrqs { flags: MASK | DATA_BOOL, argsz: 22, count: 2, ..BIND };
+    assert_eq!(two.prepare(8, None, &[0], Ok), Err(Error::Fault));
+    assert_eq!(two.prepare(8, None, &[0; 2], Ok), Err(Error::NotTy));
     let empty = SetIrqs { argsz: 20, count: 0, ..BIND };
-    let a = empty.prepare(8, None, &[], Ok).unwrap().unwrap();
+    let a = empty.prepare(8, None, &[], Ok).unwrap().unwrap().into_active();
     assert_eq!((a.index(), a.size()), (2, 2));
     assert_eq!(a.bindings(), &[None; 8]);
     let one = SetIrqs { argsz: 24, count: 1, ..BIND };
     for r in [one, SetIrqs { index: 1, start: 0, ..one }] {
-        assert_eq!(r.prepare(8, Some(&a), &[0; 3], Ok), Err(Error::Fault));
-        assert_eq!(r.prepare(8, Some(&a), &[0; 4], Ok), Err(Error::Invalid));
+        assert_eq!(r.prepare(8, Some(a.clone()), &[0; 3], Ok), Err(Error::Fault));
+        assert_eq!(r.prepare(8, Some(a.clone()), &[0; 4], Ok), Err(Error::Invalid));
     }
     for action in [MASK, UNMASK] {
         for (data, bytes) in [(DATA_EVENTFD, 4), (DATA_BOOL, 1)] {
@@ -238,41 +242,50 @@ fn msi_binds_fd_zero_and_only_vector_zero() {
     let zero = 0i32.to_le_bytes();
     assert_eq!(r.prepare(0, None, &zero, Ok), Err(Error::Invalid));
     assert_eq!(SetIrqs { start: 1, ..r }.prepare(4, None, &zero, Ok), Err(Error::Invalid));
-    let a = r.prepare(4, None, &zero, |fd| Ok(fd + 42)).unwrap().unwrap();
+    let a = r.prepare(4, None, &zero, |fd| Ok(fd + 42)).unwrap().unwrap().into_active();
     assert_eq!((a.index(), a.size()), (1, 1));
     assert_eq!(a.bindings()[0], Some(42));
-    let b = r.prepare(4, Some(&a), &7i32.to_le_bytes(), Ok).unwrap().unwrap();
+    let b = r.prepare(4, Some(a), &7i32.to_le_bytes(), Ok).unwrap().unwrap().into_active();
     assert_eq!(b.bindings()[0], Some(7));
 }
 
 #[test]
 fn irq_holes_noresize_and_atomic_rebind() {
-    let a = BIND.prepare(8, None, &fds(&[10, -1, 12]), Ok).unwrap().unwrap();
+    let a = BIND.prepare(8, None, &fds(&[10, -1, 12]), Ok).unwrap().unwrap().into_active();
     assert_eq!(a.size(), 5);
     assert_eq!(a.bindings(), &[None, None, Some(10), None, Some(12), None, None, None]);
     let one = SetIrqs { start: 3, count: 1, ..BIND };
-    let b = one.prepare(8, Some(&a), &fds(&[11]), Ok).unwrap().unwrap();
+    let b = one.prepare(8, Some(a.clone()), &fds(&[11]), Ok).unwrap().unwrap().into_active();
     assert_eq!(&b.bindings()[2..5], &[Some(10), Some(11), Some(12)]);
     for fd in [-1, -2, i32::MIN] {
-        assert_eq!(one.prepare(8, Some(&b), &fds(&[fd]), |_| panic!()), Ok(Some(a.clone())));
+        assert_eq!(
+            one.prepare(8, Some(b.clone()), &fds(&[fd]), |_| panic!()).map(|v| v.map(Prepared::into_active)),
+            Ok(Some(a.clone()))
+        );
     }
     let noop = SetIrqs { argsz: 20, count: 0, start: 7, ..one };
-    assert_eq!(noop.prepare(8, Some(&b), &[], |_| panic!()), Ok(Some(b.clone())));
-    assert_eq!(SetIrqs { index: 1, start: 0, ..noop }.prepare(1, Some(&b), &[], Ok), Err(Error::Invalid));
-    assert_eq!(SetIrqs { start: 7, ..OFF }.prepare(8, Some(&b), &[], Ok), Ok(None));
+    assert_eq!(
+        noop.prepare(8, Some(b.clone()), &[], |_| panic!()).map(|v| v.map(Prepared::into_active)),
+        Ok(Some(b.clone()))
+    );
+    assert_eq!(SetIrqs { index: 1, start: 0, ..noop }.prepare(1, Some(b.clone()), &[], Ok), Err(Error::Invalid));
+    assert_eq!(SetIrqs { start: 7, ..OFF }.prepare(8, Some(b.clone()), &[], Ok), Ok(None));
     for err in [Error::BadFd, Error::Invalid] {
-        assert_eq!(BIND.prepare(8, Some(&b), &fds(&[1, 2, 3]), |fd| if fd == 3 { Err(err) } else { Ok(fd) }), Err(err));
+        assert_eq!(
+            BIND.prepare(8, Some(b.clone()), &fds(&[1, 2, 3]), |fd| if fd == 3 { Err(err) } else { Ok(fd) }),
+            Err(err)
+        );
         assert_eq!(&b.bindings()[2..5], &[Some(10), Some(11), Some(12)]);
     }
     let msi = SetIrqs { index: 1, start: 0, ..one };
     for r in [msi, SetIrqs { start: 5, ..one }] {
-        assert_eq!(r.prepare(8, Some(&b), &fds(&[1]), Ok), Err(Error::Invalid))
+        assert_eq!(r.prepare(8, Some(b.clone()), &fds(&[1]), Ok), Err(Error::Invalid))
     }
-    let off = OFF.prepare(8, Some(&b), &[], Ok).unwrap();
+    let off = OFF.prepare(8, Some(b), &[], Ok).unwrap().map(Prepared::into_active);
     assert_eq!(off, None);
-    let larger = SetIrqs { start: 5, ..one }.prepare(8, off.as_ref(), &fds(&[2]), Ok).unwrap().unwrap();
+    let larger = SetIrqs { start: 5, ..one }.prepare(8, off.clone(), &fds(&[2]), Ok).unwrap().unwrap().into_active();
     assert_eq!(larger.size(), 6);
-    assert_eq!(msi.prepare(1, off.as_ref(), &fds(&[1]), Ok).unwrap().unwrap().size(), 1);
+    assert_eq!(msi.prepare(1, off, &fds(&[1]), Ok).unwrap().unwrap().active().size(), 1);
 }
 
 #[test]

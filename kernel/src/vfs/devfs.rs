@@ -7,7 +7,8 @@
 //! (`lumen_vfs::fixed_namespace_ops!`; a divergence: devtmpfs takes these
 //! from root, and Linux never answers `-EROFS` on an `rw` mount), and so
 //! does a metadata change on `/dev` or its mountpoint directories (a
-//! divergence too: devtmpfs takes those). A character node's setters take `chmod`,
+//! divergence too: devtmpfs takes those). VFIO nodes keep their root-only
+//! permissions. Other character nodes take `chmod`,
 //! `chown` and `utimensat` and keep the new mode, owner and times in
 //! memory until reboot, as devtmpfs does, on any instance's node (#293).
 //! `random` and `urandom` read from `crate::rng` and return `-EAGAIN` while
@@ -41,6 +42,7 @@ enum DevKind {
     Console,
     Ptmx,
     MountDir,
+    Vfio(Option<usize>),
 }
 
 impl DevKind {
@@ -59,6 +61,8 @@ impl DevKind {
             Self::Tty => DevId::makedev(5, 0),
             Self::Console => DevId::makedev(5, 1),
             Self::Ptmx => DevId::makedev(5, 2),
+            Self::Vfio(None) => DevId::makedev(10, 196),
+            Self::Vfio(Some(i)) => DevId::makedev(241, i as u32),
         }
     }
 
@@ -66,6 +70,7 @@ impl DevKind {
         match self {
             Self::Root | Self::MountDir => 0o755,
             Self::Console => 0o620,
+            Self::Vfio(_) => 0o600,
             Self::Full | Self::Null | Self::Zero | Self::Random | Self::Urandom | Self::Tty | Self::Ptmx => 0o666,
         }
     }
@@ -112,7 +117,7 @@ impl Devfs {
     fn selected(dev: DevId, selected: Option<&[u8]>) -> Arc<Self> {
         let now = time::realtime_timespec();
         let root = Arc::new_cyclic(|root_weak| {
-            let mk_dev = |ino: u64, kind: DevKind| -> Arc<DevfsInode> {
+            let make = |parent: &Weak<DevfsInode>, ino: u64, kind: DevKind| -> Arc<DevfsInode> {
                 Arc::new_cyclic(|w| DevfsInode {
                     lock_id: next_lock_id(),
                     dev,
@@ -120,12 +125,13 @@ impl Devfs {
                     kind,
                     meta: SleepMutex::new(DevfsMeta::new(kind, now)),
                     self_weak: Weak::clone(w),
-                    parent: Weak::clone(root_weak),
+                    parent: Weak::clone(parent),
                     open_count: AtomicU32::new(0),
                     nodes: Vec::new(),
                     locks: SleepMutex::new(AdvisoryLocks::new()),
                 })
             };
+            let mk_dev = |ino, kind| make(root_weak, ino, kind);
             let mut entries = alloc::vec![
                 ("console", mk_dev(7, DevKind::Console)),
                 ("null", mk_dev(2, DevKind::Null)),
@@ -141,6 +147,36 @@ impl Devfs {
             entries.retain(|(name, _)| {
                 selected.map_or(*name != "full", |list| list.split(|b| *b == b',').any(|n| n == name.as_bytes()))
             });
+            let groups = crate::pci::passthrough::groups();
+            if selected.is_none()
+                && groups.contains(&true)
+                && !process::try_current_thread()
+                    .is_some_and(|thread| thread.process().sandboxed.load(Ordering::Acquire))
+            {
+                let dir = Arc::new_cyclic(|weak| {
+                    let mut nodes = Vec::new();
+                    let names = ["noiommu-0", "noiommu-1", "noiommu-2", "noiommu-3"];
+                    for (i, present) in groups.into_iter().enumerate() {
+                        if present {
+                            nodes.push((names[i], make(weak, 14 + i as u64, DevKind::Vfio(Some(i)))));
+                        }
+                    }
+                    nodes.push(("vfio", make(weak, 13, DevKind::Vfio(None))));
+                    DevfsInode {
+                        lock_id: next_lock_id(),
+                        dev,
+                        ino: 12,
+                        kind: DevKind::MountDir,
+                        meta: SleepMutex::new(DevfsMeta::new(DevKind::MountDir, now)),
+                        self_weak: weak.clone(),
+                        parent: root_weak.clone(),
+                        open_count: AtomicU32::new(0),
+                        nodes,
+                        locks: SleepMutex::new(AdvisoryLocks::new()),
+                    }
+                });
+                entries.push(("vfio", dir));
+            }
             entries.sort_by_key(|(name, _)| *name);
             DevfsInode {
                 lock_id: next_lock_id(),
@@ -219,17 +255,20 @@ pub struct DevfsInode {
 }
 
 impl DevfsInode {
-    /// The metadata, held for a change: a character node's, as Linux's
-    /// devtmpfs takes `chmod`, `chown` and `utimensat` on its nodes. `/dev`
-    /// itself is `-EROFS` (a divergence: devtmpfs takes these on `/dev`
-    /// too), and this is the only refusal: the mount is writable (#301), so
-    /// the syscall layer's `writable_mount` lets every devfs inode through,
-    /// and `vfstest chmod` calls the setters directly.
+    /// The writable mount permits metadata changes to ordinary character
+    /// devices. Directories and the root-only VFIO nodes stay fixed.
     fn changeable_meta(&self) -> Result<SleepMutexGuard<'_, DevfsMeta>, VfsError> {
-        if self.kind.is_dir() {
+        if self.kind.is_dir() || matches!(self.kind, DevKind::Vfio(_)) {
             return Err(VfsError::RoFs);
         }
         Ok(self.meta.lock())
+    }
+}
+
+pub(crate) fn vfio_node(inode: &dyn VfsInode) -> Option<Option<usize>> {
+    match inode.as_any()?.downcast_ref::<DevfsInode>()?.kind {
+        DevKind::Vfio(index) => Some(index),
+        _ => None,
     }
 }
 
@@ -384,6 +423,7 @@ impl VfsInode for DevfsInode {
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         match self.kind {
             DevKind::Root | DevKind::MountDir => Err(VfsError::IsDir),
+            DevKind::Vfio(_) => Err(VfsError::Inval),
             DevKind::Ptmx => Err(VfsError::Io),
             DevKind::Null => Ok(0),
             DevKind::Full | DevKind::Zero => {
@@ -413,6 +453,7 @@ impl VfsInode for DevfsInode {
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         match self.kind {
             DevKind::Root | DevKind::MountDir => Err(VfsError::IsDir),
+            DevKind::Vfio(_) => Err(VfsError::Inval),
             DevKind::Ptmx => Err(VfsError::Io),
             DevKind::Null | DevKind::Zero | DevKind::Random | DevKind::Urandom => Ok(buf.len()),
             DevKind::Full => Err(VfsError::NoSpc),

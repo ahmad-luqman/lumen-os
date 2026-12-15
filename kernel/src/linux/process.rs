@@ -196,6 +196,7 @@ impl Pollable for TtyPoll {
 ///
 /// B5 (`epoll`) appends its variant to [`AnonObj`].
 enum FileObj {
+    Vfio(SpinLock<Option<Arc<crate::vfs::vfio::File>>>),
     ProcSeq(crate::vfs::procfs::ReadSequence),
     Pipe(PipePoll),
     Tty(TtyPoll),
@@ -257,7 +258,38 @@ impl KernelFile {
 
     /// Wrap an already-checked VFS open (`open_inode_guarded`).
     pub fn from_opened(opened: lumen_vfs::Opened) -> Result<Self, VfsError> {
-        Ok(Self::from_open_file(OpenFile::from_opened(opened)?))
+        let mut file = Self::from_open_file(OpenFile::from_opened(opened)?);
+        if let Some(index) = crate::vfs::devfs::vfio_node(&**file.inode()) {
+            // O_PATH holds only the name. Keep the exec and SCM_RIGHTS
+            // restrictions without taking exclusive ownership of a group.
+            let vfio = if file.is_path() {
+                crate::vfs::vfio::check().map_err(|_| VfsError::Perm)?;
+                None
+            } else {
+                Some(Arc::new(crate::vfs::vfio::File::open(index)?))
+            };
+            file.obj = Some(FileObj::Vfio(SpinLock::new(vfio)));
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn vfio(&self) -> Option<Arc<crate::vfs::vfio::File>> {
+        match &self.obj {
+            Some(FileObj::Vfio(slot)) => slot.lock().clone(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_vfio(&self) -> bool {
+        matches!(&self.obj, Some(FileObj::Vfio(_)))
+    }
+
+    pub(crate) fn vfio_device(device: crate::vfs::vfio::File) -> Result<Self, VfsError> {
+        let (inode, path) = crate::vfs::anon::new_inode(crate::vfs::anon::AnonKind::VfioDevice);
+        let mut file =
+            Self::from_open_file(OpenFile::new_unchecked_flags(inode, path, OpenFlags::from_bits(OpenFlags::O_RDWR))?);
+        file.obj = Some(FileObj::Vfio(SpinLock::new(Some(Arc::new(device)))));
+        Ok(file)
     }
 
     /// Construct a fresh open file description without open-time checks (ktests).
@@ -400,6 +432,7 @@ impl KernelFile {
             Some(FileObj::Tty(tty)) => Some(tty),
             Some(FileObj::Anon(anon)) => Some(anon.pollable()),
             Some(FileObj::Sock(sock)) => Some(&**sock),
+            Some(FileObj::Vfio(_)) => None,
             Some(FileObj::ProcSeq(_)) | None => self.inner.inode().pollable(),
         }
     }
@@ -477,6 +510,10 @@ impl KernelFile {
             Some(FileObj::Tty(tty)) => tty.0.release(),
             Some(FileObj::Anon(anon)) => anon.release(),
             Some(FileObj::Sock(sock)) => sock.release(),
+            Some(FileObj::Vfio(slot)) => {
+                let file = slot.lock().take();
+                drop(file);
+            }
             Some(FileObj::ProcSeq(seq)) => seq.clear(),
             None => {}
         }
@@ -530,7 +567,7 @@ impl Drop for KernelFile {
                     sock.release();
                 }
             }
-            Some(FileObj::ProcSeq(_)) | Some(FileObj::Tty(_)) | None => {}
+            Some(FileObj::Vfio(_)) | Some(FileObj::ProcSeq(_)) | Some(FileObj::Tty(_)) | None => {}
         }
         // Uninstalled descriptions (e.g. interrupted FIFO open, failed devpts::open,
         // -ENXIO on anon/socket) skip `release_end` but still hold an OpenGuard;
@@ -885,6 +922,7 @@ pub struct Process {
     creds: SpinLock<Credentials>,
     /// Tasks charged to this process, including its retained leader; under PROCS.
     charged_tasks: AtomicU64,
+    pub(crate) sandboxed: AtomicBool,
     pub(crate) no_new_privs: AtomicBool,
     pub(crate) dumpable: AtomicU8,
     /// Its `RusageSlot`'s value in `PROCS`' tree.
@@ -1103,6 +1141,7 @@ impl Process {
             exe_location: SpinLock::new(None),
             creds: SpinLock::new(Credentials::new(initial_creds())),
             charged_tasks: AtomicU64::new(0),
+            sandboxed: AtomicBool::new(false),
             no_new_privs: AtomicBool::new(false),
             dumpable: AtomicU8::new(1),
             usage_slot: NEXT_USAGE_SLOT.fetch_add(1, Ordering::Relaxed),
@@ -1253,17 +1292,27 @@ impl Process {
         &self,
         change: impl FnMut(&lumen_cred::Creds) -> Result<(lumen_cred::Creds, R), u32>,
     ) -> Result<R, u32> {
-        self.update_creds_with(change)
+        self.update_creds_with(change, Some(errno::EPERM))
     }
 
-    fn update_creds_with<R, E>(
+    fn update_creds_with<R, E: Copy>(
         &self,
         mut change: impl FnMut(&lumen_cred::Creds) -> Result<(lumen_cred::Creds, R), E>,
+        denied: Option<E>,
     ) -> Result<R, E> {
         loop {
             let old = self.creds();
             let (new, result) = change(&old)?;
             let reset = old.commit_resets_dumpable(&new);
+            // Race the commit, not the transition closure, against VFIO mmap.
+            // Exec has already stopped its siblings and cannot return to this mm.
+            let _gate = crate::vfs::vfio::MAPPING.lock();
+            if let Some(error) = denied.as_ref()
+                && (!crate::vfs::vfio::authorized(self, &new) || (old.uids().fs != new.uids().fs && new.uids().fs != 0))
+                && self.address_space().is_some_and(|mm| mm.has_device_mappings())
+            {
+                return Err(*error);
+            }
             let new = Credentials::new(Arc::new(new));
             let table = PROCS.lock();
             let retired = {
@@ -1296,7 +1345,7 @@ impl Process {
         &self,
         mut change: impl FnMut(&lumen_cred::Creds) -> (lumen_cred::Creds, R),
     ) -> R {
-        match self.update_creds_with::<R, core::convert::Infallible>(|old| Ok(change(old))) {
+        match self.update_creds_with::<R, core::convert::Infallible>(|old| Ok(change(old)), None) {
             Ok(result) => result,
             Err(never) => match never {},
         }
@@ -1666,6 +1715,7 @@ impl Process {
         let creds = Credentials::new(creds);
         let retired = core::mem::replace(&mut *new.process.creds.lock(), creds);
         drop(retired);
+        new.process.sandboxed.store(parent.sandboxed.load(Ordering::Acquire), Ordering::Release);
         new.process.no_new_privs.store(parent.no_new_privs.load(Ordering::Acquire), Ordering::Release);
         new.process.dumpable.store(parent.dumpable.load(Ordering::Acquire), Ordering::Release);
         let child_fs = if flags & general::CLONE_FS != 0 {
@@ -1804,12 +1854,14 @@ pub fn set_exe_path(path: Option<Arc<[u8]>>) {
     drop(old);
 }
 
-/// Close open CLOEXEC slots through release_fd; reset handled dispositions,
+/// Close VFIO and open CLOEXEC slots through release_fd; reset handled dispositions,
 /// alternate stack and fault/frame diagnostics, preserving masks and pending signals.
 pub fn finish_exec() {
     let process = current_process();
     let mut next = 0;
-    while let Some(fd) = process.with_files(|table| table.next_cloexec(next)).flatten() {
+    while let Some(fd) =
+        process.with_files(|table| table.next_matching(next, |e| e.cloexec || e.file.is_vfio())).flatten()
+    {
         close_current_fd(fd).expect("exec owns its unshared descriptor table");
         next = fd as usize + 1;
     }
@@ -2498,6 +2550,16 @@ fn collect_live<T>(start_cap: usize, mut walk: impl FnMut(&mut Vec<T>) -> Option
     }
 }
 
+/// The mapping gate excludes a concurrent credential commit or publication
+/// of a new CLONE_VM process. Threads within a process share credentials.
+pub(crate) fn vfio_sharers_authorized(space: &Arc<AddressSpace>) -> bool {
+    let start = PROCS.lock().proc_count();
+    let live = collect_live(start, |out| PROCS.lock().live_processes_into(out));
+    live.iter().all(|(_, p)| {
+        !p.address_space().is_some_and(|mm| Arc::ptr_eq(&mm, space)) || crate::vfs::vfio::authorized(p, &p.creds())
+    })
+}
+
 /// Snapshot exact Linux trace counters for every live non-init, non-zombie
 /// process with at least one non-zero counter (M11, X).
 ///
@@ -2584,6 +2646,12 @@ pub(crate) fn fork_current(
     frame: &crate::arch::syscall::SyscallFrame,
 ) -> Result<u64, u32> {
     let caller = current_thread();
+    let flags = request.bits();
+    if flags & general::CLONE_NEWUSER != 0
+        && caller.process().address_space().is_some_and(|mm| mm.has_device_mappings())
+    {
+        return Err(errno::EPERM);
+    }
     if !request.is_thread() && caller.process().console.lock().io == ConsoleIo::Capture {
         info!(target: "linux", "fork: capture console unsupported until children have a shared console (C7/C10)");
         return Err(errno::ENOSYS);
@@ -2596,7 +2664,6 @@ pub(crate) fn fork_current(
         let signal = caller.process().signal.lock();
         table.check_nproc(caller.process(), &signal)?;
     }
-    let flags = request.bits();
     let new = if request.is_thread() { None } else { Some(Process::copy_for_fork(caller.process(), flags)?) };
     let process = new.as_ref().map_or(caller.process(), |new| &new.process);
     let child = Arc::new(UserThread::new(Arc::clone(process)));
@@ -2653,6 +2720,12 @@ pub(crate) fn fork_current(
         let mut state = caller.process().signal.lock();
         table.link_thread(&child, signals, &mut state)?
     } else {
+        let _gate = crate::vfs::vfio::MAPPING.lock();
+        if !crate::vfs::vfio::authorized(process, &process.creds())
+            && process.address_space().is_some_and(|mm| mm.has_device_mappings())
+        {
+            return Err(errno::EPERM);
+        }
         PROCS.lock().link_child(&caller, &child, request)?
     };
     if let Some(new) = new {

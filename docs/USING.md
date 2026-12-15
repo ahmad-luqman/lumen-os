@@ -618,7 +618,15 @@ Check `lspci` for `passthrough (noiommu-0)` (the number is the zero-based
 entry position) or `passthrough (quarantined: <why>)`. Run `passthrough`
 to check the reset and reservation. Unreadable registers show `unknown`.
 A failed reservation logs an error and shows `block=unavailable` while
-the controller stays claimed. This boot support creates no `/dev/vfio` nodes.
+the controller stays claimed. Without a reserved DMA block, devfs
+omits VFIO. With a matching claim and reservation, devfs publishes
+`/dev/vfio/vfio` and `/dev/vfio/noiommu-<n>` (the entry position), owned
+by root with mode `0600`. A quarantined group returns `EIO` on open.
+
+Opening and using these descriptors requires effective uid 0 and
+`CAP_SYS_RAWIO` in the initial user namespace, outside a sandbox. Every
+task sharing a device mapping must retain that authority. Exec closes
+the descriptors, and `SCM_RIGHTS` cannot transfer them.
 
 **NVMe write authorization (#725).** Use the `serial` column in `blk`.
 Partitions inherit the controller serial. Only the first `lumen.writable=`
@@ -776,6 +784,8 @@ use `uv run --frozen python` to select the project's Python (currently 3.12+).
 For a published release, fetch and verify the archive before staging it.
 
 ```bash
+make deps
+make deps-zig
 make deps-lkl
 make build iso rootfs-lkl
 uv run --frozen pytest tests/scenarios/test_lkl.py -x
@@ -801,7 +811,8 @@ linux /opt/lkl/lkl-boot
 linux /opt/lkl/lkl-kunit
 ```
 
-`lkl-disk-vfio-pci` is for the later VFIO lane. No-IOMMU passthrough
+`lkl-disk-vfio-pci` reads the passthrough NVMe disk for the digest test.
+No-IOMMU passthrough
 requires a trusted driver because a device can DMA anywhere in RAM.
 The opt-in matches a PCI address and vendor/device IDs. Another card of
 the same model in the same slot can match too. **Two QEMU NVMe controllers

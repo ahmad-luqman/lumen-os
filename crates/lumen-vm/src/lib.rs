@@ -287,7 +287,7 @@ pub enum SpecialKind {
 /// Kind of device-backed user mapping ([`Backing::Device`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
-    /// PCI BAR MMIO registers (mapped uncacheable).
+    /// PCI BAR with UC MMIO and WB pages where MSI-X shadows replace MMIO.
     Bar,
     /// Contiguous passthrough DMA block (RAM, mapped write-back).
     DmaBlock,
@@ -296,7 +296,7 @@ pub enum DeviceKind {
 }
 
 impl DeviceKind {
-    /// Whether pages of this kind are mapped uncacheable (UC) rather than write-back (WB).
+    /// Default UC policy. A BAR VMA may also contain WB MSI-X shadow pages.
     pub const fn is_uncached(self) -> bool {
         matches!(self, Self::Bar)
     }

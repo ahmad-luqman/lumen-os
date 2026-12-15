@@ -372,6 +372,7 @@ fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(
     use lumen_vfs::mount::{MNT_DETACH, MS_NODEV, MS_NOEXEC, MS_NOSUID, MountPolicy};
     use lumen_vfs::namespace::resolve::follow_mounts;
     let process = process::current_process();
+    process.sandboxed.store(true, core::sync::atomic::Ordering::Release);
     let (ns, fs) = process.prepare_mount_namespace()?;
     process.install_mount_namespace(ns.clone(), fs);
     let (outer, _) = process::current_fs_paths();
@@ -433,6 +434,32 @@ fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(
     log::info!(target: "sandbox", "sandbox {number}: root {directory}, {} binds, mount ns {}", defaults.len() + binds.len(), ns.id());
     Ok(())
 }
+
+crate::ktest!(
+    fn sandbox_setup_denies_vfio() {
+        use crate::{kassert_eq, vfs::vfio};
+        // Exercise the real mount setup before dropping any capabilities.
+        // Calling the file API directly bypasses the sandbox devfs allowlist.
+        let result = process::in_test_process(|_| {
+            kassert_eq!(vfio::check(), Ok(()));
+            // The ktest tmpfs has no Alpine /bin, /lib, /usr or /etc.
+            // Supply an empty explicit root to skip the default binds.
+            mountpoint(&process::current_fs_paths().0, "/tmp/.sandbox-735", true).map_err(|_| "sandbox root")?;
+            setup_mounts(735, Some("/tmp/.sandbox-735"), &[]).map_err(|_| "sandbox mounts")?;
+            kassert_eq!(vfio::File::open(None).err(), Some(lumen_vfs::VfsError::Perm));
+            Ok(())
+        })?;
+        for suffix in ["/tmp", "/proc", "/dev", ""] {
+            let path = alloc::format!("/tmp/.sandbox-735{suffix}");
+            if let Err(e) = lumen_vfs::unlink_at(crate::vfs::tables(), None, path.as_bytes(), true)
+                && e != lumen_vfs::VfsError::NoEnt
+            {
+                return Err("remove sandbox root");
+            }
+        }
+        result
+    }
+);
 
 crate::ktest!(
     fn sandbox_bind_rejects_explicit_rw_suffix() {

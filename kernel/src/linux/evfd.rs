@@ -73,6 +73,22 @@ impl EventFd {
         })
     }
 
+    /// Kernel signals never wait for capacity. Overflow is readable and
+    /// reports POLLERR until the next successful read.
+    pub fn signal(&self, events: u64) {
+        if events == 0 {
+            return;
+        }
+        let overflow = {
+            let mut count = self.counter.lock();
+            count.signal(events);
+            self.readers_seq.fetch_add(1, Ordering::Release);
+            count.count() == u64::MAX
+        };
+        self.readers.wake_all();
+        self.poll.notify(if overflow { PollMask::IN | PollMask::ERR } else { PollMask::IN });
+    }
+
     /// Consume one value (whole counter, or `1` in semaphore mode), blocking
     /// interruptibly (`-ERESTARTSYS`) unless `nonblock` is set (`-EAGAIN`).
     ///
@@ -154,6 +170,9 @@ impl Pollable for EventFd {
         let mut mask = PollMask::EMPTY;
         if counter.readable() {
             mask |= PollMask::IN;
+        }
+        if counter.count() == u64::MAX {
+            mask |= PollMask::ERR;
         }
         if counter.writable() {
             mask |= PollMask::OUT;

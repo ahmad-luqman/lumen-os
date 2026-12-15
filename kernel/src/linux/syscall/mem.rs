@@ -124,6 +124,22 @@ const VALIDATED_FLAGS: u32 = general::MAP_SHARED
     | general::MAP_HUGE_2MB
     | general::MAP_HUGE_1GB;
 
+fn validate_shared(flags: u64) -> Result<(), u32> {
+    match (flags & u64::from(general::MAP_TYPE)) as u32 {
+        general::MAP_SHARED => Ok(()),
+        general::MAP_SHARED_VALIDATE if flags & !u64::from(VALIDATED_FLAGS) == 0 => Ok(()),
+        general::MAP_SHARED_VALIDATE => Err(errno::EOPNOTSUPP),
+        _ => Err(errno::EINVAL),
+    }
+}
+
+/// The DMA block has its own exact flags contract. Only BARs take the
+/// shared-file flag checks and Linux's memlock admission rules.
+pub(crate) fn bar_map_lock(flags: u64) -> Result<MapLock, u32> {
+    validate_shared(flags)?;
+    Ok(MapLock::new(flags, effective_memlock_limit()))
+}
+
 /// `mmap(addr, len, prot, flags, fd, off)`: anonymous with `MAP_ANONYMOUS`
 /// (`fd` and `off` ignored, as in M6), else of descriptor `fd` from byte
 /// `off` (the module's notes).
@@ -150,10 +166,16 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot_raw: u64, flags: u64, fd: u64, 
 
 /// `mmap` of descriptor `fd`: the mapping's address, or the errno.
 fn mmap_fd(addr: u64, len: u64, prot: lumen_vm::Prot, flags: u64, fd: Fd, off: u64) -> Result<u64, u32> {
+    let file = fd.file();
+    if let Ok(file) = &file
+        && let Some(vfio) = file.vfio()
+    {
+        return vfio.mmap(addr, len, prot, flags, off, file.access_mode());
+    }
     if !off.is_multiple_of(PAGE_SIZE) {
         return Err(errno::EINVAL);
     }
-    let file = fd.file()?;
+    let file = file?;
     if file.is_path() {
         return Err(errno::EBADF);
     }
@@ -169,10 +191,7 @@ fn mmap_fd(addr: u64, len: u64, prot: lumen_vm::Prot, flags: u64, fd: Fd, off: u
     let mode = file.access_mode();
     let sharing = match (flags & u64::from(general::MAP_TYPE)) as u32 {
         general::MAP_SHARED | general::MAP_SHARED_VALIDATE => {
-            let validate = flags & u64::from(general::MAP_TYPE) == u64::from(general::MAP_SHARED_VALIDATE);
-            if validate && flags & !u64::from(VALIDATED_FLAGS) != 0 {
-                return Err(errno::EOPNOTSUPP);
-            }
+            validate_shared(flags)?;
             if prot.write() && mode == AccessMode::ReadOnly {
                 return Err(errno::EACCES);
             }

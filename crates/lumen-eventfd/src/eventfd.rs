@@ -6,7 +6,7 @@ use core::fmt;
 
 use crate::{IO_SIZE, InvalidFlags, ReadBytesError, WouldBlock};
 
-/// Maximum value an `eventfd` counter can hold (`0xffff_ffff_ffff_fffe`,
+/// Maximum value userspace can write (`0xffff_ffff_ffff_fffe`,
 /// Linux `fs/eventfd.c` `ULLONG_MAX - 1`).
 pub const MAX_COUNTER: u64 = u64::MAX - 1;
 
@@ -89,10 +89,8 @@ impl core::error::Error for WriteError {}
 
 /// Counter state for a Linux `eventfd` object (`fs/eventfd.c`).
 ///
-/// Maintains the invariant `self.count() <= MAX_COUNTER` at all times.
-/// Because there is no in-kernel signaller that can drive the counter to
-/// `u64::MAX`, Linux `eventfd_poll`'s `EPOLLERR` (`count == ULLONG_MAX`) state
-/// is unreachable.
+/// Userspace writes stop at MAX_COUNTER. Only a kernel signal can
+/// saturate the counter at u64::MAX (POLLERR).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventCounter {
     count: u64,
@@ -108,7 +106,12 @@ impl EventCounter {
         Self { count: initval as u64, semaphore }
     }
 
-    /// Current counter value (always `<= MAX_COUNTER`).
+    /// Add kernel events without waiting for a reader.
+    pub fn signal(&mut self, events: u64) {
+        self.count = self.count.saturating_add(events);
+    }
+
+    /// Current counter value including kernel events.
     pub const fn count(&self) -> u64 {
         self.count
     }
@@ -128,7 +131,7 @@ impl EventCounter {
     ///
     /// When `true`, `write(1)` is guaranteed to succeed without blocking (larger
     /// values may still return `WouldBlock` if they exceed remaining headroom).
-    /// When `false` (`count == MAX_COUNTER`), any non-zero write returns
+    /// At `MAX_COUNTER`, any non-zero write returns
     /// `WouldBlock`, though `write(0)` still succeeds.
     pub const fn writable(&self) -> bool {
         self.count < MAX_COUNTER
@@ -146,7 +149,7 @@ impl EventCounter {
         if add == u64::MAX {
             return Err(WriteError::Invalid);
         }
-        if add > MAX_COUNTER - self.count {
+        if add >= u64::MAX - self.count {
             return Err(WriteError::WouldBlock);
         }
         self.count += add;
@@ -281,6 +284,21 @@ mod tests {
         let mut c3 = EventCounter::new(1, false);
         assert_eq!(c3.write(0xffff_ffff_ffff_fffe), Err(WriteError::WouldBlock));
         assert_eq!(c3.count(), 1);
+    }
+
+    #[test]
+    fn kernel_overflow_drains_and_blocks_even_zero_writes() {
+        for semaphore in [false, true] {
+            let mut c = EventCounter::new(2, semaphore);
+            c.signal(u64::MAX - 1);
+            c.signal(1);
+            assert_eq!(c.count(), u64::MAX);
+            assert!(!c.writable());
+            assert_eq!(c.write(0), Err(WriteError::WouldBlock));
+            assert_eq!(c.read(), Ok(if semaphore { 1 } else { u64::MAX }));
+            assert_eq!(c.count(), if semaphore { MAX_COUNTER } else { 0 });
+            assert_eq!(c.write(0), Ok(()));
+        }
     }
 
     #[test]

@@ -146,6 +146,9 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
             return Err(errno::EINVAL);
         }
         let p = process::current_process();
+        if flags & general::CLONE_NEWUSER != 0 && p.address_space().is_some_and(|mm| mm.has_device_mappings()) {
+            return Err(errno::EPERM);
+        }
         if flags & ((NOOPS & !general::CLONE_SYSVSEM) | general::CLONE_NEWUSER) != 0 && p.has_extra_threads() {
             return Err(errno::EINVAL);
         }
@@ -220,6 +223,9 @@ pub(super) fn sys_setns(fd: super::at::Fd, kind: u32) -> u64 {
             return Err(errno::EINVAL);
         }
         let p = process::current_process();
+        if p.address_space().is_some_and(|mm| mm.has_device_mappings()) {
+            return Err(errno::EPERM);
+        }
         let own = crate::vfs::cred::current().user_ns().id();
         if ns == own || p.has_extra_threads() || p.shared_fs() {
             return Err(errno::EINVAL);

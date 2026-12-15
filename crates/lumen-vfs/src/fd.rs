@@ -413,7 +413,8 @@ impl<F> FdTable<F> {
         self.next_matching(from, |entry| entry.cloexec)
     }
 
-    fn next_matching(&self, from: usize, matches: impl Fn(&FdEntry<F>) -> bool) -> Option<i32> {
+    /// Lowest open descriptor at or above `from` satisfying the predicate.
+    pub fn next_matching(&self, from: usize, matches: impl Fn(&FdEntry<F>) -> bool) -> Option<i32> {
         self.slots
             .iter()
             .enumerate()
