@@ -275,6 +275,10 @@ where
             Line { start, end, prot, shared: fm.shared, offset: fm.offset, name }.write(out)?;
             continue;
         }
+        if let Backing::Device { offset, .. } = vma.backing {
+            Line { start, end, prot, shared: true, offset, name: Name::None }.write(out)?;
+            continue;
+        }
         if vma.start >= layout.stack_bottom && vma.end <= layout.stack_top {
             Line { start, end, prot, shared: vma.backing.is_shared(), offset: 0, name: Name::Label(STACK) }
                 .write(out)?;
@@ -343,6 +347,21 @@ mod tests {
         assert!(lines[0].ends_with("[vvar]"));
         assert!(lines[1].contains("r-xp 00000000 00:00 0"));
         assert!(lines[1].ends_with("[vdso]"));
+    }
+
+    #[test]
+    fn device_maps_render_shared_with_offset_and_never_split() {
+        let mut map = VmaMap::new();
+        let at = 0x40_4000; // coincides with LAYOUT's heap range
+        map.map(
+            MapPlace::Fixed(at),
+            2 * P,
+            RW,
+            Backing::Device { object: 9, kind: crate::DeviceKind::Bar, offset: 3 * P },
+        )
+        .unwrap();
+        let line = maps(map.iter(), &LAYOUT);
+        assert_eq!(line, "00404000-00406000 rw-s 00003000 00:00 0\n");
     }
 
     const P: u64 = PAGE_SIZE;

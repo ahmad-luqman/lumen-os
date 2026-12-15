@@ -308,7 +308,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   host-timed in `klog.py`.
   `mm/paging.rs`: the kernel's page tables (HHDM, W^X image, map/unmap,
   MMIO window, crash-report walk; `protect_user_range_with`, one walk
-  deciding each user leaf's rights, #375). `arch/x86_64/paging.rs`: CR3, TLB, NX/WP,
+  deciding each user leaf's rights, #375; `UserLeaf::was_device` and
+  `PTE_DEVICE` uncounted/unfreed leaves preserved across `protect`/`unmap`/`destroy_user_root`, #734). `arch/x86_64/paging.rs`: CR3, TLB, NX/WP,
   PAT.
   M11 S3 (#657): `PageCharges` owns resident/table charges; `AddressSpace::budget()` exposes authority;
   `map_leaf` consumes Reservation tokens, fork reserves copied leaves,
@@ -340,7 +341,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   identities and survival. `klog.py` owns the kill/fallback WARN and
   exiting/poll INFO patterns; `mm_scale.py` uses the kill and ring-3 fallback
   patterns for capacity-kill outcomes.
-  `mm/user_vm.rs`: permanent special frames, vDSO layout/auxv integration,
+  `mm/user_vm.rs`: device-backed mappings (#734, X3a): `DeviceObject`/`DevicePage`/`DeviceHandle`
+  and the 10c `DEVICE_OBJECTS` registry (re-exported from `mm/mod.rs`),
+  `AddressSpace::mmap_device`/`mmap_device_with_limits`/`has_device_mappings`,
+  uncounted `PTE_DEVICE` leaves with explicit UC/WB cache attributes preserved
+  across `mprotect` and `fork_copy`, per-VMA `DeviceUseRef`s taken at mmap,
+  fork and splits (`munmap`, `mprotect`, `MAP_FIXED`, `mremap` FIXED dest,
+  `MADV_DONTFORK`) and dropped after TLB shootdown, `mremap`/discarding-`madvise`
+  (`MADV_DONTNEED`, `MADV_DONTNEED_LOCKED`, `MADV_FREE`, `MADV_REMOVE`)
+  `-EINVAL` refusals, `mlock`/`mlockall`/`MCL_FUTURE` skips, `/proc` statm
+  exclusion, shared `FutexKey::Device` keying, and five `*device*` ktests over
+  a ktest-only `TestDeviceObject`. Permanent special frames, vDSO layout/auxv integration,
   counted read-only mappings and split-offset refaults (#718); `Backing::Special`
   never coalesces and restricts protection/remapping. `linux::exec` registers
   the mapping/lifetime ktest. Per-process address spaces (`AddressSpace`: VMAs,
@@ -999,7 +1010,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   siglock, `FrameFailure`/`FailureReason`, #384);
   `linux/futex.rs` (#383: `FutexKey` (`Private`, `Anon`, `File`,
   `SharedAnon`: never-reused object ID + byte offset, stable across fork and
-  `MADV_REMOVE`, without retaining the object), `KeyResolution`, 256-bucket `FUTEX_BUCKETS` over
+  `MADV_REMOVE`, without retaining the object; `Device`: never-reused device
+  object ID + byte offset shared across fork, #734), `KeyResolution`, 256-bucket `FUTEX_BUCKETS` over
   `lumen_futex::FutexTable`, `wait`/`wake`/`requeue`, `release_user_sync`
   clearing `clear_child_tid` and walking the robust list on thread exit);
   `linux/pipe.rs` (#386: `PipeObject` over `SleepMutex<lumen_pipe::Pipe>`,
@@ -1647,7 +1659,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   regression coverage. The first-34-LBA fixture is real sgdisk 1.0.10 output.
 
 - `crates/lumen-mm`: frame-allocator logic (bitmap), typed addresses, the
-  page-table format and mapper (host-tested, incl. a model comparison), the
+  page-table format and mapper (`PTE_DEVICE` bit 11, `Attrs::with_device`/
+  `with_user_cache` UC/WB preserved by `Attrs::leaf`/`protect`, `Mapping::device`,
+  `Entry::is_device`, #734; host-tested, incl. a model comparison), the
   window tokens that confine `paging::map` (`Window::join`), and the
   kernel-stack layout (`StackWindow`: `StackSlot`s, freed ones kept as
   joined free ranges tagged with a TLB `Generation`, first fit once a
@@ -1676,7 +1690,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `StackSize::from_rlimit`/`arg_limit`, #381, #391), `Prot`, `Vma`s
   anonymous (`Backing::Anonymous` private, `Backing::SharedAnon` with object identity and offset),
   special (`Backing::Special { kind: Vvar|Vdso, offset }`, preserving split
-  offsets, never coalescing and enforcing protection/remap restrictions), or
+  offsets, never coalescing and enforcing protection/remap restrictions),
+  device (`Backing::Device { object, kind: DeviceKind { Bar|DmaBlock|MsixShadow }, offset }`,
+  never coalescing, refusing `PROT_EXEC` and `mremap`, `allows_discard() == false`,
+  `set_flag(LOCKED)` skipping without splitting, shared `/proc/<pid>/maps` lines, #734), or
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`; #656's `open_id`
   prevents distinct descriptions and their mounts merging across splits/remaps), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,

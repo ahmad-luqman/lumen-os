@@ -62,7 +62,9 @@ impl VmaMap {
     ) -> Result<Vma, VmError> {
         validate_user_range(dest, new_len)?;
         let source = *self.find(old_start).ok_or(VmError::InvalidRange)?;
-        if matches!(source.backing, crate::Backing::Special { .. }) || stack.uncommitted(&source, old_start) {
+        if matches!(source.backing, crate::Backing::Special { .. } | crate::Backing::Device { .. })
+            || stack.uncommitted(&source, old_start)
+        {
             return Err(VmError::InvalidRange);
         }
         let delta = old_start.checked_sub(source.start).ok_or(VmError::InvalidRange)?;
@@ -138,6 +140,10 @@ impl VmaMap {
 
     /// Change one flag over mapped coverage, preserving file offsets and
     /// all other attributes. A hole leaves the map unchanged.
+    ///
+    /// `VmaFlags::LOCKED` skips [`Backing::Device`] VMAs without setting the
+    /// flag or splitting them (device pages are already resident and count
+    /// neither toward `RLIMIT_MEMLOCK` nor `VmLck`).
     pub fn set_flag(&mut self, start: u64, len: u64, flag: VmaFlags, enabled: bool) -> Result<(), VmError> {
         if len == 0 {
             return Ok(());
@@ -145,6 +151,25 @@ impl VmaMap {
         let end = validate_user_range(start, align_up_page(len).ok_or(VmError::InvalidRange)?)?;
         if !self.covers(start, end) {
             return Err(VmError::NoMem);
+        }
+        if flag == VmaFlags::LOCKED {
+            let mut cursor = start;
+            while cursor < end {
+                let Some(&vma) = self.overlapping(cursor, end).next() else {
+                    break;
+                };
+                cursor = vma.end;
+                if vma.backing.is_device() {
+                    continue;
+                }
+                let a = start.max(vma.start);
+                let b = end.min(vma.end);
+                for mut piece in self.unmap_range_unchecked(a, b) {
+                    piece.flags = piece.flags.with(flag, enabled);
+                    self.insert_and_merge(piece);
+                }
+            }
+            return Ok(());
         }
         let removed = self.unmap_range_unchecked(start, end);
         for mut vma in removed {

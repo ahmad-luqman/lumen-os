@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use lumen_elf::loader::{ElfLoadError, LoadedElf, MappedRange, PageAction, Perm};
 use lumen_elf::stack::{AuxvInfo, InitialStack, StackBuildError, build_initial_stack};
-use lumen_mm::paging::{Attrs, MapError as PagingMapError, WalkEnd};
+use lumen_mm::paging::{Attrs, Cache, MapError as PagingMapError, WalkEnd};
 use lumen_mm::{FRAME_SIZE, PhysFrame, VirtAddr};
 use lumen_proc::budget::{LeafReservation, MemBudget, PageCharges, Reservation};
 use lumen_trace::kind::FaultOutcome;
@@ -24,8 +24,8 @@ pub use lumen_trace::kind::Resolution;
 use lumen_vfs::{AccessMode, DevId, Ino, OpenFile, OpenGuard, VfsError, VfsInode, VfsLock};
 use lumen_vm::maps::ImageRange;
 use lumen_vm::{
-    Backing, Brk, FileMapping, MMAP_TOP, MapPlace, PAGE_SIZE, Prot, SpecialKind, StackBounds, USER_MAX, USER_MIN,
-    USER_STACK_TOP, VmError, VmLimits, Vma, VmaFlags, VmaMap, is_data_vma, vma_charged_len,
+    Backing, Brk, DeviceKind, FileMapping, MMAP_TOP, MapPlace, PAGE_SIZE, Prot, SpecialKind, StackBounds, USER_MAX,
+    USER_MIN, USER_STACK_TOP, VmError, VmLimits, Vma, VmaFlags, VmaMap, is_data_vma, vma_charged_len,
 };
 
 const _: () = assert!(lumen_elf::stack::USER_STACK_TOP == lumen_vm::USER_STACK_TOP);
@@ -419,6 +419,7 @@ unsafe fn map_user_frame(
     reservation: &mut impl LeafReservation,
 ) -> Result<(), MapError> {
     assert!(!attrs.shared(), "a counted leaf cannot be a page-cache leaf");
+    assert!(!attrs.device(), "a counted leaf cannot be a device leaf");
     // SAFETY: caller holds Lock 1 and supplies valid root/address/rights;
     // the token keeps the frame allocated until the leaf takes it.
     unsafe { space.map_leaf(va, reference.frame(), attrs, reservation) }?;
@@ -503,6 +504,212 @@ pub fn prot_from_linux(raw: u64) -> Option<Prot> {
         return None;
     }
     Prot::from_bits(raw as u8)
+}
+
+/// One page of a [`DeviceObject`]: physical frame and explicit user cache attribute.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevicePage {
+    pub phys: PhysFrame,
+    pub cache: Cache,
+}
+
+/// A kernel object (PCI BAR, passthrough DMA block, or MSI-X shadow) whose
+/// physical pages may be mapped into user address spaces as uncounted
+/// `PTE_DEVICE` leaves.
+///
+/// The device-object registry keeps the `Arc<dyn DeviceObject>` alive until
+/// both the owner's [`DeviceHandle`] and every VMA's use reference have been
+/// dropped (after clearing leaves and completing TLB shootdowns).
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+pub trait DeviceObject: Send + Sync {
+    /// Mapping kind recorded in `lumen_vm::Backing::Device`.
+    fn kind(&self) -> DeviceKind;
+
+    /// Total mappable byte length (must be a non-zero multiple of `PAGE_SIZE`).
+    fn len(&self) -> u64;
+
+    /// Whether the object has zero mappable length.
+    #[allow(dead_code)] // pairs with `len()` for clippy::len_without_is_empty
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Physical frame and cache attribute (`Cache::WriteBack` or
+    /// `Cache::Uncached`) for page-aligned byte `offset` (`offset < self.len()`).
+    fn page_at(&self, offset: u64) -> Option<DevicePage>;
+
+    /// Maximum protection allowed on user mappings of this object
+    /// (always within `Prot::READ | Prot::WRITE`; `Prot::EXEC` is refused).
+    fn max_prot(&self) -> Prot {
+        Prot::READ | Prot::WRITE
+    }
+}
+
+// Never wrap or reuse a device object ID: futex keys hold the ID without a reference.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+static NEXT_DEVICE_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct DeviceEntry {
+    object: Arc<dyn DeviceObject>,
+    owner_alive: bool,
+    uses: u64,
+}
+
+/// Global device-object registry (section 9 level 10c leaf `SpinLock`).
+/// Never drops an `Arc<dyn DeviceObject>` while holding the lock.
+static DEVICE_OBJECTS: SpinLock<BTreeMap<u64, DeviceEntry>> = SpinLock::new(BTreeMap::new());
+
+/// Owner registration for a [`DeviceObject`] in the global device registry.
+///
+/// Dropping the handle marks the owner gone; the registry retains the
+/// `Arc<dyn DeviceObject>` until the last VMA use reference drops (after its
+/// leaves are cleared and its TLB shootdown has finished).
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+pub struct DeviceHandle {
+    id: u64,
+}
+
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+impl DeviceHandle {
+    /// Register `object` under a fresh, never-reused object id.
+    pub fn register(object: Arc<dyn DeviceObject>) -> Result<Self, UserVmError> {
+        let len = object.len();
+        if len == 0 || !lumen_vm::is_page_aligned(len) {
+            return Err(UserVmError::InvalidArg);
+        }
+        let id = NEXT_DEVICE_OBJECT_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| UserVmError::OutOfMemory)?;
+        DEVICE_OBJECTS.lock().insert(id, DeviceEntry { object, owner_alive: true, uses: 0 });
+        Ok(Self { id })
+    }
+
+    /// The never-reused object id stored in `Backing::Device::object` and
+    /// `FutexKey::Device::object_id`.
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Current active VMA use references on this object.
+    pub fn use_count(&self) -> u64 {
+        device_use_count(self.id)
+    }
+}
+
+impl Drop for DeviceHandle {
+    fn drop(&mut self) {
+        let dead = {
+            let mut reg = DEVICE_OBJECTS.lock();
+            if let Some(entry) = reg.get_mut(&self.id) {
+                debug_assert!(entry.owner_alive, "DeviceHandle dropped twice for {}", self.id);
+                entry.owner_alive = false;
+                if entry.uses == 0 { reg.remove(&self.id).map(|e| e.object) } else { None }
+            } else {
+                None
+            }
+        };
+        drop(dead);
+    }
+}
+
+/// Active VMA use count for registered device object `id` (0 if retired).
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+pub fn device_use_count(id: u64) -> u64 {
+    DEVICE_OBJECTS.lock().get(&id).map_or(0, |e| e.uses)
+}
+
+/// One VMA's active use reference on a registered device object.
+///
+/// Intentionally not `Clone`: each device VMA (`mmap_device`, `fork_copy`, or
+/// split piece) holds its own reference, dropped only after its leaves are
+/// cleared and shot down.
+struct DeviceUseRef {
+    id: u64,
+    object: Arc<dyn DeviceObject>,
+}
+
+impl DeviceUseRef {
+    fn object(&self) -> &Arc<dyn DeviceObject> {
+        &self.object
+    }
+}
+
+impl Drop for DeviceUseRef {
+    fn drop(&mut self) {
+        let dead = {
+            let mut reg = DEVICE_OBJECTS.lock();
+            if let Some(entry) = reg.get_mut(&self.id) {
+                debug_assert!(entry.uses > 0, "DeviceUseRef underflow for {}", self.id);
+                entry.uses -= 1;
+                if !entry.owner_alive && entry.uses == 0 { reg.remove(&self.id).map(|e| e.object) } else { None }
+            } else {
+                None
+            }
+        };
+        // Drop the registry's Arc outside DEVICE_OBJECTS; `self.object` then
+        // drops immediately after this method, also outside DEVICE_OBJECTS.
+        drop(dead);
+    }
+}
+
+fn acquire_device_use(id: u64) -> Option<DeviceUseRef> {
+    let mut reg = DEVICE_OBJECTS.lock();
+    let entry = reg.get_mut(&id)?;
+    entry.uses = entry.uses.checked_add(1)?;
+    Some(DeviceUseRef { id, object: Arc::clone(&entry.object) })
+}
+
+fn acquire_missing_device_refs(inner: &mut AddressSpaceInner) {
+    let missing: Vec<(u64, u64)> = inner
+        .vmas
+        .iter()
+        .filter_map(|vma| match vma.backing {
+            Backing::Device { object, .. } if !inner.device_refs.contains_key(&vma.start) => Some((vma.start, object)),
+            _ => None,
+        })
+        .collect();
+    for (start, object) in missing {
+        let dev_ref = acquire_device_use(object).expect("live device VMA must be in device registry");
+        inner.device_refs.insert(start, dev_ref);
+    }
+}
+
+fn release_unmapped_device_refs(inner: &mut AddressSpaceInner, gone: &mut GoneFiles) {
+    if inner.device_refs.is_empty() {
+        return;
+    }
+    let stale: Vec<u64> = inner
+        .device_refs
+        .keys()
+        .copied()
+        .filter(|&start| {
+            !matches!(
+                inner.vmas.find(start),
+                Some(vma) if vma.start == start && matches!(vma.backing, Backing::Device { .. })
+            )
+        })
+        .collect();
+    for start in stale {
+        if let Some(dev_ref) = inner.device_refs.remove(&start) {
+            gone.2.push(dev_ref);
+        }
+    }
+    assert_device_refs_consistent(inner);
+}
+
+fn assert_device_refs_consistent(inner: &AddressSpaceInner) {
+    if cfg!(debug_assertions) {
+        let mut count = 0usize;
+        for vma in inner.vmas.iter() {
+            if let Backing::Device { object, .. } = vma.backing {
+                count += 1;
+                let dev_ref = inner.device_refs.get(&vma.start).expect("device VMA missing DeviceUseRef");
+                assert_eq!(dev_ref.id, object, "device VMA ref id mismatch at {:#x}", vma.start);
+            }
+        }
+        assert_eq!(inner.device_refs.len(), count, "device_refs count out of step with device VMAs");
+    }
 }
 
 // IDs can outlive objects in futex queues. Never wrap or reuse an ID, even
@@ -670,6 +877,10 @@ struct AddressSpaceInner {
     /// or made read-only and the TLB flushed (ARCHITECTURE section 5's
     /// unmap order).
     writable_maps: BTreeMap<u64, WritableMap>,
+    /// One active use reference per `Backing::Device` VMA, keyed by `vma.start`.
+    /// Device VMAs never merge, so each piece holds its own reference, dropped
+    /// only after its leaves are cleared and shot down.
+    device_refs: BTreeMap<u64, DeviceUseRef>,
     /// The file and error of the last file-fault failure warned about, so a
     /// streak of the same failure warns once (`file_page`).
     fault_warned: Option<(u64, VfsError)>,
@@ -699,7 +910,7 @@ fn set_all_locked(inner: &mut AddressSpaceInner, locked: bool) {
     let mut cursor = USER_MIN;
     while let Some(vma) = next_vma(&inner.vmas, cursor, USER_MAX) {
         cursor = vma.end;
-        if !matches!(vma.backing, Backing::Special { .. }) {
+        if !matches!(vma.backing, Backing::Special { .. } | Backing::Device { .. }) {
             inner.vmas.set_flag(vma.start, vma.len(), VmaFlags::LOCKED, locked).expect("existing VMA");
         }
     }
@@ -1180,14 +1391,15 @@ fn finish_gone_opens(gone: impl IntoIterator<Item = KeptFile>) {
     }
 }
 
-/// Guard holding unmapped [`Mapped`] entries declared before Lock 1 (`inner`)
-/// so its [`Drop`] unregisters mappers, drops `OpenGuard`s, and checks inotify
-/// deletion only after Lock 1 and TLB shootdowns have finished.
-struct GoneFiles(Vec<Mapped>, Vec<KeptFile>);
+/// Guard holding unmapped [`Mapped`], [`KeptFile`], and [`DeviceUseRef`] entries
+/// declared before Lock 1 (`inner`) so its [`Drop`] unregisters mappers, drops
+/// `OpenGuard`s and device use references, and checks inotify deletion only
+/// after Lock 1 and TLB shootdowns have finished.
+struct GoneFiles(Vec<Mapped>, Vec<KeptFile>, Vec<DeviceUseRef>);
 
 impl GoneFiles {
     const fn new() -> Self {
-        Self(Vec::new(), Vec::new())
+        Self(Vec::new(), Vec::new(), Vec::new())
     }
 }
 
@@ -1195,6 +1407,7 @@ impl Drop for GoneFiles {
     fn drop(&mut self) {
         finish_gone_files(core::mem::take(&mut self.0));
         finish_gone_opens(core::mem::take(&mut self.1));
+        self.2.clear();
     }
 }
 
@@ -1366,6 +1579,7 @@ impl AddressSpace {
                 exe_files: Vec::new(),
                 pinned_pages: BTreeMap::new(),
                 writable_maps: BTreeMap::new(),
+                device_refs: BTreeMap::new(),
                 fault_warned: None,
                 lock_future: false,
                 #[cfg(feature = "ktest")]
@@ -1415,6 +1629,20 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Install one uncounted `PTE_DEVICE` leaf, charging only allocated
+    /// intermediate page tables (never resident pages or frame refcounts).
+    ///
+    /// # Safety
+    /// The caller holds Lock 1 (or exclusive lower-half ownership), the leaf
+    /// is missing, `attrs.device() && !attrs.shared()`, and a live
+    /// `DeviceUseRef` keeps `phys` valid until after unmap and TLB shootdown.
+    unsafe fn map_device_leaf(&self, va: VirtAddr, phys: PhysFrame, attrs: Attrs) -> Result<(), MapError> {
+        assert!(attrs.device() && !attrs.shared(), "map_device_leaf requires PTE_DEVICE without PTE_SHARED");
+        // SAFETY: caller guarantees Lock 1, missing leaf, and DeviceUseRef lifetime.
+        unsafe { paging::map_user_page_counted(self.root, va, phys, attrs, &self.charges) }?;
+        Ok(())
+    }
+
     /// Remove and uncount every populated leaf, including PROT_NONE.
     ///
     /// # Safety
@@ -1437,10 +1665,12 @@ impl AddressSpace {
         // SAFETY: the caller guarantees exclusion, range and retirement order.
         unsafe {
             paging::unmap_user_range(self.root, start, end, |leaf| {
-                if refund {
-                    self.charges.remove();
-                } else {
-                    self.charges.remove_moved();
+                if !leaf.was_device {
+                    if refund {
+                        self.charges.remove();
+                    } else {
+                        self.charges.remove_moved();
+                    }
                 }
                 removed(leaf);
             });
@@ -1682,6 +1912,8 @@ impl AddressSpace {
         }
         let mut copied = child.inner.lock();
         copied.vmas = parent.vmas.fork_map();
+        acquire_missing_device_refs(&mut copied);
+        assert_device_refs_consistent(&copied);
         copied.brk = parent.brk;
         copied.stack_bottom = parent.stack_bottom;
         copied.stack_committed = parent.stack_committed;
@@ -1817,13 +2049,26 @@ impl AddressSpace {
             if !fork_inherits(parent, vma, va, &leaf, sizes) {
                 continue;
             }
-            count += 1;
+            if !leaf.device {
+                count += 1;
+            }
         }
         let mut reservation = child.reserve(count).map_err(fork_map_error)?;
         let mut addr = USER_MIN;
         while let Some((va, leaf)) = next_user_leaf(self.root, &mut addr, USER_MAX) {
             let vma = parent.vmas.find(va.as_u64()).expect("every user leaf has a VMA");
             if !fork_inherits(parent, vma, va, &leaf, sizes) {
+                continue;
+            }
+            if leaf.device {
+                let cache = leaf.cache().expect("device leaf has an explicit cache attribute");
+                let attrs =
+                    if leaf.present { Attrs::for_user(true, leaf.writable, leaf.executable) } else { Attrs::USER_NONE }
+                        .with_user_cache(cache)
+                        .with_device(true);
+                // SAFETY: child Lock 1 is held, its leaf is missing, and the
+                // child holds its own DeviceUseRef in `copied.device_refs`.
+                unsafe { child.map_device_leaf(va, leaf.phys, attrs) }.map_err(fork_map_error)?;
                 continue;
             }
             let mut attrs =
@@ -2412,6 +2657,116 @@ impl AddressSpace {
         Ok(mapped.start)
     }
 
+    /// Whether this address space currently holds any `Backing::Device` VMA.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+    pub fn has_device_mappings(&self) -> bool {
+        !self.inner.lock().device_refs.is_empty()
+    }
+
+    /// Unlimited convenience wrapper around [`Self::mmap_device_with_limits`].
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+    pub fn mmap_device(
+        &self,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        handle: &DeviceHandle,
+        offset: u64,
+    ) -> Result<u64, UserVmError> {
+        self.mmap_device_with_limits(place, len, prot, handle, offset, VmLimits::UNLIMITED)
+    }
+
+    /// Eagerly map `[offset, offset + aligned_len)` of the registered device
+    /// object `handle` as uncounted `PTE_DEVICE` leaves, enforcing `limits`
+    /// (`RLIMIT_AS`).
+    ///
+    /// Each page receives the physical frame and explicit cache attribute
+    /// (`Cache::Uncached` or `Cache::WriteBack`) supplied by
+    /// [`DeviceObject::page_at`]. Takes a VMA use reference on `handle`'s
+    /// registry entry. `MCL_FUTURE` is skipped (device pages are already
+    /// resident and never counted toward `RLIMIT_MEMLOCK` or `VmLck`).
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first non-ktest caller: X3b (#735)
+    pub fn mmap_device_with_limits(
+        &self,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        handle: &DeviceHandle,
+        offset: u64,
+        limits: VmLimits,
+    ) -> Result<u64, UserVmError> {
+        if len == 0 {
+            return Err(UserVmError::InvalidArg);
+        }
+        if !lumen_vm::is_page_aligned(offset) {
+            return Err(UserVmError::Vm(VmError::Misaligned));
+        }
+        let aligned_len = lumen_vm::align_up_page(len).ok_or(UserVmError::Vm(VmError::InvalidRange))?;
+        // Declared before `inner`, so dropped after Lock 1 on any error or rollback.
+        let mut spare_ref = Some(acquire_device_use(handle.id()).ok_or(UserVmError::NoDev)?);
+        let obj = Arc::clone(spare_ref.as_ref().expect("just acquired").object());
+        let obj_end = offset.checked_add(aligned_len).ok_or(UserVmError::InvalidArg)?;
+        if obj_end > obj.len() {
+            return Err(UserVmError::InvalidArg);
+        }
+        let max_prot = obj.max_prot() & (Prot::READ | Prot::WRITE);
+        if prot.exec() || !max_prot.contains(prot) {
+            return Err(UserVmError::Vm(VmError::Access));
+        }
+        let mut check_off = offset;
+        while check_off < obj_end {
+            let Some(page) = obj.page_at(check_off) else {
+                return Err(UserVmError::InvalidArg);
+            };
+            if !matches!(page.cache, Cache::WriteBack | Cache::Uncached) {
+                return Err(UserVmError::InvalidArg);
+            }
+            check_off += PAGE_SIZE;
+        }
+        let backing = Backing::Device { object: handle.id(), kind: obj.kind(), offset };
+        // Declared before `inner`, so dropped after Lock 1 and TLB shootdown.
+        let mut gone_files = GoneFiles::new();
+        let mut inner = self.inner.lock();
+        if inner.torn_down {
+            return Err(UserVmError::OutOfMemory);
+        }
+        let stack = inner.stack_bounds();
+        // Device mappings skip `MCL_FUTURE` (`inner.lock_future`): never locked or counted.
+        let mapped = inner.vmas.map_with_limits(place, aligned_len, prot, backing, limits, stack)?;
+        // If `MAP_FIXED` replaced a previous device VMA starting at `mapped.start`,
+        // retain that old reference across leaf teardown + shootdown before dropping it.
+        let replaced_at_start = inner.device_refs.remove(&mapped.start);
+        inner.device_refs.insert(mapped.start, spare_ref.take().expect("taken once"));
+        self.unmap_vmas_locked(&mut inner, &mapped.unmapped, &mut gone_files);
+        if let Some(old_ref) = replaced_at_start {
+            gone_files.2.push(old_ref);
+        }
+        let base_attrs = prot_to_attrs(prot).with_device(true);
+        let mut va_addr = mapped.start;
+        let mut page_off = offset;
+        while va_addr < mapped.end {
+            let va = VirtAddr::new(va_addr).expect("validated user address");
+            let page = obj.page_at(page_off).expect("pre-validated device page");
+            let attrs = base_attrs.with_user_cache(page.cache);
+            // SAFETY: Lock 1 is held, `va` is a missing leaf in the new device VMA,
+            // and `inner.device_refs[&mapped.start]` keeps `obj` and its frames alive
+            // until after unmap and TLB shootdown.
+            if let Err(err) = unsafe { self.map_device_leaf(va, page.phys, attrs) } {
+                self.unmap_range_locked(&mut inner, mapped.start, va_addr);
+                let _ = inner.vmas.unmap(mapped.start, aligned_len);
+                if let Some(r) = inner.device_refs.remove(&mapped.start) {
+                    gone_files.2.push(r);
+                }
+                assert_device_refs_consistent(&inner);
+                return Err(map_error_vm(err));
+            }
+            va_addr += PAGE_SIZE;
+            page_off += PAGE_SIZE;
+        }
+        assert_device_refs_consistent(&inner);
+        Ok(mapped.start)
+    }
+
     /// Unmap `[addr, align_up_page(addr + len))`, releasing any populated Present
     /// or `PTE_PROTNONE` counted references and cache pins, flushing the local
     /// TLB when this root is loaded here.
@@ -2578,6 +2933,7 @@ impl AddressSpace {
                             was_writable: true,
                             was_dirty: true,
                             was_shared: true,
+                            was_device: false,
                         };
                         release_order::step(&leaf, release_order::Step::Cleared);
                         pending.add(&leaf);
@@ -2647,10 +3003,35 @@ impl AddressSpace {
         {
             return Err(UserVmError::Vm(VmError::Access));
         }
+        if lumen_vm::is_page_aligned(addr)
+            && len != 0
+            && let Some(aligned_len) = lumen_vm::align_up_page(len)
+            && let Some(end) = addr.checked_add(aligned_len)
+            && inner.vmas.covers(addr, end)
+        {
+            for vma in inner.vmas.overlapping(addr, end) {
+                if let Backing::Device { .. } = vma.backing {
+                    let max_prot = inner
+                        .device_refs
+                        .get(&vma.start)
+                        .expect("device VMA missing use reference")
+                        .object()
+                        .max_prot()
+                        & (Prot::READ | Prot::WRITE);
+                    if !max_prot.contains(prot) {
+                        return Err(UserVmError::Vm(VmError::Access));
+                    }
+                }
+            }
+        }
         let stack = inner.stack_bounds();
         inner.vmas.protect_with_limits(addr, len, prot, limits, stack)?;
         if len == 0 {
             return Ok(());
+        }
+        if !inner.device_refs.is_empty() {
+            acquire_missing_device_refs(&mut inner);
+            assert_device_refs_consistent(&inner);
         }
         let aligned_len = lumen_vm::align_up_page(len).expect("validated by VmaMap::protect");
         let end = addr + aligned_len;
@@ -2669,6 +3050,9 @@ impl AddressSpace {
                 addr,
                 end,
                 |va, mapping| {
+                    if mapping.device {
+                        return attrs;
+                    }
                     let private = !inner.vmas.find(va.as_u64()).expect("protected VMA").backing.is_shared();
                     if !mapping.shared && private && frame::user_count(mapping.phys) > 1 {
                         attrs.without_writable()
@@ -2756,6 +3140,9 @@ impl AddressSpace {
             let anon_shared = matches!(vma.backing, Backing::SharedAnon { .. });
             let mut addr = vma.start;
             while let Some((_va, leaf)) = next_user_leaf(self.root, &mut addr, vma.end) {
+                if leaf.device {
+                    continue;
+                }
                 resident = resident.saturating_add(1);
                 if leaf.shared || anon_shared {
                     shared = shared.saturating_add(1);
@@ -2808,6 +3195,9 @@ impl AddressSpace {
             }
             Backing::SharedAnon { object_id, offset } => {
                 FutexKey::SharedAnon { object_id, offset: offset + addr - vma.start }
+            }
+            Backing::Device { object, offset, .. } => {
+                FutexKey::Device { object_id: object, offset: offset + addr - vma.start }
             }
             Backing::Anonymous | Backing::Special { .. } => anon,
         };
@@ -2993,7 +3383,7 @@ impl AddressSpace {
                     }
                     return FaultResult::Resolved(Resolution::Spurious);
                 }
-                if m.user && is_write && !m.writable && !m.shared && !vma.backing.is_shared() {
+                if m.user && is_write && !m.writable && !m.shared && !m.device && !vma.backing.is_shared() {
                     return self.split_private_leaf(inner, page_va, m.phys, prot_to_attrs(vma.prot));
                 }
                 return match vma.backing {
@@ -3013,6 +3403,9 @@ impl AddressSpace {
             }
         }
 
+        if matches!(vma.backing, Backing::Device { .. }) {
+            return FaultResult::Invalid;
+        }
         if matches!(vma.backing, Backing::Special { .. }) {
             return match self.map_special(&vma, page_va) {
                 // Anon is the trace category for non-file refaults, including special frames.
@@ -3434,10 +3827,12 @@ impl AddressSpace {
         inner.images.clear();
         inner.shmem.clear();
         gone_files = core::mem::take(&mut inner.mapped_files);
+        let gone_devices = core::mem::take(&mut inner.device_refs);
         let exe_files = core::mem::take(&mut inner.exe_files);
         inner.torn_down = true;
         drop(inner);
         finish_gone_files(gone_files.into_values());
+        drop(gone_devices);
         drop(exe_files);
         debug_assert_eq!(self.rss_pages(), 0);
         self.oom.reaped(self.budget().map(Arc::as_ref));
@@ -3678,9 +4073,16 @@ impl AddressSpace {
     /// the open references and mappers registrations of files no VMA maps any
     /// more into `gone`.
     fn unmap_vmas_locked(&self, inner: &mut AddressSpaceInner, removed: &[Vma], gone: &mut GoneFiles) {
+        let has_device = removed.iter().any(|v| matches!(v.backing, Backing::Device { .. }));
+        if has_device {
+            acquire_missing_device_refs(inner);
+        }
         for vma in removed {
             self.unmap_range_locked(inner, vma.start, vma.end);
             ImageRange::trim(&mut inner.images, vma.start, vma.end);
+        }
+        if has_device {
+            release_unmapped_device_refs(inner, gone);
         }
         if removed.iter().any(|v| matches!(v.backing, Backing::File(_))) {
             release_unmapped_files(inner, gone);
@@ -3728,7 +4130,7 @@ impl AddressSpace {
                 leaves += 1;
                 release_order::step(&leaf, release_order::Step::Cleared);
                 note_shared_leaf(writable, &leaf);
-                if leaf.was_shared {
+                if leaf.was_shared || leaf.was_device {
                     pending.add(&leaf);
                     return;
                 }
@@ -3800,7 +4202,7 @@ impl PendingShoot {
         self.start = self.start.min(va);
         self.end = self.end.max(va + PAGE_SIZE);
         #[cfg(feature = "ktest")]
-        if leaf.was_shared && self.shared_len < self.shared.len() {
+        if (leaf.was_shared || leaf.was_device) && self.shared_len < self.shared.len() {
             self.shared[self.shared_len] = leaf.phys.as_u64();
             self.shared_len += 1;
         }
@@ -3832,7 +4234,7 @@ impl Drop for PendingShoot {
 /// The leaf was removed exactly once and its translation retired from all
 /// CPUs. The caller owns its reference; cache pins are released separately.
 unsafe fn release_removed_leaf(leaf: &paging::UserLeaf) {
-    if !leaf.was_shared {
+    if !leaf.was_shared && !leaf.was_device {
         // SAFETY: caller owns this removed, retired counted leaf's reference.
         drop(unsafe { frame::UserFrame::from_leaf(leaf.phys) });
     }
@@ -3943,11 +4345,10 @@ pub(crate) mod release_order {
             SpinLock::new(Log { steps: [(0, Step::Cleared); CAP], len: 0, on: false });
     }
 
-    /// Record `step` of the `PTE_SHARED` page under `leaf` (others aren't
-    /// counted).
+    /// Record `step` of the `PTE_SHARED` or `PTE_DEVICE` page under `leaf`.
     #[inline]
     pub(crate) fn step(leaf: &super::paging::UserLeaf, step: Step) {
-        if leaf.was_shared {
+        if leaf.was_shared || leaf.was_device {
             record(leaf.phys.as_u64(), step);
         }
     }
@@ -4112,6 +4513,7 @@ impl Drop for AddressSpace {
             let inner = self.inner.get_mut();
             inner.pinned_pages.clear();
             inner.mapped_files.clear();
+            inner.device_refs.clear();
             inner.exe_files.clear();
         }
         debug_assert_eq!(self.rss_pages(), 0);
@@ -6415,7 +6817,7 @@ impl AddressSpace {
         let extra: u64 = inner
             .vmas
             .overlapping(start, end)
-            .filter(|v| !v.flags.contains(VmaFlags::LOCKED))
+            .filter(|v| !v.flags.contains(VmaFlags::LOCKED) && !matches!(v.backing, Backing::Device { .. }))
             .map(|v| v.end.min(end) - v.start.max(start))
             .sum();
         if locked && inner.vmas.locked_bytes().saturating_add(extra) > limit {
@@ -6424,7 +6826,7 @@ impl AddressSpace {
         let mut cursor = start;
         while let Some(vma) = next_vma(&inner.vmas, cursor, end) {
             cursor = vma.end;
-            if !matches!(vma.backing, Backing::Special { .. }) {
+            if !matches!(vma.backing, Backing::Special { .. } | Backing::Device { .. }) {
                 let a = start.max(vma.start);
                 let b = end.min(vma.end);
                 inner.vmas.set_flag(a, b - a, VmaFlags::LOCKED, locked).map_err(|_| errno::ENOMEM)?;
@@ -6436,7 +6838,7 @@ impl AddressSpace {
             && inner
                 .vmas
                 .overlapping(start, end)
-                .any(|v| v.prot.is_none() && !matches!(v.backing, Backing::Special { .. }))
+                .any(|v| v.prot.is_none() && !matches!(v.backing, Backing::Special { .. } | Backing::Device { .. }))
         {
             return Err(errno::ENOMEM);
         }
@@ -6449,7 +6851,10 @@ impl AddressSpace {
             return Err(errno::EPERM);
         }
         let mut inner = self.inner.lock();
-        if current && inner.vmas.iter().map(Vma::len).sum::<u64>() > limit {
+        if current
+            && inner.vmas.iter().filter(|v| !matches!(v.backing, Backing::Device { .. })).map(Vma::len).sum::<u64>()
+                > limit
+        {
             return Err(errno::ENOMEM);
         }
         if current {
@@ -6508,7 +6913,9 @@ impl AddressSpace {
                     return Err(errno::EINVAL);
                 }
                 match vma.backing {
-                    Backing::Anonymous | Backing::Special { .. } => return Err(errno::EINVAL),
+                    Backing::Anonymous | Backing::Special { .. } | Backing::Device { .. } => {
+                        return Err(errno::EINVAL);
+                    }
                     _ if !vma.backing.is_shared() || !vma.prot.write() => return Err(errno::EACCES),
                     Backing::SharedAnon { object_id, offset } => {
                         let offset = offset + cursor - vma.start;
@@ -6666,12 +7073,18 @@ impl AddressSpace {
                 return Err(errno::EINVAL);
             }
             match advice {
-                general::MADV_DONTFORK | general::MADV_DOFORK => inner
-                    .vmas
-                    .set_flag(a, b - a, VmaFlags::DONTFORK, advice == general::MADV_DONTFORK)
-                    .expect("mapped portion"),
+                general::MADV_DONTFORK | general::MADV_DOFORK => {
+                    inner
+                        .vmas
+                        .set_flag(a, b - a, VmaFlags::DONTFORK, advice == general::MADV_DONTFORK)
+                        .expect("mapped portion");
+                    if vma.backing.is_device() {
+                        acquire_missing_device_refs(&mut inner);
+                        assert_device_refs_consistent(&inner);
+                    }
+                }
                 general::MADV_DONTNEED | general::MADV_DONTNEED_LOCKED => {
-                    if matches!(vma.backing, Backing::Special { kind: SpecialKind::Vvar, .. }) {
+                    if !vma.backing.allows_discard() {
                         return Err(errno::EINVAL);
                     }
                     // ELF file bytes were copied into anonymous pages; images
@@ -6745,8 +7158,15 @@ impl AddressSpace {
         end: u64,
         gone: &mut GoneFiles,
     ) -> Result<(), VmError> {
+        let had_device = !inner.device_refs.is_empty();
         inner.vmas.unmap_discard(start, end - start)?;
+        if had_device {
+            acquire_missing_device_refs(inner);
+        }
         self.unmap_range_locked(inner, start, end);
+        if had_device {
+            release_unmapped_device_refs(inner, gone);
+        }
         ImageRange::trim(&mut inner.images, start, end);
         release_unmapped_files(inner, gone);
         Ok(())
@@ -6804,7 +7224,7 @@ impl AddressSpace {
         // zero charge into a full one and dodge RLIMIT_AS on moves that don't
         // grow (the growth check runs only when `new_len > old_len`).
         let mut source = *inner.vmas.find(old).ok_or(errno::EFAULT)?;
-        if matches!(source.backing, Backing::Special { .. }) {
+        if matches!(source.backing, Backing::Special { .. } | Backing::Device { .. }) {
             return Err(errno::EINVAL);
         }
         if inner.stack_bounds().uncommitted(&source, old) {
@@ -10004,5 +10424,612 @@ crate::ktest!(
         space.teardown();
         kassert_eq!(budget.charged(), 0);
         Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+mod device_ktest_helpers {
+    use super::*;
+
+    /// Ktest-only device object over allocator-owned frames so tests never touch
+    /// hardware MMIO registers while still exercising UC and WB `PTE_DEVICE` leaves.
+    pub(super) struct TestDeviceObject {
+        frames: Vec<frame::OwnedFrame>,
+        kind: DeviceKind,
+        cache: Cache,
+        max_prot: Prot,
+        dropped: Arc<AtomicBool>,
+        record_release: bool,
+    }
+
+    pub(super) type TestDeviceParts = (Arc<TestDeviceObject>, Arc<AtomicBool>, Vec<PhysFrame>);
+
+    impl TestDeviceObject {
+        pub(super) fn new(
+            pages: usize,
+            kind: DeviceKind,
+            cache: Cache,
+            max_prot: Prot,
+            record_release: bool,
+        ) -> Result<TestDeviceParts, &'static str> {
+            let mut frames = Vec::with_capacity(pages);
+            let mut raw = Vec::with_capacity(pages);
+            for _ in 0..pages {
+                let f = frame::alloc_owned().ok_or("out of frames for TestDeviceObject")?;
+                // SAFETY: freshly allocated owned frame, HHDM-mapped writable RAM.
+                unsafe {
+                    core::ptr::write_bytes(
+                        crate::mm::phys_to_virt(f.frame().start()).as_mut_ptr::<u8>(),
+                        0,
+                        PAGE_SIZE as usize,
+                    );
+                }
+                raw.push(f.frame());
+                frames.push(f);
+            }
+            let dropped = Arc::new(AtomicBool::new(false));
+            let obj = Arc::new(Self { frames, kind, cache, max_prot, dropped: Arc::clone(&dropped), record_release });
+            Ok((obj, dropped, raw))
+        }
+    }
+
+    impl DeviceObject for TestDeviceObject {
+        fn kind(&self) -> DeviceKind {
+            self.kind
+        }
+
+        fn len(&self) -> u64 {
+            self.frames.len() as u64 * PAGE_SIZE
+        }
+
+        fn page_at(&self, offset: u64) -> Option<DevicePage> {
+            if !lumen_vm::is_page_aligned(offset) {
+                return None;
+            }
+            let idx = (offset / PAGE_SIZE) as usize;
+            let frame = self.frames.get(idx)?;
+            Some(DevicePage { phys: frame.frame(), cache: self.cache })
+        }
+
+        fn max_prot(&self) -> Prot {
+            self.max_prot
+        }
+    }
+
+    impl Drop for TestDeviceObject {
+        fn drop(&mut self) {
+            if self.record_release {
+                for f in &self.frames {
+                    release_order::record(f.frame().as_u64(), release_order::Step::Released);
+                }
+            }
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn syscall(nr: u32, rdi: u64, rsi: u64, rdx: u64, r10: u64, r8: u64) -> u64 {
+        let mut frame =
+            crate::arch::syscall::SyscallFrame { rax: u64::from(nr), rdi, rsi, rdx, r10, r8, ..Default::default() };
+        let _ = crate::linux::syscall::dispatch(&mut frame);
+        frame.rax
+    }
+
+    pub(super) fn neg(e: u32) -> u64 {
+        (-(e as i64)) as u64
+    }
+}
+
+crate::ktest!(
+    fn device_mapping_uc_and_wb_survive_mprotect_and_fork() {
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use device_ktest_helpers::TestDeviceObject;
+
+        let rw = Prot::READ | Prot::WRITE;
+        let (bar_obj, _, bar_frames) = TestDeviceObject::new(3, DeviceKind::Bar, Cache::Uncached, rw, false)?;
+        let (dma_obj, _, dma_frames) = TestDeviceObject::new(2, DeviceKind::DmaBlock, Cache::WriteBack, rw, false)?;
+        let (ro_obj, _, ro_frames) =
+            TestDeviceObject::new(1, DeviceKind::MsixShadow, Cache::WriteBack, Prot::READ, false)?;
+
+        let bar = DeviceHandle::register(bar_obj).map_err(|_| "register bar")?;
+        let dma = DeviceHandle::register(dma_obj).map_err(|_| "register dma")?;
+        let ro = DeviceHandle::register(ro_obj).map_err(|_| "register ro")?;
+
+        let parent = Arc::new(AddressSpace::new().map_err(|_| "new space")?);
+        kassert!(!parent.has_device_mappings());
+        let bar_va = parent.mmap_device(MapPlace::Hint(None), 3 * PAGE_SIZE, rw, &bar, 0).map_err(|_| "map bar")?;
+        let dma_va = parent.mmap_device(MapPlace::Hint(None), 2 * PAGE_SIZE, rw, &dma, 0).map_err(|_| "map dma")?;
+        let ro_va = parent.mmap_device(MapPlace::Hint(None), PAGE_SIZE, Prot::READ, &ro, 0).map_err(|_| "map ro")?;
+        kassert!(parent.has_device_mappings());
+
+        // Device leaves are never counted in rss_pages or /proc/<pid>/statm resident/shared.
+        kassert_eq!(parent.rss_pages(), 0);
+        let st = parent.statm();
+        kassert_eq!((st.resident, st.shared), (0, 0));
+        kassert_eq!(st.size, 6);
+
+        // Check PTE_DEVICE and explicit cache attributes on initial map.
+        for (i, &phys) in bar_frames.iter().enumerate() {
+            let m = ktest_any_leaf(&parent, bar_va + i as u64 * PAGE_SIZE)?;
+            kassert!(m.present && m.user && m.writable && !m.executable && m.device && !m.shared);
+            kassert_eq!(m.phys, phys);
+            kassert_eq!(m.cache(), Some(Cache::Uncached));
+        }
+        for (i, &phys) in dma_frames.iter().enumerate() {
+            let m = ktest_any_leaf(&parent, dma_va + i as u64 * PAGE_SIZE)?;
+            kassert!(m.present && m.user && m.writable && !m.executable && m.device && !m.shared);
+            kassert_eq!(m.phys, phys);
+            kassert_eq!(m.cache(), Some(Cache::WriteBack));
+        }
+        let ro_m = ktest_any_leaf(&parent, ro_va)?;
+        kassert!(ro_m.present && !ro_m.writable && ro_m.device && !ro_m.shared);
+        kassert_eq!(ro_m.phys, ro_frames[0]);
+        kassert_eq!(ro_m.cache(), Some(Cache::WriteBack));
+
+        // /proc/<pid>/maps prints shared ('s') with the device offset.
+        let maps = parent.format_maps_text();
+        kassert!(
+            maps.lines().any(|l| l.starts_with(&alloc::format!("{bar_va:08x}-")) && l.contains(" rw-s 00000000 "))
+        );
+
+        // Partial mprotect on UC BAR: splits into 3 VMAs, never re-merges, and keeps UC across RO, PROT_NONE, RW.
+        parent.mprotect(bar_va + PAGE_SIZE, PAGE_SIZE, Prot::READ).map_err(|_| "mprotect bar ro")?;
+        kassert_eq!(bar.use_count(), 3);
+        let m_ro = ktest_any_leaf(&parent, bar_va + PAGE_SIZE)?;
+        kassert!(m_ro.present && !m_ro.writable && m_ro.device && !m_ro.shared);
+        kassert_eq!(m_ro.cache(), Some(Cache::Uncached));
+
+        parent.mprotect(bar_va + PAGE_SIZE, PAGE_SIZE, Prot::NONE).map_err(|_| "mprotect bar none")?;
+        let m_pn = ktest_any_leaf(&parent, bar_va + PAGE_SIZE)?;
+        kassert!(!m_pn.present && m_pn.is_prot_none() && m_pn.device && !m_pn.shared);
+        kassert_eq!(m_pn.phys, bar_frames[1]);
+        kassert_eq!(m_pn.cache(), Some(Cache::Uncached));
+
+        parent.mprotect(bar_va + PAGE_SIZE, PAGE_SIZE, rw).map_err(|_| "mprotect bar rw")?;
+        let m_rw = ktest_any_leaf(&parent, bar_va + PAGE_SIZE)?;
+        kassert!(m_rw.present && m_rw.writable && m_rw.device && !m_rw.shared);
+        kassert_eq!(m_rw.phys, bar_frames[1]);
+        kassert_eq!(m_rw.cache(), Some(Cache::Uncached));
+        // Restoring mprotect must never merge device VMAs.
+        kassert_eq!(bar.use_count(), 3);
+
+        // Leave page 2 of BAR as PROT_NONE to verify fork preserves UC on both present and PROT_NONE leaves.
+        parent.mprotect(bar_va + 2 * PAGE_SIZE, PAGE_SIZE, Prot::NONE).map_err(|_| "mprotect bar p2 none")?;
+        // Max-prot enforcement: cannot add WRITE to read-only object or EXEC to any device object.
+        kassert_eq!(parent.mprotect(ro_va, PAGE_SIZE, rw), Err(UserVmError::Vm(VmError::Access)));
+        kassert_eq!(parent.mprotect(bar_va, PAGE_SIZE, Prot::READ | Prot::EXEC), Err(UserVmError::Vm(VmError::Access)));
+        kassert_eq!(parent.mprotect(dma_va, PAGE_SIZE, Prot::READ | Prot::EXEC), Err(UserVmError::Vm(VmError::Access)));
+
+        // Fork copies device leaves directly (preserving UC, WB, PROT_NONE, and physical frames) and takes refs.
+        let child = parent.fork_copy().map_err(|_| "fork_copy")?;
+        kassert_eq!(bar.use_count(), 6);
+        kassert_eq!(dma.use_count(), 2);
+        kassert_eq!(ro.use_count(), 2);
+        kassert_eq!(child.rss_pages(), 0);
+        kassert_eq!((child.statm().resident, child.statm().shared), (0, 0));
+
+        let c0 = ktest_any_leaf(&child, bar_va)?;
+        kassert!(c0.present && c0.writable && c0.device && !c0.shared && c0.phys == bar_frames[0]);
+        kassert_eq!(c0.cache(), Some(Cache::Uncached));
+        let c2 = ktest_any_leaf(&child, bar_va + 2 * PAGE_SIZE)?;
+        kassert!(!c2.present && c2.is_prot_none() && c2.device && !c2.shared && c2.phys == bar_frames[2]);
+        kassert_eq!(c2.cache(), Some(Cache::Uncached));
+        // Restoring PROT_NONE in child keeps UC.
+        child.mprotect(bar_va + 2 * PAGE_SIZE, PAGE_SIZE, rw).map_err(|_| "child restore bar p2")?;
+        let c2_rw = ktest_any_leaf(&child, bar_va + 2 * PAGE_SIZE)?;
+        kassert!(c2_rw.present && c2_rw.writable && c2_rw.device && c2_rw.cache() == Some(Cache::Uncached));
+
+        // Shared WB DMA block stores in child are immediately visible in parent (no CoW).
+        {
+            let _guard = crate::sched::UserSpaceGuard::enter(child.clone());
+            copy_to_user(dma_va + 64, b"lumen-dma").map_err(|_| "child dma write")?;
+        }
+        {
+            let _guard = crate::sched::UserSpaceGuard::enter(parent.clone());
+            let mut seen = [0u8; 9];
+            copy_from_user(&mut seen, dma_va + 64).map_err(|_| "parent dma read")?;
+            kassert_eq!(&seen, b"lumen-dma");
+        }
+
+        // MADV_DONTFORK omits a device page from a subsequent fork.
+        kassert_eq!(parent.madvise(ro_va, ro_va + PAGE_SIZE, general::MADV_DONTFORK as i32), Ok(()));
+        let child2 = parent.fork_copy().map_err(|_| "fork_copy 2")?;
+        kassert!(!child2.contains_vma(ro_va));
+        kassert_eq!(ro.use_count(), 2);
+
+        child2.teardown();
+        drop(child2);
+        child.teardown();
+        drop(child);
+        parent.teardown();
+        drop(parent);
+        kassert_eq!((bar.use_count(), dma.use_count(), ro.use_count()), (0, 0, 0));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn device_mapping_refusals_and_mlock_skip() {
+        use crate::linux::process::in_test_process;
+        use crate::{kassert, kassert_eq};
+        use device_ktest_helpers::{TestDeviceObject, neg, syscall};
+
+        let rw = Prot::READ | Prot::WRITE;
+        in_test_process(move |_| {
+            let space = crate::sched::current_address_space().ok_or("space")?;
+            let (bar_obj, _, bar_frames) = TestDeviceObject::new(3, DeviceKind::Bar, Cache::Uncached, rw, false)?;
+            let (dma_obj, _, _) = TestDeviceObject::new(2, DeviceKind::DmaBlock, Cache::WriteBack, rw, false)?;
+            let (ro_obj, _, _) = TestDeviceObject::new(1, DeviceKind::MsixShadow, Cache::WriteBack, Prot::READ, false)?;
+            let bar = DeviceHandle::register(bar_obj).map_err(|_| "reg bar")?;
+            let dma = DeviceHandle::register(dma_obj).map_err(|_| "reg dma")?;
+            let ro = DeviceHandle::register(ro_obj).map_err(|_| "reg ro")?;
+
+            // mmap_device refusals: len == 0, misaligned offset, out-of-bounds offset/len, EXEC, exceeding max_prot.
+            kassert_eq!(space.mmap_device(MapPlace::Hint(None), 0, rw, &bar, 0), Err(UserVmError::InvalidArg));
+            kassert_eq!(
+                space.mmap_device(MapPlace::Hint(None), PAGE_SIZE, rw, &bar, 1),
+                Err(UserVmError::Vm(VmError::Misaligned))
+            );
+            kassert_eq!(
+                space.mmap_device(MapPlace::Hint(None), 4 * PAGE_SIZE, rw, &bar, 0),
+                Err(UserVmError::InvalidArg)
+            );
+            kassert_eq!(
+                space.mmap_device(MapPlace::Hint(None), PAGE_SIZE, rw, &bar, 3 * PAGE_SIZE),
+                Err(UserVmError::InvalidArg)
+            );
+            kassert_eq!(
+                space.mmap_device(MapPlace::Hint(None), PAGE_SIZE, Prot::READ | Prot::EXEC, &bar, 0),
+                Err(UserVmError::Vm(VmError::Access))
+            );
+            kassert_eq!(
+                space.mmap_device(MapPlace::Hint(None), PAGE_SIZE, rw, &ro, 0),
+                Err(UserVmError::Vm(VmError::Access))
+            );
+            kassert_eq!(bar.use_count(), 0);
+
+            let bar_va = space.mmap_device(MapPlace::Hint(None), 3 * PAGE_SIZE, rw, &bar, 0).map_err(|_| "map bar")?;
+
+            // Every mremap shape on a device VMA returns -EINVAL through sys_mremap.
+            let dest = bar_va + 16 * PAGE_SIZE;
+            for (old_len, new_len, flags, target) in [
+                (3 * PAGE_SIZE, 3 * PAGE_SIZE, 0u64, 0u64),
+                (3 * PAGE_SIZE, 2 * PAGE_SIZE, 0, 0),
+                (3 * PAGE_SIZE, 4 * PAGE_SIZE, u64::from(general::MREMAP_MAYMOVE), 0),
+                (3 * PAGE_SIZE, 3 * PAGE_SIZE, u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED), dest),
+                (0, PAGE_SIZE, u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED), dest),
+            ] {
+                kassert_eq!(syscall(general::__NR_mremap, bar_va, old_len, new_len, flags, target), neg(errno::EINVAL));
+            }
+
+            // Every discarding madvise (including MADV_DONTNEED_LOCKED) returns -EINVAL and leaves leaves intact.
+            for advice in
+                [general::MADV_DONTNEED, general::MADV_DONTNEED_LOCKED, general::MADV_FREE, general::MADV_REMOVE]
+            {
+                kassert_eq!(
+                    syscall(general::__NR_madvise, bar_va, 3 * PAGE_SIZE, u64::from(advice), 0, 0),
+                    neg(errno::EINVAL)
+                );
+            }
+            for (i, &phys) in bar_frames.iter().enumerate() {
+                let m = ktest_any_leaf(&space, bar_va + i as u64 * PAGE_SIZE)?;
+                kassert!(m.present && m.device && m.phys == phys && m.cache() == Some(Cache::Uncached));
+            }
+
+            // mprotect(PROT_EXEC) returns -EACCES through sys_mprotect.
+            kassert_eq!(
+                syscall(
+                    general::__NR_mprotect,
+                    bar_va,
+                    PAGE_SIZE,
+                    u64::from(general::PROT_READ | general::PROT_EXEC),
+                    0,
+                    0,
+                ),
+                neg(errno::EACCES)
+            );
+
+            // mlock and mlock2 skip device mappings: succeed even when limit < device size,
+            // never set LOCKED, never split, and count 0 toward VmLck.
+            kassert_eq!(space.mlock(bar_va, 3 * PAGE_SIZE, true, PAGE_SIZE), Ok(()));
+            kassert_eq!(space.vm_status().locked_bytes, 0);
+            kassert_eq!(bar.use_count(), 1);
+            kassert_eq!(syscall(general::__NR_mlock, bar_va, 3 * PAGE_SIZE, 0, 0, 0), 0);
+            kassert_eq!(
+                syscall(general::__NR_mlock2, bar_va, 3 * PAGE_SIZE, u64::from(general::MLOCK_ONFAULT), 0, 0),
+                0
+            );
+            kassert_eq!(space.vm_status().locked_bytes, 0);
+
+            // mlock on a PROT_NONE device VMA also skips it and succeeds.
+            space.mprotect(bar_va + 2 * PAGE_SIZE, PAGE_SIZE, Prot::NONE).map_err(|_| "prot none")?;
+            kassert_eq!(space.mlock(bar_va + 2 * PAGE_SIZE, PAGE_SIZE, true, PAGE_SIZE), Ok(()));
+            kassert_eq!(space.vm_status().locked_bytes, 0);
+
+            // mlockall(MCL_CURRENT | MCL_FUTURE): skips device VMAs in limit check and VmLck.
+            let ordinary_bytes: u64 =
+                space.inner.lock().vmas.iter().filter(|v| !v.backing.is_device()).map(Vma::len).sum();
+            kassert_eq!(space.mlockall(true, true, ordinary_bytes), Ok(()));
+            let locked_before = space.vm_status().locked_bytes;
+            kassert!(locked_before <= ordinary_bytes);
+
+            // Under MCL_FUTURE, mapping a new device object skips locking and does not raise VmLck.
+            let dma_va = space.mmap_device(MapPlace::Hint(None), 2 * PAGE_SIZE, rw, &dma, 0).map_err(|_| "map dma")?;
+            kassert_eq!(space.vm_status().locked_bytes, locked_before);
+            kassert!(!space.inner.lock().vmas.find(dma_va).ok_or("dma vma")?.flags.contains(VmaFlags::LOCKED));
+            // Ordinary anon mmap under MCL_FUTURE still locks and raises VmLck.
+            let anon_va = space
+                .mmap_anon(
+                    0,
+                    PAGE_SIZE,
+                    rw,
+                    u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS),
+                    MapLock::UNLIMITED,
+                )
+                .map_err(|_| "anon mmap")?;
+            kassert_eq!(space.vm_status().locked_bytes, locked_before + PAGE_SIZE);
+
+            kassert_eq!(syscall(general::__NR_munlockall, 0, 0, 0, 0, 0), 0);
+            kassert_eq!(space.vm_status().locked_bytes, 0);
+            kassert_eq!(syscall(general::__NR_munmap, anon_va, PAGE_SIZE, 0, 0, 0), 0);
+            kassert_eq!(syscall(general::__NR_munmap, dma_va, 2 * PAGE_SIZE, 0, 0, 0), 0);
+            kassert_eq!(syscall(general::__NR_munmap, bar_va, 3 * PAGE_SIZE, 0, 0, 0), 0);
+            kassert_eq!((bar.use_count(), dma.use_count(), ro.use_count()), (0, 0, 0));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn device_mapping_frame_counts_unchanged_through_map_fork_and_unmap() {
+        use crate::{kassert, kassert_eq};
+        use device_ktest_helpers::TestDeviceObject;
+
+        let rw = Prot::READ | Prot::WRITE;
+        // Warm heap so BTreeMap/Vec allocations reuse existing heap pages.
+        let _warm: Vec<u8> = alloc::vec![0u8; 32 * 1024];
+        drop(_warm);
+
+        let (uc_obj, uc_dropped, uc_frames) = TestDeviceObject::new(2, DeviceKind::Bar, Cache::Uncached, rw, false)?;
+        let (wb_obj, wb_dropped, wb_frames) =
+            TestDeviceObject::new(2, DeviceKind::DmaBlock, Cache::WriteBack, rw, false)?;
+        let uc = DeviceHandle::register(uc_obj).map_err(|_| "reg uc")?;
+        let wb = DeviceHandle::register(wb_obj).map_err(|_| "reg wb")?;
+
+        let all_frames: Vec<PhysFrame> = uc_frames.iter().chain(wb_frames.iter()).copied().collect();
+        for &f in &all_frames {
+            kassert_eq!(frame::user_count(f), 0);
+            kassert!(frame::is_allocated(f));
+        }
+        let free_before = frame::free_frames();
+
+        {
+            let parent = Arc::new(AddressSpace::new().map_err(|_| "parent")?);
+            let uc_va = parent.mmap_device(MapPlace::Hint(None), 2 * PAGE_SIZE, rw, &uc, 0).map_err(|_| "map uc")?;
+            let wb_va = parent.mmap_device(MapPlace::Hint(None), 2 * PAGE_SIZE, rw, &wb, 0).map_err(|_| "map wb")?;
+            for &f in &all_frames {
+                kassert_eq!(frame::user_count(f), 0);
+            }
+            kassert_eq!(parent.rss_pages(), 0);
+
+            let child = parent.fork_copy().map_err(|_| "fork")?;
+            for &f in &all_frames {
+                kassert_eq!(frame::user_count(f), 0);
+            }
+            kassert_eq!(child.rss_pages(), 0);
+
+            parent.mprotect(uc_va, PAGE_SIZE, Prot::NONE).map_err(|_| "mprotect none")?;
+            parent.mprotect(uc_va, PAGE_SIZE, rw).map_err(|_| "mprotect rw")?;
+            child.munmap(wb_va, PAGE_SIZE).map_err(|_| "child partial unmap")?;
+            for &f in &all_frames {
+                kassert_eq!(frame::user_count(f), 0);
+                kassert!(frame::is_allocated(f));
+            }
+
+            parent.munmap(uc_va, 2 * PAGE_SIZE).map_err(|_| "parent unmap uc")?;
+            parent.munmap(wb_va, 2 * PAGE_SIZE).map_err(|_| "parent unmap wb")?;
+            child.teardown();
+            drop(child);
+            parent.teardown();
+            drop(parent);
+        }
+
+        // Every device frame stayed uncounted and still owned by its DeviceObject;
+        // every page-table frame allocated for parent and child was returned.
+        for &f in &all_frames {
+            kassert_eq!(frame::user_count(f), 0);
+            kassert!(frame::is_allocated(f));
+        }
+        kassert!(!uc_dropped.load(Ordering::Acquire));
+        kassert!(!wb_dropped.load(Ordering::Acquire));
+        kassert_eq!(frame::free_frames(), free_before);
+
+        drop(uc);
+        drop(wb);
+        kassert!(uc_dropped.load(Ordering::Acquire));
+        kassert!(wb_dropped.load(Ordering::Acquire));
+        kassert_eq!(frame::free_frames(), free_before + all_frames.len());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn device_mapping_use_refs_split_and_drop_after_shootdown() {
+        use crate::{kassert, kassert_eq};
+        use device_ktest_helpers::TestDeviceObject;
+
+        let rw = Prot::READ | Prot::WRITE;
+        let (obj, dropped, frames) = TestDeviceObject::new(3, DeviceKind::Bar, Cache::Uncached, rw, true)?;
+        let handle = DeviceHandle::register(obj).map_err(|_| "register")?;
+        let id = handle.id();
+        kassert_eq!(device_use_count(id), 0);
+
+        let parent = Arc::new(AddressSpace::new().map_err(|_| "parent")?);
+        let base = parent.mmap_device(MapPlace::Hint(None), 3 * PAGE_SIZE, rw, &handle, 0).map_err(|_| "map")?;
+        kassert_eq!(device_use_count(id), 1);
+
+        // Drop the owner handle while mapped: the object stays alive via the VMA's use reference.
+        drop(handle);
+        kassert!(!dropped.load(Ordering::Acquire));
+        kassert_eq!(device_use_count(id), 1);
+
+        // Fork takes its own use reference.
+        let child = parent.fork_copy().map_err(|_| "fork")?;
+        kassert_eq!(device_use_count(id), 2);
+
+        // Partial munmap of the middle page splits [0, 3P) into [0, P) and [2P, 3P),
+        // taking a new use reference for the split tail.
+        parent.munmap(base + PAGE_SIZE, PAGE_SIZE).map_err(|_| "split middle")?;
+        kassert_eq!(device_use_count(id), 3);
+        kassert!(!dropped.load(Ordering::Acquire));
+        kassert!(parent.contains_vma(base));
+        kassert!(!parent.contains_vma(base + PAGE_SIZE));
+        kassert!(parent.contains_vma(base + 2 * PAGE_SIZE));
+
+        // Unmapping the head drops its reference; the split tail still holds one.
+        parent.munmap(base, PAGE_SIZE).map_err(|_| "unmap head")?;
+        kassert_eq!(device_use_count(id), 2);
+        kassert!(!dropped.load(Ordering::Acquire));
+
+        // MAP_FIXED anonymous replacement over the split tail drops parent's last reference.
+        parent
+            .mmap_anon(
+                base + 2 * PAGE_SIZE,
+                PAGE_SIZE,
+                rw,
+                u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS | general::MAP_FIXED),
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "map_fixed replace")?;
+        kassert_eq!(device_use_count(id), 1);
+        kassert!(!parent.has_device_mappings());
+        kassert!(!dropped.load(Ordering::Acquire));
+
+        // Last unmap in child must clear every leaf, complete shootdown (Flushed),
+        // and only THEN drop the final use reference (running DeviceObject::drop -> Released).
+        let steps = {
+            let _guard = crate::sched::UserSpaceGuard::enter(child.clone());
+            release_order::start();
+            let res = child.munmap(base, 3 * PAGE_SIZE);
+            let steps = release_order::stop();
+            res.map_err(|_| "last munmap")?;
+            steps
+        };
+        kassert!(dropped.load(Ordering::Acquire));
+        kassert_eq!(device_use_count(id), 0);
+        kassert!(!child.has_device_mappings());
+
+        // Verify every page recorded Cleared < Flushed < Released, and every Released came after all Flushed.
+        let last_flushed =
+            steps.iter().rposition(|&(_, s)| s == release_order::Step::Flushed).ok_or("no Flushed step recorded")?;
+        let first_released =
+            steps.iter().position(|&(_, s)| s == release_order::Step::Released).ok_or("no Released step recorded")?;
+        kassert!(last_flushed < first_released);
+        for &f in &frames {
+            kassert!(file_vm_ordered(&steps, f.as_u64()));
+        }
+
+        // Also verify mremap(MREMAP_FIXED) of an anon VMA onto a device VMA drops its ref cleanly.
+        let (obj2, dropped2, _) = TestDeviceObject::new(1, DeviceKind::DmaBlock, Cache::WriteBack, rw, false)?;
+        let handle2 = DeviceHandle::register(obj2).map_err(|_| "reg 2")?;
+        let id2 = handle2.id();
+        let dev2_va = parent.mmap_device(MapPlace::Hint(None), PAGE_SIZE, rw, &handle2, 0).map_err(|_| "map 2")?;
+        let src_va = parent
+            .mmap_anon(0, PAGE_SIZE, rw, u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS), MapLock::UNLIMITED)
+            .map_err(|_| "anon src")?;
+        drop(handle2);
+        kassert_eq!(device_use_count(id2), 1);
+        kassert!(!dropped2.load(Ordering::Acquire));
+        parent
+            .mremap(
+                src_va,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                dev2_va,
+                u64::MAX,
+                VmLimits::UNLIMITED,
+            )
+            .map_err(|_| "mremap fixed over device")?;
+        kassert_eq!(device_use_count(id2), 0);
+        kassert!(dropped2.load(Ordering::Acquire));
+
+        child.teardown();
+        drop(child);
+        parent.teardown();
+        drop(parent);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn device_mapping_futex_key_shared_across_fork() {
+        use crate::linux::futex::{FutexKey, KeyResolution};
+        use crate::linux::process::{in_test_process, spawn_test_thread};
+        use crate::user::copy_to_user;
+        use crate::{kassert, kassert_eq};
+        use device_ktest_helpers::TestDeviceObject;
+        use lumen_futex::FUTEX_BITSET_MATCH_ANY as ANY;
+
+        let rw = Prot::READ | Prot::WRITE;
+        in_test_process(move |_| {
+            let space = crate::sched::current_address_space().ok_or("space")?;
+            let (dma_obj, _, _) = TestDeviceObject::new(2, DeviceKind::DmaBlock, Cache::WriteBack, rw, false)?;
+            let dma = DeviceHandle::register(dma_obj).map_err(|_| "register dma")?;
+            let base = space.mmap_device(MapPlace::Hint(None), 2 * PAGE_SIZE, rw, &dma, 0).map_err(|_| "map dma")?;
+            let addr = base + PAGE_SIZE + 16;
+
+            let expected_key = FutexKey::Device { object_id: dma.id(), offset: PAGE_SIZE + 16 };
+            kassert!(matches!(space.futex_key(addr), Ok(KeyResolution::Key(k)) if k == expected_key));
+            kassert!(matches!(space.futex_key(addr + 4), Ok(KeyResolution::Key(k)) if k != expected_key));
+
+            // Fork into child; key matches before and after partial munmap splits page 0 away.
+            let child = space.fork_copy().map_err(|_| "fork")?;
+            kassert!(matches!(child.futex_key(addr), Ok(KeyResolution::Key(k)) if k == expected_key));
+            child.munmap(base, PAGE_SIZE).map_err(|_| "split child page 0")?;
+            kassert!(matches!(child.futex_key(addr), Ok(KeyResolution::Key(k)) if k == expected_key));
+
+            // Wait in parent on shared futex at `addr`, then wake from forked child.
+            copy_to_user(addr, &42u32.to_ne_bytes()).map_err(|_| "store 42")?;
+            let waiter = spawn_test_thread(move |_| {
+                let res = crate::linux::futex::wait(addr, general::FUTEX_WAIT, 42, ANY, None);
+                crate::sched::clear_current_sigpending();
+                res
+            })?;
+            let blocked = waiter.settle();
+
+            // Private wake in parent must NOT wake the shared waiter.
+            kassert_eq!(crate::linux::futex::wake(addr, true, 1, ANY), Ok(0));
+
+            // Shared wake from the forked child MUST wake the parent waiter.
+            let checked = Arc::new(SpinLock::new(Err("child waker did not run")));
+            let out = Arc::clone(&checked);
+            let child_for_waker = Arc::clone(&child);
+            let waker = crate::sched::spawn("dev-futex-waker", move || {
+                let res = (|| {
+                    let _active = crate::sched::UserSpaceGuard::enter(child_for_waker);
+                    kassert_eq!(crate::linux::futex::read_word(addr), Ok(42));
+                    copy_to_user(addr, &99u32.to_ne_bytes()).map_err(|_| "child store 99")?;
+                    kassert_eq!(crate::linux::futex::wake(addr, false, 1, ANY), Ok(1));
+                    Ok(())
+                })();
+                *out.lock() = res;
+            });
+            if let Ok(waker) = waker {
+                waker.join();
+            }
+            crate::linux::signal::raise_for_test(waiter.thread(), lumen_signal::Signal::USR1);
+            let wait_res = waiter.join()?;
+            (*checked.lock())?;
+            kassert!(blocked);
+            kassert_eq!(wait_res, Ok(0));
+            kassert_eq!(crate::linux::futex::read_word(addr), Ok(99));
+
+            child.teardown();
+            drop(child);
+            space.munmap(base, 2 * PAGE_SIZE).map_err(|_| "unmap dma")?;
+            kassert_eq!(dma.use_count(), 0);
+            Ok(())
+        })?
     }
 );

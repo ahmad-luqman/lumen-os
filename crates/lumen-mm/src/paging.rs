@@ -75,6 +75,11 @@ pub mod bits {
     /// exclusively owned by one process, so unmap and teardown must NOT call
     /// `frame::free`.
     pub const PTE_SHARED: u64 = 1 << 10;
+    /// Software bit (bit 11, ignored by hardware): marks a user leaf (present
+    /// or `PTE_PROTNONE`) whose physical frame is owned by a device/passthrough
+    /// object (BAR MMIO, DMA block, or MSI-X shadow). Walkers never count,
+    /// free, or pin it.
+    pub const PTE_DEVICE: u64 = 1 << 11;
     /// PAT index bit 2, in a 2 MiB or 1 GiB entry.
     pub const PAT_HUGE: u64 = 1 << 12;
     pub const NO_EXECUTE: u64 = 1 << 63;
@@ -232,13 +237,21 @@ pub struct Attrs {
     user: bool,
     present: bool,
     shared: bool,
+    device: bool,
     cache: Cache,
 }
 
 impl Attrs {
     /// Kernel code: read and execute.
-    pub const CODE: Attrs =
-        Attrs { writable: false, executable: true, user: false, present: true, shared: false, cache: Cache::WriteBack };
+    pub const CODE: Attrs = Attrs {
+        writable: false,
+        executable: true,
+        user: false,
+        present: true,
+        shared: false,
+        device: false,
+        cache: Cache::WriteBack,
+    };
     /// Kernel read-only data.
     pub const RODATA: Attrs = Attrs {
         writable: false,
@@ -246,14 +259,29 @@ impl Attrs {
         user: false,
         present: true,
         shared: false,
+        device: false,
         cache: Cache::WriteBack,
     };
     /// Kernel read-write data.
-    pub const DATA: Attrs =
-        Attrs { writable: true, executable: false, user: false, present: true, shared: false, cache: Cache::WriteBack };
+    pub const DATA: Attrs = Attrs {
+        writable: true,
+        executable: false,
+        user: false,
+        present: true,
+        shared: false,
+        device: false,
+        cache: Cache::WriteBack,
+    };
     /// Device registers: read-write, uncached.
-    pub const MMIO: Attrs =
-        Attrs { writable: true, executable: false, user: false, present: true, shared: false, cache: Cache::Uncached };
+    pub const MMIO: Attrs = Attrs {
+        writable: true,
+        executable: false,
+        user: false,
+        present: true,
+        shared: false,
+        device: false,
+        cache: Cache::Uncached,
+    };
     /// A framebuffer: read-write, write-combining.
     pub const FRAMEBUFFER: Attrs = Attrs {
         writable: true,
@@ -261,6 +289,7 @@ impl Attrs {
         user: false,
         present: true,
         shared: false,
+        device: false,
         cache: Cache::WriteCombining,
     };
 
@@ -272,17 +301,39 @@ impl Attrs {
         user: true,
         present: false,
         shared: false,
+        device: false,
         cache: Cache::WriteBack,
     };
     /// User read-only data (`PROT_READ`).
-    pub const USER_RO: Attrs =
-        Attrs { writable: false, executable: false, user: true, present: true, shared: false, cache: Cache::WriteBack };
+    pub const USER_RO: Attrs = Attrs {
+        writable: false,
+        executable: false,
+        user: true,
+        present: true,
+        shared: false,
+        device: false,
+        cache: Cache::WriteBack,
+    };
     /// User read-write data (`PROT_READ | PROT_WRITE`).
-    pub const USER_RW: Attrs =
-        Attrs { writable: true, executable: false, user: true, present: true, shared: false, cache: Cache::WriteBack };
+    pub const USER_RW: Attrs = Attrs {
+        writable: true,
+        executable: false,
+        user: true,
+        present: true,
+        shared: false,
+        device: false,
+        cache: Cache::WriteBack,
+    };
     /// User read-execute code (`PROT_READ | PROT_EXEC`).
-    pub const USER_RX: Attrs =
-        Attrs { writable: false, executable: true, user: true, present: true, shared: false, cache: Cache::WriteBack };
+    pub const USER_RX: Attrs = Attrs {
+        writable: false,
+        executable: true,
+        user: true,
+        present: true,
+        shared: false,
+        device: false,
+        cache: Cache::WriteBack,
+    };
 
     /// Build user-mode page attributes from Linux `PROT_READ`/`PROT_WRITE`/
     /// `PROT_EXEC` flags.
@@ -294,7 +345,15 @@ impl Attrs {
         if !readable && !writable && !executable {
             Self::USER_NONE
         } else {
-            Attrs { writable, executable, user: true, present: true, shared: false, cache: Cache::WriteBack }
+            Attrs {
+                writable,
+                executable,
+                user: true,
+                present: true,
+                shared: false,
+                device: false,
+                cache: Cache::WriteBack,
+            }
         }
     }
 
@@ -322,8 +381,43 @@ impl Attrs {
     }
 
     /// Return a copy of `self` with `PTE_SHARED` set or cleared.
+    ///
+    /// Panics if `shared` is `true` while `PTE_DEVICE` is already set.
     pub const fn with_shared(mut self, shared: bool) -> Self {
+        assert!(!(shared && self.device), "a leaf cannot be both PTE_SHARED and PTE_DEVICE");
         self.shared = shared;
+        self
+    }
+
+    /// Is this a `PTE_DEVICE` mapping whose frame belongs to a device object?
+    pub const fn device(self) -> bool {
+        self.device
+    }
+
+    /// Return a copy of `self` with `PTE_DEVICE` set or cleared.
+    ///
+    /// Panics if `device` is `true` on non-user attributes or while
+    /// `PTE_SHARED` is already set.
+    pub const fn with_device(mut self, device: bool) -> Self {
+        if device {
+            assert!(self.user, "PTE_DEVICE requires user-mode attributes");
+            assert!(!self.shared, "a leaf cannot be both PTE_SHARED and PTE_DEVICE");
+        }
+        self.device = device;
+        self
+    }
+
+    /// Return a copy of `self` with an explicit user memory type
+    /// (`Cache::WriteBack` or `Cache::Uncached`).
+    ///
+    /// Panics on non-user attributes or `Cache::WriteCombining`.
+    pub const fn with_user_cache(mut self, cache: Cache) -> Self {
+        assert!(self.user, "with_user_cache requires user-mode attributes");
+        assert!(
+            matches!(cache, Cache::WriteBack | Cache::Uncached),
+            "user mappings support only WriteBack and Uncached"
+        );
+        self.cache = cache;
         self
     }
 
@@ -341,12 +435,16 @@ impl Attrs {
 
     /// The leaf entry mapping a page of `size` at `frame` with these rights.
     fn leaf(self, frame: PhysFrame, size: PageSize) -> u64 {
+        assert!(!(self.shared && self.device), "a leaf cannot be both PTE_SHARED and PTE_DEVICE");
         let mut e = frame.as_u64() | self.cache.bits(size);
         if size != PageSize::Size4K {
             e |= HUGE;
         }
         if self.shared {
             e |= PTE_SHARED;
+        }
+        if self.device {
+            e |= PTE_DEVICE;
         }
         if !self.present {
             e |= PTE_PROTNONE | NO_EXECUTE;
@@ -406,6 +504,11 @@ impl Entry {
     /// Does this leaf carry software bit [`PTE_SHARED`] (bit 10)?
     pub const fn is_shared(self) -> bool {
         self.has(PTE_SHARED)
+    }
+
+    /// Does this leaf carry software bit [`PTE_DEVICE`] (bit 11)?
+    pub const fn is_device(self) -> bool {
+        self.has(PTE_DEVICE)
     }
 
     /// Does this leaf carry hardware [`DIRTY`] (bit 6)?
@@ -506,6 +609,8 @@ pub struct Mapping {
     pub user: bool,
     /// Software bit `PTE_SHARED` (bit 10): backing frame is shared via `PageCache`.
     pub shared: bool,
+    /// Software bit `PTE_DEVICE` (bit 11): backing frame is owned by a device object.
+    pub device: bool,
     /// Hardware `DIRTY` bit (bit 6) observed on the leaf PTE.
     pub dirty: bool,
     /// The PAT slot of the leaf (see [`Cache::from_pat_slot`]).
@@ -561,6 +666,7 @@ impl PathRights {
             executable: rights.executable,
             user: rights.user,
             shared: e.has(PTE_SHARED),
+            device: e.has(PTE_DEVICE),
             dirty: e.has(DIRTY),
             pat_slot: e.pat_slot(size),
         }
@@ -579,6 +685,7 @@ impl PathRights {
             executable: false,
             user: rights.user,
             shared: e.has(PTE_SHARED),
+            device: e.has(PTE_DEVICE),
             dirty: e.has(DIRTY),
             pat_slot: e.pat_slot(size),
         }
@@ -876,10 +983,11 @@ impl fmt::Display for ProtectError {
 }
 
 /// Update the attributes of an existing mapped page (present or `PTE_PROTNONE`)
-/// at `virt` in place, preserving its physical frame and `PTE_SHARED` bit
-/// across `Present <-> PTE_PROTNONE` transitions. Returns the previous
-/// [`Mapping`] (including hardware `dirty`). The caller must invalidate the
-/// TLB entry for `virt` if the previous mapping was present.
+/// at `virt` in place, preserving its physical frame, `PTE_SHARED`,
+/// `PTE_DEVICE`, and memory type (PAT/PWT/PCD) across `Present <-> PTE_PROTNONE`
+/// transitions. Returns the previous [`Mapping`] (including hardware `dirty`).
+/// The caller must invalidate the TLB entry for `virt` if the previous mapping
+/// was present.
 pub fn protect(
     mem: &mut impl TableMemoryMut,
     root: PhysFrame,
@@ -907,7 +1015,12 @@ pub fn protect(
         }
     }
     let leaf = *steps.last().expect("a mapped walk read its leaf");
-    let effective = attrs.with_shared(m.shared);
+    let mut effective = attrs;
+    effective.shared = m.shared;
+    effective.device = m.device;
+    if let Some(cache) = m.cache() {
+        effective.cache = cache;
+    }
     mem.write(leaf.table, leaf.index, effective.leaf(m.phys, m.size));
     Ok(m)
 }
@@ -1896,5 +2009,99 @@ mod tests {
                 (va_shared_pn, false, false, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn pte_device_and_user_cache_round_trip_through_protect_and_unmap() {
+        for cache in [Cache::Uncached, Cache::WriteBack] {
+            let (mut m, root) = FakeMem::new();
+            let va = v(0x0000_0000_0080_0000);
+            let frame = f(0x80_0000);
+            let attrs = Attrs::USER_RW.with_user_cache(cache).with_device(true);
+            assert!(attrs.device() && !attrs.shared() && attrs.cache() == cache);
+            map(&mut m, root, va, frame, PageSize::Size4K, attrs).unwrap();
+
+            let w = walk(&m, root, va);
+            let mp = w.mapping().unwrap();
+            assert!(mp.present && mp.user && mp.writable && !mp.executable && !mp.shared && mp.device);
+            assert_eq!(mp.cache(), Some(cache));
+            let raw = w.steps()[3].entry;
+            assert!(raw.is_device() && raw.has(PTE_DEVICE) && !raw.is_shared());
+            if cache == Cache::Uncached {
+                assert_eq!(raw.raw() & (PWT | PCD | PAT_4K), PWT | PCD);
+            } else {
+                assert_eq!(raw.raw() & (PWT | PCD | PAT_4K), 0);
+            }
+
+            let other_cache = if cache == Cache::Uncached { Cache::WriteBack } else { Cache::Uncached };
+            // Lower to RO, then PROT_NONE, then restore RW: caller-supplied
+            // shared/cache bits must not override the leaf's PTE_DEVICE or cache.
+            for (next, want_present, want_writable) in [
+                (Attrs::USER_RO.with_user_cache(other_cache).with_shared(true), true, false),
+                (Attrs::USER_NONE.with_user_cache(other_cache).with_shared(true), false, false),
+                (Attrs::USER_RW.with_user_cache(other_cache), true, true),
+            ] {
+                let prev = protect(&mut m, root, va, next).unwrap();
+                assert!(prev.device && !prev.shared && prev.cache() == Some(cache) && prev.phys == frame);
+                let after = walk(&m, root, va);
+                let leaf = after.mapping().or_else(|| after.prot_none_mapping()).unwrap();
+                assert_eq!(
+                    (leaf.present, leaf.writable, leaf.shared, leaf.device, leaf.cache(), leaf.phys),
+                    (want_present, want_writable, false, true, Some(cache), frame)
+                );
+                let raw = after.steps()[3].entry;
+                assert!(raw.is_device() && !raw.is_shared());
+            }
+
+            // Direct PROT_NONE device leaf preserves PTE_DEVICE and cache attribute.
+            let va2 = v(0x0000_0000_0080_1000);
+            let frame2 = f(0x81_0000);
+            map(&mut m, root, va2, frame2, PageSize::Size4K, Attrs::USER_NONE.with_user_cache(cache).with_device(true))
+                .unwrap();
+            let mut leaves = Vec::new();
+            for_each_leaf_in(&m, root, 0..256, |mp| {
+                leaves.push((mp.virt, mp.phys, mp.present, mp.shared, mp.device, mp.cache()));
+            })
+            .unwrap();
+            assert_eq!(
+                leaves,
+                [(va, frame, true, false, true, Some(cache)), (va2, frame2, false, false, true, Some(cache)),]
+            );
+
+            let removed = unmap(&mut m, root, va).unwrap();
+            assert!(removed.device && !removed.shared && removed.cache() == Some(cache) && removed.phys == frame);
+            let removed2 = unmap(&mut m, root, va2).unwrap();
+            assert!(!removed2.present && removed2.device && !removed2.shared && removed2.cache() == Some(cache));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "both PTE_SHARED and PTE_DEVICE")]
+    fn attrs_refuses_device_on_shared() {
+        let _ = Attrs::USER_RW.with_shared(true).with_device(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "both PTE_SHARED and PTE_DEVICE")]
+    fn attrs_refuses_shared_on_device() {
+        let _ = Attrs::USER_RW.with_device(true).with_shared(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "user-mode attributes")]
+    fn attrs_refuses_device_on_kernel() {
+        let _ = Attrs::DATA.with_device(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "only WriteBack and Uncached")]
+    fn attrs_refuses_write_combining_user_cache() {
+        let _ = Attrs::USER_RW.with_user_cache(Cache::WriteCombining);
+    }
+
+    #[test]
+    #[should_panic(expected = "user-mode attributes")]
+    fn attrs_refuses_user_cache_on_kernel() {
+        let _ = Attrs::DATA.with_user_cache(Cache::Uncached);
     }
 }

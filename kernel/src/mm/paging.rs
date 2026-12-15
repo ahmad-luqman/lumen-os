@@ -534,14 +534,16 @@ pub unsafe fn map_user_page(root: PhysFrame, virt: VirtAddr, phys: PhysFrame, at
 /// [`kernel_root`]), the caller must have exclusive write access to its lower
 /// half. A writable leaf of a private VMA must hold the frame's only counted
 /// reference; a shared anonymous VMA's leaves may be writable at any count.
-/// A non-shared `phys` must carry a counted reference transferred to
+/// A non-shared, non-device `phys` must carry a counted reference transferred to
 /// the new leaf on success: unmap retires the translation then releases that
 /// reference with `UserFrame::from_leaf` / drop, never `frame::free`. Raw
 /// paging ktests may instead transfer an exclusively owned, uncounted frame
 /// and reclaim it after retirement. With `attrs.shared()` (`PTE_SHARED`),
 /// `phys` instead names a page-cache frame the caller keeps allocated
 /// (pinned) for as long as the leaf maps it: no unmap or teardown
-/// path frees a `PTE_SHARED` leaf's frame.
+/// path frees a `PTE_SHARED` leaf's frame. With `attrs.device()` (`PTE_DEVICE`),
+/// `phys` names a frame owned by a device object whose VMA use reference
+/// outlives the leaf's TLB shootdown: walkers never count, free, or pin it.
 pub(in crate::mm) unsafe fn map_user_page_counted(
     root: PhysFrame,
     virt: VirtAddr,
@@ -551,6 +553,7 @@ pub(in crate::mm) unsafe fn map_user_page_counted(
 ) -> Result<(), MapError> {
     assert_ne!(root, kernel_root());
     assert!(attrs.user());
+    assert!(!(attrs.shared() && attrs.device()), "a user leaf cannot be both PTE_SHARED and PTE_DEVICE");
     pt::map(&mut CountingHhdm(|| charges.table_allocated()), root, virt, phys, PageSize::Size4K, attrs)
 }
 
@@ -588,6 +591,8 @@ pub struct UserLeaf {
     pub was_writable: bool,
     /// Whether software bit [`pt::bits::PTE_SHARED`] (bit 10) was set on the leaf.
     pub was_shared: bool,
+    /// Whether software bit [`pt::bits::PTE_DEVICE`] (bit 11) was set on the leaf.
+    pub was_device: bool,
     /// Whether hardware [`pt::bits::DIRTY`] (bit 6) was set on the leaf prior to the operation.
     pub was_dirty: bool,
 }
@@ -626,6 +631,7 @@ pub(in crate::mm) unsafe fn unmap_user_range(
                     was_present: m.present,
                     was_writable: m.writable,
                     was_shared: m.shared,
+                    was_device: m.device,
                     was_dirty: m.dirty,
                 });
                 addr += FRAME_SIZE;
@@ -708,6 +714,7 @@ pub unsafe fn protect_user_range_with(
                         was_present: prev.present,
                         was_writable: prev.writable,
                         was_shared: prev.shared,
+                        was_device: prev.device,
                         was_dirty: prev.dirty,
                     },
                     narrowed,
@@ -757,10 +764,11 @@ unsafe fn free_user_subtree(
                 let was_present = entry.is_present();
                 let was_writable = was_present && path_writable && entry.has(pt::bits::WRITABLE);
                 let was_shared = entry.is_shared();
+                let was_device = entry.is_device();
                 let was_dirty = entry.is_dirty();
                 let va = VirtAddr::new(entry_base).expect("lower-half leaf VA is canonical");
-                on_leaf(UserLeaf { va, phys, was_present, was_writable, was_shared, was_dirty });
-                if !was_shared {
+                on_leaf(UserLeaf { va, phys, was_present, was_writable, was_shared, was_device, was_dirty });
+                if !was_shared && !was_device {
                     // SAFETY: the caller guarantees this raw leaf is exclusively owned,
                     // uncounted and inactive; AddressSpace removes all counted leaves first.
                     unsafe { frame::free(phys) }.expect("freeing owned user leaf frame");
@@ -1957,6 +1965,7 @@ crate::ktest!(
                     was_present: true,
                     was_writable: true,
                     was_shared: true,
+                    was_device: false,
                     was_dirty: true,
                 },
                 UserLeaf {
@@ -1965,6 +1974,7 @@ crate::ktest!(
                     was_present: true,
                     was_writable: true,
                     was_shared: true,
+                    was_device: false,
                     was_dirty: false,
                 },
                 UserLeaf {
@@ -1973,6 +1983,7 @@ crate::ktest!(
                     was_present: true,
                     was_writable: false,
                     was_shared: false,
+                    was_device: false,
                     was_dirty: false,
                 },
             ]
@@ -2012,6 +2023,7 @@ crate::ktest!(
                 was_present: true,
                 was_writable: false,
                 was_shared: true,
+                was_device: false,
                 was_dirty: true,
             }]
         );
@@ -2039,6 +2051,7 @@ crate::ktest!(
                     was_present: false,
                     was_writable: false,
                     was_shared: true,
+                    was_device: false,
                     was_dirty: false,
                 },
                 UserLeaf {
@@ -2047,6 +2060,7 @@ crate::ktest!(
                     was_present: true,
                     was_writable: true,
                     was_shared: false,
+                    was_device: false,
                     was_dirty: true,
                 },
             ]

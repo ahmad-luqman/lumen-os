@@ -14,6 +14,9 @@ pub mod tlb;
 pub mod user_vm;
 mod window;
 
+#[allow(unused_imports)] // kernel-internal device-mapping API for X3b (#735)
+pub use user_vm::{DeviceHandle, DeviceObject, DevicePage};
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use lumen_mm::{FRAME_SIZE, PhysAddr, VirtAddr, align_down};

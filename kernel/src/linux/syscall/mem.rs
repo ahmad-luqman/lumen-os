@@ -37,8 +37,11 @@
 //! `unlink`.
 //!
 //! `MAP_LOCKED` and MCL_FUTURE mark new VMAs LOCKED and charge the current
-//! memlock limit. MS_INVALIDATE returns EBUSY for a LOCKED VMA.
-//! MADV_DONTNEED_LOCKED (24) is accepted; advice 18/19 is rejected below.
+//! memlock limit (device mappings are skipped and never counted toward
+//! `RLIMIT_MEMLOCK` or `VmLck`). MS_INVALIDATE returns EBUSY for a LOCKED VMA.
+//! MADV_DONTNEED_LOCKED (24) is accepted on ordinary mappings and refused with
+//! `EINVAL` (along with `MADV_DONTNEED`, `MADV_FREE`, `MADV_REMOVE`, and
+//! `mremap`) on device mappings; advice 18/19 is rejected below.
 //!
 //! **Not as Linux:**
 //! - MADV_DONTNEED/DONTNEED_LOCKED preserve pages in executable/interpreter
