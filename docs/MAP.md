@@ -3265,9 +3265,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 
 - `crates/lumen-vfio/src/abi.rs` owns the fixed ioctl prefixes, PCI region
   offsets, MMIO bounds and MSI-X shadow layout. `irq.rs` validates the
-  payload length and orders masked table programming and read-back.
+  payload length and verifies MSI-X updates and rollback using the checked
+  table in `kernel/src/pci/msix.rs`.
 - `kernel/src/vfs/devfs.rs` publishes the opt-in nodes. `vfs/vfio.rs`
-  owns caller checks, the container and group attachment, descriptor
+  owns caller checks, the exclusive session token, group attachment, descriptor
   dispatch and device mappings. `mm/user_vm.rs` validates WB shadow pages
   within a UC BAR mapping.
 - `kernel/src/linux/process.rs` owns counted VFIO descriptions, exec close

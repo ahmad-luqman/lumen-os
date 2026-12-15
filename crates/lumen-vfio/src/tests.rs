@@ -212,6 +212,9 @@ fn irq_validation_edges() {
 
 #[test]
 fn irq_payload_follows_header_and_precedes_dispatch() {
+    let two = SetIrqs { flags: MASK | DATA_BOOL, argsz: 22, count: 2, ..BIND };
+    assert_eq!(two.prepare(8, None, &[0], Ok), Err(Error::Fault));
+    assert_eq!(two.prepare(8, None, &[0; 2], Ok), Err(Error::NotTy));
     let empty = SetIrqs { argsz: 20, count: 0, ..BIND };
     let a = empty.prepare(8, None, &[], Ok).unwrap().unwrap();
     assert_eq!((a.index(), a.size()), (2, 2));

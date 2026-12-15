@@ -446,10 +446,10 @@ fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
     if let Some(vfio) = file.vfio() {
-        crate::vfs::vfio::check()?;
         if !matches!(cmd, ioctl::FIOCLEX | ioctl::FIONCLEX | ioctl::FIONBIO) {
             return vfio.ioctl(&file, cmd, arg);
         }
+        crate::vfs::vfio::check()?;
     }
     match cmd {
         ioctl::FIOCLEX | ioctl::FIONCLEX => {

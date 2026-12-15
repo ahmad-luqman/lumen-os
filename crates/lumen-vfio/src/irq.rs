@@ -2,7 +2,7 @@
 //! after every descriptor has been resolved, so errors preserve old bindings.
 use crate::VECTORS;
 
-const SET_IRQS_HEADER_SIZE: u32 = core::mem::size_of::<SetIrqs>() as u32;
+pub const SET_IRQS_HEADER_SIZE: u32 = core::mem::size_of::<SetIrqs>() as u32;
 
 #[derive(Clone, Copy)]
 pub enum Request {
@@ -154,63 +154,227 @@ impl SetIrqs {
     }
 }
 
-/// Checked hardware operations for the first MSI-X enable. The caller
-/// holds the interrupt lock and unmasks bound entries only after success.
+/// Every operation includes read-back. A failure can mean the write
+/// succeeded but the resulting state could not be observed.
 pub trait MsixTable {
     fn disable_msi(&self) -> bool;
     fn control(&self, enable: bool, masked: bool) -> bool;
-    fn mask(&self, index: u16);
+    fn mask(&self, index: u16, masked: bool) -> bool;
     fn program_and_verify(&self, index: u16) -> bool;
 }
 
-pub fn enable_msix(hw: &impl MsixTable, real: u16, active: u16) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsixError {
+    Reverted,
+    Unverified,
+}
+
+fn failed(restored: bool) -> MsixError {
+    if restored { MsixError::Reverted } else { MsixError::Unverified }
+}
+
+fn unmask_bound<T>(hw: &impl MsixTable, active: &Active<T>, range: core::ops::Range<u32>) -> bool {
+    range.into_iter().all(|i| active.bindings[i as usize].is_none() || hw.mask(i as u16, false))
+}
+
+fn restore<T>(hw: &impl MsixTable, old: &Active<T>, range: core::ops::Range<u32>) -> bool {
+    range.into_iter().all(|i| hw.mask(i as u16, old.bindings[i as usize].is_none()))
+}
+
+/// Run under the delivery lock. Publish the prepared bindings only on
+/// success. Unverified recovery requires retiring this session on release.
+pub fn enable_msix<T>(hw: &impl MsixTable, real: u16, next: &Active<T>) -> Result<(), MsixError> {
     if !hw.disable_msi() {
-        return false;
+        return Err(MsixError::Reverted);
     }
-    if hw.control(true, true) {
-        for i in 0..real {
-            hw.mask(i);
-        }
-        if (0..active).all(|i| hw.program_and_verify(i)) && hw.control(true, false) {
-            return true;
-        }
+    if hw.control(true, true)
+        && (0..real).all(|i| hw.mask(i, true))
+        && (0..next.size as u16).all(|i| hw.program_and_verify(i))
+        && hw.control(true, false)
+        && unmask_bound(hw, next, 0..next.size)
+    {
+        return Ok(());
     }
-    hw.control(false, true);
-    false
+    Err(failed(hw.control(false, true)))
+}
+
+pub fn disable_msix<T>(hw: &impl MsixTable, old: &Active<T>) -> Result<(), MsixError> {
+    let range = 0..old.size;
+    if !range.clone().all(|i| hw.mask(i as u16, true)) {
+        return Err(failed(restore(hw, old, range)));
+    }
+    if !hw.control(false, true) {
+        // A bad read-back may follow a successful disable. Restore both
+        // control bits before permitting any entry to deliver again.
+        return Err(failed(hw.control(true, false) && restore(hw, old, range)));
+    }
+    Ok(())
+}
+
+pub fn rebind_msix<T>(
+    hw: &impl MsixTable,
+    old: &Active<T>,
+    next: &Active<T>,
+    request: SetIrqs,
+) -> Result<(), MsixError> {
+    let range = request.start..request.start + request.count;
+    if range.clone().all(|i| hw.mask(i as u16, true)) && unmask_bound(hw, next, range.clone()) {
+        return Ok(());
+    }
+    Err(failed(restore(hw, old, range)))
 }
 
 #[cfg(test)]
 mod programming {
     extern crate std;
     use super::*;
+    use MsixError::*;
     use core::cell::RefCell;
     use std::vec::Vec;
-    struct Table(RefCell<Vec<u16>>, bool);
-    impl MsixTable for Table {
-        fn disable_msi(&self) -> bool {
-            self.0.borrow_mut().push(100);
-            true
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Op {
+        DisableMsi,
+        Control(bool, bool),
+        Mask(u16, bool),
+        Program(u16),
+    }
+    use Op::*;
+    const ON: Op = Control(true, false);
+    const MASKED: Op = Control(true, true);
+    const OFF: Op = Control(false, true);
+
+    struct State {
+        control: Op,
+        masks: [bool; 5],
+        log: Vec<Op>,
+        // Each fault either loses the write or fails its read-back.
+        faults: Vec<(Op, bool)>,
+    }
+    struct Table(RefCell<State>);
+    impl Table {
+        fn new(control: Op, faults: &[(Op, bool)]) -> Self {
+            let masks = if control == ON { [false, true, false, true, true] } else { [true; 5] };
+            Self(RefCell::new(State { control, masks, log: Vec::new(), faults: faults.into() }))
         }
-        fn control(&self, e: bool, m: bool) -> bool {
-            self.0.borrow_mut().push(200 + 2 * u16::from(e) + u16::from(m));
-            true
+        fn step(&self, op: Op) -> bool {
+            let mut s = self.0.borrow_mut();
+            s.log.push(op);
+            let fault = s.faults.first().is_some_and(|f| f.0 == op);
+            if fault && !s.faults.remove(0).1 {
+                return false;
+            }
+            match op {
+                Control(..) => s.control = op,
+                Mask(i, m) => s.masks[i as usize] = m,
+                _ => {}
+            }
+            !fault
         }
-        fn mask(&self, i: u16) {
-            self.0.borrow_mut().push(i)
-        }
-        fn program_and_verify(&self, i: u16) -> bool {
-            self.0.borrow_mut().push(300 + i);
-            i != 1 || self.1
+        fn check_active(&self) {
+            let s = self.0.borrow();
+            assert!(s.faults.is_empty());
+            assert_eq!(s.control, ON);
+            assert_eq!(s.masks, [false, true, false, true, true]);
         }
     }
+    impl MsixTable for Table {
+        fn disable_msi(&self) -> bool {
+            self.step(DisableMsi)
+        }
+        fn control(&self, e: bool, m: bool) -> bool {
+            self.step(Control(e, m))
+        }
+        fn mask(&self, i: u16, m: bool) -> bool {
+            self.step(Mask(i, m))
+        }
+        fn program_and_verify(&self, i: u16) -> bool {
+            self.step(Program(i))
+        }
+    }
+
+    fn active() -> Active<i32> {
+        let mut a = Active::empty(MSIX, 3);
+        a.bindings[0] = Some(1);
+        a.bindings[2] = Some(2);
+        a
+    }
+
     #[test]
     fn all_entries_masked_before_programming_and_bad_readback_disables() {
-        for success in [false, true] {
-            let table = Table(RefCell::default(), success);
-            assert_eq!(enable_msix(&table, 5, 3), success);
-            let log = table.0.into_inner();
-            assert_eq!(&log[..9], &[100, 203, 0, 1, 2, 3, 4, 300, 301]);
-            assert_eq!(&log[9..], if success { &[302, 202][..] } else { &[201][..] });
+        let table = Table::new(OFF, &[]);
+        assert_eq!(enable_msix(&table, 5, &active()), Ok(()));
+        table.check_active();
+        assert_eq!(
+            table.0.borrow().log,
+            [
+                DisableMsi,
+                MASKED,
+                Mask(0, true),
+                Mask(1, true),
+                Mask(2, true),
+                Mask(3, true),
+                Mask(4, true),
+                Program(0),
+                Program(1),
+                Program(2),
+                ON,
+                Mask(0, false),
+                Mask(2, false)
+            ]
+        );
+        for op in [DisableMsi, MASKED, Mask(4, true), Program(1), ON, Mask(2, false)] {
+            for readback in [false, true] {
+                let table = Table::new(OFF, &[(op, readback)]);
+                assert_eq!(enable_msix(&table, 5, &active()), Err(Reverted));
+                let s = table.0.borrow();
+                assert!(s.faults.is_empty());
+                assert_eq!(s.control, OFF);
+                assert_eq!(s.log.last(), Some(if op == DisableMsi { &DisableMsi } else { &OFF }));
+            }
         }
+        let table = Table::new(OFF, &[(Program(1), true), (OFF, false)]);
+        assert_eq!(enable_msix(&table, 5, &active()), Err(Unverified));
+    }
+
+    #[test]
+    fn disable_restores_control_before_masks_or_fails_closed() {
+        let table = Table::new(ON, &[]);
+        assert_eq!(disable_msix(&table, &active()), Ok(()));
+        assert_eq!(table.0.borrow().control, OFF);
+        assert_eq!(table.0.borrow().masks, [true; 5]);
+        for op in [Mask(2, true), OFF] {
+            for readback in [false, true] {
+                let table = Table::new(ON, &[(op, readback)]);
+                assert_eq!(disable_msix(&table, &active()), Err(Reverted));
+                table.check_active();
+                if op == OFF {
+                    assert!(table.0.borrow().log.ends_with(&[OFF, ON, Mask(0, false), Mask(1, true), Mask(2, false)]));
+                }
+            }
+        }
+        for op in [ON, Mask(0, false)] {
+            let table = Table::new(ON, &[(OFF, true), (op, true)]);
+            assert_eq!(disable_msix(&table, &active()), Err(Unverified));
+        }
+    }
+
+    #[test]
+    fn rebind_checks_each_mask_and_restores_holes() {
+        let req = SetIrqs { argsz: 28, flags: TRIGGER | DATA_EVENTFD, index: MSIX, start: 0, count: 2 };
+        let old = active();
+        let next = req.prepare(5, Some(&old), &[0; 8], Ok).unwrap().unwrap();
+        for op in [Mask(0, true), Mask(1, true), Mask(0, false), Mask(1, false)] {
+            for readback in [false, true] {
+                let table = Table::new(ON, &[(op, readback)]);
+                assert_eq!(rebind_msix(&table, &old, &next, req), Err(Reverted));
+                table.check_active();
+            }
+        }
+        let table = Table::new(ON, &[(Mask(1, false), false), (Mask(0, false), false)]);
+        assert_eq!(rebind_msix(&table, &old, &next, req), Err(Unverified));
+        let table = Table::new(ON, &[]);
+        assert_eq!(rebind_msix(&table, &old, &next, req), Ok(()));
+        assert_eq!(table.0.borrow().log, [Mask(0, true), Mask(1, true), Mask(0, false), Mask(1, false)]);
     }
 }

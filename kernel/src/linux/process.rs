@@ -1861,11 +1861,9 @@ pub fn set_exe_path(path: Option<Arc<[u8]>>) {
 pub fn finish_exec() {
     let process = current_process();
     let mut next = 0;
-    while let Some(fd) = process.with_files(|table| table.next_open(next)).flatten() {
-        if !process.with_files(|table| table.get(fd).is_some_and(|e| e.cloexec || e.file.is_vfio())).unwrap_or(false) {
-            next = fd as usize + 1;
-            continue;
-        }
+    while let Some(fd) =
+        process.with_files(|table| table.next_matching(next, |e| e.cloexec || e.file.is_vfio())).flatten()
+    {
         close_current_fd(fd).expect("exec owns its unshared descriptor table");
         next = fd as usize + 1;
     }

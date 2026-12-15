@@ -6574,8 +6574,9 @@ The caller must pass all three of these checks, or the operation returns
   (`lumen_cred` gains the named constant, 17);
 - not inside a sandbox.
 
-So a descriptor that leaks out is useless to anyone who couldn't have
-opened it.
+For `pread`, `pwrite` and `mmap`, VFIO checks authority before validating
+the offset. A caller who has lost authority gets `-EPERM` even for a
+negative or misaligned offset.
 
 **Mappings are the gap descriptor checks can't close.** A BAR or block store
 is a plain memory write, with no system call to check. So authority can't be
@@ -6631,7 +6632,8 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
   else.
 - `VFIO_SET_IOMMU(VFIO_NOIOMMU_IOMMU)`:
   - needs a group attached (`-EINVAL` otherwise);
-  - a second call gives `-EINVAL`;
+  - calls on one container serialize through block zeroing, so a second
+    call gives `-EINVAL`;
   - a type1 type with only no-IOMMU groups gives `-ENODEV`, as on Linux.
 - The type is cleared when the last group detaches, so reattaching and
   setting it again works.
@@ -6659,9 +6661,9 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
   once one is set.
 - `VFIO_GROUP_SET_CONTAINER(int *fd)` errors:
   - an unreadable pointer: `-EFAULT`;
-  - not an open descriptor: `-EBADF`;
-  - not a container: `-EBADFD`;
-  - already set: `-EINVAL`.
+  - closed or `O_PATH` descriptor: `-EBADF`;
+  - already attached: `-EINVAL`;
+  - otherwise a non-container gives `-EBADFD`.
 - `VFIO_GROUP_UNSET_CONTAINER`:
   - while any device descriptor or device mapping is alive, or the device's
     release hasn't finished: `-EBUSY`. Linux has the same rule for live
@@ -6678,6 +6680,7 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
   larger values accepted, as on Linux): `GET_INFO` ≥ 16, `GET_REGION_INFO` ≥
   32, `GET_IRQ_INFO` ≥ 16, `SET_IRQS` ≥ 20.
 - **`VFIO_DEVICE_GET_INFO`**: flags `PCI`, 9 regions, 5 IRQ indexes.
+  Copy `min(argsz, 24)` bytes, zeroing the capability offset and padding.
 - **`VFIO_DEVICE_GET_REGION_INFO`**:
   - **BARs 0–5:**
     - a memory BAR gives its real size with `READ | WRITE`;
@@ -6732,20 +6735,19 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
       triggers): `-EINVAL`, a difference from Linux;
     - the `MASK` and `UNMASK` actions on MSI or MSI-X: `-ENOTTY`, as Linux.
     - MSI and MSI-X are mutually exclusive: `-EINVAL` while the other is on.
-  - **Descriptor errors:** a closed descriptor gives `-EBADF`, and one that
-    isn't an eventfd gives `-EINVAL`, as on Linux.
-  - **On any error nothing changes.** Linux may leave the entries it was
-    replacing unbound; Lumen's behaviour is stricter.
-  - **A rebind never touches the hardware table.** Each entry's vector is
-    fixed at boot, so its address and data never change. A rebind on an
-    index that is already on only swaps eventfd bindings, under the
-    interrupt lock:
-    - it validates every descriptor first;
-    - it masks the entries in range, swaps their bindings, and unmasks those
-      with an eventfd;
-    - MSI-X stays on, and entries outside the range are untouched.
-    - Only the first enable programs the table. If that fails, the index
-      stays off, which is the state before the call.
+  - A closed or `O_PATH` descriptor gives `-EBADF`. Other descriptors
+    that do not refer to an eventfd give `-EINVAL`, as on Linux.
+  - **Rebinding MSI-X** keeps each vector's address and data fixed. After
+    validating all descriptors, the kernel holds the interrupt lock while
+    masking the affected entries and unmasking those with a new eventfd.
+    Each vector-control write is read back. Only after all checks pass
+    does the kernel publish the new bindings. Other entries are untouched.
+  - Validation errors and successful rollback preserve the old bindings.
+    If the disable control write or readback fails, the kernel restores and
+    verifies Enable and Function Mask before restoring entry masks. A failed
+    first enable rolls back to disabled. If recovery cannot be verified,
+    the session stops delivery and rejects further IRQ updates and filtered
+    config reads with `-EIO` until release.
 - **`VFIO_DEVICE_RESET`** gives `-EINVAL`. The kernel does the FLR on
   release, and v1 offers no mid-session reset.
 - **`pread`/`pwrite`**:
@@ -6757,12 +6759,12 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
 
 **Lifetime.** Each object holds the one above it:
 - a device holds its group, and a group holds its container;
-- a mapping holds a use reference on its device or container, through a
+- a mapping holds a use reference on its device or leased DMA block through a
   registry keyed by object id, not only the file (see "Mappings").
 
 So a device is released only when its descriptor is closed and its last
 mapping is gone, including after `SIGKILL`. The block is released only when
-its container's last reference is gone.
+its container and the last mapping of the leased block are gone.
 
 #### The config-space filter (`lumen_vfio::ConfigFilter`, host-tested)
 
@@ -6830,7 +6832,8 @@ failure, syscall errors, accounting and futex keys across fork.
   object page gives `-EINVAL`. Table allocation failure gives `-ENOMEM`
   and preserves the old mapping where Linux can leave a hole. Linked
   tables remain charged to the address space until teardown.
-- **Cache attribute:** the mapping kind determines UC or WB. Both types
+- **Cache attribute:** a BAR VMA uses UC except for individual MSI-X shadow
+  pages, which use WB like DMA block pages. Both types
   survive `mprotect` and fork. A mismatched page is refused with `-EINVAL`
   before a fixed mapping can displace any leaves.
 - **fork:** the child shares the same leaves and takes another use reference.
@@ -6854,7 +6857,9 @@ failure, syscall errors, accounting and futex keys across fork.
   the requested range excluding already locked pages against `RLIMIT_MEMLOCK`.
   `mlockall(MCL_CURRENT)` checks total virtual memory. Both checks include
   device pages. Locking then skips device VMAs, as does `MCL_FUTURE`, so
-  they never add to `VmLck`.
+  they never add to `VmLck`. A BAR mapping requested with `MAP_LOCKED`
+  still requires a nonzero soft limit or `CAP_IPC_LOCK` for admission.
+  Otherwise `mmap` returns `-EPERM`.
 
 The rules for each kind of page:
 - **BAR pages:** only BARs of at least 4 KiB may be mapped, and only after
@@ -6869,7 +6874,8 @@ The rules for each kind of page:
   - The hardware table is never mapped to userspace, so no user write can
     forge an MSI address or data. Without interrupt remapping, a forged MSI
     could inject any vector into the kernel.
-  - `pread`/`pwrite` there hit the shadow too.
+  - `pread`/`pwrite` use the same shadow. A per-device lock serializes
+    kernel accesses. User mappings permit ordinary loads and stores.
 - **A table or PBA that shares a page with other registers.** The MSI-X
   capability gives only the table's and PBA's own extents, so it can't show
   this. That is why only validated models are admitted (see the opt-in).
@@ -6895,7 +6901,7 @@ the Bus Master path of the command filter:
 3. Mask **every** real entry, not only the `n` requested.
 4. Program entries `0..n` with their vectors' address and data, still
    masked, and read each back. A mismatch fails the call with `-EIO` and
-   leaves MSI-X disabled.
+   attempts a verified disable. Failed rollback blocks further IRQ updates.
 5. Clear Function Mask.
 6. Unmask the entries that have an eventfd.
 
@@ -7253,8 +7259,8 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
   - Once the child exits, `UNSET_CONTAINER` is retried until it stops giving
     `EBUSY` (release is asynchronous); it must then succeed, with
     `passthrough` showing one more release.
-  - A rebind inside `NORESIZE` keeps the other entries, and growing gives
-    `EINVAL`.
+  - The probe checks mask counts across rebinds and `EINVAL` on growth.
+    A ktest checks eventfd identity with pending interrupts.
   - Three open/close cycles leave the same vectors and no `vfio-irq`
     thread.
 
@@ -7527,7 +7533,7 @@ corresponding `*at(AT_FDCWD, ...)` handler):
 | 6 | `lstat(path, buf)` | shim to `newfstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW)` |
 | 8 | `lseek(fd, off, whence)` | `SEEK_SET` (0), `SEEK_CUR` (1), `SEEK_END` (2) on regular files, `/proc`, and `/dev/{null,zero,random,urandom}` (returning 0); on directories updates `OpenFile::dir_cursor` (`SEEK_SET` for `musl` `rewinddir`/`seekdir`); `-ESPIPE` on console/tty; `-EBADF` on `O_PATH`; rejects resulting negative offset with `-EINVAL` |
 | 9 | `mmap(addr, len, prot, flags, fd, off)` | extends M6 anonymous `mmap` with file-backed `MAP_PRIVATE` (CoW) and `MAP_SHARED` (zero-copy unified `PageCache`, section 5); masks `flags & MAP_TYPE` (`0x0f`) to select `MAP_SHARED` (1), `MAP_PRIVATE` (2), or `MAP_SHARED_VALIDATE` (3, rejecting unknown flags with `-EOPNOTSUPP`; any other `MAP_TYPE` → `-EINVAL`); `MAP_SYNC` and `MAP_FIXED_NOREPLACE` with `MAP_SHARED_VALIDATE` → `-EOPNOTSUPP`, as Linux's `LEGACY_MAP_MASK`; ignores advisory `MAP_DENYWRITE`/`MAP_EXECUTABLE`/`MAP_POPULATE`/`MAP_NORESERVE`/`MAP_NONBLOCK`/`MAP_STACK`/`MAP_UNINITIALIZED` and `MAP_32BIT`/`MAP_ABOVE4G`; `MAP_LOCKED` charges LOCKED VMA bytes against the current memlock limit (zero → `-EPERM`, excess → `-EAGAIN`); `MAP_HUGETLB` → `-EINVAL`, and `MAP_GROWSDOWN` on a file → `-EINVAL`; validates `off & 0xfff == 0`, `len != 0` (`-EINVAL`), `len`'s page rounding (`-ENOMEM`), `off + aligned_len` at most `i64::MAX` for a regular file, below 2^64 otherwise (Linux's `ULONG_MAX` for a character device) (`-EOVERFLOW`), `fd` open & readable (`-EBADF` if closed or `O_PATH`, `-EACCES` on `O_WRONLY` or `MAP_SHARED \| PROT_WRITE` without `O_RDWR`), `-ENODEV` for non-mappable nodes (except `/dev/zero`, mapped as anonymous zero pages); records `may_write` on `FileMapping` |
-| 17 | `pread64(fd, buf, count, off)` | positional read at `off >= 0` without reading/modifying `OpenFile::offset`; `count` capped at 1 MiB (`MAX_SINGLE_IO`), and a fault or filesystem error after the first 4 KiB chunk returns the bytes moved (as does a filesystem error past the first page inside that chunk: the page cache's short count, #321). Errors in this order: `-EINVAL` if `off < 0`; `-EBADF` if not open or `O_PATH`; `-ESPIPE` on console/tty and FIFO/socket nodes; `-EBADF` if not readable; `-EFAULT` if the buffer isn't wholly in user space; `-EINVAL` if `off + count` passes `i64::MAX`; `-EISDIR` on directories (even for 0 bytes) |
+| 17 | `pread64(fd, buf, count, off)` | positional read at `off >= 0` without reading/modifying `OpenFile::offset`; `count` capped at 1 MiB (`MAX_SINGLE_IO`), and a fault or filesystem error after the first 4 KiB chunk returns the bytes moved (as does a filesystem error past the first page inside that chunk: the page cache's short count, #321). VFIO checks authority first (§7). The remaining order starts with `-EINVAL` if `off < 0`; `-EBADF` if not open or `O_PATH`; `-ESPIPE` on console/tty and FIFO/socket nodes; `-EBADF` if not readable; `-EFAULT` if the buffer isn't wholly in user space; `-EINVAL` if `off + count` passes `i64::MAX`; `-EISDIR` on directories (even for 0 bytes) |
 | 18 | `pwrite64(fd, buf, count, off)` | positional write at `off >= 0` without reading/modifying `OpenFile::offset` (when `O_APPEND` is set, appends to EOF per Linux `pwrite(2)` semantics); `count` capped at `MAX_RW_COUNT` on regular files (`write_cap`, with per-chunk fatal-signal checks) and 1 MiB (`MAX_SINGLE_IO`) otherwise (reads stay capped at 1 MiB); same errors in the same order as `pread64` (`-EBADF` if not writable; no `-EISDIR`, as a directory can't be open for writing) |
 | 21 | `access(path, mode)` | shim to `faccessat2(AT_FDCWD, path, mode, 0)` |
 | 26 | `msync(addr, len, flags)` | validates page-aligned `addr`, `flags` subset of `MS_ASYNC \| MS_SYNC \| MS_INVALIDATE` (`MS_ASYNC \| MS_SYNC` rejected with `-EINVAL`), returns `0` immediately on `len == 0` (or a `len` within a page of 2^64, which Linux's rounding wraps to 0) and succeeds as a no-op over `MAP_PRIVATE`/anonymous VMAs, `-ENOMEM` when `addr + len` rounded up overflows and on any unmapped hole (with `MS_SYNC`, after writing back the mapped parts; a writeback error such as `-EIO` wins); for `MS_SYNC`, writes back each `MAP_SHARED` file's dirty pages (a writable mapping keeps its pages dirty, section 5) through its filesystem and block cache to the device, with the address space's lock released |
@@ -7552,7 +7558,7 @@ corresponding `*at(AT_FDCWD, ...)` handler):
 | 92 | `chown(path, uid, gid)` | shim to `fchownat(AT_FDCWD, path, uid, gid, 0)` |
 | 93 | `fchown(fd, uid, gid)` | updates `uid`/`gid` (`u32::MAX` = leave unchanged) and `ctime` on open `fd`'s inode, dropping setuid (and setgid with group-execute) on a non-directory in the same `set_owner` (`-EBADF` on `O_PATH`, `-EROFS` on read-only fs; devfs: see below) |
 | 94 | `lchown(path, uid, gid)` | shim to `fchownat(AT_FDCWD, path, uid, gid, AT_SYMLINK_NOFOLLOW)` |
-| — | *`chmod`, `chown` and `utimensat` families on `devfs`* | devfs's mounts are writable, as every Linux devtmpfs mount (#301), so these reach its setters (#293). Its nodes' setters keep the new mode, owner and times in memory until reboot, and `stat` shows them, on any devfs instance. `/dev` itself stays `-EROFS`, its setters refusing (a divergence: Linux's devtmpfs takes these on `/dev` too), while `access("/dev", W_OK)` passes for root, as on Linux. A special file on a read-only mount is `-EROFS`, as Linux's `mnt_want_write` |
+| — | *`chmod`, `chown` and `utimensat` families on `devfs`* | devfs's mounts are writable, as every Linux devtmpfs mount (#301), so these reach its setters (#293). VFIO nodes reject metadata changes with `-EROFS`. Other nodes' setters keep the new mode, owner and times in memory until reboot, and `stat` shows them, on any devfs instance. `/dev` itself stays `-EROFS`, its setters refusing (a divergence: Linux's devtmpfs takes these on `/dev` too), while `access("/dev", W_OK)` passes for root, as on Linux. A special file on a read-only mount is `-EROFS`, as Linux's `mnt_want_write` |
 | 95 | `umask(mask)` | atomically sets per-process `umask = mask & 0o777` (default `0o022`) and returns previous mask |
 | 162 | `sync()` | snapshots distinct filesystems across all registered mount namespaces (no registry/tree/cache guard across I/O), flushes their dirty `PageCache` pages and `BlockCache` blocks followed by `BlockDevice::flush()`; always returns `0` |
 | 217 | `getdents64(fd, dirp, count)` | validates open directory (`-ENOTDIR`, `-EBADF` on `O_PATH`), emits 8-byte-aligned `struct linux_dirent64` records (`d_ino`, `d_off`, `d_reclen`, `d_type`, NUL-terminated `d_name`) advancing `OpenFile::dir_cursor` (the filesystem's `readdir` cursor, stable as entries come and go, with ext4's exceptions in section 9; `d_off` the cursor past each record); returns bytes written (`0` at EOF, `-EINVAL` if `count` cannot fit the next entry) |
@@ -7689,7 +7695,7 @@ number, flag, errno and struct layout below from `linux-raw-sys`. In
 | 111 | `getpgrp()` | the caller's process group | C8 |
 | 112 | `setsid()` | `ProcTree::setsid` (C8); clearing the controlling terminal (`SignalState::ctty`) deferred to C9 | C8, C9 |
 | 121 | `getpgid(pid)` | `ProcTree::getpgid` | C8 |
-| 122, 123 | `setfsuid(uid)`, `setfsgid(gid)` | S1 checked filesystem-ID transitions; return the previous fsuid/fsgid (65534 in an unmapped child namespace), never an errno (vim over the pty calls them: the census) | C12 |
+| 122, 123 | `setfsuid(uid)`, `setfsgid(gid)` | S1 checked filesystem-ID transitions; return the previous fsuid/fsgid (65534 in an unmapped child namespace), except that `setfsuid` to non-zero with a device mapping returns `-EPERM` (§7) | C12 |
 | 124 | `getsid(pid)` | `ProcTree::getsid` | C8 |
 | 127 | `rt_sigpending(set, sigsetsize)` | `sigsetsize > 8` `-EINVAL`; the pending signals (the thread's and the shared queue's) that the thread blocks, as Linux's `do_sigpending` | C6 |
 | 128 | `rt_sigtimedwait(set, info, timeout, sigsetsize)` | `sigsetsize != 8` or a bad timeout `-EINVAL`; takes a wanted signal (`PendingSignals::dequeue_wanted`), else unblocks the wanted set for the wait (Linux's `real_blocked`) and waits, interruptible: a wanted signal returns its number and `siginfo`, the timeout `-EAGAIN`, another signal's handler `-EINTR` (vim's timer thread waits here: the census) | C6 |
@@ -10342,7 +10348,8 @@ pub struct Creds {                      // fields private; built only by lumen-c
 - **The rest of the family:**
   - **`setreuid`** (`:538`);
   - **`setresuid`** (`:676`);
-  - **`setfsuid`** (`:872`), which returns the old fsuid and never fails;
+  - **`setfsuid`** (`:872`), which returns the old fsuid except for §7’s
+    `-EPERM` on a non-zero fsuid with a device mapping;
   - the gid twins (`__sys_setgid` `:447` and the rest).
 - **Each uid change** runs `cap_task_fix_setuid` (`security/commoncap.c:1124`),
   which, unless `SECBIT_NO_SETUID_FIXUP` is set (`:1132`, `:1143`), calls
@@ -16825,9 +16832,10 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
   from root, Linux says `-EEXIST` for a name in use, and it never answers
   `-EROFS` on an `rw` mount), as does a `chmod`/`chown`/`utimensat` of
   `/dev` itself (a divergence too: devtmpfs takes those). Its character
-  devices (`S_IFCHR`) open for writing and pass `W_OK`. A node's
-  `chmod`/`chown`/`utimensat` is taken, as devtmpfs takes it: devfs keeps
-  the new mode, owner and times in memory until reboot (#293). The nodes,
+  devices (`S_IFCHR`) open for writing and pass `W_OK` subject to permissions.
+  VFIO nodes reject metadata changes with `-EROFS`. For other character
+  devices, devfs accepts `chmod`, `chown` and `utimensat` and keeps the
+  mode, owner and times in memory until reboot (#293). The nodes,
   with standard Linux `major:minor` `st_rdev` and these permissions at boot:
   - `/dev/null` (`1:3`, `0o666`): `read` → 0 (EOF), `write` → `count`, `lseek` → 0.
   - `/dev/zero` (`1:5`, `0o666`): `read` → zero bytes, `write` → `count`,
@@ -17234,7 +17242,9 @@ charges with atomics and drops retired snapshots after both guards.
        counter), the one nesting among these (section 10); from M12 (#716):
        the block registry (entries cloned out; replaced entries and caches
        dropped after release; no I/O under it; it allocates on push).
-       VFIO's per-device interrupt lock precedes PCI `REGISTRY` at 10c.
+       VFIO's per-device shadow lock covers kernel accesses to shadow RAM.
+       User copies happen outside it. The separate per-device interrupt
+       lock precedes PCI `REGISTRY` at 10c.
        It serializes COMMAND, IRQ programming and eventfd binding snapshots.
        Resolve descriptors before locking. Signal eventfds and join workers
        with no lock held.
@@ -18461,7 +18471,8 @@ anonymous inodes (`anon_inode:[eventfd]`, `anon_inode:[timerfd]`).
     consumed, as Linux's `eventfd_read`. An empty counter waits or is
     `-EAGAIN`.
   - **The mask:** `POLLIN` when the count is non-zero, `POLLOUT` below
-    `MAX_COUNTER`. Each change wakes the other side and notifies the
+    `MAX_COUNTER`, and `POLLERR` when a kernel signal saturates the
+    counter at `u64::MAX`. Each change wakes the other side and notifies the
     `PollHead` after the lock is released.
 - **`timerfd`:** `TimerFd { count: SpinLock<TimerCount>, clock: TimerClock, seq: AtomicU64, wq: WaitQueue, poll: KernelPollHead, instance: u64 }`.
   - **`TIMERS` entries:** the timerfd's deadlines go in `linux::timer`'s

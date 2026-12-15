@@ -150,15 +150,21 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot_raw: u64, flags: u64, fd: u64, 
 
 /// `mmap` of descriptor `fd`: the mapping's address, or the errno.
 fn mmap_fd(addr: u64, len: u64, prot: lumen_vm::Prot, flags: u64, fd: Fd, off: u64) -> Result<u64, u32> {
+    let file = fd.file();
+    if let Ok(file) = &file
+        && let Some(vfio) = file.vfio()
+    {
+        if flags & u64::from(general::MAP_LOCKED) != 0 && effective_memlock_limit() == 0 {
+            return Err(errno::EPERM);
+        }
+        return vfio.mmap(addr, len, prot, flags, off, file.access_mode());
+    }
     if !off.is_multiple_of(PAGE_SIZE) {
         return Err(errno::EINVAL);
     }
-    let file = fd.file()?;
+    let file = file?;
     if file.is_path() {
         return Err(errno::EBADF);
-    }
-    if let Some(vfio) = file.vfio() {
-        return vfio.mmap(addr, len, prot, flags, off, file.access_mode());
     }
     if flags & u64::from(general::MAP_HUGETLB) != 0 || len == 0 {
         return Err(errno::EINVAL);

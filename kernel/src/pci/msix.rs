@@ -174,6 +174,22 @@ impl Table {
         VirtAddr::new(self.base.as_u64() + self.cap.entry_offset(index)?)
     }
 
+    pub(super) fn set_mask(&self, index: u16, masked: bool) -> bool {
+        let Some(entry) = self.entry(index) else { return false };
+        let value = if masked { m::VECTOR_MASKED } else { 0 };
+        write_entry(entry, m::ENTRY_VECTOR_CONTROL, value);
+        let read = read_entry(entry, m::ENTRY_VECTOR_CONTROL);
+        read != u32::MAX && read & m::VECTOR_MASKED == value
+    }
+
+    pub(super) fn program_and_verify(&self, index: u16, message: Message) -> bool {
+        let Some(entry) = self.entry(index) else { return false };
+        for (offset, value) in message.masked_writes() {
+            write_entry(entry, offset, value);
+        }
+        message.masked_writes().into_iter().all(|(offset, value)| read_entry(entry, offset) == value)
+    }
+
     pub(super) fn unmasked(&self) -> Option<usize> {
         let mut count = 0;
         for index in 0..self.cap.table_size() {
@@ -633,8 +649,10 @@ crate::ktest!(
         };
         let table = Table { base, cap };
         crate::kassert_eq!(table.unmasked(), Some(0));
+        crate::kassert!(!table.set_mask(10, false));
+        crate::kassert!(table.program_and_verify(9, Message::fixed(1, 64)));
+        crate::kassert!(table.set_mask(9, false));
         let last = table.entry(9).ok_or("entry 9")?;
-        write_entry(last, m::ENTRY_VECTOR_CONTROL, 0);
         crate::kassert_eq!(table.unmasked(), Some(1));
         write_entry(last, m::ENTRY_VECTOR_CONTROL, u32::MAX);
         crate::kassert_eq!(table.unmasked(), None);

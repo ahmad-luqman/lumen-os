@@ -22,19 +22,23 @@ pub const PAGE: u64 = 4096;
 pub const MMAP: u32 = 4;
 const READ_WRITE: u32 = 3;
 
-/// Four little-endian words, including the caller's argsz.
-pub fn info(argsz: u32) -> [u32; 4] {
-    [argsz, 2, 9, 5]
+/// The final two words are cap_offset and padding.
+pub fn info(argsz: u32) -> [u32; 6] {
+    [argsz, 2, 9, 5, 0, 0]
+}
+
+pub fn irq_count(index: u32, msi: bool, msix: u16) -> Option<u32> {
+    match index {
+        irq::MSI => Some(u32::from(msi)),
+        irq::MSIX => Some(u32::from(msix).min(VECTORS as u32)),
+        0 | 3 | 4 => Some(0),
+        _ => None,
+    }
 }
 
 pub fn irq_info(argsz: u32, index: u32, msi: bool, msix: u16) -> Option<[u32; 4]> {
-    let (flags, count) = match index {
-        irq::MSI => (1 | 8, u32::from(msi)),
-        irq::MSIX => (1 | 8, u32::from(msix).min(VECTORS as u32)),
-        0 | 3 | 4 => (0, 0),
-        _ => return None,
-    };
-    Some([argsz, flags, index, count])
+    let flags = if matches!(index, irq::MSI | irq::MSIX) { 1 | 8 } else { 0 };
+    Some([argsz, flags, index, irq_count(index, msi, msix)?])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +109,7 @@ mod tests {
         bars[0] = Some(Bar::Memory { size: 1 << 33, phys: 1 << 33, is_64: true, prefetchable: false });
         bars[2] = Some(Bar::Memory { size: 256, phys: 4096, is_64: false, prefetchable: false });
         bars[3] = Some(Bar::Io { port: 128, size: 32 });
-        assert_eq!(info(24), [24, 2, 9, 5]);
+        assert_eq!(info(24), [24, 2, 9, 5, 0, 0]);
         for (index, flags, lo, hi) in [
             (0, 7, 0, 2),
             (1, 0, 0, 0),
@@ -152,6 +156,12 @@ mod tests {
                 assert!(Region::access(&bars, off, len, map).is_none());
             }
         }
+        assert_eq!(Region::access(&bars, PAGE, PAGE, true), None);
+        assert_eq!(Region::access(&bars, PAGE, u64::MAX, true), None);
+        let boundary = 1 << 40;
+        bars[0] = Some(Bar::Memory { size: boundary * 2, phys: 0, is_64: true, prefetchable: false });
+        assert_eq!(Region::access(&bars, boundary - PAGE, PAGE, true), Some((0, boundary - PAGE)));
+        assert_eq!(Region::access(&bars, boundary - PAGE, PAGE + 1, true), None);
         assert_eq!(Region::access(&bars, (7 << 40) + 1, 4095, false), Some((7, 1)));
         assert!(Region::access(&bars, 7 << 40, 4096, true).is_none());
     }
@@ -165,6 +175,9 @@ mod tests {
             table: Location { bir: 0, offset: 4096 },
             pba: Location { bir: 2, offset: 4096 },
         };
+        let exact = Capability { control: 255, ..c };
+        assert_eq!(shadow_offset(exact, 0, 8192), None);
+        assert_eq!(shadow_offset(exact, 2, 4096), Some(4096));
         for (bar, off, expected) in [
             (0, 4095, None),
             (0, 4096, Some(0)),

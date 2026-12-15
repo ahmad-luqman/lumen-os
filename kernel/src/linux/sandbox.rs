@@ -436,6 +436,32 @@ fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(
 }
 
 crate::ktest!(
+    fn sandbox_setup_denies_vfio() {
+        use crate::{kassert_eq, vfs::vfio};
+        // Exercise the real mount setup before dropping any capabilities.
+        // Calling the file API directly bypasses the sandbox devfs allowlist.
+        let result = process::in_test_process(|_| {
+            kassert_eq!(vfio::check(), Ok(()));
+            // The ktest tmpfs has no Alpine /bin, /lib, /usr or /etc.
+            // Supply an empty explicit root to skip the default binds.
+            mountpoint(&process::current_fs_paths().0, "/tmp/.sandbox-735", true).map_err(|_| "sandbox root")?;
+            setup_mounts(735, Some("/tmp/.sandbox-735"), &[]).map_err(|_| "sandbox mounts")?;
+            kassert_eq!(vfio::File::open(None).err(), Some(lumen_vfs::VfsError::Perm));
+            Ok(())
+        })?;
+        for suffix in ["/tmp", "/proc", "/dev", ""] {
+            let path = alloc::format!("/tmp/.sandbox-735{suffix}");
+            if let Err(e) = lumen_vfs::unlink_at(crate::vfs::tables(), None, path.as_bytes(), true)
+                && e != lumen_vfs::VfsError::NoEnt
+            {
+                return Err("remove sandbox root");
+            }
+        }
+        result
+    }
+);
+
+crate::ktest!(
     fn sandbox_bind_rejects_explicit_rw_suffix() {
         crate::kassert!(Bind::parse("/src:/dst:rw").is_none());
         crate::kassert!(Bind::parse(":rw").is_none());

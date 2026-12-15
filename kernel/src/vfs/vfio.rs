@@ -39,25 +39,30 @@ pub(crate) fn check() -> Result<(), u32> {
 struct State {
     groups: usize,
     typed: bool,
-    lease: Option<Lease>,
+    lease: Option<Arc<Lease>>,
 }
 
-struct Container(SpinLock<State>);
+struct Container {
+    state: SpinLock<State>,
+    selection: SleepMutex<()>,
+}
 impl Container {
     fn new() -> Self {
-        Self(SpinLock::new(State { groups: 0, typed: false, lease: None }))
+        Self { state: SpinLock::new(State { groups: 0, typed: false, lease: None }), selection: SleepMutex::new(()) }
     }
-    fn block(&self) -> Result<(u64, u64), u32> {
-        let state = self.0.lock();
+    fn block(&self) -> Result<Arc<Lease>, u32> {
+        let state = self.state.lock();
         if !state.typed {
             return Err(errno::EINVAL);
         }
         let lease = state.lease.as_ref().filter(|b| b.valid()).ok_or(errno::EIO)?;
-        Ok(lease.extent())
+        Ok(lease.clone())
     }
     fn set(&self, kind: u64) -> Result<u64, u32> {
+        // A second SET_IOMMU must observe the first selection after zeroing.
+        let _selection = self.selection.lock();
         {
-            let mut s = self.0.lock();
+            let mut s = self.state.lock();
             if s.typed || s.groups == 0 {
                 return Err(errno::EINVAL);
             }
@@ -73,8 +78,8 @@ impl Container {
             }
         }
         // Zeroing can take many ticks. No spin lock spans it.
-        let lease = Lease::take()?;
-        let mut state = self.0.lock();
+        let lease = Arc::new(Lease::take()?);
+        let mut state = self.state.lock();
         if state.groups == 0 {
             return Err(errno::EINVAL);
         }
@@ -88,10 +93,10 @@ impl Container {
             CHECK_EXTENSION => Ok(u64::from(arg == NOIOMMU)),
             SET_IOMMU => self.set(arg),
             DMA_INFO => {
-                let (phys, len) = self.block()?;
+                let (phys, len) = self.block()?.extent();
                 put(arg, [phys as u32, (phys >> 32) as u32, len as u32, (len >> 32) as u32])
             }
-            _ if !self.0.lock().typed => Err(errno::EINVAL),
+            _ if !self.state.lock().typed => Err(errno::EINVAL),
             _ => Err(errno::ENOTTY),
         }
     }
@@ -100,20 +105,19 @@ impl Container {
 // SAFETY: registration follows successful type selection. The immutable
 // physical extent stays leased by this Arc even across the last detach.
 // Quarantine permanently leaks the run and never invalidates existing pages.
-unsafe impl DeviceObject for Container {
+unsafe impl DeviceObject for Lease {
     fn kind(&self) -> DeviceKind {
         DeviceKind::DmaBlock
     }
     fn len(&self) -> u64 {
-        self.0.lock().lease.as_ref().map_or(0, |l| l.extent().1)
+        self.extent().1
     }
     fn page_at(&self, off: u64) -> Option<DevicePage> {
-        let state = self.0.lock();
-        let (base, len) = state.lease.as_ref()?.extent();
+        let (base, len) = self.extent();
         if off >= len {
             return None;
         }
-        Some(DevicePage { phys: PhysFrame::from_u64(base + off)?, cache: Cache::WriteBack })
+        Some(DevicePage { phys: PhysFrame::from_u64(base + off)?, cache: Cache::WriteBack, msix_shadow: false })
     }
 }
 
@@ -127,19 +131,16 @@ unsafe impl DeviceObject for Device {
     fn len(&self) -> u64 {
         6 << SHIFT
     }
-    fn is_msix_shadow(&self, off: u64) -> bool {
-        self.page(off).is_some_and(|(_, shadow)| shadow)
-    }
     fn page_at(&self, off: u64) -> Option<DevicePage> {
         let (phys, shadow) = self.page(off)?;
-        Some(DevicePage { phys, cache: if shadow { Cache::WriteBack } else { Cache::Uncached } })
+        Some(DevicePage { phys, msix_shadow: shadow, cache: if shadow { Cache::WriteBack } else { Cache::Uncached } })
     }
 }
 
 struct Attachment(Arc<Container>);
 impl Drop for Attachment {
     fn drop(&mut self) {
-        let mut s = self.0.0.lock();
+        let mut s = self.0.state.lock();
         s.groups -= 1;
         if s.groups == 0 {
             s.typed = false;
@@ -156,7 +157,7 @@ impl GroupState {
         if self.attached.is_some() {
             return Err(errno::EINVAL);
         }
-        c.0.lock().groups += 1;
+        c.state.lock().groups += 1;
         self.attached = Some(Attachment(c));
         Ok(())
     }
@@ -177,6 +178,20 @@ struct Group {
     claim: passthrough::Group,
 }
 
+/// Only created while setting busy under the group lock. No detach or
+/// second start can succeed until the release worker drops this token.
+pub(crate) struct SessionToken(Arc<Group>);
+impl SessionToken {
+    pub(crate) fn claim(&self) -> &passthrough::Group {
+        &self.0.claim
+    }
+}
+impl Drop for SessionToken {
+    fn drop(&mut self) {
+        self.0.state.lock().busy = false;
+    }
+}
+
 impl Group {
     fn ioctl(self: &Arc<Self>, file: &KernelFile, cmd: u32, arg: u64) -> Result<u64, u32> {
         match cmd {
@@ -189,9 +204,16 @@ impl Group {
                 let mut raw = [0; 4];
                 copy_from_user(&mut raw, arg).map_err(|_| errno::EFAULT)?;
                 let other = process::current_io_file(i32::from_le_bytes(raw)).ok_or(errno::EBADF)?;
+                if other.is_path() {
+                    return Err(errno::EBADF);
+                }
+                let mut state = self.state.lock();
+                if state.attached.is_some() {
+                    return Err(errno::EINVAL);
+                }
                 let vfio = other.vfio().ok_or(errno::EBADFD)?;
                 let Object::Container(c) = &vfio.0 else { return Err(errno::EBADFD) };
-                self.state.lock().attach(c.clone())?;
+                state.attach(c.clone())?;
                 Ok(0)
             }
             UNSET_CONTAINER => {
@@ -215,15 +237,9 @@ impl Group {
                     }
                     s.busy = true;
                 }
-                let slot = process::reserve_current_fd().map_err(|e| {
-                    self.state.lock().busy = false;
-                    e.to_errno()
-                })?;
-                let group = self.clone();
-                let device = self
-                    .claim
-                    .start(move || group.state.lock().busy = false)
-                    .inspect_err(|_| self.state.lock().busy = false)?;
+                let token = SessionToken(self.clone());
+                let slot = process::reserve_current_fd().map_err(VfsError::to_errno)?;
+                let device = passthrough::Group::start(token)?;
                 let opened = file.vfio_device(File(Object::Device(Arc::new(device)))).map_err(VfsError::to_errno)?;
                 Ok(slot.install(opened, true) as u64)
             }
@@ -251,6 +267,7 @@ impl File {
         }))
     }
     pub fn ioctl(&self, file: &KernelFile, cmd: u32, arg: u64) -> Result<u64, u32> {
+        check()?;
         match &self.0 {
             Object::Container(c) => c.ioctl(cmd, arg),
             Object::Group(g) => g.ioctl(file, cmd, arg),
@@ -286,14 +303,15 @@ impl File {
         }
         let object: Arc<dyn DeviceObject> = match &self.0 {
             Object::Container(c) => {
+                let lease = c.block()?;
                 if off != 0
                     || flags != u64::from(general::MAP_SHARED)
                     || prot != (Prot::READ | Prot::WRITE)
-                    || len != c.block()?.1
+                    || len != lease.len()
                 {
                     return Err(errno::EINVAL);
                 }
-                c.clone()
+                lease
             }
             Object::Device(d) => {
                 if flags & u64::from(general::MAP_TYPE) != u64::from(general::MAP_SHARED)
@@ -335,12 +353,17 @@ fn put<const N: usize>(ptr: u64, words: [u32; N]) -> Result<u64, u32> {
     Ok(0)
 }
 
+fn get_info(arg: u64) -> Result<u64, u32> {
+    let [size, ..] = header::<4>(arg, Request::Info)?;
+    let words = info(size).map(u32::to_le_bytes);
+    let bytes = words.as_flattened();
+    copy_to_user(arg, &bytes[..bytes.len().min(size as usize)]).map_err(|_| errno::EFAULT)?;
+    Ok(0)
+}
+
 fn device_ioctl(device: &Device, cmd: u32, arg: u64) -> Result<u64, u32> {
     match cmd {
-        GET_INFO => {
-            let [size, ..] = header::<4>(arg, Request::Info)?;
-            put(arg, info(size))
-        }
+        GET_INFO => get_info(arg),
         GET_REGION_INFO => {
             let [size, _, index, ..] = header::<8>(arg, Request::RegionInfo)?;
             put(arg, Region::new(index, device.bars()).ok_or(errno::EINVAL)?.words(size))
@@ -352,13 +375,17 @@ fn device_ioctl(device: &Device, cmd: u32, arg: u64) -> Result<u64, u32> {
         SET_IRQS => {
             let [argsz, flags, index, start, count] = header(arg, Request::SetIrqs)?;
             let request = SetIrqs { argsz, flags, index, start, count };
-            let len = request.payload_len(device.irq_info(16, index)?[3]).map_err(|_| errno::EINVAL)?;
+            let len = request.payload_len(device.irq_count(index)?).map_err(|_| errno::EINVAL)?;
             let mut bytes = [0; 4 * lumen_vfio::VECTORS];
             if len > 0 {
-                copy_from_user(&mut bytes[..len], arg + 20).map_err(|_| errno::EFAULT)?;
+                copy_from_user(&mut bytes[..len], arg + u64::from(irq::SET_IRQS_HEADER_SIZE))
+                    .map_err(|_| errno::EFAULT)?;
             }
             device.set_irqs(request, &bytes[..len], |fd| {
                 let file = process::current_io_file(fd).ok_or(irq::Error::BadFd)?;
+                if file.is_path() {
+                    return Err(irq::Error::BadFd);
+                }
                 match file.anon() {
                     Some(AnonObj::EventFd(ev)) => Ok(ev.clone()),
                     _ => Err(irq::Error::Invalid),
@@ -388,16 +415,16 @@ crate::ktest!(
         kassert_eq!(c.ioctl(SET_IOMMU, 1), Err(errno::ENODEV));
         // The saved ktest boot has no hardware. Model a successful selection
         // to exercise last-detach and the error paths without borrowing DMA.
-        c.0.lock().typed = true;
+        c.state.lock().typed = true;
         kassert_eq!(c.ioctl(SET_IOMMU, 8), Err(errno::EINVAL));
         kassert_eq!(c.ioctl(0x3b70, 0), Err(errno::ENOTTY));
         group.busy = true;
         kassert_eq!(group.detach().err(), Some(errno::EBUSY));
-        kassert!(c.0.lock().typed);
+        kassert!(c.state.lock().typed);
         group.busy = false;
         group.detach().map_err(|_| "detach")?;
-        kassert!(!c.0.lock().typed);
-        kassert_eq!(c.0.lock().groups, 0);
+        kassert!(!c.state.lock().typed);
+        kassert_eq!(c.state.lock().groups, 0);
         Ok(())
     }
 );
@@ -413,6 +440,18 @@ crate::ktest!(
             kassert_eq!(header::<4>(at, Request::IrqInfo), Ok([64, 0, 2, 0]));
             kassert_eq!(header::<5>(at, Request::SetIrqs), Err(errno::EFAULT));
             kassert_eq!(put(at + 16, [1]), Err(errno::EFAULT));
+            put(at, [24, 0, 0, 0]).map_err(|_| "info header")?;
+            kassert_eq!(get_info(at), Err(errno::EFAULT));
+            for size in [16, 17, 23, 24, 32] {
+                put(at - 16, [size, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX])
+                    .map_err(|_| "prefill")?;
+                kassert_eq!(get_info(at - 16), Ok(0));
+                let mut bytes = [0; 32];
+                copy_from_user(&mut bytes, at - 16).map_err(|_| "info reply")?;
+                let end = size.min(24) as usize;
+                kassert_eq!(&bytes[..end], &info(size).map(u32::to_le_bytes).as_flattened()[..end]);
+                kassert_eq!(&bytes[end..], &[255; 32][end..]);
+            }
             Ok(())
         })?
     }
@@ -450,11 +489,8 @@ crate::ktest!(
             fn kind(&self) -> DeviceKind {
                 DeviceKind::Bar
             }
-            fn is_msix_shadow(&self, off: u64) -> bool {
-                off == 0
-            }
             fn page_at(&self, off: u64) -> Option<DevicePage> {
-                (off == 0).then_some(DevicePage { phys: self.0, cache: Cache::WriteBack })
+                (off == 0).then_some(DevicePage { phys: self.0, cache: Cache::WriteBack, msix_shadow: true })
             }
         }
         impl Drop for Shadow {
@@ -471,9 +507,7 @@ crate::ktest!(
             kassert!(authorized(&p, &root));
             kassert!(!authorized(&p, &reduced));
             kassert!(!authorized(&p, &root.new_user_namespace(123).map_err(|_| "namespace")?));
-            p.sandboxed.store(true, Ordering::Release);
-            kassert_eq!(File::open(None).err(), Some(VfsError::Perm));
-            p.sandboxed.store(false, Ordering::Release);
+            let inode = process::open_kernel_file(b"/dev/null", general::O_RDWR, 0).map_err(|_| "inode")?;
             let file = File::open(None).map_err(|_| "open")?;
             let space = p.address_space().ok_or("missing mm")?;
             let object = Arc::new(Shadow(mm::frame::alloc_zeroed().ok_or("allocate shadow")?));
@@ -494,6 +528,7 @@ crate::ktest!(
             }
             space.munmap(va, PAGE).map_err(|_| "unmap")?;
             p.update_creds(|_| Ok((reduced.clone(), ()))).map_err(|_| "drop after unmap")?;
+            kassert_eq!(file.ioctl(&inode, API_VERSION, 0), Err(errno::EPERM));
             kassert_eq!(file.transfer(0, 0, 4, false), Err(errno::EPERM));
             kassert_eq!(file.transfer(0, 0, 4, true), Err(errno::EPERM));
             kassert_eq!(file.mmap(0, PAGE, Prot::READ, 1, 0, AccessMode::ReadWrite), Err(errno::EPERM));

@@ -196,6 +196,7 @@ you are changing first, and update it in the same PR. In short:
   the Linux ABI: processes, signals, futexes, pipes, timers and syscall
   handlers (M6 to M8); `tty.rs` line disciplines; `ktest.rs`,
   `crash.rs`, `trace.rs`, `klog.rs`.
+- VFIO uses `kernel/src/{pci/passthrough,vfs/vfio}.rs` and `crates/lumen-vfio/`.
 - `crates/lumen-*`: host-tested `no_std` logic the kernel and apps use
   (memory, VFS, block cache, process tree, signals, futexes, pipes, tty,
   window manager, toolkit, graphics, input, time, trace, ELF, PCI, ACPI,
@@ -207,6 +208,7 @@ you are changing first, and update it in the same PR. In short:
 - `tools/`: the test harness (`tools/harness/lumen_harness/`), rootfs and
   dependency scripts, the Linux test programs (`tools/linux-m7/`,
   `tools/linux-m8/`).
+- `tools/linux-ld/`: the VFIO guest probe for the LKL scenarios.
 - `tools/lkl/`: LKL release checks, VFIO patch, build and source bundle
   scripts, pinned by `tools/lkl.lock`.
 - `tests/`: QEMU scenarios (`scenarios/`), harness self-tests (`harness/`),

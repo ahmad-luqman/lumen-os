@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -36,7 +37,9 @@ static struct vfio_region_info bar;
 static struct block dma;
 static const char *bdf;
 
-static void report(const char *expected) {
+struct counters { unsigned long long releases, flrs; };
+
+static struct counters report(const char *expected) {
     char buf[1024];
     int fd = open(REPORT, O_RDONLY);
     CHECK(fd >= 0);
@@ -45,7 +48,11 @@ static void report(const char *expected) {
     buf[n] = 0;
     fputs(buf, stdout);
     CHECK(strstr(buf, expected));
+    const char *at = strstr(buf, " releases=");
+    struct counters c;
+    CHECK(at && sscanf(at, " releases=%llu flrs=%llu", &c.releases, &c.flrs) == 2);
     close(fd);
+    return c;
 }
 
 static struct vfio_region_info region(unsigned index) {
@@ -53,6 +60,19 @@ static struct vfio_region_info region(unsigned index) {
     CHECK(!ioctl(device, VFIO_DEVICE_GET_REGION_INFO, &r));
     CHECK(r.offset == ((uint64_t)index << 40) && !r.cap_offset);
     return r;
+}
+
+// Fork shares the open description. Either caller can win selection,
+// including when the other enters SET_IOMMU during block zeroing.
+static void select_iommu(void) {
+    int pid = fork();
+    CHECK(pid >= 0);
+    int rc = ioctl(container, VFIO_SET_IOMMU, 8);
+    CHECK(!rc || (rc == -1 && errno == EINVAL));
+    if (!pid) _exit(rc == 0 ? 0 : 1);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == (rc == 0 ? 1 : 0));
 }
 
 static void setup(void) {
@@ -69,6 +89,11 @@ static void setup(void) {
     FAILS(ioctl(container, VFIO_SET_IOMMU, 8), EINVAL);
     FAILS(ioctl(container, DMA_INFO, &dma), EINVAL);
     FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, NULL), EFAULT);
+    int path = open("/dev/null", O_PATH);
+    int ordinary = open("/dev/null", O_RDONLY);
+    CHECK(path >= 0 && ordinary >= 0);
+    FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &path), EBADF);
+    FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &ordinary), EBADFD);
     int bad = -1;
     FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &bad), EBADF);
     FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &group), EBADFD);
@@ -77,9 +102,12 @@ static void setup(void) {
     CHECK(!ioctl(group, VFIO_GROUP_SET_CONTAINER, &container));
     CHECK(!ioctl(group, VFIO_GROUP_GET_STATUS, &status) && status.flags == 3);
     FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &container), EINVAL);
+    FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &ordinary), EINVAL);
+    FAILS(ioctl(group, VFIO_GROUP_SET_CONTAINER, &path), EBADF);
+    CHECK(!close(path) && !close(ordinary));
     FAILS(ioctl(group, VFIO_GROUP_GET_DEVICE_FD, bdf), EINVAL);
     FAILS(ioctl(container, VFIO_SET_IOMMU, 1), ENODEV);
-    CHECK(!ioctl(container, VFIO_SET_IOMMU, 8));
+    select_iommu();
     FAILS(ioctl(container, VFIO_SET_IOMMU, 8), EINVAL);
     FAILS(ioctl(container, VFIO_IOMMU_GET_INFO, NULL), ENOTTY);
     CHECK(!ioctl(container, DMA_INFO, &dma));
@@ -101,6 +129,20 @@ static void reap(int pid) {
 static void send_byte(int fd) { CHECK(write(fd, "x", 1) == 1); }
 static void receive(int fd) { char b; CHECK(read(fd, &b, 1) == 1 && b == 'x'); }
 
+// A setup failure closes the last writer. EOF lets the parent reap
+// the failed child without waiting for a byte that will never come.
+static void await_ready(int pid, int ready[2], int go[2]) {
+    CHECK(!close(ready[1]) && !close(go[0]));
+    char b;
+    ssize_t n = read(ready[0], &b, 1);
+    CHECK(!close(ready[0]));
+    if (n == 0) {
+        CHECK(!close(go[1]));
+        reap(pid);
+    }
+    CHECK(n == 1 && b == 'x');
+}
+
 static uint32_t config(unsigned off) {
     uint32_t value;
     CHECK(pread(device, &value, sizeof(value), CONFIG + off) == sizeof(value));
@@ -121,6 +163,9 @@ static void probe(void) {
     info.argsz = sizeof(info);
     CHECK(!ioctl(device, VFIO_DEVICE_GET_INFO, &info));
     CHECK(info.flags == VFIO_DEVICE_FLAGS_PCI && info.num_regions == 9 && info.num_irqs == 5);
+    uint32_t extended[] = {28, 0, 0, 0, ~0u, ~0u, ~0u};
+    CHECK(!ioctl(device, VFIO_DEVICE_GET_INFO, extended));
+    CHECK(!extended[4] && !extended[5] && extended[6] == ~0u);
     FAILS(ioctl(device, VFIO_DEVICE_RESET), EINVAL);
     for (unsigned i = 1; i < 7; i++) {
         struct vfio_region_info r = region(i);
@@ -177,6 +222,10 @@ static void probe(void) {
     CHECK(pwrite(device, &value, 4, pba) == 4 && regs[pba/4] == 1);
     FAILS(pread(device, &value, 4, table+1), EINVAL);
     report("msix=1 unmasked=2 ");
+    int path = open("/dev/null", O_PATH);
+    CHECK(path >= 0);
+    FAILS(bind_irqs(0,2,-1,path), EBADF);
+    CHECK(!close(path));
     FAILS(bind_irqs(0,2,-1,group), EINVAL);
     FAILS(bind_irqs(0,2,-1,99999), EBADF);
     report("msix=1 unmasked=2 ");
@@ -192,34 +241,45 @@ static void probe(void) {
     FAILS(ioctl(device, VFIO_DEVICE_SET_IRQS, bad), EFAULT);
     bad[1] = VFIO_IRQ_SET_ACTION_MASK | VFIO_IRQ_SET_DATA_BOOL;
     FAILS(ioctl(device, VFIO_DEVICE_SET_IRQS, bad), EFAULT);
+    // Only one accessible byte follows the unaligned two-BOOL header.
+    bad[4] = 2;
+    memmove(edge+4096-21, bad, 20);
+    FAILS(ioctl(device, VFIO_DEVICE_SET_IRQS, edge+4096-21), EFAULT);
+    memcpy(edge+4096-16, (uint32_t[]){24,0,0,0}, 16);
+    FAILS(ioctl(device, VFIO_DEVICE_GET_INFO, edge+4096-16), EFAULT);
     CHECK(!munmap(edge, 4096));
     report("msix=1 unmasked=2 ");
     uint32_t disable[] = {20, VFIO_IRQ_SET_ACTION_TRIGGER | VFIO_IRQ_SET_DATA_NONE, 2, 0, 0};
     CHECK(!ioctl(device, VFIO_DEVICE_SET_IRQS, disable));
-    report("msix=0 unmasked=0 ");
+    struct counters before = report("msix=0 unmasked=0 ");
     close(a); close(b);
     int ready[2], go[2];
     CHECK(!pipe(ready) && !pipe(go));
     int pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
+        CHECK(!close(ready[0]) && !close(go[1]));
         CHECK(!close(device) && !close(group) && !close(container));
         send_byte(ready[1]);
         receive(go[0]);
         CHECK(regs[table/4+3] == 1);
         _exit(0);
     }
-    receive(ready[0]);
+    await_ready(pid, ready, go);
     CHECK(!munmap((void *)regs, bar.size) && !close(device));
     FAILS(ioctl(group, VFIO_GROUP_UNSET_CONTAINER), EBUSY);
     FAILS(ioctl(group, VFIO_GROUP_GET_DEVICE_FD, bdf), EBUSY);
+    struct counters held = report("state=open ");
+    CHECK(held.releases == before.releases && held.flrs == before.flrs);
     send_byte(go[1]);
+    CHECK(!close(go[1]));
     reap(pid);
     while (ioctl(group, VFIO_GROUP_UNSET_CONTAINER)) {
         CHECK(errno == EBUSY);
         sched_yield();
     }
-    report("state=open bus_master=0 msix=0 unmasked=0 ");
+    struct counters after = report("state=open bus_master=0 msix=0 unmasked=0 ");
+    CHECK(after.releases == before.releases+1 && after.flrs == before.flrs+1);
     FAILS(ioctl(container, DMA_INFO, &dma), EINVAL);
     CHECK(!ioctl(group, VFIO_GROUP_SET_CONTAINER, &container));
     CHECK(!ioctl(container, VFIO_SET_IOMMU, 8));
@@ -227,12 +287,12 @@ static void probe(void) {
     puts("PASS device");
 }
 
-static int caps(int restore) {
+static int caps(int restore, unsigned capability) {
     struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
     struct __user_cap_data_struct d[2] = {0};
     CHECK(!syscall(SYS_capget, &h, d));
     if (restore) d[0].effective |= (1 << CAP_SYS_RAWIO) | (1 << CAP_DAC_OVERRIDE);
-    else d[0].effective &= ~(1 << CAP_SYS_RAWIO);
+    else d[0].effective &= ~(1u << capability);
     return syscall(SYS_capset, &h, d);
 }
 
@@ -240,7 +300,8 @@ static int ready[2], go[2];
 static char stack[65536] __attribute__((aligned(16)));
 static int sharer(void *arg) {
     (void)arg;
-    if (caps(0)) return 1;
+    CHECK(!close(ready[0]) && !close(go[1]));
+    if (caps(0, CAP_SYS_RAWIO)) return 1;
     send_byte(ready[1]);
     receive(go[0]);
     return 0;
@@ -248,17 +309,22 @@ static int sharer(void *arg) {
 
 static void access_checks(void) {
     setup();
-    for (int test = 0; test < 3; test++) {
+    for (int test = 0; test < 4; test++) {
         int pid = fork();
         CHECK(pid >= 0);
         if (!pid) {
             if (test < 2) {
                 if (test) CHECK(!prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0));
                 CHECK(!syscall(SYS_setuid, 1000));
-                if (test) CHECK(!caps(1));
+                if (test) CHECK(!caps(1, CAP_SYS_RAWIO));
                 FAILS(open(CONTAINER, O_RDWR), test ? EPERM : EACCES);
+            } else if (test == 3) {
+                struct rlimit limit = {0,0};
+                CHECK(!setrlimit(RLIMIT_MEMLOCK, &limit));
+                CHECK(!caps(0, CAP_IPC_LOCK));
+                CHECK(mmap(NULL, bar.size, RW, MAP_SHARED|MAP_LOCKED, device, 0) == MAP_FAILED && errno == EPERM);
             } else {
-                CHECK(!caps(0));
+                CHECK(!caps(0, CAP_SYS_RAWIO));
                 FAILS(open(CONTAINER, O_RDWR), EPERM);
                 FAILS(ioctl(container, VFIO_GET_API_VERSION), EPERM);
                 FAILS(ioctl(group, VFIO_GROUP_GET_STATUS, NULL), EPERM);
@@ -268,6 +334,9 @@ static void access_checks(void) {
                 int word = 0;
                 FAILS(pread(device, &word, 4, CONFIG), EPERM);
                 FAILS(pwrite(device, &word, 4, CONFIG), EPERM);
+                FAILS(syscall(SYS_pread64, device, &word, 4, -1L), EPERM);
+                FAILS(syscall(SYS_pwrite64, device, &word, 4, -1L), EPERM);
+                FAILS(syscall(SYS_mmap, NULL, bar.size, RW, MAP_SHARED, device, 1L), EPERM);
             }
             _exit(0);
         }
@@ -276,13 +345,14 @@ static void access_checks(void) {
     CHECK(!pipe(ready) && !pipe(go));
     int pid = clone(sharer, stack+sizeof(stack), CLONE_VM|SIGCHLD, NULL);
     CHECK(pid > 0);
-    receive(ready[0]);
+    await_ready(pid, ready, go);
     CHECK(mmap(NULL, bar.size, RW, MAP_SHARED, device, 0) == MAP_FAILED && errno == EPERM);
     send_byte(go[1]);
+    CHECK(!close(go[1]));
     reap(pid);
     void *map = mmap(NULL, bar.size, RW, MAP_SHARED, device, 0);
     CHECK(map != MAP_FAILED);
-    FAILS(caps(0), EPERM);
+    FAILS(caps(0, CAP_SYS_RAWIO), EPERM);
     FAILS(syscall(SYS_setuid, 1000), EPERM);
     FAILS(syscall(SYS_setresuid, -1, 1000, -1), EPERM);
     FAILS(syscall(SYS_setreuid, -1, 1000), EPERM);
