@@ -448,9 +448,11 @@ fn assert_uncounted(table: RefTable<'_>, f: PhysFrame) {
 
 /// One reference to a user frame. Dropping releases it; a successful
 /// mapping takes the reference with `into_raw`. For frames an `AddressSpace`
-/// maps, outside Lock 1's critical sections the count equals non-`PTE_SHARED`
-/// leaves naming the frame plus live `UserFrame`s. Raw paging-ktest frames
-/// are uncounted; they are never owned by an `AddressSpace`.
+/// maps, outside Lock 1's critical sections the count equals live `UserFrame`s
+/// plus leaves naming the frame with neither `PTE_SHARED` nor `PTE_DEVICE`.
+/// A device frame belongs to its object through the VMA use reference's
+/// final shootdown. It transfers neither a counted reference nor a raw
+/// paging-ktest frame to the walker.
 #[derive(Debug)]
 #[must_use = "dropping a user frame releases its reference"]
 pub struct UserFrame(PhysFrame);
@@ -494,9 +496,9 @@ impl UserFrame {
     /// Dropping the returned token releases that reference.
     ///
     /// # Safety
-    /// The caller exclusively owns the removed non-`PTE_SHARED` leaf's
-    /// counted reference and has retired its translation from every CPU's
-    /// TLB. No other token may reclaim the same reference.
+    /// The caller exclusively owns a removed counted leaf's reference
+    /// (neither `PTE_SHARED` nor `PTE_DEVICE`) and has retired its translation
+    /// from every CPU's TLB. No other token may reclaim the same reference.
     pub(super) unsafe fn from_leaf(f: PhysFrame) -> Self {
         Self(f)
     }

@@ -276,20 +276,18 @@ pub fn heap_pt_frames() -> usize {
     HEAP_PT_FRAMES.load(Ordering::Relaxed)
 }
 
-struct CountingHhdm<F: FnMut()>(F);
-impl<F: FnMut()> TableMemory for CountingHhdm<F> {
+struct AllocatingHhdm<F: FnMut() -> Option<PhysFrame>>(F);
+impl<F: FnMut() -> Option<PhysFrame>> TableMemory for AllocatingHhdm<F> {
     fn read(&self, table: PhysFrame, index: usize) -> Option<u64> {
         Hhdm.read(table, index)
     }
 }
-impl<F: FnMut()> TableMemoryMut for CountingHhdm<F> {
+impl<F: FnMut() -> Option<PhysFrame>> TableMemoryMut for AllocatingHhdm<F> {
     fn write(&mut self, table: PhysFrame, index: usize, value: u64) {
         Hhdm.write(table, index, value);
     }
     fn alloc_table(&mut self) -> Option<PhysFrame> {
-        let frame = frame::alloc_zeroed()?;
-        (self.0)();
-        Some(frame)
+        (self.0)()
     }
 }
 
@@ -526,6 +524,20 @@ pub unsafe fn map_user_page(root: PhysFrame, virt: VirtAddr, phys: PhysFrame, at
     pt::map(&mut Hhdm, root, virt, phys, PageSize::Size4K, attrs)
 }
 
+#[cfg(feature = "ktest")]
+static FAIL_TABLE_ROOT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Fail table allocation for this root and refuse heap allocations on the
+/// calling thread from that point through the end of rollback.
+#[cfg(feature = "ktest")]
+pub(super) fn fail_user_table_alloc<R>(root: PhysFrame, f: impl FnOnce() -> R) -> R {
+    FAIL_TABLE_ROOT.store(root.as_u64(), Ordering::Release);
+    let result = f();
+    super::heap::refuse_from(usize::MAX);
+    FAIL_TABLE_ROOT.store(u64::MAX, Ordering::Release);
+    result
+}
+
 /// Map a user leaf, charging each allocated intermediate table to `tables`.
 /// Failed maps retain and charge any tables already linked into the hierarchy.
 ///
@@ -554,7 +566,17 @@ pub(in crate::mm) unsafe fn map_user_page_counted(
     assert_ne!(root, kernel_root());
     assert!(attrs.user());
     assert!(!(attrs.shared() && attrs.device()), "a user leaf cannot be both PTE_SHARED and PTE_DEVICE");
-    pt::map(&mut CountingHhdm(|| charges.table_allocated()), root, virt, phys, PageSize::Size4K, attrs)
+    let mut mem = AllocatingHhdm(|| {
+        #[cfg(feature = "ktest")]
+        if FAIL_TABLE_ROOT.load(Ordering::Acquire) == root.as_u64() {
+            super::heap::refuse_from(1);
+            return None;
+        }
+        let table = frame::alloc_zeroed()?;
+        charges.table_allocated();
+        Some(table)
+    });
+    pt::map(&mut mem, root, virt, phys, PageSize::Size4K, attrs)
 }
 
 /// Walk `virt` in user hierarchy `root`. Read-only; takes no lock.
@@ -605,9 +627,11 @@ pub struct UserLeaf {
 /// `root` must be an L4 root allocated by [`new_user_root`] (never
 /// [`kernel_root`]), `[start, end)` must be page-aligned and strictly in the
 /// lower half, and the caller must have exclusive write access to `root`'s
-/// lower half. Retire each removed leaf from the TLB, then release the
-/// reference each non-shared leaf held with `UserFrame::from_leaf` / drop.
-/// Only raw, uncounted paging ktest leaves may be returned with `frame::free`.
+/// lower half. Retire each translation on all CPUs before releasing ownership.
+/// Only leaves with neither `PTE_SHARED` nor `PTE_DEVICE` transfer a counted
+/// reference to `UserFrame::from_leaf` (or a raw paging-ktest frame to
+/// `frame::free`). Cache pins and device VMA use references must outlive
+/// shootdown. Neither kind of externally owned frame may be freed here.
 pub(in crate::mm) unsafe fn unmap_user_range(
     root: PhysFrame,
     start: u64,
@@ -734,16 +758,15 @@ pub unsafe fn protect_user_range_with(
 }
 
 /// Recursively sweep all lower-half leaves (present or `PTE_PROTNONE`),
-/// invoking `on_leaf` for each, freeing uncounted non-shared frames and all
+/// invoking `on_leaf` for each, freeing raw paging-ktest frames and all
 /// intermediate L3/L2/L1 tables under a user L4 subtree.
 ///
 /// # Safety
-/// Every table frame and non-`PTE_SHARED` leaf frame in `table`'s subtree
-/// must be exclusively owned and uncounted in an inactive user root.
-/// `AddressSpace` removes every counted leaf first and releases its reference
-/// after TLB retirement with `UserFrame::from_leaf` / drop. This leaf-freeing
-/// path serves only raw uncounted frames in paging ktests; a counted leaf
-/// reaching `frame::free` would panic.
+/// The root is inactive and the caller owns every table. Leaves with
+/// neither `PTE_SHARED` nor `PTE_DEVICE` must be exclusively owned, raw
+/// paging-ktest frames. `AddressSpace` removes all counted leaves before
+/// sweeping. Cache pins and device use references outlive TLB retirement
+/// and the sweep. Neither kind transfers frame ownership to the walker.
 unsafe fn free_user_subtree(
     table: PhysFrame,
     level: pt::Level,
@@ -793,16 +816,16 @@ unsafe fn free_user_subtree(
 }
 
 /// Sweep all lower-half (`L4[0..256]`) leaf frames (present and `PTE_PROTNONE`),
-/// invoking `on_leaf` for each, free uncounted non-`PTE_SHARED` frames and all
+/// invoking `on_leaf` for each, free raw paging-ktest frames and all
 /// intermediate L3/L2/L1 tables under `root`, and zero `L4[0..256]`, keeping
 /// `root` itself allocated (and leaving kernel `L4[256..512]` untouched).
 ///
 /// # Safety
-/// `root` must not be loaded in `CR3` on any CPU, and every intermediate table
-/// and non-`PTE_SHARED` lower-half leaf under `root` must be exclusively owned
-/// and uncounted. `AddressSpace` must unmap every counted leaf and release
-/// it with `UserFrame::from_leaf` / drop after retirement before this sweep.
-/// Only paging ktests use the raw uncounted leaf-freeing path.
+/// No CPU may hold `root` in CR3. The caller owns all tables and must
+/// first remove and retire all counted leaves. Only raw paging-ktest
+/// leaves with neither `PTE_SHARED` nor `PTE_DEVICE` may be freed here.
+/// Keep cache pins and device VMA use references through retirement and
+/// the sweep. These leaves transfer neither counted nor raw frames.
 pub(in crate::mm) unsafe fn clear_user_lower_half(root: PhysFrame, mut on_leaf: impl FnMut(UserLeaf)) {
     assert_ne!(root, kernel_root(), "clear_user_lower_half must never mutate kernel_root()");
     assert_ne!(hw::active_root(), root, "cannot clear active CR3 root {root}");
@@ -826,16 +849,16 @@ pub(in crate::mm) unsafe fn clear_user_lower_half(root: PhysFrame, mut on_leaf: 
 }
 
 /// Tear down a user L4 root created by [`new_user_root`]: sweeps all lower-half
-/// leaf frames via `on_leaf`, frees uncounted non-`PTE_SHARED` frames, all
+/// leaf frames via `on_leaf`, frees raw paging-ktest frames, all
 /// lower-half L3/L2/L1 page-table frames, and `root` itself, without modifying
 /// the shared kernel upper half (`L4[256..512]`).
 ///
 /// # Safety
-/// `root` must not be loaded in `CR3` on any CPU, and every intermediate table
-/// and non-`PTE_SHARED` lower-half leaf mapped in `root` must be exclusively
-/// owned and uncounted. `AddressSpace` must first unmap every counted leaf
-/// and release it with `UserFrame::from_leaf` / drop after retirement. The
-/// sweep frees raw leaves only for paging ktests; counted leaves would panic.
+/// No CPU may hold `root` in CR3. The caller owns all tables and must
+/// first remove and retire all counted leaves. Only raw paging-ktest
+/// leaves with neither `PTE_SHARED` nor `PTE_DEVICE` may be freed here.
+/// Keep cache pins and device VMA use references through retirement and
+/// the sweep. These leaves transfer neither counted nor raw frames.
 pub(in crate::mm) unsafe fn destroy_user_root(root: PhysFrame, on_leaf: impl FnMut(UserLeaf)) {
     // SAFETY: upheld by the caller.
     unsafe { clear_user_lower_half(root, on_leaf) };
@@ -909,8 +932,10 @@ pub fn map(window: &mut Window, virt: VirtAddr, frame: OwnedFrame, attrs: Attrs)
         }
         if (HEAP_BASE..HEAP_LIMIT).contains(&virt.as_u64()) {
             pt::map(
-                &mut CountingHhdm(|| {
+                &mut AllocatingHhdm(|| {
+                    let table = frame::alloc_zeroed()?;
                     HEAP_PT_FRAMES.fetch_add(1, Ordering::Relaxed);
+                    Some(table)
                 }),
                 s.root,
                 virt,
@@ -1030,6 +1055,59 @@ pub fn map_mmio(phys: PhysAddr, len: u64) -> Result<VirtAddr, MmioError> {
         map_range(s.root, base, first, span, Attrs::MMIO).map_err(MmioError::Map)?;
         Ok(VirtAddr::new(base + (phys.as_u64() - first)).expect("the MMIO window is canonical"))
     })
+}
+
+/// The largest leaf used by the HHDM. A fake BAR owns the entire aligned
+/// run, so changing cache type cannot affect a neighbouring allocation.
+#[cfg(feature = "ktest")]
+pub(super) const TEST_BAR_FRAMES: usize = (PageSize::Size2M.bytes() / FRAME_SIZE) as usize;
+
+/// Switch an exclusively held fake BAR between WB and UC on every CPU.
+///
+/// # Safety
+/// `first` starts a TEST_BAR_FRAMES-aligned allocation of that many frames.
+/// No alias except the HHDM may remain and nobody may access the run during
+/// the transition. Call in thread context with interrupts enabled.
+#[cfg(feature = "ktest")]
+pub(super) unsafe fn set_test_bar_uncached(first: PhysFrame, uncached: bool) {
+    use super::tlb;
+    let base = super::phys_to_virt(first.start());
+    let bytes = PageSize::Size2M.bytes();
+    assert!(first.start().is_aligned(bytes));
+    if uncached {
+        // Evict dirty WB lines from the coherency domain before any UC access.
+        let (_, ebx, _, edx) = crate::arch::cpuid(1);
+        assert_ne!(edx & (1 << 19), 0, "fake BAR needs CLFLUSH");
+        let line = ((ebx >> 8) & 0xff) as usize * 8;
+        for off in (0..bytes as usize).step_by(line) {
+            // SAFETY: CPUID reports CLFLUSH and the entire owned run is HHDM-mapped.
+            unsafe {
+                core::arch::asm!("clflush [{}]", in(reg) base.as_ptr::<u8>().wrapping_add(off), options(nostack));
+            }
+        }
+        // SAFETY: MFENCE orders the flushes before changing the leaf type.
+        unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)) };
+    }
+    with_space(|s| {
+        let mut off = 0;
+        while off < bytes {
+            let va = base.checked_add(off).expect("HHDM range");
+            let walk = pt::walk(&Hhdm, s.root, va);
+            let m = walk.mapping().expect("allocated RAM is in the HHDM");
+            assert_eq!(m.virt, va);
+            assert_eq!(m.phys.as_u64(), first.as_u64() + off);
+            assert!(m.size.bytes() <= bytes - off);
+            assert_eq!(m.cache(), Some(if uncached { Cache::WriteBack } else { Cache::Uncached }));
+            let leaf = walk.steps().last().expect("HHDM leaf");
+            // PAT slots 0 (WB) and 3 (UC) differ only in PWT and PCD.
+            Hhdm.write(leaf.table, leaf.index, leaf.entry.raw() ^ (pt::bits::PWT | pt::bits::PCD));
+            off += m.size.bytes();
+        }
+    });
+    // SAFETY: no pages are given back with this generation. The former
+    // memory type has been removed from the shared kernel tables.
+    let generation = unsafe { tlb::retire() };
+    assert_eq!(tlb::sync(generation.get()), tlb::Synced::Done);
 }
 
 /// Walk `virt` through the active page tables. Takes no lock.

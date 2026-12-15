@@ -139,12 +139,16 @@ impl VmaMap {
     }
 
     /// Change one flag over mapped coverage, preserving file offsets and
-    /// all other attributes. A hole leaves the map unchanged.
+    /// all other attributes. Empty or combined flags return `InvalidRange`.
+    /// Any error leaves the map unchanged.
     ///
     /// `VmaFlags::LOCKED` skips [`Backing::Device`] VMAs without setting the
     /// flag or splitting them (device pages are already resident and count
     /// neither toward `RLIMIT_MEMLOCK` nor `VmLck`).
     pub fn set_flag(&mut self, start: u64, len: u64, flag: VmaFlags, enabled: bool) -> Result<(), VmError> {
+        if !flag.bits().is_power_of_two() {
+            return Err(VmError::InvalidRange);
+        }
         if len == 0 {
             return Ok(());
         }

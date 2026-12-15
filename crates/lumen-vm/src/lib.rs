@@ -959,6 +959,20 @@ impl VmaMap {
         limits: VmLimits,
         stack: StackBounds,
     ) -> Result<(), VmError> {
+        self.protect_with_limits_if(start, len, prot, limits, stack, |_| true)
+    }
+
+    /// Check each VMA's additional access ceiling in address order, after
+    /// checking for a preceding hole and before changing any mappings.
+    pub fn protect_with_limits_if(
+        &mut self,
+        start: u64,
+        len: u64,
+        prot: Prot,
+        limits: VmLimits,
+        stack: StackBounds,
+        allows: impl Fn(&Vma) -> bool,
+    ) -> Result<(), VmError> {
         if !is_page_aligned(start) {
             return Err(VmError::Misaligned);
         }
@@ -977,6 +991,7 @@ impl VmaMap {
             }
             if matches!(vma.backing, Backing::Special { kind, .. }
                 if prot.write() || (kind == SpecialKind::Vvar && prot.exec()))
+                || !allows(&vma)
                 || (vma.backing.is_device() && prot.exec())
             {
                 return Err(VmError::Access);
@@ -2989,6 +3004,46 @@ mod device_tests {
                 assert_eq!(map, before);
             }
         }
+    }
+
+    #[test]
+    fn device_protection_ceiling_and_holes_follow_address_order() {
+        let mut map = VmaMap::new();
+        let base = USER_MIN + P;
+        let dev = Backing::Device { object: 1, kind: DeviceKind::MsixShadow, offset: 0 };
+        map.map(MapPlace::Fixed(base), P, Prot::READ, dev).unwrap();
+        let before = map.clone();
+        for (start, error) in [(base, VmError::Access), (base - P, VmError::NoMem)] {
+            assert_eq!(
+                map.protect_with_limits_if(start, 2 * P, RW, VmLimits::UNLIMITED, StackBounds::EMPTY, |v| !v
+                    .backing
+                    .is_device()),
+                Err(error)
+            );
+            assert_eq!(map, before);
+        }
+    }
+
+    #[test]
+    fn device_lock_skips_only_the_device_and_rejects_combined_flags() {
+        let mut map = VmaMap::new();
+        let base = USER_MIN;
+        map.map_anon(MapPlace::Fixed(base), 3 * P, RW).unwrap();
+        let dev = Backing::Device { object: 42, kind: DeviceKind::Bar, offset: 0 };
+        map.map(MapPlace::Fixed(base + P), P, RW, dev).unwrap();
+        let before = map.clone();
+        for mask in [VmaFlags::NONE, VmaFlags::DONTFORK.with(VmaFlags::LOCKED, true)] {
+            assert_eq!(map.set_flag(base + P, P, mask, true), Err(VmError::InvalidRange));
+            assert_eq!(map, before);
+            assert_eq!(map.locked_bytes(), 0);
+        }
+        map.set_flag(base, 3 * P, VmaFlags::LOCKED, true).unwrap();
+        assert_eq!(map.locked_bytes(), 2 * P);
+        assert!(map.find(base).unwrap().flags.contains(VmaFlags::LOCKED));
+        assert_eq!(map.find(base + P).unwrap().flags, VmaFlags::NONE);
+        assert!(map.find(base + 2 * P).unwrap().flags.contains(VmaFlags::LOCKED));
+        map.set_flag(base, 3 * P, VmaFlags::LOCKED, false).unwrap();
+        assert_eq!(map, before);
     }
 
     #[test]

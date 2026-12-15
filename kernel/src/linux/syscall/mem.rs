@@ -44,6 +44,9 @@
 //! `mremap`) on device mappings; advice 18/19 is rejected below.
 //!
 //! **Not as Linux:**
+//! - Device `mremap` returns `EINVAL` even at the same size, which Linux accepts.
+//! - Shared BAR futexes use the device object ID and byte offset. Linux
+//!   rejects shared futexes on VFIO's `VM_PFNMAP` BAR mappings.
 //! - MADV_DONTNEED/DONTNEED_LOCKED preserve pages in executable/interpreter
 //!   image ranges, as does the advisory MADV_FREE. ELF loading copies file
 //!   bytes into anonymous pages without refaultable backing: discarding them
