@@ -194,7 +194,8 @@ tests (for example `lumen-elf`, the symbol-table reader).
    each`, section 6, "Terminal"; log
    lines before it are on serial only), the PS/2 keyboard (`INFO  kbd: PS/2 keyboard
    on ISA IRQ 1 ...`, section 6, "Keyboard"), the drivers (`drivers::probe_all`:
-   each PCI function offered to the driver table, `INFO  drivers: <n>
+   each PCI function except those claimed or quarantined for passthrough
+   offered to the driver table, `INFO  drivers: <n>
    bound, ... (<rows> driver rows)`, section 7), the randomness sources
    (`INFO  rng: sources: RDRAND, virtio-rng`, or `INFO  rng: no
    randomness source ...`: section 7, "Randomness"), then `boot complete`, then the boot timeline
@@ -6518,9 +6519,15 @@ for example `lumen.passthrough=0000:00:05.0@1b36:0010`.
   through (see "Harness").
 
 **Claim.** `pci::claim_passthrough` is a new claim mode:
-- Its first act, through config space alone, is to clear Bus Master and read
-  it back. Then it maps the BARs and reads the capabilities as `claim` does,
-  so a failure anywhere after that leaves a function that can't issue DMA.
+- Read-only inspection checks the policy above. Only a policy refusal
+  returns the function to native probing.
+- The first **write** clears Bus Master, followed by a readback. Even if
+  COMMAND reads as all ones, the kernel tries to write zero and reads back,
+  keeping the function quarantined. A failed readback cannot prove DMA has
+  stopped.
+- After a successful disable the kernel revalidates the capabilities and
+  BAR snapshot before mapping the BARs. Read failures and changes during
+  revalidation quarantine the function.
 - It never sets Bus Master. Firmware may have left the function running
   (queues, MSI), so the claim then does the same steps as release (below):
   1. Bus Master off, read back.
@@ -6699,11 +6706,17 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
     - `start` and `start + count` are within the index's count, without
       overflow, by Linux's own rules (`start=8, count=0` on an 8-vector
       index is `-EINVAL`);
-    - one action and one data type.
+    - one action and one data type, with one byte per `DATA_BOOL` entry;
+    - after validating the header, copy the payload before dispatching the
+      action or checking active state. An inaccessible payload gives
+      `-EFAULT` even for a mask request or an attempt to grow an active index.
   - **Accepted:**
-    - `TRIGGER | DATA_EVENTFD`: binds `start..start+count`, and `-1` leaves
-      an entry unbound.
-      - The first bind sets the active size to `start + count`.
+    - `TRIGGER | DATA_EVENTFD` binds `start..start+count`. Any negative
+      descriptor leaves an entry unbound. Descriptor 0 is valid.
+      - The first bind sets the active size to `start + count`. With
+        `count=0` and a valid positive `start=n`, inactive MSI-X enables
+        n vectors with no bindings. An initial size of zero is invalid.
+        On the active index a zero-count bind succeeds without changes.
       - Later binds may change entries inside that size but not grow it:
         `NORESIZE` means growing needs a disable first. Entries outside the
         range keep their bindings.

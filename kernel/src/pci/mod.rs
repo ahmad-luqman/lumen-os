@@ -931,6 +931,11 @@ impl FunctionConfig<'_> {
     }
 }
 
+/// A reporting sample is unavailable without ECAM or outside its mapped buses.
+fn sample_ecam<R>(addr: PciAddr, f: impl FnOnce(&mut Ecam) -> R) -> Option<R> {
+    ECAM.lock().as_mut().filter(|e| e.covers(addr.segment(), addr.bus())).map(f)
+}
+
 /// `f` on ECAM, under its lock, for a claimed function's access.
 fn with_ecam<R>(f: impl FnOnce(&mut Ecam) -> R) -> R {
     f(ECAM.lock().as_mut().expect("claimed, so ECAM is mapped"))

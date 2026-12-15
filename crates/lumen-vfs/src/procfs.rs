@@ -1,7 +1,7 @@
 //! `/proc`'s node kinds, inode numbers and numeric names: the pure parts of
 //! the kernel's procfs (`kernel/src/vfs/procfs.rs`).
 //!
-//! The fixed `/proc` nodes have inode numbers 1..=16, and the shared initial
+//! The fixed `/proc` nodes have inode numbers 1..=18, and the shared initial
 //! network namespace target (`ProcKind::NetNs(0)`, on [`DevId::NSFS`]) has
 //! [`INO_INIT_NET_NS`] (`0xf000_0000`, Linux's `PROC_DYNAMIC_FIRST`). A
 //! per-process node's number is `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT`

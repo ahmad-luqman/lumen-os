@@ -201,7 +201,8 @@ def timeout_scale() -> float:
 # Default guest RAM (-m) for boots without a passthrough NVMe.
 DEFAULT_MEMORY_MIB = 256
 DEFAULT_MEMORY = f"{DEFAULT_MEMORY_MIB}M"
-PASSTHROUGH_BDF = "0000:00:10.0"
+PASSTHROUGH_SLOT = 0x10
+PASSTHROUGH_BDF = f"0000:00:{PASSTHROUGH_SLOT:02x}.0"
 PASSTHROUGH_SHA256 = "d5f547370bc4cb4781bc9126df3ba8a0d1528b07f9474b10344d6e3d2451de16"
 
 
@@ -450,7 +451,7 @@ def device_args(o: QemuOptions) -> list[str]:
             raise ValueError("passthrough is unsafe with an NVMe root")
         args += [
             "-drive", f"if=none,id=lumen-pt-disk,format=raw,file={_opt(o.passthrough_image)}",
-            "-device", "nvme,serial=lkl-pt0,id=lumen-pt,drive=lumen-pt-disk,addr=0x10",
+            "-device", f"nvme,serial=lkl-pt0,id=lumen-pt,drive=lumen-pt-disk,addr={PASSTHROUGH_SLOT:#x}",
         ]  # fmt: skip
     if o.snapstore_image:
         args += [
@@ -546,7 +547,9 @@ class Devices:
             raise ValueError("set Devices.passthrough_key instead of lumen.passthrough=")
         if not self.passthrough_nvme or self.passthrough_key == "omit":
             return cmdline
-        bdf = "0000:00:11.0" if self.passthrough_key == "wrong-bdf" else PASSTHROUGH_BDF
+        bdf = PASSTHROUGH_BDF
+        if self.passthrough_key == "wrong-bdf":
+            bdf = f"0000:00:{PASSTHROUGH_SLOT ^ 1:02x}.0"
         model = "1b36:0011" if self.passthrough_key == "wrong-id" else "1b36:0010"
         return " ".join([*words, f"lumen.passthrough={bdf}@{model}"])
 

@@ -23,7 +23,7 @@ import shlex
 import socket
 
 import pytest
-from lumen_harness import qemu
+from lumen_harness import qemu, tap
 from lumen_harness.qemu import DEVICE_IDS, HOSTFWD_FAILED, Devices, Machine
 from lumen_harness.rng import boot_for_devices
 from lumen_harness.screen import PROMPT
@@ -366,3 +366,13 @@ def test_passthrough_opt_in(boot, tmp_path, case):
     assert table != pba and table % 4096 == pba % 4096 == 0
     vectors = list(map(int, match[3].split(",")))
     assert len(vectors) == len(set(vectors)) == 8 and all(0x90 <= v <= 0xEF for v in vectors)
+
+
+def test_passthrough_report_without_ecam(boot):
+    name = "lumen_kernel::pci::passthrough::quarantine_reports_the_reset_failure"
+    m = boot("ktest", extra=["-machine", "q35,acpi=off"], cmdline=f"lumen.ktest={name}")
+    assert m.wait_exit(120) == qemu.EXIT_SUCCESS, m.output
+    assert "WARN  pci: no PCI devices: running without ACPI, so no MCFG" in m.output
+    report = tap.parse(m.output)
+    assert report.complete and report.all_passed, report.summary()
+    assert [case.name for case in report.cases] == [name]

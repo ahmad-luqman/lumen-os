@@ -3,7 +3,7 @@
 
 mod config;
 pub mod irq;
-pub use config::{ConfigFilter, IrqState};
+pub use config::{Command, ConfigFilter, InterruptCaps, IrqState, UnreadableCommand};
 use lumen_pci::{Bar, DeviceInfo, PciAddr, msix};
 
 pub const GROUPS: usize = 4;
@@ -133,16 +133,17 @@ pub fn check_snapshot(layout: &[Option<Bar>; 6], words: &[u32; 6]) -> Result<(),
     while i < words.len() {
         let low = words[i];
         let matches = match layout[i] {
-            Some(Bar::Memory { phys, is_64, .. }) => {
+            Some(Bar::Memory { phys, is_64, prefetchable, .. }) => {
                 let high = if is_64 {
                     i += 1;
                     u64::from(*words.get(i).ok_or(Quarantined("missing upper BAR"))?) << 32
                 } else {
                     0
                 };
-                low & 1 == 0 && ((low & 6) == 4) == is_64 && high | u64::from(low & !15) == phys
+                let attributes = (u32::from(is_64) << 2) | (u32::from(prefetchable) << 3);
+                low & 15 == attributes && high | u64::from(low & !15) == phys
             }
-            Some(Bar::Io { port, .. }) => low & 1 == 1 && low & !3 == port,
+            Some(Bar::Io { port, .. }) => low == port | 1,
             None => low == 0,
             _ => return Err(Refused("invalid BAR")),
         };
@@ -171,7 +172,9 @@ pub fn no_vfs(mut read: impl FnMut(u16) -> u32) -> Result<bool, InspectionError>
             if at > 0xfec {
                 return Err(Refused("short SR-IOV capability"));
             }
-            if checked(at + 0x10)? as u16 != 0 || checked(at + 8)? & 1 != 0 {
+            let num_vfs = checked(at + 0x10)? as u16;
+            let control = checked(at + 8)?;
+            if num_vfs != 0 || control & 1 != 0 {
                 return Ok(false);
             }
         }
@@ -260,25 +263,25 @@ pub fn check_bars(
 /// PCIe Device Capabilities bit 28 advertises Function Level Reset.
 pub fn check_capabilities(
     header: u8,
-    device_caps: Option<u32>,
+    device_caps: u32,
     no_vfs: Result<bool, InspectionError>,
-    msix: Option<msix::Capability>,
+    msix: msix::Capability,
     bars: &[Option<Bar>; 6],
 ) -> Result<msix::Capability, InspectionError> {
-    if header == u8::MAX || device_caps == Some(u32::MAX) {
+    if header == u8::MAX || device_caps == u32::MAX {
         return Err(Quarantined("unreadable PCIe capability"));
     }
     let no_vfs = no_vfs?;
     if header & 0x7f != 0 {
         return Err(Refused("not a type-0 header"));
     }
-    if !device_caps.is_some_and(|bits| bits & (1 << 28) != 0) {
+    if device_caps & (1 << 28) == 0 {
         return Err(Refused("no FLR"));
     }
     if !no_vfs {
         return Err(Refused("active VFs"));
     }
-    msix.filter(|cap| dedicated_pages(*cap, bars)).ok_or(Refused("invalid MSI-X pages"))
+    dedicated_pages(msix, bars).then_some(msix).ok_or(Refused("invalid MSI-X pages"))
 }
 
 #[cfg(test)]

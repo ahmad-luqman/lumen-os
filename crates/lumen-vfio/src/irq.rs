@@ -2,6 +2,8 @@
 //! after every descriptor has been resolved, so errors preserve old bindings.
 use crate::VECTORS;
 
+const SET_IRQS_HEADER_SIZE: u32 = core::mem::size_of::<SetIrqs>() as u32;
+
 #[derive(Clone, Copy)]
 pub enum Request {
     GroupStatus,
@@ -18,7 +20,7 @@ impl Request {
                 Self::GroupStatus => 8,
                 Self::Info | Self::IrqInfo => 16,
                 Self::RegionInfo => 32,
-                Self::SetIrqs => 20,
+                Self::SetIrqs => SET_IRQS_HEADER_SIZE,
             }
     }
 }
@@ -50,6 +52,10 @@ pub struct Active<T> {
 }
 
 impl<T> Active<T> {
+    fn empty(index: u32, size: u32) -> Self {
+        Self { index, size, bindings: core::array::from_fn(|_| None) }
+    }
+
     pub fn index(&self) -> u32 {
         self.index
     }
@@ -72,13 +78,15 @@ pub enum Error {
 }
 
 impl SetIrqs {
+    /// `payload` contains the accessible bytes following the header. Validate
+    /// its size before dispatching the action or inspecting active bindings.
     /// `advertised` is this index's count. `resolve` distinguishes a closed
     /// descriptor (BadFd) from a file of the wrong kind (Invalid).
     pub fn prepare<T: Clone>(
         self,
         advertised: u32,
         active: Option<&Active<T>>,
-        fds: &[i32],
+        payload: &[u8],
         mut resolve: impl FnMut(i32) -> Result<T, Error>,
     ) -> Result<Option<Active<T>>, Error> {
         use Error::*;
@@ -96,11 +104,19 @@ impl SetIrqs {
             || end > limit
             || !matches!(data, DATA_NONE | DATA_BOOL | DATA_EVENTFD)
             || !matches!(action, MASK | UNMASK | TRIGGER)
-            || (data == DATA_EVENTFD && argsz < 20 + 4 * count)
-            || (data == DATA_BOOL && argsz < 20 + count)
         {
             return Err(Invalid);
         }
+        // count is bounded by the hardware limit above.
+        let bytes = match data {
+            DATA_EVENTFD => 4 * count,
+            DATA_BOOL => count,
+            _ => 0,
+        };
+        if argsz < SET_IRQS_HEADER_SIZE + bytes {
+            return Err(Invalid);
+        }
+        let payload = payload.get(..bytes as usize).ok_or(Fault)?;
         if action != TRIGGER {
             return Err(NotTy);
         }
@@ -111,16 +127,16 @@ impl SetIrqs {
             return match (data, active) {
                 (DATA_NONE, Some(_)) => Ok(None),
                 (DATA_EVENTFD, Some(a)) => Ok(Some(a.clone())),
+                (DATA_EVENTFD, None) if start > 0 => Ok(Some(Active::empty(index, start))),
                 _ => Err(Invalid),
             };
         }
         if data != DATA_EVENTFD || active.is_some_and(|a| end > a.size) {
             return Err(Invalid);
         }
-        let fds = fds.get(..count as usize).ok_or(Fault)?;
-        let mut next =
-            active.cloned().unwrap_or_else(|| Active { index, size: end, bindings: core::array::from_fn(|_| None) });
-        for (slot, &fd) in next.bindings[start as usize..end as usize].iter_mut().zip(fds) {
+        let mut next = active.cloned().unwrap_or_else(|| Active::empty(index, end));
+        let fds = payload.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes);
+        for (slot, fd) in next.bindings[start as usize..end as usize].iter_mut().zip(fds) {
             *slot = if fd < 0 { None } else { Some(resolve(fd)?) };
         }
         Ok(Some(next))

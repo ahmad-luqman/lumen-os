@@ -3196,3 +3196,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   refusals from hardware failures. `Hardware::prepare` verifies the BAR
   snapshot and capabilities across Bus Master disable. `pci/msix.rs`
   shares checked MSI-X table access between native drivers and reporting.
+- For #733, `lumen_vfio::Command` checks COMMAND samples and
+  `InterruptCaps` bounds MSI and MSI-X within conventional config space.
+  `SetIrqs::prepare` checks payload bytes before active bindings.
+  `pci::sample_ecam` supports reporting without ECAM, and
+  `mm::dma::passthrough_block` is the checked boot allocation entry point.

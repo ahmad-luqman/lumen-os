@@ -82,9 +82,8 @@ use lumen_vfs::procfs::{INIT_NET_NS_NAME, InotifyLimit, ProcFd, ProcKind, parse_
 /// matching `kernel/user_namespace.c::uid_m_show`). Lumen has one user namespace.
 const INIT_ID_MAP: &[u8] = b"         0          0 4294967295\n";
 
-/// A `readdir` entry for `kind`, named `name`.
 /// `/proc`'s `readdir` cursor for pid 0: a process's directory is keyed
-/// by this plus its pid, past the fixed entries' 0 to 8.
+/// by this plus its pid, past the fixed entries' 0 to 9.
 const PROC_PID_CURSOR: u64 = 0x100;
 
 /// `/proc/<pid>/fd`'s `readdir` cursor for fd 0, past `.` and `..`.
@@ -93,6 +92,7 @@ const PROC_FD_CURSOR: u64 = 2;
 /// A listed entry: its inode number, type and name.
 type Listed = (u64, InodeType, Vec<u8>);
 
+/// A `readdir` entry for `kind`, named `name`.
 fn dir_entry(kind: ProcKind, name: impl Into<Vec<u8>>) -> Listed {
     (kind.ino(), kind.inode_type(), name.into())
 }
@@ -1292,7 +1292,7 @@ impl VfsInode for ProcfsInode {
     /// a listing resumed after processes came and went (`/proc`) or fds were
     /// opened and closed (`/proc/<pid>/fd`) lists every entry that stayed
     /// exactly once (`VfsInode::readdir`'s contract), as Linux's procfs:
-    /// `/proc`'s fixed entries 0 to 8, then [`PROC_PID_CURSOR`] plus the pid
+    /// `/proc`'s fixed entries 0 to 9, then [`PROC_PID_CURSOR`] plus the pid
     /// (`active_pids` is sorted); `/proc/<pid>/fd`'s `.` and `..` 0 and 1,
     /// then 2 plus the fd (`process_open_fds` ascends); a `/proc/<pid>`'s
     /// fixed entries their index. An entry's `next_cursor` is its key plus 1.

@@ -48,8 +48,14 @@ pub enum DmaLimit {
 pub enum DmaOwner {
     Device(PciAddr),
     CpuOnly,
-    Passthrough,
+    Passthrough(Passthrough),
 }
+
+/// Only the checked boot reservation can supply this owner to `DmaRun::alloc`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Passthrough(());
+
+const PASSTHROUGH: DmaOwner = DmaOwner::Passthrough(Passthrough(()));
 /// Why no DMA run was allocated; failed reservations release their table slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DmaError {
@@ -95,7 +101,7 @@ fn reserve(
     attempt: Option<Attempt>,
 ) -> Result<usize, DmaError> {
     let range = match owner {
-        DmaOwner::Passthrough => PASSTHROUGH_SLOT..PASSTHROUGH_SLOT + 1,
+        DmaOwner::Passthrough(_) => PASSTHROUGH_SLOT..PASSTHROUGH_SLOT + 1,
         DmaOwner::CpuOnly => 0..CPU_RUNS,
         DmaOwner::Device(_) => CPU_RUNS..CPU_RUNS + NATIVE_RUNS,
     };
@@ -174,7 +180,7 @@ impl DmaRun {
 }
 impl Drop for DmaRun {
     fn drop(&mut self) {
-        if !self.done && self.owner == DmaOwner::Passthrough {
+        if !self.done && self.owner == PASSTHROUGH {
             log::warn!(target: "dma", "unfinished passthrough block dropped; keeping {} pages", self.count);
             return;
         }
@@ -352,12 +358,12 @@ fn passthrough_pages(mib: usize, usable: usize) -> Result<usize, &'static str> {
 }
 
 /// One boot-lifetime block outside both driver budgets.
-pub fn passthrough_block(mib: usize) -> Result<DmaRun, &'static str> {
+pub(crate) fn passthrough_block(mib: usize) -> Result<DmaRun, &'static str> {
     alloc_passthrough(passthrough_pages(mib, frame::usable_frames())?)
 }
 
 fn alloc_passthrough(pages: usize) -> Result<DmaRun, &'static str> {
-    DmaRun::alloc(pages, DmaLimit::Below4G, DmaOwner::Passthrough).map_err(|_| "no contiguous DMA block below 4 GiB")
+    DmaRun::alloc(pages, DmaLimit::Below4G, PASSTHROUGH).map_err(|_| "no contiguous DMA block below 4 GiB")
 }
 
 crate::ktest!(
@@ -371,9 +377,9 @@ crate::ktest!(
         crate::kassert_eq!(reserve(&mut table, DmaOwner::CpuOnly, None), Err(DmaError::TableFull));
         let addr = PciAddr::new(0, 0, 0, 0).ok_or("addr")?;
         crate::kassert_eq!(reserve(&mut table, DmaOwner::Device(addr), None), Err(DmaError::TableFull));
-        crate::kassert_eq!(reserve(&mut table, DmaOwner::Passthrough, None), Ok(PASSTHROUGH_SLOT));
+        crate::kassert_eq!(reserve(&mut table, PASSTHROUGH, None), Ok(PASSTHROUGH_SLOT));
         table[..PASSTHROUGH_SLOT].fill(None);
-        crate::kassert_eq!(reserve(&mut table, DmaOwner::Passthrough, None), Err(DmaError::TableFull));
+        crate::kassert_eq!(reserve(&mut table, PASSTHROUGH, None), Err(DmaError::TableFull));
         Ok(())
     }
 );
@@ -394,10 +400,29 @@ crate::ktest!(
         }
         let other = DmaRun::cpu_alloc(4).map_err(|_| "cpu allocation")?;
         crate::kassert!(other.phys() >= end || other.phys() + other.len() as u64 <= block.phys());
-        crate::kassert_eq!(
-            DmaRun::alloc(1, DmaLimit::Below4G, DmaOwner::Passthrough).unwrap_err(),
-            DmaError::TableFull
-        );
+        crate::kassert_eq!(DmaRun::alloc(1, DmaLimit::Below4G, PASSTHROUGH).unwrap_err(), DmaError::TableFull);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn unfinished_passthrough_drop_retains_frames_and_slot() {
+        // A synthetic run avoids dependence on a boot-sized contiguous free range.
+        let run = alloc_passthrough(8)?;
+        let (first, count, slot) = (run.first, run.count, run.slot);
+        drop(run);
+        let retained = (0..count)
+            .all(|i| PhysFrame::from_u64(first.as_u64() + i as u64 * FRAME_SIZE).is_some_and(frame::is_allocated));
+        let occupied = RUNS.lock()[PASSTHROUGH_SLOT].is_some();
+        // The fake never learned the address. Reclaim only after confirming
+        // ownership, so either test order leaves the single boot slot free.
+        if retained && occupied {
+            drop(DmaRun { first, count, slot, owner: PASSTHROUGH, done: true });
+        }
+        crate::kassert!(retained);
+        crate::kassert!(occupied);
+        crate::kassert_eq!(slot, PASSTHROUGH_SLOT);
+        crate::kassert!(RUNS.lock()[slot].is_none());
         Ok(())
     }
 );

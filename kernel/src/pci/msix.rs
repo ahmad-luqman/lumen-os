@@ -249,7 +249,8 @@ fn write_entry(entry: VirtAddr, offset: u64, value: u32) {
     // mapped uncached for the kernel's life (checked against the BAR's
     // bounds by `virt_of`), and `offset` is one of its four dwords (aligned:
     // the table's offset is 8-byte aligned, entries 16 bytes). Device
-    // registers: volatile.
+    // registers: volatile. In the synthetic ktest each entry instead has
+    // four aligned u32s live for every access.
     unsafe { (entry.as_u64() as *mut u32).byte_add(offset as usize).write_volatile(value) }
 }
 
@@ -616,6 +617,27 @@ crate::ktest!(
                 alloc::string::String::from("declined it after its MSI-X vector was set up (it has had its one)")
             )
         );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn passthrough_counts_unmasked_entries_beyond_the_guest_limit() {
+        let mut entries = [[0u32, 0, 0, m::VECTOR_MASKED]; 10];
+        let base = VirtAddr::new(entries.as_mut_ptr() as u64).ok_or("table")?;
+        let cap = Capability {
+            offset: 0x40,
+            control: 9,
+            table: m::Location { bir: 0, offset: 0 },
+            pba: m::Location { bir: 0, offset: 4096 },
+        };
+        let table = Table { base, cap };
+        crate::kassert_eq!(table.unmasked(), Some(0));
+        let last = table.entry(9).ok_or("entry 9")?;
+        write_entry(last, m::ENTRY_VECTOR_CONTROL, 0);
+        crate::kassert_eq!(table.unmasked(), Some(1));
+        write_entry(last, m::ENTRY_VECTOR_CONTROL, u32::MAX);
+        crate::kassert_eq!(table.unmasked(), None);
         Ok(())
     }
 );
