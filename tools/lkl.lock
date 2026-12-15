@@ -20,4 +20,4 @@ kunit_sha256 = "9f5150d5dcce2ecf3fcd3a7af790dccb9caa4ad537b2be120d32216dac380399
 lock_script_sha256 = "e20ee15d31cee9e8380b786aa41321241db88ffd0fd536ed87db1b94aa8cea9e"
 
 [asset]
-sha256 = "fb7ba380c338236b972abbd81a591f06cc44a48e27cecb50910214df3f88263c"
+sha256 = "bcb3d6fbe36da83c5054dfa83dea16a8dce99936dbaff3cc3ddfa05ed6fdf242"
