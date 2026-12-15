@@ -29,6 +29,16 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def test_lkl_make_targets_use_project_python():
+    output = subprocess.check_output(
+        ["make", "-n", "deps-lkl", "lkl-build"], cwd=REPO_ROOT, text=True
+    )
+    assert [line for line in output.splitlines() if "lock.py" in line] == [
+        "uv run --frozen python tools/lkl/lock.py fetch",
+        "uv run --frozen python tools/lkl/lock.py build",
+    ]
+
+
 def test_lkl_lock_fields():
     inputs, asset = lock.load()
     assert inputs["commit"] == "642b93a78e92460fa95bb9fab0c9ed9565f3173d"
