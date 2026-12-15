@@ -22,6 +22,9 @@ pub enum FutexKey {
     /// A shared anonymous word at an object byte offset, stable across REMOVE
     /// and fork. The never-reused object ID holds no reference to the object.
     SharedAnon { object_id: u64, offset: u64 },
+    /// A device-backed word at a device object ID and byte offset, shared
+    /// across fork and separate mappings of the same object.
+    Device { object_id: u64, offset: u64 },
 }
 
 /// Resolution may require breaking a writable private file mapping's CoW.
@@ -40,6 +43,7 @@ impl FutexKey {
             Self::Anon { space, uaddr } => (1, space, uaddr),
             Self::File { file_id, offset } => (2, file_id, offset),
             Self::SharedAnon { object_id, offset } => (3, object_id, offset),
+            Self::Device { object_id, offset } => (4, object_id, offset),
         };
         let mut h = a.rotate_left(17) ^ b ^ tag;
         h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -77,7 +81,7 @@ fn validate_address(addr: u64) -> Result<(), u32> {
     Ok(())
 }
 
-pub(super) fn read_word(addr: u64) -> Result<u32, u32> {
+pub(crate) fn read_word(addr: u64) -> Result<u32, u32> {
     let mut word = [0; 4];
     user::copy_from_user(&mut word, addr).map_err(|_| errno::EFAULT)?;
     Ok(u32::from_ne_bytes(word))
@@ -133,7 +137,7 @@ pub fn wake(addr: u64, private: bool, count: i32, bits: NonZeroU32) -> Result<u6
 /// the process and the thread entered the wait queue, one `FUTEX_WAIT` event
 /// is recorded on exit with total wait duration from entry (`-ERESTARTSYS` is
 /// recorded as `-EINTR`).
-pub(super) fn wait(addr: u64, op: u32, expected: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
+pub(crate) fn wait(addr: u64, op: u32, expected: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
     let private = op & general::FUTEX_PRIVATE_FLAG != 0;
     validate_address(addr)?;
     let waiter = Arc::new(FutexWaiter::new(0));

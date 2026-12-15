@@ -1107,9 +1107,12 @@ span, 512 KiB for a 512 MiB guest), allocated from usable memory by
 check covers it. B4 adds its logic to `lumen-mm` as a new module,
 host-tested (`frame::RefTable`: `set_one`, `inc`, `dec -> Remaining`, `get`;
 `cargo:lumen-mm`). The count
-is the number of user page-table leaves (present or `PTE_PROTNONE`, never
-`PTE_SHARED`) naming the frame plus live `UserFrame` tokens, outside
-Lock 1's critical sections. Raw paging-ktest frames remain uncounted:
+outside Lock 1's critical sections equals live `UserFrame` tokens plus
+present or `PTE_PROTNONE` leaves naming the frame with neither
+`PTE_SHARED` nor `PTE_DEVICE`. Raw paging-ktest frames remain uncounted.
+A device leaf transfers neither a counted reference nor a raw frame to
+the walker. The object owns its frames and each VMA keeps its use
+reference until its leaves are cleared and shootdown has finished.
 - **Set to 1** when the fault path (or the loader) maps a frame it just
   allocated: `frame::alloc_user() -> Option<UserFrame>`, a zero-filled,
   move-only frame whose count is 1, or `UserFrame::from_owned` after a
@@ -1136,7 +1139,9 @@ Lock 1, with the child new and unshared:
 2. Walk the parent's lower half (a leaf of a file-backed VMA at or past
    the size step 1 read for its file is not copied, whatever its kind: the
    child refaults it, `SIGBUS` past EOF):
-   - a private leaf (`PTE_SHARED == 0`) of a private VMA: clear `WRITABLE`
+   - a `PTE_DEVICE` leaf of an inherited device VMA: copy rights, frame
+     and cache type, taking one object use reference per child VMA;
+   - a private leaf of a private VMA: clear `WRITABLE`
      in the parent's leaf if it was set (a copy-on-write leaf is one that
      isn't writable in a writable VMA), map the same frame read-only in the
      child (`PTE_PROTNONE` stays `PTE_PROTNONE`), `inc` its count;
@@ -6472,10 +6477,10 @@ on #729, not tests:
 - The constants and layouts come from Linux's `include/uapi/linux/vfio.h`
   (GPL-2.0 WITH Linux-syscall-note). Lumen uses them as interface facts in a
   new MIT crate, `crates/lumen-vfio`, and copies no code.
-- Where Lumen differs from Linux, the passage says so. Two differences are
-  additions: the container's `mmap` of the DMA block, and
-  `LUMEN_VFIO_DMA_INFO` (Linux's container has no `mmap`). Every other one
-  is stricter: it refuses something Linux allows.
+- Lumen adds the container's `mmap` of the DMA block,
+  `LUMEN_VFIO_DMA_INFO` (Linux's container has no `mmap`) and shared BAR
+  futex keys. The mapping rules below also describe differences in
+  fixed replacement, protection changes and remapping.
 
 #### The opt-in: `lumen.passthrough=`
 
@@ -6803,6 +6808,11 @@ Their user leaves are **uncounted device leaves**:
 - **Never counted.** The frames are owned by the device or container
   object. Teardown and fork never touch frame counts for them, and they are
   never on the LRU or in the page cache.
+- **Identity and access.** Registrations of the same live object share
+  a registry ID keyed by the `Arc` data pointer. The registry retains the
+  initial protection ceiling until all handles and uses are gone. It
+  rejects executable and write-only ceilings because device execution is
+  forbidden and x86 writes also grant reads.
 - **The use reference.** Each VMA holds one on the registry entry, taken at
   `mmap` and fork, and when a partial `munmap` or `mprotect` splits a VMA
   (each piece holds its own). Device VMAs are never merged. A reference is
@@ -6811,22 +6821,40 @@ Their user leaves are **uncounted device leaves**:
   the device's ownership, outlives every stale TLB entry, even after a fixed
   `mmap` over it or an `munmap`.
 
-What `lumen_vm` must preserve and refuse (each with a host test):
-- **Cache attribute:** user leaves gain an explicit attribute, so UC survives
-  `mprotect` and fork. Today user leaves are always write-back.
+Host tests cover placement, splitting, protection checks and page-table
+encoding. Kernel tests cover object lifetimes, cache validation, allocation
+failure, syscall errors, accounting and futex keys across fork.
+
+- **Fixed placement.** Validate every requested page once, then prepare
+  all intermediate page tables before displacing any mappings. A missing
+  object page gives `-EINVAL`. Table allocation failure gives `-ENOMEM`
+  and preserves the old mapping where Linux can leave a hole. Linked
+  tables remain charged to the address space until teardown.
+- **Cache attribute:** the mapping kind determines UC or WB. Both types
+  survive `mprotect` and fork. A mismatched page is refused with `-EINVAL`
+  before a fixed mapping can displace any leaves.
 - **fork:** the child shares the same leaves and takes another use reference.
 - **`mprotect`:** may lower or restore access within the mapping's maximum,
-  and keeps the attribute.
+  and keeps the attribute. Check each VMA's access and limits in address
+  order. Lumen validates the entire range before changing it. Linux can
+  leave earlier VMAs changed when a later one fails.
 - **Refused with `-EINVAL`:**
-  - `mremap`;
+  - `mremap`, even at the same size, which Linux accepts;
   - every `madvise` that discards contents (`MADV_DONTNEED`,
-    `MADV_DONTNEED_LOCKED`, `MADV_FREE`, `MADV_REMOVE`).
-- **Allowed:** a partial `munmap` (whole pages only).
+    `MADV_DONTNEED_LOCKED`, `MADV_FREE`, `MADV_REMOVE`),
+  - `MADV_DOFORK`, `MADV_DODUMP`, `MADV_COLD`, `MADV_PAGEOUT` and
+    `MADV_POPULATE_READ/WRITE`. All device VMAs follow Linux's
+    `VM_IO | VM_PFNMAP` restrictions, including on accessible pages.
+- **Allowed:** a partial `munmap` (whole pages only), `MADV_DONTFORK`
+  and `MADV_DONTDUMP`. Lumen accepts dump advice without producing core dumps.
 - **Futexes:** a shared futex on a device mapping is keyed by (object id,
-  offset), so a parent and its forked child wake each other.
-- **`mlock` and `mlockall(MCL_FUTURE)`:** they succeed and skip these
-  mappings. The pages are already resident, and they count neither toward
-  `RLIMIT_MEMLOCK` nor `VmLck`.
+  offset), so a parent and its forked child wake each other. This includes
+  BARs. Linux rejects shared futexes on VFIO's `VM_PFNMAP` BAR mappings.
+- **Locking.** Without `CAP_IPC_LOCK`, `mlock` checks existing locks plus
+  the requested range excluding already locked pages against `RLIMIT_MEMLOCK`.
+  `mlockall(MCL_CURRENT)` checks total virtual memory. Both checks include
+  device pages. Locking then skips device VMAs, as does `MCL_FUTURE`, so
+  they never add to `VmLck`.
 
 The rules for each kind of page:
 - **BAR pages:** only BARs of at least 4 KiB may be mapped, and only after
@@ -8296,7 +8324,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - Before Wave B, a user page fault that still found no frame after reclaim's retry ended the faulting process with `SIGKILL` and the existing `WARN mm` line. This differed from Linux's badness-based victim choice.
   - Wave B B1 (#643, designed in #645, built in #646; "Between M10 and M11" below) replaces that deviation. A ring-3 fault, or `fault_in_writable`, kills the process with the largest badness score (resident pages plus page-table pages; possibly the faulter itself), as Linux's OOM killer chooses, then waits for the victim's teardown and retries (a Lumen choice: Linux lets user space refault). The M10 line stays only as a fallback.
   - A kernel user copy's fault still returns `-EFAULT` with its WARN.
-  - `mmap`, `brk` and `mremap` return `-ENOMEM` only for limits and address-space exhaustion; they don't allocate frames up front.
+  - Lazy `mmap`, `brk` and `mremap` return `-ENOMEM` for limits and address-space exhaustion. Eager device `mmap` also returns `-ENOMEM` if it cannot reserve the page list or allocate page tables. Both happen before fixed replacement, preserving the old mapping.
   - Kernel allocations keep their fallible paths (`try_reserve`).
 - **`/proc/meminfo`** (#529):
   - adds `Dirty:` (a global dirty-page count kept beside `EXT4_CACHED_PAGES`), `Writeback:` and `Shmem:` (`tmpfs`, memfd and shared-anonymous object pages; `Cached` includes these too);
@@ -9047,15 +9075,18 @@ before selection and after each victim's teardown.
   - In Lumen, a `read(2)` into a fresh buffer at OOM returns `-EFAULT` and
     kills nothing.
   - `madvise(MADV_POPULATE_*)`'s `-ENOMEM` differs the same way.
-- **`mmap`, `brk` and `mremap`** keep M10's rule: `-ENOMEM` only for
-  limits and address-space exhaustion.
+- **Lazy `mmap`, `brk` and `mremap`** keep M10's rule for limits and
+  address-space exhaustion. Eager device `mmap` can also return `-ENOMEM`
+  during page-list or table preparation. The fixed target stays intact.
 
 **The RSS counter.**
-- **What it counts:** `AddressSpace` has `rss_pages: AtomicU64`, the
-  number of user leaves in its page tables. That is the same set
+- **What it counts:** `PageCharges::resident` holds the
+  number of non-device user leaves in its page tables. That is the same set
   `statm()`'s `resident` walk counts: counted private leaves,
   shared-anonymous leaves, page-cache (`PTE_SHARED`) leaves, and
-  `PROT_NONE` leaves, which keep their frame. Linux's `get_mm_rss` adds
+  their `PROT_NONE` leaves, which keep their frame. Device mappings add to
+  `statm.size` only. Their `PTE_DEVICE` leaves contribute to neither
+  `resident` nor `shared`. Linux's `get_mm_rss` adds
   `MM_FILEPAGES`, `MM_ANONPAGES` and `MM_SHMEMPAGES`, counted per PTE
   (`include/linux/mm.h`), so a page shared by two address spaces counts in
   both, as here.
@@ -9065,12 +9096,13 @@ before selection and after each victim's teardown.
   - `AddressSpace::map_leaf`, around `paging::map_user_page_counted`
     (+1 on success);
   - `AddressSpace::unmap_leaves`, around `paging::unmap_user_range` (−1
-    per leaf its callback sees).
+    per non-device leaf its callback sees).
 
-  Every call site in `user_vm.rs` uses them. The raw paging functions are
+  `AddressSpace::map_device_leaf` charges only intermediate tables.
+  Its leaves bypass RSS on install and removal. The raw paging functions are
   visible only within `crate::mm`; new user-space sites must use the
   wrappers to preserve accounting. The sites:
-  - the three installs: `map_user_frame` (every counted leaf),
+  - the three RSS-charging installs: `map_user_frame` (every counted leaf),
     `map_file_page`, and `mremap`'s page-cache leaf;
   - the four removals: `unmap_range_locked`, the CoW split's single-leaf
     unmap in `split_private_leaf`, `Drop`'s final unmap, and `mremap`'s

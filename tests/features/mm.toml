@@ -385,3 +385,12 @@ tests = [
     "ktest:lumen_kernel::pci::dma_probe_stop_wins_bound_declined_and_restore_race",
     "ktest:lumen_kernel::pci::msi_decline_names_claimed_and_programmed_kind",
 ]
+
+[[feature]]
+name = "Device-backed user mappings (#734, X3a): Backing::Device { object, kind, offset }, device object registry, uncounted PTE_DEVICE (bit 11) leaves with explicit UC/WB user cache attributes preserved across fork and mprotect, per-VMA use references taken at mmap/fork/split and dropped after TLB shootdown, never merging device VMAs, mremap/discarding-madvise EINVAL refusals, mlock/MCL_FUTURE skips, and shared (object id, offset) futex keys"
+milestone = "M12"
+tests = [
+    "cargo:lumen-vm",
+    "cargo:lumen-mm",
+    "ktest:lumen_kernel::mm::user_vm::*device*",
+]

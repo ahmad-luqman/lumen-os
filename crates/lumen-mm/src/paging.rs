@@ -75,6 +75,11 @@ pub mod bits {
     /// exclusively owned by one process, so unmap and teardown must NOT call
     /// `frame::free`.
     pub const PTE_SHARED: u64 = 1 << 10;
+    /// Software bit (bit 11, ignored by hardware): marks a user leaf (present
+    /// or `PTE_PROTNONE`) whose physical frame is owned by a device/passthrough
+    /// object (BAR MMIO, DMA block, or MSI-X shadow). Walkers never count,
+    /// free, or pin it.
+    pub const PTE_DEVICE: u64 = 1 << 11;
     /// PAT index bit 2, in a 2 MiB or 1 GiB entry.
     pub const PAT_HUGE: u64 = 1 << 12;
     pub const NO_EXECUTE: u64 = 1 << 63;
@@ -232,13 +237,13 @@ pub struct Attrs {
     user: bool,
     present: bool,
     shared: bool,
+    device: bool,
     cache: Cache,
 }
 
 impl Attrs {
     /// Kernel code: read and execute.
-    pub const CODE: Attrs =
-        Attrs { writable: false, executable: true, user: false, present: true, shared: false, cache: Cache::WriteBack };
+    pub const CODE: Attrs = Attrs { executable: true, ..Self::RODATA };
     /// Kernel read-only data.
     pub const RODATA: Attrs = Attrs {
         writable: false,
@@ -246,43 +251,25 @@ impl Attrs {
         user: false,
         present: true,
         shared: false,
+        device: false,
         cache: Cache::WriteBack,
     };
     /// Kernel read-write data.
-    pub const DATA: Attrs =
-        Attrs { writable: true, executable: false, user: false, present: true, shared: false, cache: Cache::WriteBack };
+    pub const DATA: Attrs = Attrs { writable: true, ..Self::RODATA };
     /// Device registers: read-write, uncached.
-    pub const MMIO: Attrs =
-        Attrs { writable: true, executable: false, user: false, present: true, shared: false, cache: Cache::Uncached };
+    pub const MMIO: Attrs = Attrs { cache: Cache::Uncached, ..Self::DATA };
     /// A framebuffer: read-write, write-combining.
-    pub const FRAMEBUFFER: Attrs = Attrs {
-        writable: true,
-        executable: false,
-        user: false,
-        present: true,
-        shared: false,
-        cache: Cache::WriteCombining,
-    };
+    pub const FRAMEBUFFER: Attrs = Attrs { cache: Cache::WriteCombining, ..Self::DATA };
 
     /// User `PROT_NONE`: non-present (`PRESENT = 0`, `PTE_PROTNONE = 1`) so
     /// hardware faults on access while preserving the underlying physical frame.
-    pub const USER_NONE: Attrs = Attrs {
-        writable: false,
-        executable: false,
-        user: true,
-        present: false,
-        shared: false,
-        cache: Cache::WriteBack,
-    };
+    pub const USER_NONE: Attrs = Attrs { present: false, ..Self::USER_RO };
     /// User read-only data (`PROT_READ`).
-    pub const USER_RO: Attrs =
-        Attrs { writable: false, executable: false, user: true, present: true, shared: false, cache: Cache::WriteBack };
+    pub const USER_RO: Attrs = Attrs { user: true, ..Self::RODATA };
     /// User read-write data (`PROT_READ | PROT_WRITE`).
-    pub const USER_RW: Attrs =
-        Attrs { writable: true, executable: false, user: true, present: true, shared: false, cache: Cache::WriteBack };
+    pub const USER_RW: Attrs = Attrs { writable: true, ..Self::USER_RO };
     /// User read-execute code (`PROT_READ | PROT_EXEC`).
-    pub const USER_RX: Attrs =
-        Attrs { writable: false, executable: true, user: true, present: true, shared: false, cache: Cache::WriteBack };
+    pub const USER_RX: Attrs = Attrs { executable: true, ..Self::USER_RO };
 
     /// Build user-mode page attributes from Linux `PROT_READ`/`PROT_WRITE`/
     /// `PROT_EXEC` flags.
@@ -294,7 +281,7 @@ impl Attrs {
         if !readable && !writable && !executable {
             Self::USER_NONE
         } else {
-            Attrs { writable, executable, user: true, present: true, shared: false, cache: Cache::WriteBack }
+            Attrs { writable, executable, ..Self::USER_RO }
         }
     }
 
@@ -322,8 +309,43 @@ impl Attrs {
     }
 
     /// Return a copy of `self` with `PTE_SHARED` set or cleared.
+    ///
+    /// Panics if `shared` is `true` while `PTE_DEVICE` is already set.
     pub const fn with_shared(mut self, shared: bool) -> Self {
+        assert!(!(shared && self.device), "a leaf cannot be both PTE_SHARED and PTE_DEVICE");
         self.shared = shared;
+        self
+    }
+
+    /// Is this a `PTE_DEVICE` mapping whose frame belongs to a device object?
+    pub const fn device(self) -> bool {
+        self.device
+    }
+
+    /// Return a copy of `self` with `PTE_DEVICE` set or cleared.
+    ///
+    /// Panics if `device` is `true` on non-user attributes or while
+    /// `PTE_SHARED` is already set.
+    pub const fn with_device(mut self, device: bool) -> Self {
+        if device {
+            assert!(self.user, "PTE_DEVICE requires user-mode attributes");
+            assert!(!self.shared, "a leaf cannot be both PTE_SHARED and PTE_DEVICE");
+        }
+        self.device = device;
+        self
+    }
+
+    /// Return a copy of `self` with an explicit user memory type
+    /// (`Cache::WriteBack` or `Cache::Uncached`).
+    ///
+    /// Panics on non-user attributes or `Cache::WriteCombining`.
+    pub const fn with_user_cache(mut self, cache: Cache) -> Self {
+        assert!(self.user, "with_user_cache requires user-mode attributes");
+        assert!(
+            matches!(cache, Cache::WriteBack | Cache::Uncached),
+            "user mappings support only WriteBack and Uncached"
+        );
+        self.cache = cache;
         self
     }
 
@@ -341,12 +363,16 @@ impl Attrs {
 
     /// The leaf entry mapping a page of `size` at `frame` with these rights.
     fn leaf(self, frame: PhysFrame, size: PageSize) -> u64 {
+        assert!(!(self.shared && self.device), "a leaf cannot be both PTE_SHARED and PTE_DEVICE");
         let mut e = frame.as_u64() | self.cache.bits(size);
         if size != PageSize::Size4K {
             e |= HUGE;
         }
         if self.shared {
             e |= PTE_SHARED;
+        }
+        if self.device {
+            e |= PTE_DEVICE;
         }
         if !self.present {
             e |= PTE_PROTNONE | NO_EXECUTE;
@@ -406,6 +432,11 @@ impl Entry {
     /// Does this leaf carry software bit [`PTE_SHARED`] (bit 10)?
     pub const fn is_shared(self) -> bool {
         self.has(PTE_SHARED)
+    }
+
+    /// Does this leaf carry software bit [`PTE_DEVICE`] (bit 11)?
+    pub const fn is_device(self) -> bool {
+        self.has(PTE_DEVICE)
     }
 
     /// Does this leaf carry hardware [`DIRTY`] (bit 6)?
@@ -506,6 +537,8 @@ pub struct Mapping {
     pub user: bool,
     /// Software bit `PTE_SHARED` (bit 10): backing frame is shared via `PageCache`.
     pub shared: bool,
+    /// Software bit `PTE_DEVICE` (bit 11): backing frame is owned by a device object.
+    pub device: bool,
     /// Hardware `DIRTY` bit (bit 6) observed on the leaf PTE.
     pub dirty: bool,
     /// The PAT slot of the leaf (see [`Cache::from_pat_slot`]).
@@ -548,37 +581,21 @@ impl PathRights {
         }
     }
 
-    /// The mapping of the page starting at `virt` that present leaf `e` (of
-    /// `size`) maps, with these rights combined with `e`'s.
+    /// Present and PROT_NONE leaves retain the same frame, ownership and
+    /// cache metadata. Only a present leaf grants access.
     fn leaf(self, virt: VirtAddr, e: Entry, size: PageSize) -> Mapping {
         let rights = self.and(e);
+        let present = e.is_present();
         Mapping {
             virt,
             phys: e.page(size),
             size,
-            present: true,
-            writable: rights.writable,
-            executable: rights.executable,
+            present,
+            writable: present && rights.writable,
+            executable: present && rights.executable,
             user: rights.user,
             shared: e.has(PTE_SHARED),
-            dirty: e.has(DIRTY),
-            pat_slot: e.pat_slot(size),
-        }
-    }
-
-    /// A `PROT_NONE` leaf (`PRESENT = 0`, `PTE_PROTNONE = 1`) preserving its
-    /// backing physical frame.
-    fn prot_none_leaf(self, virt: VirtAddr, e: Entry, size: PageSize) -> Mapping {
-        let rights = self.and(e);
-        Mapping {
-            virt,
-            phys: e.page(size),
-            size,
-            present: false,
-            writable: false,
-            executable: false,
-            user: rights.user,
-            shared: e.has(PTE_SHARED),
+            device: e.has(PTE_DEVICE),
             dirty: e.has(DIRTY),
             pat_slot: e.pat_slot(size),
         }
@@ -651,7 +668,7 @@ pub fn walk(mem: &impl TableMemory, root: PhysFrame, virt: VirtAddr) -> Walk {
             if entry.is_prot_none()
                 && let Some(size) = entry.page_size(level)
             {
-                w.end = WalkEnd::ProtNone(rights.prot_none_leaf(virt.align_down(size.bytes()), entry, size));
+                w.end = WalkEnd::ProtNone(rights.leaf(virt.align_down(size.bytes()), entry, size));
                 return w;
             }
             w.end = WalkEnd::NotPresent(level);
@@ -721,21 +738,56 @@ pub fn map(
     if !virt.is_aligned(size.bytes()) || !phys.start().is_aligned(size.bytes()) {
         return Err(MapError::Misaligned);
     }
-    if attrs.user() && !virt.is_lower_half() {
+    let level = size.level();
+    let table = ensure_leaf_table(mem, root, virt, level, attrs.user())?;
+    let index = level.index_of(virt);
+    let entry = Entry(mem.read(table, index).ok_or(MapError::Unreadable(table))?);
+    if entry.is_present() || entry.is_prot_none() {
+        return Err(MapError::AlreadyMapped);
+    }
+    mem.write(table, index, attrs.leaf(phys, size));
+    Ok(())
+}
+
+/// Ensure every 4 KiB user leaf in the page-aligned range has a table.
+/// Existing leaves (including PROT_NONE) are untouched, even on failure.
+/// Successfully linked tables remain available for subsequent mappings.
+pub fn prepare_user_tables(
+    mem: &mut impl TableMemoryMut,
+    root: PhysFrame,
+    range: core::ops::Range<u64>,
+) -> Result<(), MapError> {
+    if !range.start.is_multiple_of(Level::L1.span()) || !range.end.is_multiple_of(Level::L1.span()) {
+        return Err(MapError::Misaligned);
+    }
+    if range.is_empty() {
+        return Ok(());
+    }
+    if !VirtAddr::new(range.end - 1).is_some_and(|va| va.is_lower_half()) {
         return Err(MapError::UserInUpperHalf);
     }
-    let user_table = attrs.user() && virt.is_lower_half();
+    let span = Level::L2.span();
+    for addr in ((range.start & !(span - 1))..range.end).step_by(span as usize) {
+        let va = VirtAddr::new(addr).ok_or(MapError::UserInUpperHalf)?;
+        ensure_leaf_table(mem, root, va, Level::L1, true)?;
+    }
+    Ok(())
+}
+
+fn ensure_leaf_table(
+    mem: &mut impl TableMemoryMut,
+    root: PhysFrame,
+    virt: VirtAddr,
+    target: Level,
+    user_table: bool,
+) -> Result<PhysFrame, MapError> {
+    if user_table && !virt.is_lower_half() {
+        return Err(MapError::UserInUpperHalf);
+    }
     let (mut table, mut level) = (root, Level::L4);
-    loop {
+    while level != target {
         let index = level.index_of(virt);
         let entry = Entry(mem.read(table, index).ok_or(MapError::Unreadable(table))?);
-        if level == size.level() {
-            if entry.is_present() || entry.is_prot_none() {
-                return Err(MapError::AlreadyMapped);
-            }
-            mem.write(table, index, attrs.leaf(phys, size));
-            return Ok(());
-        }
         table = if !entry.is_present() {
             if entry.is_prot_none() && entry.is_leaf(level) {
                 return Err(MapError::AlreadyMapped);
@@ -753,6 +805,7 @@ pub fn map(
         };
         level = level.below().expect("the leaf level is L1 at the lowest");
     }
+    Ok(table)
 }
 
 /// Ensure kernel upper-half L4 entry `slot` (`256..512`) points to a present
@@ -861,6 +914,11 @@ pub enum ProtectError {
     /// A user-accessible (`USER`) protection was requested in the kernel upper
     /// half (`L4[256..512]`).
     UserInUpperHalf,
+    /// The resulting leaf attributes violate page-table invariants (for example
+    /// clearing `USER` on a `PTE_DEVICE` leaf, giving a user leaf
+    /// `Cache::WriteCombining`, combining `PTE_SHARED` and `PTE_DEVICE`, or
+    /// encountering an unsupported PAT slot).
+    InvalidAttrs,
     Unreadable(PhysFrame),
 }
 
@@ -870,14 +928,17 @@ impl fmt::Display for ProtectError {
             ProtectError::NotMapped => f.write_str("not mapped"),
             ProtectError::NotPageStart => f.write_str("not the start of a page"),
             ProtectError::UserInUpperHalf => f.write_str("user mapping not allowed in kernel upper half"),
+            ProtectError::InvalidAttrs => f.write_str("invalid resulting leaf attributes"),
             ProtectError::Unreadable(t) => write!(f, "page table {t} unreadable"),
         }
     }
 }
 
 /// Update the attributes of an existing mapped page (present or `PTE_PROTNONE`)
-/// at `virt` in place, preserving its physical frame and `PTE_SHARED` bit
-/// across `Present <-> PTE_PROTNONE` transitions. Returns the previous
+/// at `virt` in place, preserving its physical frame, `PTE_SHARED`,
+/// `PTE_DEVICE`, and memory type (PAT/PWT/PCD) across `Present <-> PTE_PROTNONE`
+/// transitions. Validates the resulting attributes before writing any entry so
+/// a refusal leaves the page tables unchanged. Returns the previous
 /// [`Mapping`] (including hardware `dirty`). The caller must invalidate the
 /// TLB entry for `virt` if the previous mapping was present.
 pub fn protect(
@@ -898,8 +959,16 @@ pub fn protect(
     if m.virt != virt {
         return Err(ProtectError::NotPageStart);
     }
+    // Rights may change, but ownership and the PAT slot belong to the old leaf.
+    let effective =
+        Attrs { shared: m.shared, device: m.device, cache: m.cache().ok_or(ProtectError::InvalidAttrs)?, ..attrs };
+    if (effective.device && (effective.shared || !effective.user))
+        || (effective.user && !matches!(effective.cache, Cache::WriteBack | Cache::Uncached))
+    {
+        return Err(ProtectError::InvalidAttrs);
+    }
     let steps = w.steps();
-    if attrs.user() {
+    if effective.user() {
         for s in &steps[..steps.len() - 1] {
             if !s.entry.has(USER) {
                 mem.write(s.table, s.index, s.entry.raw() | USER);
@@ -907,7 +976,6 @@ pub fn protect(
         }
     }
     let leaf = *steps.last().expect("a mapped walk read its leaf");
-    let effective = attrs.with_shared(m.shared);
     mem.write(leaf.table, leaf.index, effective.leaf(m.phys, m.size));
     Ok(m)
 }
@@ -981,7 +1049,7 @@ pub fn for_each_leaf_in(
                     if entry.is_prot_none()
                         && let Some(size) = entry.page_size(level)
                     {
-                        (self.f)(rights.prot_none_leaf(canonical(base), entry, size));
+                        (self.f)(rights.leaf(canonical(base), entry, size));
                     }
                     continue;
                 }
@@ -1313,6 +1381,26 @@ mod tests {
         m.allocs_left = 1; // the two tables from the failed attempt are reused
         map(&mut m, root, v(KERNEL), f(0x5000), PageSize::Size4K, Attrs::DATA).unwrap();
         assert_eq!(translate(&m, root, v(KERNEL)), Some(p(0x5000)));
+    }
+
+    #[test]
+    fn preparing_user_tables_preserves_old_leaves_and_reserves_across_boundaries() {
+        let (mut m, root) = FakeMem::new();
+        let boundary = Level::L2.span();
+        let page = Level::L1.span();
+        let first = boundary - page;
+        let range = first..boundary + page;
+        map(&mut m, root, v(first), f(0), PageSize::Size4K, Attrs::USER_NONE).unwrap();
+        m.allocs_left = 0;
+        assert_eq!(prepare_user_tables(&mut m, root, range.clone()), Err(MapError::OutOfMemory));
+        assert_eq!(walk(&m, root, v(first)).prot_none_mapping().unwrap().phys, f(0));
+        m.allocs_left = 1;
+        prepare_user_tables(&mut m, root, range).unwrap();
+        assert_eq!(m.allocs_left, 0);
+        assert_eq!(unmap(&mut m, root, v(first)).unwrap().phys, f(0));
+        for addr in [first, boundary] {
+            map(&mut m, root, v(addr), f(addr), PageSize::Size4K, Attrs::USER_RW).unwrap();
+        }
     }
 
     #[test]
@@ -1896,5 +1984,139 @@ mod tests {
                 (va_shared_pn, false, false, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn pte_device_and_user_cache_round_trip_through_protect_and_unmap() {
+        assert_eq!(PTE_DEVICE, 1 << 11);
+        for cache in [Cache::Uncached, Cache::WriteBack] {
+            let (mut m, root) = FakeMem::new();
+            let va = v(0x0000_0000_0080_0000);
+            let frame = f(0x80_0000);
+            let attrs = Attrs::USER_RW.with_user_cache(cache).with_device(true);
+            assert!(attrs.device() && !attrs.shared() && attrs.cache() == cache);
+            assert_eq!(attrs.with_device(false).leaf(frame, PageSize::Size4K) & (1 << 11), 0);
+            map(&mut m, root, va, frame, PageSize::Size4K, attrs).unwrap();
+
+            let w = walk(&m, root, va);
+            let mp = w.mapping().unwrap();
+            assert!(mp.present && mp.user && mp.writable && !mp.executable && !mp.shared && mp.device);
+            assert_eq!(mp.cache(), Some(cache));
+            let raw = w.steps()[3].entry;
+            assert_eq!(raw.raw() & (1u64 << 11), 1u64 << 11);
+            assert!(raw.is_device() && raw.has(PTE_DEVICE) && !raw.is_shared());
+            if cache == Cache::Uncached {
+                assert_eq!(raw.raw() & (PWT | PCD | PAT_4K), PWT | PCD);
+            } else {
+                assert_eq!(raw.raw() & (PWT | PCD | PAT_4K), 0);
+            }
+
+            let other_cache = if cache == Cache::Uncached { Cache::WriteBack } else { Cache::Uncached };
+            // Lower to RO, then PROT_NONE, then restore RW: caller-supplied
+            // shared/cache bits must not override the leaf's PTE_DEVICE or cache.
+            for (next, want_present, want_writable) in [
+                (Attrs::USER_RO.with_user_cache(other_cache).with_shared(true), true, false),
+                (Attrs::USER_NONE.with_user_cache(other_cache).with_shared(true), false, false),
+                (Attrs::USER_RW.with_user_cache(other_cache), true, true),
+            ] {
+                let prev = protect(&mut m, root, va, next).unwrap();
+                assert!(prev.device && !prev.shared && prev.cache() == Some(cache) && prev.phys == frame);
+                let after = walk(&m, root, va);
+                let leaf = after.mapping().or_else(|| after.prot_none_mapping()).unwrap();
+                assert_eq!(
+                    (leaf.present, leaf.writable, leaf.shared, leaf.device, leaf.cache(), leaf.phys),
+                    (want_present, want_writable, false, true, Some(cache), frame)
+                );
+                let raw = after.steps()[3].entry;
+                assert!(raw.is_device() && !raw.is_shared());
+            }
+
+            // Direct PROT_NONE device leaf preserves PTE_DEVICE and cache attribute.
+            let va2 = v(0x0000_0000_0080_1000);
+            let frame2 = f(0x81_0000);
+            map(&mut m, root, va2, frame2, PageSize::Size4K, Attrs::USER_NONE.with_user_cache(cache).with_device(true))
+                .unwrap();
+            let mut leaves = Vec::new();
+            for_each_leaf_in(&m, root, 0..256, |mp| {
+                leaves.push((mp.virt, mp.phys, mp.present, mp.shared, mp.device, mp.cache()));
+            })
+            .unwrap();
+            assert_eq!(
+                leaves,
+                [(va, frame, true, false, true, Some(cache)), (va2, frame2, false, false, true, Some(cache)),]
+            );
+
+            let removed = unmap(&mut m, root, va).unwrap();
+            assert!(removed.device && !removed.shared && removed.cache() == Some(cache) && removed.phys == frame);
+            let removed2 = unmap(&mut m, root, va2).unwrap();
+            assert!(!removed2.present && removed2.device && !removed2.shared && removed2.cache() == Some(cache));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "both PTE_SHARED and PTE_DEVICE")]
+    fn attrs_refuses_device_on_shared() {
+        let _ = Attrs::USER_RW.with_shared(true).with_device(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "both PTE_SHARED and PTE_DEVICE")]
+    fn attrs_refuses_shared_on_device() {
+        let _ = Attrs::USER_RW.with_device(true).with_shared(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "user-mode attributes")]
+    fn attrs_refuses_device_on_kernel() {
+        let _ = Attrs::DATA.with_device(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "only WriteBack and Uncached")]
+    fn attrs_refuses_write_combining_user_cache() {
+        let _ = Attrs::USER_RW.with_user_cache(Cache::WriteCombining);
+    }
+
+    #[test]
+    #[should_panic(expected = "user-mode attributes")]
+    fn attrs_refuses_user_cache_on_kernel() {
+        let _ = Attrs::DATA.with_user_cache(Cache::Uncached);
+    }
+
+    #[test]
+    fn protect_cannot_convert_a_counted_leaf_to_device() {
+        let (mut mem, root) = FakeMem::new();
+        let va = v(0x90_0000);
+        map(&mut mem, root, va, f(0x91_0000), PageSize::Size4K, Attrs::USER_RW).unwrap();
+        protect(&mut mem, root, va, Attrs::USER_RO.with_device(true)).unwrap();
+        let leaf = walk(&mem, root, va).mapping().unwrap();
+        assert!(leaf.user && !leaf.writable && !leaf.device && !leaf.shared);
+        assert_eq!(leaf.phys, f(0x91_0000));
+    }
+
+    #[test]
+    fn protect_rejects_invalid_leaf_attributes_before_writing() {
+        let va = v(0x90_0000);
+        for (initial, extra_bits, requested) in [
+            (Attrs::USER_RW.with_device(true), 0, Attrs::DATA),
+            (Attrs::FRAMEBUFFER, 0, Attrs::USER_RO),
+            (Attrs::USER_RW, PWT, Attrs::USER_RO), // unsupported PAT slot 1
+            (Attrs::USER_RW.with_device(true), PTE_SHARED, Attrs::USER_RO),
+        ] {
+            let (mut mem, root) = FakeMem::new();
+            map(&mut mem, root, va, f(0x90_0000), PageSize::Size4K, initial).unwrap();
+            let l1 = mem.table_at(root, va, Level::L1);
+            let idx = Level::L1.index_of(va);
+            mem.set(l1, idx, mem.entry(l1, idx) | extra_bits);
+            let before = walk(&mem, root, va);
+            assert_eq!(protect(&mut mem, root, va, requested), Err(ProtectError::InvalidAttrs));
+            // A rejected WC promotion must also leave USER clear in every parent.
+            assert_eq!(walk(&mem, root, va), before);
+            if initial == Attrs::FRAMEBUFFER {
+                protect(&mut mem, root, va, Attrs::RODATA).unwrap();
+                let leaf = walk(&mem, root, va).mapping().unwrap();
+                assert!(!leaf.user && !leaf.writable && leaf.cache() == Some(Cache::WriteCombining));
+            }
+        }
     }
 }

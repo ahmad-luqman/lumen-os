@@ -284,6 +284,24 @@ pub enum SpecialKind {
     Vdso,
 }
 
+/// Kind of device-backed user mapping ([`Backing::Device`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    /// PCI BAR MMIO registers (mapped uncacheable).
+    Bar,
+    /// Contiguous passthrough DMA block (RAM, mapped write-back).
+    DmaBlock,
+    /// MSI-X table/PBA shadow pages (RAM, mapped write-back).
+    MsixShadow,
+}
+
+impl DeviceKind {
+    /// Whether pages of this kind are mapped uncacheable (UC) rather than write-back (WB).
+    pub const fn is_uncached(self) -> bool {
+        matches!(self, Self::Bar)
+    }
+}
+
 /// Backing store of a [`Vma`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing {
@@ -295,6 +313,9 @@ pub enum Backing {
     SharedAnon { object_id: u64, offset: u64 },
     /// File-backed mapping (`MAP_SHARED` or `MAP_PRIVATE`).
     File(FileMapping),
+    /// Device-backed mapping (`PTE_DEVICE`, never coalesced or remapped).
+    /// `object` is a never-reused id into the kernel device-object registry.
+    Device { object: u64, kind: DeviceKind, offset: u64 },
 }
 
 impl Backing {
@@ -303,22 +324,36 @@ impl Backing {
     pub const fn is_shared(self) -> bool {
         match self {
             Self::Anonymous | Self::Special { .. } => false,
-            Self::SharedAnon { .. } => true,
+            Self::SharedAnon { .. } | Self::Device { .. } => true,
             Self::File(fm) => fm.shared,
         }
+    }
+
+    /// Whether this VMA is backed by a kernel device object (`Backing::Device`).
+    pub const fn is_device(self) -> bool {
+        matches!(self, Self::Device { .. })
+    }
+
+    /// Whether discarding `madvise` advice (`MADV_DONTNEED`, `MADV_DONTNEED_LOCKED`,
+    /// `MADV_FREE`, `MADV_REMOVE`) is permitted on this backing (subject to
+    /// advice-specific rules such as private-anonymous-only for `MADV_FREE`).
+    pub const fn allows_discard(self) -> bool {
+        !matches!(self, Self::Device { .. } | Self::Special { kind: SpecialKind::Vvar, .. })
     }
 
     /// Byte offset of an object-backed mapping.
     pub const fn offset(self) -> Option<u64> {
         match self {
             Self::Anonymous => None,
-            Self::SharedAnon { offset, .. } | Self::Special { offset, .. } => Some(offset),
+            Self::SharedAnon { offset, .. } | Self::Special { offset, .. } | Self::Device { offset, .. } => {
+                Some(offset)
+            }
             Self::File(f) => Some(f.offset),
         }
     }
 
-    /// Advance a file or shared-anonymous object offset (private anonymous is a no-op).
-    /// Returns `None` if advancing the offset overflows `u64`.
+    /// Advance a file, shared-anonymous, special, or device object offset
+    /// (private anonymous is a no-op). Returns `None` if advancing overflows `u64`.
     pub const fn advance(self, byte_delta: u64) -> Option<Self> {
         match self {
             Backing::Special { kind, offset } => match offset.checked_add(byte_delta) {
@@ -335,6 +370,10 @@ impl Backing {
                     fm.offset = off;
                     Some(Backing::File(fm))
                 }
+                None => None,
+            },
+            Backing::Device { object, kind, offset } => match offset.checked_add(byte_delta) {
+                Some(offset) => Some(Backing::Device { object, kind, offset }),
                 None => None,
             },
         }
@@ -496,6 +535,13 @@ pub struct VmLimits {
 impl VmLimits {
     /// No virtual-memory or data limit enforced.
     pub const UNLIMITED: Self = Self { rlimit_as: u64::MAX, rlimit_data_cur: u64::MAX, rlimit_data_max: u64::MAX };
+
+    fn check_data(self, bytes: u64) -> Result<(), VmError> {
+        // Linux may_expand_vm's Valgrind workaround permits growth to the
+        // hard limit when the soft limit is zero (brk checks separately).
+        let limit = if self.rlimit_data_cur == 0 { self.rlimit_data_max } else { self.rlimit_data_cur };
+        if bytes / PAGE_SIZE > limit / PAGE_SIZE { Err(VmError::NoMem) } else { Ok(()) }
+    }
 }
 
 /// Bounds of a process's user stack reservation `[bottom, USER_STACK_TOP)` and
@@ -730,17 +776,7 @@ impl VmaMap {
         }
         if check_data {
             let new_data = self.data_bytes().checked_add(net_add).ok_or(VmError::NoMem)?;
-            let new_data_pages = new_data / PAGE_SIZE;
-            if new_data_pages > limits.rlimit_data_cur / PAGE_SIZE {
-                // Linux v6.12 `mm/mmap.c::may_expand_vm` Valgrind workaround:
-                // soft `RLIMIT_DATA == 0` permits `mmap`/`mremap`/`mprotect`
-                // growth up to the hard limit while `brk` still refuses via
-                // `check_data_rlimit`.
-                let valgrind_ok = limits.rlimit_data_cur == 0 && new_data_pages <= limits.rlimit_data_max / PAGE_SIZE;
-                if !valgrind_ok {
-                    return Err(VmError::NoMem);
-                }
-            }
+            limits.check_data(new_data)?;
         }
         Ok(())
     }
@@ -775,7 +811,24 @@ impl VmaMap {
         limits: VmLimits,
         stack: StackBounds,
     ) -> Result<Mapped, VmError> {
+        self.map_with_limits_prepared(place, len, prot, backing, limits, stack, |_, _| Ok(()))
+    }
+
+    /// Run `prepare` on the chosen range after placement and limit checks.
+    /// An error leaves all VMAs intact, including any fixed-map target.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_with_limits_prepared(
+        &mut self,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        backing: Backing,
+        limits: VmLimits,
+        stack: StackBounds,
+        prepare: impl FnOnce(u64, u64) -> Result<(), VmError>,
+    ) -> Result<Mapped, VmError> {
         if matches!(backing, Backing::Special { kind, .. } if prot.write() || (kind == SpecialKind::Vvar && prot.exec()))
+            || (backing.is_device() && prot.exec())
         {
             return Err(VmError::Access);
         }
@@ -829,6 +882,7 @@ impl VmaMap {
 
         let vma = Vma { flags: crate::VmaFlags::NONE, start, end, prot, backing, stack: StackRole::None };
         self.check_expand(limits, stack, aligned_len, is_data_vma(&vma), replace)?;
+        prepare(start, end)?;
         let unmapped = if replace.is_some() { self.unmap_range_unchecked(start, end) } else { Vec::new() };
         self.insert_and_merge(vma);
         Ok(Mapped { start, end, unmapped })
@@ -919,6 +973,20 @@ impl VmaMap {
         limits: VmLimits,
         stack: StackBounds,
     ) -> Result<(), VmError> {
+        self.protect_with_limits_if(start, len, prot, limits, stack, |_| true)
+    }
+
+    /// Check each VMA's additional access ceiling in address order, after
+    /// checking for a preceding hole and before changing any mappings.
+    pub fn protect_with_limits_if(
+        &mut self,
+        start: u64,
+        len: u64,
+        prot: Prot,
+        limits: VmLimits,
+        _stack: StackBounds,
+        allows: impl Fn(&Vma) -> bool,
+    ) -> Result<(), VmError> {
         if !is_page_aligned(start) {
             return Err(VmError::Misaligned);
         }
@@ -926,9 +994,14 @@ impl VmaMap {
             return Ok(());
         }
         let aligned_len = align_up_page(len).ok_or(VmError::InvalidRange)?;
-        let end = validate_user_range(start, aligned_len)?;
+        if !(USER_MIN..USER_MAX).contains(&start) {
+            return Err(VmError::InvalidRange);
+        }
+        let end = start.checked_add(aligned_len).ok_or(VmError::InvalidRange)?;
 
-        // Verify complete coverage with zero gaps and permissions before mutating anything.
+        // Check each VMA before considering a later hole (including the
+        // upper guard) or ceiling. Commit only after the entire walk passes.
+        let mut data_bytes = None;
         let mut covered = start;
         let mut to_update = Vec::new();
         for &vma in self.overlapping(start, end) {
@@ -937,40 +1010,28 @@ impl VmaMap {
             }
             if matches!(vma.backing, Backing::Special { kind, .. }
                 if prot.write() || (kind == SpecialKind::Vvar && prot.exec()))
+                || !allows(&vma)
+                || (vma.backing.is_device() && prot.exec())
             {
                 return Err(VmError::Access);
             }
             if prot.write() && matches!(vma.backing, Backing::File(fm) if !fm.may_write) {
                 return Err(VmError::Access);
             }
-            covered = covered.max(vma.end);
+            if limits.rlimit_data_cur != u64::MAX && !is_data_vma(&vma) && is_data_mapping(prot, vma.backing, vma.stack)
+            {
+                let bytes = data_bytes.get_or_insert_with(|| self.data_bytes());
+                *bytes += vma.end.min(end) - vma.start.max(start);
+                limits.check_data(*bytes)?;
+            }
+            covered = vma.end;
             to_update.push(vma);
+        }
+        if end > USER_MAX {
+            return Err(VmError::InvalidRange);
         }
         if covered < end {
             return Err(VmError::NoMem);
-        }
-
-        // Charge pages newly becoming data mappings against `RLIMIT_DATA`
-        // (Linux v6.12 `mm/mprotect.c::mprotect_fixup` -> `may_expand_vm`).
-        let mut added_data = 0u64;
-        for &vma in &to_update {
-            let mid_start = vma.start.max(start);
-            let mid_end = vma.end.min(end);
-            let new_vma = Vma {
-                flags: crate::VmaFlags::NONE,
-                start: mid_start,
-                end: mid_end,
-                prot,
-                backing: vma.backing,
-                stack: vma.stack,
-            };
-            if is_data_vma(&new_vma) && !is_data_vma(&vma) {
-                added_data = added_data.saturating_add(mid_end - mid_start);
-            }
-        }
-        if added_data > 0 {
-            let data_only = VmLimits { rlimit_as: u64::MAX, ..limits };
-            self.check_expand(data_only, stack, added_data, true, None)?;
         }
 
         for vma in &to_update {
@@ -1221,6 +1282,11 @@ mod tests {
                 if vma.prot.write() {
                     assert!(fm.may_write, "writable file VMA without may_write {vma:?}");
                 }
+            }
+            if let Backing::Device { offset, .. } = vma.backing {
+                assert!(is_page_aligned(offset), "unaligned device offset {vma:?}");
+                assert!(offset.checked_add(vma.len()).is_some(), "overflowing device range {vma:?}");
+                assert!(!vma.prot.exec(), "executable device VMA {vma:?}");
             }
             if let Some(p) = prev {
                 assert!(p.end <= vma.start, "overlapping VMAs {p:?} and {vma:?}");
@@ -2281,7 +2347,9 @@ mod tests {
                     let addr = BASE + i as u64 * P;
                     let got = map.find(addr).map(|v| {
                         let pb = match v.backing {
-                            Backing::Special { .. } => unreachable!("model does not create special mappings"),
+                            Backing::Special { .. } | Backing::Device { .. } => {
+                                unreachable!("model does not create special or device mappings")
+                            }
                             Backing::Anonymous | Backing::SharedAnon { .. } => PageBacking::Anon,
                             Backing::File(fm) => PageBacking::File {
                                 open_id: fm.open_id,
@@ -2349,7 +2417,9 @@ mod tests {
                 let fill_model = |model: &mut [Option<(Prot, PageBacking)>; N], lo: usize, pages: usize| {
                     for (idx, slot) in model[lo..lo + pages].iter_mut().enumerate() {
                         let pb = match backing {
-                            Backing::Special { .. } => unreachable!("model does not create special mappings"),
+                            Backing::Special { .. } | Backing::Device { .. } => {
+                                unreachable!("model does not create special or device mappings")
+                            }
                             Backing::Anonymous | Backing::SharedAnon { .. } => PageBacking::Anon,
                             Backing::File(f) => PageBacking::File {
                                 open_id: f.open_id,
@@ -2839,5 +2909,238 @@ mod special_tests {
                 assert_eq!(*map.find(a).unwrap(), before);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    const P: u64 = PAGE_SIZE;
+    const RW: Prot = Prot::READ.union(Prot::WRITE);
+
+    #[test]
+    fn device_backings_properties_and_never_merge() {
+        let base = USER_MIN + 32 * P;
+        for kind in [DeviceKind::Bar, DeviceKind::DmaBlock, DeviceKind::MsixShadow] {
+            assert_eq!(kind.is_uncached(), kind == DeviceKind::Bar);
+            let mut map = VmaMap::new();
+            let b0 = Backing::Device { object: 7, kind, offset: 0 };
+            let b1 = Backing::Device { object: 7, kind, offset: 2 * P };
+            assert!(b0.is_shared());
+            assert!(b0.is_device());
+            assert!(!b0.allows_discard());
+            assert_eq!(b0.offset(), Some(0));
+            assert_eq!(b0.advance(2 * P), Some(b1));
+            assert_eq!(b0.advance(u64::MAX).unwrap().advance(1), None);
+            assert!(!is_data_mapping(RW, b0, StackRole::None));
+
+            let mut aliases = VmaMap::new();
+            for addr in [base, base + P] {
+                aliases.map(MapPlace::Fixed(addr), P, RW, b0).unwrap();
+            }
+            assert_eq!(aliases.len(), 2);
+            assert_eq!(aliases.find(base + P).unwrap().start, base + P);
+            assert_eq!(aliases.find(base + P).unwrap().backing, b0);
+
+            // Contiguous adjacent device VMAs for the exact same object never merge.
+            map.map(MapPlace::FixedNoReplace(base), 2 * P, RW, b0).unwrap();
+            map.map(MapPlace::FixedNoReplace(base + 2 * P), 2 * P, RW, b1).unwrap();
+            assert_eq!(map.len(), 2);
+            assert!(!map.find(base).unwrap().can_merge_with(map.find(base + 2 * P).unwrap()));
+
+            // Partial mprotect splits into 3 pieces, advancing offsets, and restoring RW never re-merges.
+            map.protect(base + P, P, Prot::READ).unwrap();
+            assert_eq!(map.len(), 3);
+            assert_eq!(map.find(base).unwrap().backing, Backing::Device { object: 7, kind, offset: 0 });
+            assert_eq!(map.find(base + P).unwrap().backing, Backing::Device { object: 7, kind, offset: P });
+            assert_eq!(map.find(base + 2 * P).unwrap().backing, Backing::Device { object: 7, kind, offset: 2 * P });
+            map.protect(base + P, P, Prot::NONE).unwrap();
+            assert_eq!(map.find(base + P).unwrap().prot, Prot::NONE);
+            map.protect(base + P, P, RW).unwrap();
+            assert_eq!(map.find(base + P).unwrap().prot, RW);
+            assert_eq!(map.len(), 3, "restoring prot must never merge device VMAs");
+        }
+    }
+
+    #[test]
+    fn device_refusals_mprotect_exec_mremap_and_alignment() {
+        let base = USER_MIN + 64 * P;
+        for kind in [DeviceKind::Bar, DeviceKind::DmaBlock, DeviceKind::MsixShadow] {
+            let mut map = VmaMap::new();
+            let backing = Backing::Device { object: 11, kind, offset: P };
+
+            // EXEC refused at map time; misaligned or overflowing offset refused.
+            for exec_prot in [Prot::EXEC, Prot::READ | Prot::EXEC, Prot::ALL] {
+                assert_eq!(map.map(MapPlace::Fixed(base), 2 * P, exec_prot, backing), Err(VmError::Access));
+            }
+            assert_eq!(
+                map.map(MapPlace::Fixed(base), P, RW, Backing::Device { object: 11, kind, offset: 1 }),
+                Err(VmError::Misaligned)
+            );
+            assert_eq!(
+                map.map(
+                    MapPlace::Fixed(base),
+                    2 * P,
+                    RW,
+                    Backing::Device { object: 11, kind, offset: u64::MAX - P + 1 }
+                ),
+                Err(VmError::InvalidRange)
+            );
+            assert!(map.is_empty());
+
+            // Valid map succeeds; mprotect adding EXEC is refused atomically.
+            map.map(MapPlace::Fixed(base), 3 * P, RW, backing).unwrap();
+            let before = map.clone();
+            for exec_prot in [Prot::EXEC, Prot::READ | Prot::EXEC, Prot::ALL] {
+                assert_eq!(map.protect(base + P, P, exec_prot), Err(VmError::Access));
+                assert_eq!(map, before);
+            }
+
+            // Every mremap shape (in-place, move, shrink, grow, zero-len) is refused atomically.
+            for (old_len, dest, new_len) in [
+                (3 * P, base, 3 * P),
+                (3 * P, base, 2 * P),
+                (3 * P, base, 4 * P),
+                (3 * P, base + 8 * P, 3 * P),
+                (0, base + 8 * P, P),
+            ] {
+                assert_eq!(
+                    map.validate_remap(base, old_len, dest, new_len, StackBounds::EMPTY),
+                    Err(VmError::InvalidRange)
+                );
+                assert_eq!(map.remap_to(base, old_len, dest, new_len, StackBounds::EMPTY), Err(VmError::InvalidRange));
+                assert_eq!(
+                    map.remap_in_place(base, old_len, dest, new_len, StackBounds::EMPTY),
+                    Err(VmError::InvalidRange)
+                );
+                assert_eq!(map, before);
+            }
+        }
+    }
+
+    #[test]
+    fn device_protection_ceiling_and_holes_follow_address_order() {
+        let mut map = VmaMap::new();
+        let base = USER_MIN + P;
+        let dev = Backing::Device { object: 1, kind: DeviceKind::MsixShadow, offset: 0 };
+        map.map(MapPlace::Fixed(base), P, Prot::READ, dev).unwrap();
+        let before = map.clone();
+        for (start, error) in [(base, VmError::Access), (base - P, VmError::NoMem)] {
+            assert_eq!(
+                map.protect_with_limits_if(start, 2 * P, RW, VmLimits::UNLIMITED, StackBounds::EMPTY, |v| !v
+                    .backing
+                    .is_device()),
+                Err(error)
+            );
+            assert_eq!(map, before);
+        }
+
+        let allows = |v: &Vma| !v.backing.is_device();
+        map.map(MapPlace::Fixed(USER_MAX - P), P, Prot::READ, dev).unwrap();
+        assert_eq!(
+            map.protect_with_limits_if(USER_MAX - P, 2 * P, RW, VmLimits::UNLIMITED, StackBounds::EMPTY, allows),
+            Err(VmError::Access)
+        );
+        map.map(MapPlace::Fixed(base - P), P, Prot::READ, Backing::Anonymous).unwrap();
+        let before = map.clone();
+        let exhausted = VmLimits { rlimit_data_cur: 0, rlimit_data_max: 0, ..VmLimits::UNLIMITED };
+        for (limits, error) in [(exhausted, VmError::NoMem), (VmLimits::UNLIMITED, VmError::Access)] {
+            assert_eq!(map.protect_with_limits_if(base - P, 2 * P, RW, limits, StackBounds::EMPTY, allows), Err(error));
+            assert_eq!(map, before);
+        }
+    }
+
+    #[test]
+    fn device_map_preparation_precedes_fixed_displacement() {
+        let mut map = VmaMap::new();
+        let dev = Backing::Device { object: 1, kind: DeviceKind::DmaBlock, offset: 0 };
+        map.map(MapPlace::Fixed(USER_MIN), P, RW, Backing::Anonymous).unwrap();
+        let before = map.clone();
+        assert_eq!(
+            map.map_with_limits_prepared(
+                MapPlace::Fixed(USER_MIN),
+                P + 1,
+                RW,
+                dev,
+                VmLimits::UNLIMITED,
+                StackBounds::EMPTY,
+                |start, end| {
+                    assert_eq!((start, end), (USER_MIN, USER_MIN + 2 * P));
+                    Err(VmError::NoMem)
+                }
+            ),
+            Err(VmError::NoMem)
+        );
+        assert_eq!(map, before);
+    }
+
+    #[test]
+    fn device_lock_skips_only_the_device_and_rejects_combined_flags() {
+        let mut map = VmaMap::new();
+        let base = USER_MIN;
+        map.map_anon(MapPlace::Fixed(base), 3 * P, RW).unwrap();
+        let dev = Backing::Device { object: 42, kind: DeviceKind::Bar, offset: 0 };
+        map.map(MapPlace::Fixed(base + P), P, RW, dev).unwrap();
+        let before = map.clone();
+        for mask in [VmaFlags::NONE, VmaFlags::DONTFORK.with(VmaFlags::LOCKED, true)] {
+            assert_eq!(map.set_flag(base + P, P, mask, true), Err(VmError::InvalidRange));
+            assert_eq!(map, before);
+            assert_eq!(map.locked_bytes(), 0);
+        }
+        map.set_flag(base, 3 * P, VmaFlags::LOCKED, true).unwrap();
+        assert_eq!(map.locked_bytes(), 2 * P);
+        assert!(map.find(base).unwrap().flags.contains(VmaFlags::LOCKED));
+        assert_eq!(map.find(base + P).unwrap().flags, VmaFlags::NONE);
+        assert!(map.find(base + 2 * P).unwrap().flags.contains(VmaFlags::LOCKED));
+        map.set_flag(base, 3 * P, VmaFlags::LOCKED, false).unwrap();
+        assert_eq!(map, before);
+    }
+
+    #[test]
+    fn device_partial_unmap_mlock_skip_and_fork_preserve_offsets() {
+        let base = USER_MIN + 96 * P;
+        let mut map = VmaMap::new();
+        let dev = Backing::Device { object: 42, kind: DeviceKind::Bar, offset: P };
+        map.map_anon(MapPlace::FixedNoReplace(base), P, RW).unwrap();
+        map.map(MapPlace::FixedNoReplace(base + P), 3 * P, RW, dev).unwrap();
+
+        // Locking across anon + device locks only anon, skips device without splitting, and counts only anon.
+        map.set_flag(base, 4 * P, VmaFlags::LOCKED, true).unwrap();
+        assert_eq!(map.locked_bytes(), P);
+        assert!(map.find(base).unwrap().flags.contains(VmaFlags::LOCKED));
+        assert!(!map.find(base + P).unwrap().flags.contains(VmaFlags::LOCKED));
+        assert_eq!(map.find(base + P).unwrap().len(), 3 * P);
+        // Partial lock inside device VMA does not split it; hole still returns NoMem.
+        map.set_flag(base + 2 * P, P, VmaFlags::LOCKED, true).unwrap();
+        assert_eq!(map.find(base + P).unwrap().len(), 3 * P);
+        assert_eq!(map.locked_bytes(), P);
+        assert_eq!(map.set_flag(base + P, 4 * P, VmaFlags::LOCKED, true), Err(VmError::NoMem));
+
+        // Partial unmap of middle page splits into left (offset P) and right (offset 3P).
+        let removed = map.unmap(base + 2 * P, P).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].backing, Backing::Device { object: 42, kind: DeviceKind::Bar, offset: 2 * P });
+        assert_eq!(map.find(base + P).unwrap().end, base + 2 * P);
+        assert_eq!(
+            map.find(base + P).unwrap().backing,
+            Backing::Device { object: 42, kind: DeviceKind::Bar, offset: P }
+        );
+        assert!(map.find(base + 2 * P).is_none());
+        assert_eq!(map.find(base + 3 * P).unwrap().start, base + 3 * P);
+        assert_eq!(
+            map.find(base + 3 * P).unwrap().backing,
+            Backing::Device { object: 42, kind: DeviceKind::Bar, offset: 3 * P }
+        );
+
+        // fork_map copies device VMAs (unless DONTFORK) and clears LOCKED on anon.
+        map.set_flag(base + 3 * P, P, VmaFlags::DONTFORK, true).unwrap();
+        let child = map.fork_map();
+        assert_eq!(child.locked_bytes(), 0);
+        assert_eq!(
+            child.find(base + P).unwrap().backing,
+            Backing::Device { object: 42, kind: DeviceKind::Bar, offset: P }
+        );
+        assert!(child.find(base + 3 * P).is_none());
     }
 }

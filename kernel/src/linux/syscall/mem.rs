@@ -36,11 +36,25 @@
 //! on the file, so it outlives the descriptor's `close` and the name's
 //! `unlink`.
 //!
-//! `MAP_LOCKED` and MCL_FUTURE mark new VMAs LOCKED and charge the current
-//! memlock limit. MS_INVALIDATE returns EBUSY for a LOCKED VMA.
-//! MADV_DONTNEED_LOCKED (24) is accepted; advice 18/19 is rejected below.
+//! `MAP_LOCKED` and MCL_FUTURE mark ordinary new VMAs LOCKED. CAP_IPC_LOCK
+//! bypasses the memlock limit. Otherwise mlock checks the requested range
+//! less existing locks and MCL_CURRENT checks total VM, including device
+//! pages. The lock operations then skip device VMAs, which never add to VmLck.
+//! MS_INVALIDATE returns EBUSY for a LOCKED VMA.
+//!
+//! Device advice follows VM_IO | VM_PFNMAP. DONTFORK and DONTDUMP are
+//! allowed. DOFORK, DODUMP, COLD, PAGEOUT, POPULATE_READ, POPULATE_WRITE
+//! and discarding advice (including DONTNEED_LOCKED) return EINVAL.
+//! Advice 18/19 is rejected below.
 //!
 //! **Not as Linux:**
+//! - Eager device mmap prepares page tables before replacing a fixed
+//!   target. Table ENOMEM preserves that target where Linux can lose it.
+//! - mprotect validates the full range in VMA order before changing it.
+//!   Linux can change earlier VMAs before a later failure.
+//! - Device `mremap` returns `EINVAL` even at the same size, which Linux accepts.
+//! - Shared BAR futexes use the device object ID and byte offset. Linux
+//!   rejects shared futexes on VFIO's `VM_PFNMAP` BAR mappings.
 //! - MADV_DONTNEED/DONTNEED_LOCKED preserve pages in executable/interpreter
 //!   image ranges, as does the advisory MADV_FREE. ELF loading copies file
 //!   bytes into anonymous pages without refaultable backing: discarding them
@@ -52,8 +66,6 @@
 //!   accounting only: mlock does not populate; PROT_NONE remains locked
 //!   but returns ENOMEM unless MLOCK_ONFAULT was requested. There is no swap/reclaim policy yet.
 //! - MADV_REMOVE on ext4 returns EOPNOTSUPP; tmpfs/shmem hole punching works.
-//! - RLIMIT_MEMLOCK is stored, but all current callers are root with
-//!   CAP_IPC_LOCK and bypass its enforcement for current and future locks.
 //! - Placement's errors (`MAP_FIXED_NOREPLACE`'s `EEXIST`, no room's
 //!   `ENOMEM`) come after every check above; Linux finds the address (in
 //!   `get_unmapped_area`) before `EOVERFLOW`, the map type and every check
