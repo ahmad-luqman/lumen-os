@@ -1,0 +1,144 @@
+//! Linux VFIO size and SET_IRQS validation. An update is returned only
+//! after every descriptor has been resolved, so errors preserve old bindings.
+use crate::VECTORS;
+
+const SET_IRQS_HEADER_SIZE: u32 = core::mem::size_of::<SetIrqs>() as u32;
+
+#[derive(Clone, Copy)]
+pub enum Request {
+    GroupStatus,
+    Info,
+    RegionInfo,
+    IrqInfo,
+    SetIrqs,
+}
+
+impl Request {
+    pub fn accepts(self, argsz: u32) -> bool {
+        argsz
+            >= match self {
+                Self::GroupStatus => 8,
+                Self::Info | Self::IrqInfo => 16,
+                Self::RegionInfo => 32,
+                Self::SetIrqs => SET_IRQS_HEADER_SIZE,
+            }
+    }
+}
+
+pub const MSI: u32 = 1;
+pub const MSIX: u32 = 2;
+pub const DATA_NONE: u32 = 1;
+pub const DATA_BOOL: u32 = 2;
+pub const DATA_EVENTFD: u32 = 4;
+pub const MASK: u32 = 8;
+pub const UNMASK: u32 = 16;
+pub const TRIGGER: u32 = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SetIrqs {
+    pub argsz: u32,
+    pub flags: u32,
+    pub index: u32,
+    pub start: u32,
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Active<T> {
+    index: u32,
+    size: u32,
+    bindings: [Option<T>; VECTORS],
+}
+
+impl<T> Active<T> {
+    fn empty(index: u32, size: u32) -> Self {
+        Self { index, size, bindings: core::array::from_fn(|_| None) }
+    }
+
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn bindings(&self) -> &[Option<T>; VECTORS] {
+        &self.bindings
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    NotTy,
+    BadFd,
+    Fault,
+}
+
+impl SetIrqs {
+    /// `payload` contains the accessible bytes following the header. Validate
+    /// its size before dispatching the action or inspecting active bindings.
+    /// `advertised` is this index's count. `resolve` distinguishes a closed
+    /// descriptor (BadFd) from a file of the wrong kind (Invalid).
+    pub fn prepare<T: Clone>(
+        self,
+        advertised: u32,
+        active: Option<&Active<T>>,
+        payload: &[u8],
+        mut resolve: impl FnMut(i32) -> Result<T, Error>,
+    ) -> Result<Option<Active<T>>, Error> {
+        use Error::*;
+        let Self { argsz, flags, index, start, count } = self;
+        let limit = match index {
+            MSI => advertised.min(1),
+            MSIX => advertised.min(VECTORS as u32),
+            _ => return Err(Invalid),
+        };
+        let end = start.checked_add(count).ok_or(Invalid)?;
+        let data = flags & 7;
+        let action = flags & !7;
+        if !Request::SetIrqs.accepts(argsz)
+            || start >= limit
+            || end > limit
+            || !matches!(data, DATA_NONE | DATA_BOOL | DATA_EVENTFD)
+            || !matches!(action, MASK | UNMASK | TRIGGER)
+        {
+            return Err(Invalid);
+        }
+        // count is bounded by the hardware limit above.
+        let bytes = match data {
+            DATA_EVENTFD => 4 * count,
+            DATA_BOOL => count,
+            _ => 0,
+        };
+        if argsz < SET_IRQS_HEADER_SIZE + bytes {
+            return Err(Invalid);
+        }
+        let payload = payload.get(..bytes as usize).ok_or(Fault)?;
+        if action != TRIGGER {
+            return Err(NotTy);
+        }
+        if active.is_some_and(|a| a.index != index) {
+            return Err(Invalid);
+        }
+        if count == 0 {
+            return match (data, active) {
+                (DATA_NONE, Some(_)) => Ok(None),
+                (DATA_EVENTFD, Some(a)) => Ok(Some(a.clone())),
+                (DATA_EVENTFD, None) if start > 0 => Ok(Some(Active::empty(index, start))),
+                _ => Err(Invalid),
+            };
+        }
+        if data != DATA_EVENTFD || active.is_some_and(|a| end > a.size) {
+            return Err(Invalid);
+        }
+        let mut next = active.cloned().unwrap_or_else(|| Active::empty(index, end));
+        let fds = payload.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes);
+        for (slot, fd) in next.bindings[start as usize..end as usize].iter_mut().zip(fds) {
+            *slot = if fd < 0 { None } else { Some(resolve(fd)?) };
+        }
+        Ok(Some(next))
+    }
+}

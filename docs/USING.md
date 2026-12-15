@@ -107,7 +107,7 @@ The filters are `grep <text>`, `where <column> <op> <value>`,
 | Desktop | `desktop`, `theme [light\|dark]`, `windows`, `ui tree`, `ui invoke` |
 | Apps | `run`, `apps`, `kill <id>` |
 | Linux | `linux`, `sandbox`, `ps`, `mount`, `sync`, `snap`, `undo`, `audit`, `agent` |
-| System | `cpus`, `mem`, `heap`, `threads`, `irqs`, `ticks`, `clocks`, `lspci`, `blk`, `net`, `kbd`, `mouse`, `serial`, `random`, `dmesg` |
+| System | `cpus`, `mem`, `heap`, `threads`, `irqs`, `ticks`, `clocks`, `lspci`, `passthrough`, `blk`, `net`, `kbd`, `mouse`, `serial`, `random`, `dmesg` |
 | Live views | `top`, `perf top`, `trace` |
 | Fun | `life`, `mandelbrot`, `beep`, `play`, `volume`, `sound`, `rhai` |
 | Power | `shutdown`, `reboot` |
@@ -545,6 +545,7 @@ Lumen is a teaching OS, so most of its state can be read from the shell:
 | `threads`, `ps` | kernel threads; Linux processes |
 | `mem`, `heap` | physical frames, the heap and its free list, kernel stacks |
 | `irqs`, `ticks` | I/O APIC inputs and interrupt counts; MSI rows `msi <pci>` and MSI-X rows `msix <pci> #<entry>`; timer ticks |
+| `passthrough` | Show `/proc/lumen/passthrough`, one line per claimed PCI function with group, Bus Master, MSI-X, vectors, counts, BARs and DMA block state |
 | `lspci`, `blk`, `net` | PCI devices and drivers; block devices with kind (`virtio`, `nvme`, `part`) and address (`n<ns>`, `p<n>`), plus a `serial` column (`-` if unavailable); the network device |
 | `top` | CPUs, interrupts, heap and threads once a second (`q` quits) |
 | `perf top` | the functions the CPUs spend their time in, sampled on the timer tick |
@@ -587,6 +588,8 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 
 | Flag | Effect |
 |---|---|
+| `lumen.passthrough=ssss:bb:dd.f@vvvv:dddd[,...]` | Reserve up to four validated PCI functions by hex address and vendor/device IDs. Defaults to none. |
+| `lumen.passthrough_mem=<MiB>` | One shared contiguous DMA block below 4 GiB. Decimal 16–512, default 128, at most a quarter of usable RAM. |
 | `lumen.writable=<serial>[,<serial>...]` | allow writes to all namespaces on the named NVMe controllers (default read-only), first occurrence wins |
 | `lumen.root=PARTUUID=<guid>` | select exactly one GPT partition (case-insensitive GUID); bad value, no match, duplicate, not-ext4 or unmountable selections log an error and use tmpfs. Snapshot stores must share its parent disk. GPT parents and disks unreadable at registration refuse raw writes, with distinct protection messages. |
 | `lumen.ansi` | full line editing on the serial shell |
@@ -595,6 +598,27 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 | `lumen.desktop` | start the desktop at boot (what `DESKTOP=1` does) |
 | `lumen.max_cpus=<n>` | CPU limit including the boot CPU (default 32, digits only, 1–32); first occurrence wins. Invalid values warn and are ignored. Keeps APs in Limine's MADT order; excess CPUs halt. |
 | `lumen.log=<level>` | log level: `error`, `warn`, `info`, `debug`, `trace` |
+
+**PCI passthrough (#733).** Use only with trusted devices and drivers. There
+is no IOMMU to confine DMA. Check the address and IDs in `lspci` before
+booting with, for example, `lumen.passthrough=0000:00:10.0@1b36:0010`.
+Only QEMU NVMe is validated. The slot and IDs identify a model at a location.
+**Another controller of the same model in that slot also matches.** Naming
+the wrong slot can pass through the root disk and bypass `lumen.writable=`.
+Keep the root disk on virtio-blk, as the harness does.
+
+Matching the address and IDs establishes identity only. An invalid entry,
+an identity mismatch or a policy refusal (for example, no FLR support)
+logs a warning and leaves the controller available to native drivers.
+A successful claim resets the controller. A hardware read failure, a
+changed BAR or a failed reset quarantines it. Both successful and
+quarantined claims exclude native probing.
+
+Check `lspci` for `passthrough (noiommu-0)` (the number is the zero-based
+entry position) or `passthrough (quarantined: <why>)`. Run `passthrough`
+to check the reset and reservation. Unreadable registers show `unknown`.
+A failed reservation logs an error and shows `block=unavailable` while
+the controller stays claimed. This boot support creates no `/dev/vfio` nodes.
 
 **NVMe write authorization (#725).** Use the `serial` column in `blk`.
 Partitions inherit the controller serial. Only the first `lumen.writable=`

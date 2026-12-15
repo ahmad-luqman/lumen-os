@@ -605,6 +605,7 @@ dependencies = [
  "lumen-uart",
  "lumen-ui",
  "lumen-unix",
+ "lumen-vfio",
  "lumen-vfs",
  "lumen-vm",
  "lumen-wayland",
@@ -763,6 +764,13 @@ dependencies = [
 [[package]]
 name = "lumen-unix"
 version = "0.0.1"
+
+[[package]]
+name = "lumen-vfio"
+version = "0.0.1"
+dependencies = [
+ "lumen-pci",
+]
 
 [[package]]
 name = "lumen-vfs"

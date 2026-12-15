@@ -154,6 +154,39 @@ impl fmt::Display for MsiError {
     }
 }
 
+/// The entire hardware table fits the function's permanent uncached mapping.
+pub(super) struct Table {
+    base: VirtAddr,
+    cap: Capability,
+}
+
+pub(super) fn table(addr: PciAddr, cap: Capability) -> Result<Table, MsiError> {
+    let loc = cap.table;
+    let err = MsiError::Table { bir: loc.bir, offset: loc.offset, len: cap.table_len() };
+    let bar = super::mapped_bar(addr, usize::from(loc.bir)).map_err(|_| err)?;
+    let phys = bar.phys().as_u64().checked_add(u64::from(loc.offset)).ok_or(err)?;
+    let base = bar.virt_of(phys, cap.table_len()).ok_or(err)?;
+    Ok(Table { base, cap })
+}
+
+impl Table {
+    fn entry(&self, index: u16) -> Option<VirtAddr> {
+        VirtAddr::new(self.base.as_u64() + self.cap.entry_offset(index)?)
+    }
+
+    pub(super) fn unmasked(&self) -> Option<usize> {
+        let mut count = 0;
+        for index in 0..self.cap.table_size() {
+            let control = read_entry(self.entry(index)?, m::ENTRY_VECTOR_CONTROL);
+            if control == u32::MAX {
+                return None;
+            }
+            count += usize::from(control & m::VECTOR_MASKED == 0);
+        }
+        Some(count)
+    }
+}
+
 impl DeviceResources {
     /// Give this function its MSI-X vector, run by `handler` (see the
     /// module doc): the entry is programmed masked, MSI-X enabled, INTx
@@ -167,12 +200,7 @@ impl DeviceResources {
         }
         let found = info.caps.find(cap::id::MSIX).ok_or(MsiError::NoCapability)?;
         let msix = Capability::read(&mut self.config(), addr, found).map_err(MsiError::Capability)?;
-        let table_err = MsiError::Table { bir: msix.table.bir, offset: msix.table.offset, len: msix.table_len() };
-        let bar = self.bar(usize::from(msix.table.bir)).ok_or(table_err)?;
-        let table =
-            bar.virt_of(bar.phys().as_u64() + u64::from(msix.table.offset), msix.table_len()).ok_or(table_err)?;
-        let entry_at = msix.entry_offset(ENTRY).expect("a table has at least one entry");
-        let at = VirtAddr::new(table.as_u64() + entry_at).expect("inside a mapped BAR");
+        let at = table(addr, msix)?.entry(ENTRY).expect("a table has at least one entry");
         let apic = crate::smp::online_lapic_id(0).ok_or(MsiError::BootCpuOffline)?;
         let apic_id = u8::try_from(apic).map_err(|_| MsiError::ApicIdTooLarge(apic))?;
         let vector = crate::arch::idt::claim_msi_vector(handler).map_err(|_| MsiError::NoVector)?;
@@ -221,7 +249,8 @@ fn write_entry(entry: VirtAddr, offset: u64, value: u32) {
     // mapped uncached for the kernel's life (checked against the BAR's
     // bounds by `virt_of`), and `offset` is one of its four dwords (aligned:
     // the table's offset is 8-byte aligned, entries 16 bytes). Device
-    // registers: volatile.
+    // registers: volatile. In the synthetic ktest each entry instead has
+    // four aligned u32s live for every access.
     unsafe { (entry.as_u64() as *mut u32).byte_add(offset as usize).write_volatile(value) }
 }
 
@@ -588,6 +617,27 @@ crate::ktest!(
                 alloc::string::String::from("declined it after its MSI-X vector was set up (it has had its one)")
             )
         );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn passthrough_counts_unmasked_entries_beyond_the_guest_limit() {
+        let mut entries = [[0u32, 0, 0, m::VECTOR_MASKED]; 10];
+        let base = VirtAddr::new(entries.as_mut_ptr() as u64).ok_or("table")?;
+        let cap = Capability {
+            offset: 0x40,
+            control: 9,
+            table: m::Location { bir: 0, offset: 0 },
+            pba: m::Location { bir: 0, offset: 4096 },
+        };
+        let table = Table { base, cap };
+        crate::kassert_eq!(table.unmasked(), Some(0));
+        let last = table.entry(9).ok_or("entry 9")?;
+        write_entry(last, m::ENTRY_VECTOR_CONTROL, 0);
+        crate::kassert_eq!(table.unmasked(), Some(1));
+        write_entry(last, m::ENTRY_VECTOR_CONTROL, u32::MAX);
+        crate::kassert_eq!(table.unmasked(), None);
         Ok(())
     }
 );

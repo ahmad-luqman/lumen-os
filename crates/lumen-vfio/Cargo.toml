@@ -1,0 +1,12 @@
+[package]
+name = "lumen-vfio"
+description = "Validated PCI passthrough, VFIO config and IRQ policy, and reset sequencing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumen-pci.workspace = true
+
+[lints]
+workspace = true

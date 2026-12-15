@@ -59,6 +59,7 @@ lumen-tty.workspace = true
 lumen-uart.workspace = true
 lumen-ui.workspace = true
 lumen-unix.workspace = true
+lumen-vfio = { path = "../crates/lumen-vfio" }
 lumen-vfs.workspace = true
 lumen-vm.workspace = true
 lumen-wayland.workspace = true

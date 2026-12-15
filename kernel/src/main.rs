@@ -244,6 +244,7 @@ extern "C" fn kmain_on_kernel_stack() -> ! {
     keyboard::init();
     // Drivers may wait (bounded) and start threads, so after the
     // scheduler and the clocks; before the shells.
+    pci::passthrough::init();
     drivers::probe_all();
     // Randomness: RDRAND, and the virtio-rng the probe brought up.
     rng::init();
