@@ -965,9 +965,7 @@ def assert_heavy_workflow(workflow):
 
 
 def _heavy_steps():
-    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
-    job = workflow.split("\n  heavy:\n", 1)[1].split("\n  heavy-gate:\n", 1)[0]
-    return [step + "\n" for step in re.split(r"\n(?=      - )", job)[1:]]
+    return [step + "\n" for step in ci_job_steps("heavy", "heavy.yml")]
 
 
 def _heavy_step(needle):
