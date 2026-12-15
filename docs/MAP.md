@@ -3236,8 +3236,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 ### LKL on Lumen (#732, X1)
 
 - `tools/lkl.lock` and `tools/lkl/lock.py` pin the upstream Git archive,
-  builder, build inputs and release checksum. The script derives the tag,
-  checks the inputs, runs Docker, fetches the asset and stages the binaries.
+  builder, build inputs and release checksum. The script derives the
+  `lkl-<sha256>` tag from `[inputs]`, checks the inputs, runs Docker,
+  fetches the asset and stages the binaries.
 - `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0, text alongside)
   owns pre-boot VFIO setup, DMA translation and failure handling, the INTx
   decision, PCI KUnit cases and the NVMe test options in the LKL tree.

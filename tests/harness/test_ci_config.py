@@ -54,9 +54,9 @@ def scenario_command(*make_args: str) -> str:
     return lines[0]
 
 
-def ci_jobs() -> dict[str, str]:
-    """Top-level job blocks in `.github/workflows/ci.yml`, keyed by job id."""
-    text = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+def ci_jobs(workflow: str = "ci.yml") -> dict[str, str]:
+    """Top-level job blocks in a workflow, keyed by job id."""
+    text = (REPO_ROOT / ".github/workflows" / workflow).read_text()
     body = text.split("\njobs:\n", 1)[1]
     blocks = re.split(r"(?:^|\n)(?=  [a-z][a-z0-9_-]*:\n)", body)
     jobs: dict[str, str] = {}
@@ -68,19 +68,19 @@ def ci_jobs() -> dict[str, str]:
             ), f"unexpected text between jobs:\n{block[:120]}"
             continue
         jobs[m.group(1)] = block
-    assert jobs, "ci.yml defines no jobs"
+    assert jobs, f"{workflow} defines no jobs"
     return jobs
 
 
-def ci_job_steps(job_id: str) -> list[str]:
-    steps = re.split(r"\n(?=      - )", ci_jobs()[job_id])
-    assert len(steps) > 1, f"ci.yml job {job_id!r} steps are no longer indented by 6 spaces"
+def ci_job_steps(job_id: str, workflow: str = "ci.yml") -> list[str]:
+    steps = re.split(r"\n(?=      - )", ci_jobs(workflow)[job_id])
+    assert len(steps) > 1, f"{workflow} job {job_id!r} steps are no longer indented by 6 spaces"
     return steps[1:]
 
 
-def ci_step(needle: str, job_id: str) -> str:
-    """The one step in `ci.yml` job `job_id` that contains `needle`."""
-    [step] = [s for s in ci_job_steps(job_id) if needle in s]
+def ci_step(needle: str, job_id: str, workflow: str = "ci.yml") -> str:
+    """The one step in the workflow job `job_id` that contains `needle`."""
+    [step] = [s for s in ci_job_steps(job_id, workflow) if needle in s]
     return step
 
 
@@ -965,9 +965,7 @@ def assert_heavy_workflow(workflow):
 
 
 def _heavy_steps():
-    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
-    job = workflow.split("\n  heavy:\n", 1)[1].split("\n  heavy-gate:\n", 1)[0]
-    return [step + "\n" for step in re.split(r"\n(?=      - )", job)[1:]]
+    return [step + "\n" for step in ci_job_steps("heavy", "heavy.yml")]
 
 
 def _heavy_step(needle):

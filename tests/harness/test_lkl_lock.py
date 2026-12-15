@@ -85,7 +85,7 @@ def cli(tools: Path, *args, check=True):
 def test_input_only_tag(tools):
     path = tools / "lkl.lock"
     inputs = tomllib.loads(path.read_text())["inputs"]
-    expected = digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
+    expected = "lkl-" + digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
     assert cli(tools, "tag").stdout.strip() == expected
     before = cli(tools, "inputs").stdout
     assert tomllib.loads(before) == {"inputs": inputs}
@@ -367,7 +367,7 @@ def test_stage_uses_verified_descriptor(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hashlib, "file_digest", replace_after_hash)
     dest = tmp_path / "bin"
-    lock.stage(path, dest, digest(b"inputs"), digest(path.read_bytes()))
+    lock.stage(path, dest, lock.tag({}), digest(path.read_bytes()))
     assert not other.exists()
     assert all((dest / name).read_text() == path.name for name in BINS)
 
@@ -381,10 +381,73 @@ def test_stage_rejects_corruption_and_symlinks(tmp_path):
         link.linkname = "../../unexpected"
         archive.addfile(link)
     with pytest.raises(ValueError, match="sha256 mismatch"):
-        lock.stage(path, dest, digest(b"inputs"), digest(b"wrong"))
+        lock.stage(path, dest, lock.tag({}), digest(b"wrong"))
     with pytest.raises(ValueError, match="missing regular bin/lkl-boot"):
-        lock.stage(path, dest, digest(b"inputs"), digest(path.read_bytes()))
+        lock.stage(path, dest, lock.tag({}), digest(path.read_bytes()))
     assert not list(dest.iterdir())
+
+
+RELEASE_TAG = "lkl-" + digest(b"inputs")
+
+
+UV_TAG_STUB = """
+uv() {
+    [[ $# == 5 && "$*" == "run --frozen python tools/lkl/lock.py tag" ]] || exit 2
+    echo "$EXPECTED_TAG"
+}
+"""
+
+
+def workflow_script(step):
+    return textwrap.dedent(step.split("run: |\n", 1)[1])
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_lkl_release_check(tmp_path, exists):
+    script = workflow_script(ci_step("id: pin", "build", "lkl.yml"))
+    stubs = (
+        UV_TAG_STUB
+        + """
+    gh() {
+        [[ $# == 5 && "$1" == api && "$2" == --paginate &&
+           "$3" == repos/owner/lumen/releases && "$4" == --jq && "$5" == '.[].tag_name' ]] || exit 2
+        echo "$LISTED"
+    }
+    """
+    )
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "EXPECTED_TAG": RELEASE_TAG,
+        "GITHUB_REPOSITORY": "owner/lumen",
+        "LISTED": RELEASE_TAG
+        if exists
+        else f"{RELEASE_TAG.removeprefix('lkl-')}\n{RELEASE_TAG}-old",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": "output",
+    }
+    subprocess.run(["/bin/bash", "-ec", stubs + script], cwd=tmp_path, env=env, check=True)
+    outputs = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert outputs["tag"] == RELEASE_TAG
+    assert (outputs.get("exists") == "true") == exists
+
+
+def test_lkl_release_create(tmp_path):
+    step = ci_step("gh release create", "publish", "lkl.yml")
+    [binding] = re.findall(r"^          TAG: (.+)$", step, re.MULTILINE)
+    tag = binding.replace("${{ needs.build.outputs.tag }}", RELEASE_TAG)
+    script = workflow_script(step)
+    stubs = """
+    sha256sum() { echo checksum; }
+    tee() { :; }
+    gh() { printf '%s\\n' "$@" > args; }
+    """
+    subprocess.run(
+        ["/bin/bash", "-ec", stubs + script],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "TAG": tag},
+        check=True,
+    )
+    assert (tmp_path / "args").read_text().splitlines()[:3] == ["release", "create", RELEASE_TAG]
 
 
 @pytest.mark.parametrize(
@@ -397,20 +460,31 @@ def test_stage_rejects_corruption_and_symlinks(tmp_path):
     ],
 )
 def test_ci_builds_only_unpublished_releases(tmp_path, status, fetch_exit, target, success):
-    step = ci_step("id: lkl-fetch\n", "ci")
-    script = textwrap.dedent(step.split("run: |\n", 1)[1])
+    script = workflow_script(ci_step("id: lkl-fetch\n", "ci"))
     # Run the actual conditional with only shell functions on the search path.
-    stubs = """
-    uv() { echo tag; }
-    curl() { [[ "$*" == *"/releases/tags/tag"* ]] || exit 2; echo "$STATUS"; }
+    stubs = (
+        UV_TAG_STUB
+        + """
+    curl() { echo "${!#}" > url; echo "$STATUS"; }
     make() { echo "$1" >> calls; if [[ "$1" == deps-lkl ]]; then return "$FETCH_EXIT"; fi; }
     """
+    )
     result = subprocess.run(
         ["/bin/bash", "-e", "-c", stubs + script],
         cwd=tmp_path,
-        env={"PATH": str(tmp_path), "STATUS": str(status), "FETCH_EXIT": str(fetch_exit)},
+        env={
+            "PATH": str(tmp_path),
+            "STATUS": str(status),
+            "FETCH_EXIT": str(fetch_exit),
+            "EXPECTED_TAG": RELEASE_TAG,
+            "GITHUB_API_URL": "https://api.github.com",
+            "GITHUB_REPOSITORY": "owner/lumen",
+        },
         check=False,
     )
+    assert (tmp_path / "url").read_text().splitlines() == [
+        f"https://api.github.com/repos/owner/lumen/releases/tags/{RELEASE_TAG}"
+    ]
     calls = tmp_path / "calls"
     assert (calls.read_text().strip() if calls.exists() else "") == target
     assert (result.returncode == 0) == success
@@ -430,7 +504,7 @@ def test_image_requires_current_release_and_executables(tmp_path, monkeypatch, r
         monkeypatch.delenv("LUMEN_LKL_REQUIRED", raising=False)
         unavailable = pytest.skip.Exception
     identity = cli(TOOLS, "identity").stdout
-    tag, _ = identity.split()
+    tag, asset_digest = identity.split()
     monkeypatch.setattr(scenario, "BUILD_DIR", tmp_path)
     monkeypatch.setattr(scenario, "copy_dev_rootfs", lambda tmp_path, src, name: src)
     prepare = scenario.lkl_disk.__wrapped__
@@ -457,8 +531,14 @@ def test_image_requires_current_release_and_executables(tmp_path, monkeypatch, r
         prepare(tmp_path)
     modes["RELEASE"] = "100644"
     assert prepare(tmp_path) == image
-    for field in identity.split():
-        marker = identity.replace(field, digest(b"changed"))
+    marker = identity.removeprefix("lkl-")
+    with pytest.raises(unavailable, match="run make rootfs-lkl"):
+        prepare(tmp_path)
+    changed = digest(b"changed")
+    for marker in (
+        identity.replace(tag, "lkl-" + changed),
+        identity.replace(asset_digest, changed),
+    ):
         with pytest.raises(unavailable, match="run make rootfs-lkl"):
             prepare(tmp_path)
     marker = identity

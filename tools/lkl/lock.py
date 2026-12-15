@@ -35,7 +35,8 @@ def sha256(path: Path) -> str:
 
 def tag(inputs: dict[str, str]) -> str:
     encoded = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    # GitHub rejects bare 40- and 64-character hex refs.
+    return f"lkl-{hashlib.sha256(encoded).hexdigest()}"
 
 
 def refresh() -> None:

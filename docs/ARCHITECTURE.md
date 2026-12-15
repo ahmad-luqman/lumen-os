@@ -7019,9 +7019,8 @@ for machine A's checklist.
   - `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST`,
     fixed so the build embeds nothing host- or time-dependent.
 - **`[asset]`:** the release asset's sha256.
-- **The release tag** is the sha256 of `[inputs]` alone. Recording the asset
-  hash in the lock therefore doesn't change the tag `make deps-lkl`
-  derives.
+- **The release tag** is `lkl-<sha256>`. `tools/lkl/lock.py tag` hashes only
+  `[inputs]`, so recording the asset hash leaves the tag unchanged.
 
 **The patch,** `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0; the
 repo marks it so; offered upstream). Its nine files cover the following areas.
@@ -7093,16 +7092,17 @@ added and 60 removed. BAR teardown, binary handshake output and failure
 diagnostics bring the scope to about 550 added and 80 removed.
 
 **The build.**
-- **Where it runs.** A `lkl.yml` workflow runs on pushes to `main` that
-  change `tools/lkl/**` or `tools/lkl.lock`, and by hand. It has
-  `contents: write` and runs in the pinned builder. If a release with that
-  tag already exists, it does nothing.
+- **Where it runs.** `lkl.yml` runs on pushes to `main` that change
+  `tools/lkl/**` or `tools/lkl.lock`, and on manual dispatch. PRs that
+  change those paths, the rootfs script, the LKL scenarios or the workflow
+  trigger a read-only run. If the tag is unpublished, the workflow builds
+  the archive in the pinned builder and runs both guest scenarios.
 - **What it builds:** `lkl-boot`, `lkl-disk`, `lkl-disk-vfio-pci` and
   `lkl-kunit`.
-- **What it publishes:** a release whose tag is the sha256 of the inputs
-  (lock, patch, config fragment), with the binaries plus the source bundle
-  (below). Publication follows on `main` after merge and requires both
-  guest scenarios to pass.
+- **What it publishes.** The workflow publishes the binaries and source
+  bundle under the tag from `tools/lkl/lock.py tag`. Only the `publish` job
+  receives `contents: write`. It runs on `main` after both guest scenarios
+  pass and never runs on PRs.
 - **Pinning the asset.** The lead or CI builds the archive reproducibly.
   The same PR that changes the inputs records its sha256 in `[asset]`.
   CI checks the archive against that pin before running the scenarios.
