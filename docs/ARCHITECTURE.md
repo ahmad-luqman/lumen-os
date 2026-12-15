@@ -6499,8 +6499,10 @@ for example `lumen.passthrough=0000:00:05.0@1b36:0010`.
   - class `0x06` (bridge) and `0x03` (display);
   - a function without FLR in its Device Capabilities;
   - an SR-IOV function with virtual functions enabled;
-  - a BAR that overlaps another function's BAR, or anything the memory map
-    doesn't mark as MMIO.
+  - a BAR that overlaps another function's BAR, or any entry of the boot
+    memory map other than `reserved`. Limine has no MMIO type, so a BAR
+    must not touch usable, bootloader-reclaimable, kernel and module, ACPI
+    or framebuffer memory.
 - **Mass storage** (class `0x01`) other than QEMU's NVMe stays refused even
   if a later entry lists it. This is D2's installer rule: on machine A the
   internal NVMe is the only disk, and passthrough bypasses
@@ -6511,7 +6513,9 @@ for example `lumen.passthrough=0000:00:05.0@1b36:0010`.
   through (see "Harness").
 
 **Claim.** `pci::claim_passthrough` is a new claim mode:
-- It maps the BARs and reads the capabilities as `claim` does.
+- Its first act, through config space alone, is to clear Bus Master and read
+  it back. Then it maps the BARs and reads the capabilities as `claim` does,
+  so a failure anywhere after that leaves a function that can't issue DMA.
 - It never sets Bus Master. Firmware may have left the function running
   (queues, MSI), so the claim then does the same steps as release (below):
   1. Bus Master off, read back.
@@ -6559,14 +6563,17 @@ opened it.
 **Mappings are the gap descriptor checks can't close.** A BAR or block store
 is a plain memory write, with no system call to check. So authority can't be
 shed while a device mapping exists:
-- A process whose address space holds any `Backing::Device` mapping gets
-  `-EPERM` from any credential change that would fail the three checks:
-  `setuid`, `setresuid`, `setreuid`, `setfsuid` to non-zero, `capset`
-  dropping `CAP_SYS_RAWIO`, `unshare` or `setns` into a user namespace.
-- It also gets `-EPERM` from `clone` with `CLONE_VM` together with
-  `CLONE_NEWUSER`.
-- `fork` (no shared VM) is allowed: the child inherits the same credentials
-  and the same rule.
+The rule is that every task whose address space holds a `Backing::Device`
+mapping passes the three checks, for as long as it holds it:
+- **Mapping:** the VFIO `mmap` (BAR or block) gives `-EPERM` unless every
+  task sharing the caller's address space passes the checks.
+- **Credentials:** a task whose address space holds such a mapping gets
+  `-EPERM` from any credential change that would fail the checks: `setuid`,
+  `setresuid`, `setreuid`, `setfsuid` to non-zero, `capset` dropping
+  `CAP_SYS_RAWIO`, and `unshare` or `setns` into a user namespace.
+- **New tasks:** it also gets `-EPERM` from `clone` or `unshare` with
+  `CLONE_NEWUSER`, whether or not `CLONE_VM` is set. A plain `fork` is
+  allowed: the child inherits the same credentials and the same rule.
 - These refusals differ from Linux, which allows them all.
 - **Descriptor transfer is refused too.** `sendmsg` with `SCM_RIGHTS`
   carrying a VFIO descriptor fails with `-EPERM`. This differs from Linux,
@@ -6621,8 +6628,9 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
   - It is released only when the holder's last reference is gone and every
     device in it has finished release.
 - **The block's mapping** (a Lumen addition): `mmap(fd, offset 0, length ==
-  block size, PROT_READ|PROT_WRITE, MAP_SHARED)`. Any other offset, length
-  or flags give `-EINVAL`.
+  block size, PROT_READ|PROT_WRITE, MAP_SHARED)`, on the holding container
+  only. A container that doesn't hold the block gets `-EINVAL`, and so does
+  any other offset, length or flags.
 - **`LUMEN_VFIO_DMA_INFO`**, `_IOR('L', 0x01, struct lumen_vfio_dma_info { u64 phys; u64 size; })`,
   gives the block's physical base and size (`-EINVAL` before the type is
   set). Callers query it before mapping. It is the one Lumen-only call: Linux's no-IOMMU users read
@@ -6705,6 +6713,16 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
     isn't an eventfd gives `-EINVAL`, as on Linux.
   - **On any error nothing changes.** Linux may leave the entries it was
     replacing unbound; Lumen's behaviour is stricter.
+  - **A rebind never touches the hardware table.** Each entry's vector is
+    fixed at boot, so its address and data never change. A rebind on an
+    index that is already on only swaps eventfd bindings, under the
+    interrupt lock:
+    - it validates every descriptor first;
+    - it masks the entries in range, swaps their bindings, and unmasks those
+      with an eventfd;
+    - MSI-X stays on, and entries outside the range are untouched.
+    - Only the first enable programs the table. If that fails, the index
+      stays off, which is the state before the call.
 - **`VFIO_DEVICE_RESET`** gives `-EINVAL`. The kernel does the FLR on
   release, and v1 offers no mid-session reset.
 - **`pread`/`pwrite`**:
@@ -6768,8 +6786,10 @@ Their user leaves are **uncounted device leaves**:
   object. Teardown and fork never touch frame counts for them, and they are
   never on the LRU or in the page cache.
 - **The use reference.** Each VMA holds one on the registry entry, taken at
-  `mmap` and fork. It is dropped only after the VMA's leaves are cleared and
-  the TLB shootdown has finished. So the object, and with it the frames and
+  `mmap` and fork, and when a partial `munmap` or `mprotect` splits a VMA
+  (each piece holds its own). Device VMAs are never merged. A reference is
+  dropped only after its VMA's leaves are cleared and the TLB shootdown has
+  finished. So the object, and with it the frames and
   the device's ownership, outlives every stale TLB entry, even after a fixed
   `mmap` over it or an `munmap`.
 
@@ -6856,7 +6876,7 @@ A `-1` hole stays masked.
   X3b adds the device's interrupt lock to ARCHITECTURE's lock table, above
   the PCI registry's level.
 
-**Disabling** (count 0, a rebind, or release):
+**Disabling** (count 0, or release):
 1. Mask the entries.
 2. Clear Enable.
 3. Unbind the eventfds.
@@ -6997,11 +7017,14 @@ repo marks it so; offered upstream). It changes `tools/lkl/lib/vfio_pci.c`,
   never arrive.
 - **New options for `disk-vfio-pci`:**
   - `-s <bytes> -h <sha256>`: assert the device's capacity and the hash of
-    its whole contents, read with `O_DIRECT` so the page cache can't answer;
+    its whole contents. Each LKL run starts with an empty page cache, so the
+    read reaches the device. `O_DIRECT` isn't used: in no-MMU LKL, pinning
+    user pages doesn't match its unpinning;
   - `-p <path>`: print a file at the handshake, after the data reads and
     before halting LKL (while MSI-X is still on);
-  - `-l <marker>`: loop on `O_DIRECT` reads at rotating offsets, and create
-    `<marker>` after the first completed one;
+  - `-l <marker>`: loop over passes of the whole device, issuing
+    `BLKFLSBUF` before each pass so every pass reads the device again, and
+    create `<marker>` after the first pass's first completed read;
   - `-m`: fail if a BAR mmap fell back to positional I/O.
 - **Notices.** Each modified file gets a dated "Modified for Lumen" notice
   in its header, as GPL-2.0 §2(a) asks, and the patch carries the GPL-2.0
@@ -7038,9 +7061,12 @@ The lane keeps the patch under about 400 lines.
   - the corresponding source: the upstream tarball, the patch, the config
     fragment and the build script.
 - **LGPL, complete.** The binaries are static against glibc, so the release
-  also carries what LGPL-2.1 §6 needs for relinking: `liblkl.a`, the test
-  objects, and the link command. It also names glibc's exact Debian source
-  package and version.
+  also carries:
+  - the LGPL-2.1 text and a notice that glibc is used and under that licence;
+  - glibc's corresponding source (the exact Debian source package's files,
+    from the pinned snapshot);
+  - what §6 needs for relinking: `liblkl.a`, the test objects, and the link
+    command.
 
 #### Harness
 
@@ -7135,13 +7161,17 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
   (`vfio-probe`, built with zig as the other test programs are) checks each
   case:
   - **Plain non-root:** `EACCES` on open.
-  - **Non-root keeping `CAP_DAC_OVERRIDE` and `CAP_SYS_RAWIO`** (through
-    `PR_SET_KEEPCAPS`): `EPERM`.
+  - **Non-root keeping `CAP_DAC_OVERRIDE` and `CAP_SYS_RAWIO`:** `EPERM`.
+    The helper sets `PR_SET_KEEPCAPS`, changes uid, then uses `capset` to
+    make both capabilities effective again (keepcaps only keeps the
+    permitted set).
   - **Root after a `capset` that drops `CAP_SYS_RAWIO`:** `EPERM` at open,
     and on `ioctl`, `mmap`, `pread` and `pwrite` of descriptors opened
     before the drop.
   - **Root holding a BAR mapping:** `EPERM` from `capset` dropping RAWIO,
-    from `setuid(1000)`, and from `clone(CLONE_VM | CLONE_NEWUSER)`.
+    from `setuid(1000)`, from `clone(CLONE_NEWUSER)` with and without
+    `CLONE_VM`, and from mapping a BAR while a `CLONE_VM` thread has dropped
+    RAWIO.
   - **Sandbox:** `/dev/vfio` is absent from a listing, and a direct lookup
     gives `ENOENT`.
   - **`SCM_RIGHTS`:** sending a device descriptor gives `EPERM`.
@@ -7156,8 +7186,10 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
   - A mask written into the MSI-X shadow by `mmap` reads back through
     `pread`, while `passthrough` shows the real table unchanged.
   - `UNSET_CONTAINER` gives `EBUSY` while a forked child still holds a BAR
-    mapping after the parent closed the device, and succeeds once the child
-    exits.
+    mapping after the parent closed the device.
+  - Once the child exits, `UNSET_CONTAINER` is retried until it stops giving
+    `EBUSY` (release is asynchronous); it must then succeed, with
+    `passthrough` showing one more release.
   - A rebind inside `NORESIZE` keeps the other entries, and growing gives
     `EINVAL`.
   - Three open/close cycles leave the same vectors and no `vfio-irq`
