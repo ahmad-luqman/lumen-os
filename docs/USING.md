@@ -746,16 +746,20 @@ LKL runs Linux 6.18 as an ordinary x86-64 program on Lumen. The optional
 Alpine image keeps its four static programs under `/opt/lkl/`. The boot,
 disk and PCI DMA tests need no passthrough device.
 
-With the regular build prerequisites and dependencies installed, use
-`make deps-lkl` to fetch the release once its checksum is pinned. For the
-first build or after editing the patch, use `make lkl-build` instead.
-It needs Docker with Linux amd64 support and the pinned builder digest.
-The case-sensitive source tree stays inside Linux, including on macOS.
+Install the regular build prerequisites and dependencies, including `uv`.
+The lock tool needs Python 3.11 or newer for `tomllib`. The make targets
+use `uv run --frozen python` to select the project's Python (currently 3.12+).
+For a published release, fetch and verify the archive before staging it.
 
 ```bash
+make deps-lkl
 make build iso rootfs-lkl
 uv run --frozen pytest tests/scenarios/test_lkl.py -x
 ```
+
+The scenarios skip if the asset or image is missing or the release tag
+and archive digest in `/opt/lkl/RELEASE` are stale. Run `make rootfs-lkl`
+after changing releases.
 
 Each scenario boots a private copy of `build/alpine-lkl.ext4` with 1 GiB
 of RAM. The disk test creates a fresh 10 MiB ext4 image with a directory
@@ -776,13 +780,32 @@ linux /opt/lkl/lkl-kunit
 `lkl-disk-vfio-pci` is for the later VFIO lane. No-IOMMU passthrough
 requires a trusted driver because a device can DMA anywhere in RAM.
 The opt-in matches a PCI address and vendor/device IDs. Another card of
-the same model in the same slot can match too.
+the same model in the same slot can match too. **Two QEMU NVMe controllers
+can have identical IDs.** Selecting the root controller's BDF then passes
+the ID check and hands the root disk to the driver. Passthrough gives
+the driver direct control of the device, bypassing Lumen's
+`lumen.writable=<serial>` guard. Keep the root on virtio-blk and use a
+disposable NVMe disk.
 
-`python3 tools/lkl/lock.py tag` prints the SHA-256 of the canonical
-`[inputs]` in `tools/lkl.lock`. Update the recorded hashes of changed files
-in `tools/lkl/` before rebuilding. The release at
+### Rebuilding LKL
+
+Use Docker with Linux amd64 support. The case-sensitive source tree stays
+inside Linux, including on macOS. After editing the patch or build inputs,
+refresh the file hashes and build twice to confirm identical SHA-256 values.
+
+```bash
+tag=$(uv run --frozen python tools/lkl/lock.py refresh)
+make lkl-build
+shasum -a 256 "build/lkl/$tag/lkl.tar.gz"
+make lkl-build
+shasum -a 256 "build/lkl/$tag/lkl.tar.gz"
+```
+
+Record the matching digest as `[asset].sha256` in `tools/lkl.lock` **before**
+running `make rootfs-lkl`. Include the pin in the same PR as the input
+changes. `uv run --frozen python tools/lkl/lock.py tag` hashes only
+`[inputs]`, so recording the digest leaves the tag unchanged. The release at
 `build/lkl/<tag>/lkl.tar.gz` includes the Linux archive, patch, configuration,
 build scripts, Debian glibc and libmd sources, licence texts and notices.
 Run `bash relink.sh` from its `relink/` directory with the desired libc and
-the x86-64 toolchain. Recording the published archive's SHA-256 in
-`[asset]` leaves the tag unchanged.
+the x86-64 toolchain.

@@ -1,6 +1,7 @@
 """The pinned Linux Kernel Library runs in a userspace process on Lumen (#732)."""
 
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -13,17 +14,34 @@ from lumen_harness.rootfs import copy_dev_rootfs, debugfs, find_e2fsprogs
 from lumen_harness.shell import PROMPT, run
 
 
+def _check_release(image: Path, identity: str) -> None:
+    # debugfs ls -p emits /inode/mode/uid/gid/name/size/ for each directory entry.
+    rows = (line.split("/") for line in debugfs(image, "ls -p /opt/lkl").splitlines())
+    modes = {row[5]: int(row[2], 8) for row in rows if len(row) > 6}
+    if (
+        not stat.S_ISREG(modes.get("RELEASE", 0))
+        or debugfs(image, "cat /opt/lkl/RELEASE") != identity
+    ):
+        pytest.skip("stale LKL image (run make rootfs-lkl)")
+    for name in ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit"):
+        mode = modes.get(name, 0)
+        assert stat.S_ISREG(mode) and mode & 0o111, f"missing executable /opt/lkl/{name}"
+
+
 @pytest.fixture
 def lkl_disk(tmp_path: Path) -> Path:
-    tag = subprocess.check_output(
-        [sys.executable, REPO_ROOT / "tools/lkl/lock.py", "tag"], text=True
-    ).strip()
+    identity = subprocess.check_output(
+        [sys.executable, REPO_ROOT / "tools/lkl/lock.py", "identity"], text=True
+    )
+    tag, _ = identity.split()
     if not (BUILD_DIR / "lkl" / tag / "lkl.tar.gz").is_file():
         pytest.skip("no LKL asset (run make deps-lkl or make lkl-build, then make rootfs-lkl)")
     image = BUILD_DIR / "alpine-lkl.ext4"
     if not image.is_file():
         pytest.skip("no build/alpine-lkl.ext4 (run make rootfs-lkl)")
-    return copy_dev_rootfs(tmp_path, src=image, name=image.name)
+    disk = copy_dev_rootfs(tmp_path, src=image, name=image.name)
+    _check_release(disk, identity)
+    return disk
 
 
 def _guest(boot, disk: Path) -> Machine:

@@ -27,18 +27,25 @@ lumen_harness_py() {
     fi
 }
 
-stage_alpine() {
+stage_minirootfs() {
     COPYFILE_DISABLE=1 cp -a "$MINIROOTFS/." "$STAGE/"
     rm -f "$STAGE/.version"
     rm -rf "${STAGE:?}/dev" "${STAGE:?}/proc" "${STAGE:?}/tmp"
     mkdir -p "$STAGE/dev" "$STAGE/proc" "$STAGE/tmp"
+}
 
-    lumen_py alpine-lock.py stage --lock "$LOCK" --apk-dir "$APK_DIR" --minirootfs "$MINIROOTFS" "$STAGE" \
-        | sed "s/^/$IMAGE_NAME: /"
-    # After the packages, so none can change them.
+set_mount_modes() {
     chmod 0755 "$STAGE/dev"
     chmod 0555 "$STAGE/proc"
     chmod 1777 "$STAGE/tmp"
+}
+
+stage_alpine() {
+    stage_minirootfs
+    lumen_py alpine-lock.py stage --lock "$LOCK" --apk-dir "$APK_DIR" --minirootfs "$MINIROOTFS" "$STAGE" \
+        | sed "s/^/$IMAGE_NAME: /"
+    # After the packages, so none can change them.
+    set_mount_modes
 
     # Preserve Alpine's hosts/resolver and trust configuration. Scenario fixtures
     # install their test CA and network values in isolated writable image copies.

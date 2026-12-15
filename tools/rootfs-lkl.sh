@@ -11,12 +11,8 @@ require_minirootfs
 tools/ext4-image.sh --check
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/lumen-rootfs-lkl.XXXXXX")
 trap 'chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"' EXIT
-COPYFILE_DISABLE=1 cp -a "$MINIROOTFS/." "$STAGE/"
-rm -f "$STAGE/.version"
-rm -rf "${STAGE:?}"/{dev,proc,tmp}
-mkdir -p "$STAGE/dev" "$STAGE/proc" "$STAGE/tmp" "$STAGE/opt/lkl"
-chmod 0555 "$STAGE/proc"
-chmod 1777 "$STAGE/tmp"
+stage_minirootfs
+set_mount_modes
 lumen_py lkl/lock.py stage "$STAGE/opt/lkl"
 read_image_size
 tools/ext4-image.sh "$STAGE" build/alpine-lkl.ext4 "$IMAGE_NAME" \

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -32,9 +33,9 @@ def test_lkl_lock_fields():
     assert inputs["commit"] == "642b93a78e92460fa95bb9fab0c9ed9565f3173d"
     assert re.fullmatch("[0-9a-f]{64}", inputs["source_sha256"])
     assert inputs["config"] == "defconfig"
-    assert re.fullmatch(r"debian:trixie@sha256:([0-9a-f]{64}|TODO-LEAD)", inputs["builder"])
+    assert re.fullmatch(r"debian:trixie@sha256:[0-9a-f]{64}", inputs["builder"])
     assert re.fullmatch(r"\d{8}T\d{6}Z", inputs["snapshot"])
-    assert asset == "TODO-LEAD" or re.fullmatch("[0-9a-f]{64}", asset)
+    assert re.fullmatch("[0-9a-f]{64}", asset)
     assert inputs["KBUILD_BUILD_TIMESTAMP"] == "Sat Dec 5 16:43:47 UTC 2026"
     assert inputs["SOURCE_DATE_EPOCH"] == "1796489027"
     assert inputs["KBUILD_BUILD_USER"] == "lumen"
@@ -62,7 +63,11 @@ def tools(tmp_path):
 
 def cli(tools: Path, *args, check=True):
     return subprocess.run(
-        [sys.executable, tools / "lkl/lock.py", *args], capture_output=True, text=True, check=check
+        [sys.executable, tools / "lkl/lock.py", *args],
+        cwd=tools.parent,
+        capture_output=True,
+        text=True,
+        check=check,
     )
 
 
@@ -72,6 +77,7 @@ def test_input_only_tag(tools):
     expected = digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
     assert cli(tools, "tag").stdout.strip() == expected
     before = cli(tools, "inputs").stdout
+    assert tomllib.loads(before) == {"inputs": inputs}
     path.write_text(
         path.read_text().split("[asset]")[0] + f'[asset]\nsha256 = "{digest(b"new")}"\n'
     )
@@ -84,10 +90,23 @@ def test_input_only_tag(tools):
 
 
 def test_reject_stale_input(tools):
+    pin = tomllib.loads((tools / "lkl.lock").read_text())
     fragment = tools / "lkl/config.fragment"
     fragment.write_text(fragment.read_text() + "CONFIG_MMU=y\n")
     result = cli(tools, "tag", check=False)
     assert result.returncode != 0 and "stale fragment_sha256" in result.stderr
+    pin["inputs"]["fragment_sha256"] = digest(fragment.read_bytes())
+    assert cli(tools, "refresh").stdout.strip() == lock.tag(pin["inputs"])
+    assert tomllib.loads((tools / "lkl.lock").read_text()) == pin
+
+
+@pytest.mark.parametrize("placeholder", ["TODO-LEAD", "PENDING"])
+def test_reject_placeholder_pin(tools, placeholder):
+    path = tools / "lkl.lock"
+    pin = tomllib.loads(path.read_text())
+    path.write_text(path.read_text().replace(pin["asset"]["sha256"], placeholder))
+    result = cli(tools, "identity", check=False)
+    assert result.returncode != 0 and "invalid asset sha256" in result.stderr
 
 
 def test_docker_uses_pinned_builder(tools, tmp_path, monkeypatch):
@@ -129,9 +148,6 @@ def test_verify_asset_before_install(tmp_path, monkeypatch):
         Path(args[args.index("-o") + 1]).write_bytes(payload)
 
     monkeypatch.setattr(subprocess, "run", curl)
-    with pytest.raises(ValueError, match="TODO-LEAD"):
-        lock.fetch(path, tag, "TODO-LEAD")
-    assert not calls
     path.write_bytes(b"old")
     with pytest.raises(ValueError, match="sha256 mismatch"):
         lock.fetch(path, tag, expected)
@@ -199,8 +215,15 @@ def bundle(tools, release, out, *, check=True):
 
 def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
     out = tmp_path / "lkl.tar.gz"
+    path = tools / "lkl.lock"
+    pin = tomllib.loads(path.read_text())
+    tag = cli(tools, "tag").stdout.strip()
     bundle(tools, release, out)
     original = out.read_bytes()
+    path.write_text(path.read_text().replace(pin["asset"]["sha256"], digest(original)))
+    assert cli(tools, "identity").stdout == f"{tag} {digest(original)}\n"
+    bundle(tools, release, out)
+    assert out.read_bytes() == original
     os.utime(release / "relink/liblkl.a", (1, 1))
     bundle(tools, release, out)
     assert out.read_bytes() == original
@@ -217,6 +240,9 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
         assert read("LGPL-2.1") == b"lesser"
         assert b"glibc under LGPL-2.1" in read("NOTICE")
         assert read("source/linux.tar") == (release / "source/linux.tar").read_bytes()
+        bundled = tomllib.loads(read("source/tools/lkl.lock").decode())
+        assert bundled == {"inputs": pin["inputs"]}
+        assert cli(release / "source/tools", "tag").stdout.strip() == tag
         for package in ("glibc", "libmd"):
             for suffix in ("dsc", "orig.tar.xz", "debian.tar.xz"):
                 name = f"source/{package}/{package}_1.{suffix}"
@@ -225,28 +251,77 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
             assert read("source/tools/lkl/" + name) == (tools / "lkl" / name).read_bytes()
         patch = read("source/tools/lkl/0001-vfio-pci-no-IOMMU-path.patch")
         changes = patch.split(b"diff --git ")[1:]
-        assert len(changes) >= 5
+        assert b"+++ b/tools/lkl/Targets" in patch
+        assert b"+LDLIBS_tests/disk-vfio-pci-y += -lmd" in patch
         for change in changes:
             assert change.split()[0][2:] in read("NOTICE")
-            assert b"+/* Modified for Lumen, 2026-12-15" in change
+            assert re.search(rb"^\+(?:/\*|#) Modified for Lumen, 2026-12-15", change, re.MULTILINE)
         assert read("relink/liblkl.a") == b"archive"
         assert read("relink/tests-common-in.o") == b"common"
         link = read("relink/relink.sh")
         assert b"x86_64-linux-gnu-gcc -static" in link
         assert b"tests-common-in.o liblkl.a" in link and b"-lrt -lpthread" in link
+        assert b"-lmd" in link
         for name in BINS:
             assert read("bin/" + name) == name.encode()
             assert read("relink/" + name[4:] + "-in.o") == name.encode()
     dest = tmp_path / "opt/lkl"
-    lock.stage(out, dest, digest(original))
-    assert sorted(p.name for p in dest.iterdir()) == BINS
-    assert all(os.access(p, os.X_OK) and p.read_text() == p.name for p in dest.iterdir())
+    lock.stage(out, dest, tag, digest(original))
+    assert sorted(p.name for p in dest.iterdir()) == ["RELEASE", *BINS]
+    assert (dest / "RELEASE").read_text() == f"{tag} {digest(original)}\n"
+    for name in BINS:
+        assert os.access(dest / name, os.X_OK) and (dest / name).read_text() == name
 
 
 def test_incomplete_glibc_source_refused(tools, release, tmp_path):
-    (release / "source/glibc/glibc_1.debian.tar.xz").write_bytes(b"bad")
+    source = release / "source/glibc/glibc_1.debian.tar.xz"
+    source.write_bytes(b"X" + source.read_bytes()[1:])
     result = bundle(tools, release, tmp_path / "bad.tar.gz", check=False)
     assert result.returncode != 0 and "bad source file glibc_1.debian.tar.xz" in result.stderr
+
+
+def test_wrong_debian_version_refused(tools, release, tmp_path):
+    dsc = release / "source/glibc/glibc_1.dsc"
+    dsc.write_text(dsc.read_text().replace("Version: 1", "Version: 2"))
+    result = bundle(tools, release, tmp_path / "bad.tar.gz", check=False)
+    assert result.returncode != 0 and "wrong source for glibc=1" in result.stderr
+
+
+def test_stage_cli_checks_pin(tools, release, tmp_path):
+    tag = cli(tools, "tag").stdout.strip()
+    path = tmp_path / "build/lkl" / tag / "lkl.tar.gz"
+    path.parent.mkdir(parents=True)
+    bundle(tools, release, path)
+    dest = tmp_path / "bin"
+    result = cli(tools, "stage", dest, check=False)
+    assert result.returncode != 0 and "sha256 mismatch" in result.stderr
+    assert not dest.exists()
+    pin = tools / "lkl.lock"
+    old = tomllib.loads(pin.read_text())["asset"]["sha256"]
+    pin.write_text(pin.read_text().replace(old, digest(path.read_bytes())))
+    cli(tools, "stage", dest)
+    assert (dest / "RELEASE").read_text() == cli(tools, "identity").stdout
+
+
+def test_stage_uses_verified_descriptor(tmp_path, monkeypatch):
+    path = tmp_path / "lkl.tar.gz"
+    other = tmp_path / "other.tar.gz"
+    for file in (path, other):
+        with tarfile.open(file, "w:gz") as archive:
+            for name in BINS:
+                put(archive, f"bin/{name}", file.name.encode())
+    file_digest = hashlib.file_digest
+
+    def replace_after_hash(data, algorithm):
+        result = file_digest(data, algorithm)
+        other.replace(path)
+        return result
+
+    monkeypatch.setattr(hashlib, "file_digest", replace_after_hash)
+    dest = tmp_path / "bin"
+    lock.stage(path, dest, digest(b"inputs"), digest(path.read_bytes()))
+    assert not other.exists()
+    assert all((dest / name).read_text() == path.name for name in BINS)
 
 
 def test_stage_rejects_corruption_and_symlinks(tmp_path):
@@ -258,7 +333,71 @@ def test_stage_rejects_corruption_and_symlinks(tmp_path):
         link.linkname = "../../unexpected"
         archive.addfile(link)
     with pytest.raises(ValueError, match="sha256 mismatch"):
-        lock.stage(path, dest, digest(b"wrong"))
+        lock.stage(path, dest, digest(b"inputs"), digest(b"wrong"))
     with pytest.raises(ValueError, match="missing regular bin/lkl-boot"):
-        lock.stage(path, dest, digest(path.read_bytes()))
+        lock.stage(path, dest, digest(b"inputs"), digest(path.read_bytes()))
     assert not list(dest.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("status", "fetch_exit", "target", "success"),
+    [
+        (404, 0, "lkl-build", True),
+        (200, 0, "deps-lkl", True),
+        (200, 1, "deps-lkl", False),
+        (503, 0, "", False),
+    ],
+)
+def test_ci_builds_only_unpublished_releases(tmp_path, status, fetch_exit, target, success):
+    workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    step = workflow.split("id: lkl-fetch\n", 1)[1].split("\n      - ", 1)[0]
+    script = textwrap.dedent(step.split("run: |\n", 1)[1])
+    # Run the actual conditional with only shell functions on the search path.
+    stubs = """
+    uv() { echo tag; }
+    curl() { [[ "$*" == *"/releases/tags/tag"* ]] || exit 2; echo "$STATUS"; }
+    make() { echo "$1" >> calls; if [[ "$1" == deps-lkl ]]; then return "$FETCH_EXIT"; fi; }
+    """
+    result = subprocess.run(
+        ["/bin/bash", "-e", "-c", stubs + script],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "STATUS": str(status), "FETCH_EXIT": str(fetch_exit)},
+        check=False,
+    )
+    calls = tmp_path / "calls"
+    assert (calls.read_text().strip() if calls.exists() else "") == target
+    assert (result.returncode == 0) == success
+
+
+def test_image_requires_current_release_and_executables(monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "lkl_scenario", REPO_ROOT / "tests/scenarios/test_lkl.py"
+    )
+    scenario = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scenario)
+    identity = f"{digest(b'inputs')} {digest(b'asset')}\n"
+    modes = dict.fromkeys(BINS, "100755")
+
+    def inspect(image, request):
+        if request == "ls -p /opt/lkl":
+            return "".join(f"/1/{mode}/0/0/{name}/42/\n" for name, mode in modes.items())
+        assert request == "cat /opt/lkl/RELEASE"
+        return identity
+
+    monkeypatch.setattr(scenario, "debugfs", inspect)
+    image = Path("image.ext4")
+    with pytest.raises(pytest.skip.Exception, match="run make rootfs-lkl"):
+        scenario._check_release(image, identity)
+    modes["RELEASE"] = "100644"
+    scenario._check_release(image, identity)
+    for field in identity.split():
+        with pytest.raises(pytest.skip.Exception, match="run make rootfs-lkl"):
+            scenario._check_release(image, identity.replace(field, digest(b"changed")))
+    for name in BINS:
+        del modes[name]
+        with pytest.raises(AssertionError, match=name):
+            scenario._check_release(image, identity)
+        modes[name] = "100644"
+        with pytest.raises(AssertionError, match=name):
+            scenario._check_release(image, identity)
+        modes[name] = "100755"

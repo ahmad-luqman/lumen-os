@@ -488,7 +488,7 @@ vdso-fmt-check:
 test-host: $(VDSO_IMAGE)
 
 # X1 (#732). Docker and the release download are opt-in.
-LKL_LOCK := python3 tools/lkl/lock.py
+LKL_LOCK := uv run --frozen python tools/lkl/lock.py
 .PHONY: deps-lkl lkl-build rootfs-lkl
 deps-lkl: ## Fetch and verify the LKL release pinned in tools/lkl.lock
 	$(LKL_LOCK) fetch

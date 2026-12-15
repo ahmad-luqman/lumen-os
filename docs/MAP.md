@@ -3189,3 +3189,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `tests/harness/test_lkl_lock.py` checks the pin, download and bundle offline.
   `tests/scenarios/test_lkl.py` runs boot, a fresh ext4 disk and the DMA
   KUnit suite on per-test image copies. `tests/features/lkl.toml` lists the exits.
+- For #732, `tools/alpine-image-lib.sh` shares minirootfs preparation with
+  `tools/rootfs-lkl.sh`. `tools/lkl/lock.py` refreshes input hashes and writes
+  the verified tag and digest to `/opt/lkl/RELEASE`. Both scenarios check
+  that marker and all four executables before boot. The scenario shards in
+  `.github/workflows/ci.yml` build locally only for an unpublished release.

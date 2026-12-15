@@ -24,11 +24,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.2
       - id: pin
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(python3 tools/lkl/lock.py tag)
+          tag=$(uv run --frozen python tools/lkl/lock.py tag)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' > "$RUNNER_TEMP/releases"
           if grep -Fxq "$tag" "$RUNNER_TEMP/releases"; then
@@ -63,7 +64,7 @@ jobs:
           rustup toolchain install
           make deps deps-zig build iso rootfs-lkl
           test -s build/alpine-lkl.ext4
-          test -s "build/lkl/$(python3 tools/lkl/lock.py tag)/lkl.tar.gz"
+          test -s "build/lkl/$(uv run --frozen python tools/lkl/lock.py tag)/lkl.tar.gz"
           uv run --frozen pytest tests/harness/test_lkl_lock.py tests/scenarios/test_lkl.py -x
 
   publish:

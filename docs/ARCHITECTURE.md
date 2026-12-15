@@ -7036,15 +7036,17 @@ The lane keeps the patch under about 400 lines.
 - **Where it runs.** A `lkl.yml` workflow runs on pushes to `main` that
   change `tools/lkl/**` or `tools/lkl.lock`, and by hand. It has
   `contents: write` and runs in the pinned builder. If a release with that
-  tag already exists, it does nothing, so the pin-only PR publishes nothing.
+  tag already exists, it does nothing.
 - **What it builds:** `lkl-boot`, `lkl-disk`, `lkl-disk-vfio-pci` and
   `lkl-kunit`.
 - **What it publishes:** a release whose tag is the sha256 of the inputs
   (lock, patch, config fragment), with the binaries plus the source bundle
-  (below). A follow-up commit records the asset's sha256 in the lock.
-- **Bootstrapping X1.** X1's PR runs the same build in CI as an artifact, and
-  its scenario uses that artifact. After merge, the workflow publishes, and
-  a one-line PR pins the hash.
+  (below). Publication follows on `main` after merge.
+- **Pinning the asset.** The lead or CI builds the archive reproducibly.
+  The same PR that changes the inputs records its sha256 in `[asset]`.
+  CI checks the archive against that pin before running the scenarios.
+  A missing release (HTTP 404) permits a local build. A checksum failure
+  fails the job.
 - **Fetching.** `make deps-lkl` fetches the asset and checks its sha256,
   as the other pinned dependencies do (hard rule 7).
 - **Rebuilding locally.** `make lkl-build` rebuilds in the same pinned image
