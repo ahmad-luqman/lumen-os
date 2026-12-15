@@ -807,5 +807,6 @@ changes. `uv run --frozen python tools/lkl/lock.py tag` hashes only
 `[inputs]`, so recording the digest leaves the tag unchanged. The release at
 `build/lkl/<tag>/lkl.tar.gz` includes the Linux archive, patch, configuration,
 build scripts, Debian glibc and libmd sources, licence texts and notices.
-Run `bash relink.sh` from its `relink/` directory with the desired libc and
-the x86-64 toolchain.
+To relink on Debian amd64, install `gcc`, `libc6-dev` and `libmd-dev`.
+Put the desired static libc on the toolchain's search path and run
+`bash relink.sh` from the archive's `relink/` directory.

@@ -3194,3 +3194,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the verified tag and digest to `/opt/lkl/RELEASE`. Both scenarios check
   that marker and all four executables before boot. The scenario shards in
   `.github/workflows/ci.yml` build locally only for an unpublished release.
+- The #732 release job sets `LUMEN_LKL_REQUIRED=1` for both guest scenarios.
+  `tests/scenarios/test_lkl.py` fails on missing or stale inputs in that job
+  and skips them for optional runs. `tests/harness/test_lkl_lock.py` exercises
+  both modes, the fetch CLI and source archive checks offline.

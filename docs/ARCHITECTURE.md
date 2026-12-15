@@ -6978,8 +6978,19 @@ for machine A's checklist.
   derives.
 
 **The patch,** `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0; the
-repo marks it so; offered upstream). It changes `tools/lkl/lib/vfio_pci.c`,
-`posix-host.c`, `arch/lkl/drivers/pci.c` and `tools/lkl/tests/disk-vfio-pci.c`:
+repo marks it so; offered upstream). Its nine files cover the following areas.
+- `tools/lkl/lib/vfio_pci.c` and `posix-host.c` manage the VFIO mappings and
+  RAM reservation. Removal unregisters every BAR and unmaps each mapped
+  region before closing the device.
+- `arch/lkl/include/uapi/asm/host_ops.h` and `arch/lkl/kernel/setup.c` let
+  boot validation and allocation query the same private RAM size, even
+  when the caller copied the host operations table before setup.
+- `arch/lkl/drivers/pci.c`, `pci_test.c` and `arch/lkl/include/asm/dma-mapping.h`
+  implement PCI DMA and test its bounds and failure paths.
+- `tools/lkl/tests/disk-vfio-pci.c` exercises the NVMe device. `tools/lkl/Targets`
+  builds the test only with VFIO support and links libmd upstream.
+
+**Behaviour**
 - **Setup before boot.** A new `lkl_vfio_noiommu_setup(group, bdf, mem)`
   runs before `lkl_start_kernel`. It:
   1. opens the container and the group;
@@ -7030,7 +7041,10 @@ repo marks it so; offered upstream). It changes `tools/lkl/lib/vfio_pci.c`,
   in its header, as GPL-2.0 §2(a) asks, and the patch carries the GPL-2.0
   text alongside it in `tools/lkl/`.
 
-The lane keeps the patch under about 400 lines.
+The patch targets nine files. Boot validation, the host operations contract
+and upstream linking brought the first review revision to about 450 lines
+added and 60 removed. BAR teardown, binary handshake output and failure
+diagnostics bring the scope to about 550 added and 80 removed.
 
 **The build.**
 - **Where it runs.** A `lkl.yml` workflow runs on pushes to `main` that
@@ -7041,7 +7055,8 @@ The lane keeps the patch under about 400 lines.
   `lkl-kunit`.
 - **What it publishes:** a release whose tag is the sha256 of the inputs
   (lock, patch, config fragment), with the binaries plus the source bundle
-  (below). Publication follows on `main` after merge.
+  (below). Publication follows on `main` after merge and requires both
+  guest scenarios to pass.
 - **Pinning the asset.** The lead or CI builds the archive reproducibly.
   The same PR that changes the inputs records its sha256 in `[asset]`.
   CI checks the archive against that pin before running the scenarios.

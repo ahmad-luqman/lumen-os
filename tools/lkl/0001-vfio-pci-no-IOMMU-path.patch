@@ -116,7 +116,7 @@ index f4e969fb8..bf9fb4a39 100644
 +	}
  	pci_bus_add_devices(bus);
 diff --git a/arch/lkl/drivers/pci_test.c b/arch/lkl/drivers/pci_test.c
-index 4d63bacae..93549c02b 100644
+index 4d63bacae..efa4127ed 100644
 --- a/arch/lkl/drivers/pci_test.c
 +++ b/arch/lkl/drivers/pci_test.c
 @@ -1,4 +1,6 @@
@@ -133,16 +133,31 @@ index 4d63bacae..93549c02b 100644
  #include <asm/host_ops.h>
 +#include <asm/dma-mapping.h>
  
-@@ -20,2 +24,3 @@ struct lkl_dma_test_state {
+@@ -20,4 +24,5 @@ struct lkl_dma_test_state {
  	unsigned int map_calls;
 +	unsigned int fail_at;
  	struct lkl_pci_dev *unmapped_dev;
-@@ -36,2 +41,4 @@ static unsigned long long lkl_dma_test_map_page(struct lkl_pci_dev *dev,
+-	unsigned long long unmapped_handle;
++	unsigned long long unmapped_handles[2];
+ 	unsigned long unmapped_size;
+@@ -36,4 +41,6 @@ static unsigned long long lkl_dma_test_map_page(struct lkl_pci_dev *dev,
  	lkl_dma_test_state->map_calls++;
 +	if (lkl_dma_test_state->map_calls == lkl_dma_test_state->fail_at)
 +		return DMA_MAPPING_ERROR;
  
-@@ -55,2 +62,7 @@ static struct lkl_dev_pci_ops lkl_dma_test_pci_ops = {
+-	return LKL_DMA_TEST_HANDLE;
++	return LKL_DMA_TEST_HANDLE + lkl_dma_test_state->map_calls - 1;
+ }
+@@ -44,4 +51,7 @@ static void lkl_dma_test_unmap_page(struct lkl_pci_dev *dev,
+ {
++	unsigned int i = lkl_dma_test_state->unmap_calls;
++
+ 	lkl_dma_test_state->unmapped_dev = dev;
+-	lkl_dma_test_state->unmapped_handle = dma_handle;
++	if (i < ARRAY_SIZE(lkl_dma_test_state->unmapped_handles))
++		lkl_dma_test_state->unmapped_handles[i] = dma_handle;
+ 	lkl_dma_test_state->unmapped_size = size;
+@@ -55,2 +65,7 @@ static struct lkl_dev_pci_ops lkl_dma_test_pci_ops = {
  
 +static struct page *lkl_dma_fail_alloc(gfp_t gfp, unsigned int order)
 +{
@@ -150,11 +165,15 @@ index 4d63bacae..93549c02b 100644
 +}
 +
  static void lkl_dma_alloc_free_test(struct kunit *test)
-@@ -82,2 +94,3 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
+@@ -82,2 +97,3 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
  	page = virt_to_page(cpu_addr);
 +	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(cpu_addr, 0, PAGE_SIZE), NULL);
  	KUNIT_EXPECT_EQ(test, page_count(page), 1);
-@@ -99,2 +112,15 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
+@@ -96,5 +112,18 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
+ 			    (struct lkl_pci_dev *)pdev.sysdata);
+-	KUNIT_EXPECT_EQ(test, state.unmapped_handle, LKL_DMA_TEST_HANDLE);
++	KUNIT_EXPECT_EQ(test, state.unmapped_handles[0], LKL_DMA_TEST_HANDLE);
+ 	KUNIT_EXPECT_EQ(test, state.unmapped_size, PAGE_SIZE);
  
 +	state.fail_at = 2;
 +	cpu_addr = dma_alloc_attrs(&pdev.dev, PAGE_SIZE, &dma_handle,
@@ -170,7 +189,7 @@ index 4d63bacae..93549c02b 100644
 +	KUNIT_EXPECT_EQ(test, state.map_calls, 2);
 +
  out_restore:
-@@ -104,4 +130,50 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
+@@ -104,4 +133,52 @@ static void lkl_dma_alloc_free_test(struct kunit *test)
  
 +static void lkl_dma_boundary_test(struct kunit *test)
 +{
@@ -191,7 +210,7 @@ index 4d63bacae..93549c02b 100644
 +
 +static void lkl_dma_sg_failure_test(struct kunit *test)
 +{
-+	struct lkl_dma_test_state state = { .fail_at = 2 };
++	struct lkl_dma_test_state state = { .fail_at = 3 };
 +	struct lkl_dev_pci_ops *saved = lkl_ops->pci_ops;
 +	struct pci_dev pdev = { .sysdata = &state };
 +	struct scatterlist sg[3];
@@ -206,13 +225,15 @@ index 4d63bacae..93549c02b 100644
 +	pdev.dma_mask = DMA_BIT_MASK(64);
 +	lkl_dma_test_state = &state;
 +	lkl_ops->pci_ops = &lkl_dma_test_pci_ops;
-+	KUNIT_EXPECT_EQ(test, dma_map_sg(&pdev.dev, sg, 3, DMA_TO_DEVICE), 0);
++	KUNIT_EXPECT_EQ(test, dma_map_sg(&pdev.dev, sg, ARRAY_SIZE(sg),
++					 DMA_TO_DEVICE), 0);
 +	lkl_ops->pci_ops = saved;
 +	lkl_dma_test_state = NULL;
 +	__free_page(page);
-+	KUNIT_EXPECT_EQ(test, state.map_calls, 2);
-+	KUNIT_EXPECT_EQ(test, state.unmap_calls, 1);
-+	KUNIT_EXPECT_EQ(test, state.unmapped_handle, LKL_DMA_TEST_HANDLE);
++	KUNIT_EXPECT_EQ(test, state.map_calls, 3);
++	KUNIT_EXPECT_EQ(test, state.unmap_calls, 2);
++	KUNIT_EXPECT_EQ(test, state.unmapped_handles[0], LKL_DMA_TEST_HANDLE);
++	KUNIT_EXPECT_EQ(test, state.unmapped_handles[1], LKL_DMA_TEST_HANDLE + 1);
 +}
 +
  static struct kunit_case lkl_pci_kunit_test_cases[] = {
@@ -234,7 +255,7 @@ index 56a673267..f6bb6f5b8 100644
 +struct page *lkl_dma_alloc_pages(gfp_t gfp, unsigned int order);
  
 diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
-index 0d4887974..e86f4df31 100644
+index 0d4887974..441ad6d7d 100644
 --- a/arch/lkl/include/uapi/asm/host_ops.h
 +++ b/arch/lkl/include/uapi/asm/host_ops.h
 @@ -1 +1,2 @@
@@ -262,16 +283,22 @@ index 0d4887974..e86f4df31 100644
 - * @init_irq - allocate resources for interrupts
 + * @irq_init - zero for INTx, positive if absent, negative on failure
   * @msi_init - allocate resources for MSI/MSI-X interrupts. @irqs contains
-@@ -147,2 +162,3 @@ enum lkl_prot {
+@@ -35,3 +50,4 @@ enum lkl_pci_irq_type {
+  *
+- * @map_page - return the DMA address of pages; vaddr might not be page-aligned
++ * @map_page - return a DMA address (zero is valid) or ~0ULL on failure.
++ *             vaddr might not be page-aligned.
+  * @unmap_page - cleanup DMA region if needed
+@@ -147,2 +163,3 @@ enum lkl_prot {
   * @pci_ops - pointer to PCI host operations
-+ * @bootmem_size - exact preallocated RAM size, or zero for dynamic allocation
++ * @bootmem_size - return the current preallocated RAM size, zero if dynamic
   */
-@@ -208,2 +224,3 @@ struct lkl_host_operations {
+@@ -208,2 +225,3 @@ struct lkl_host_operations {
  	struct lkl_dev_pci_ops *pci_ops;
-+	unsigned long bootmem_size;
++	unsigned long (*bootmem_size)(void);
  };
 diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
-index 57b075200..9c589855e 100644
+index 57b075200..de4c5eba2 100644
 --- a/arch/lkl/kernel/setup.c
 +++ b/arch/lkl/kernel/setup.c
 @@ -1 +1,2 @@
@@ -281,7 +308,7 @@ index 57b075200..9c589855e 100644
  #include <linux/init_task.h>
 +#include <linux/mm.h>
  #include <linux/personality.h>
-@@ -78,2 +80,29 @@ static inline __init void cmd_line_append(const char *fmt, ...)
+@@ -78,4 +80,32 @@ static inline __init void cmd_line_append(const char *fmt, ...)
  
 +/* Mirror early_param("mem") on a scratch copy before starting the CPU.
 + * The last mem= before -- wins, including the built-in command line.
@@ -311,51 +338,58 @@ index 57b075200..9c589855e 100644
 +}
 +
  int __init lkl_start_kernel(const char *fmt, ...)
-@@ -92,2 +121,8 @@ int __init lkl_start_kernel(const char *fmt, ...)
+ {
++	unsigned long reserved = lkl_ops->bootmem_size ? lkl_ops->bootmem_size() : 0;
+ 	int ret;
+@@ -92,2 +122,8 @@ int __init lkl_start_kernel(const char *fmt, ...)
  
-+	if (lkl_ops->bootmem_size) {
++	if (reserved) {
 +		memcpy(cmd_line, boot_command_line, COMMAND_LINE_SIZE);
-+		ret = check_bootmem_size(lkl_ops->bootmem_size);
++		ret = check_bootmem_size(reserved);
 +		if (ret)
 +			return ret;
 +	}
  	memcpy(cmd_line, boot_command_line, COMMAND_LINE_SIZE);
 diff --git a/tools/lkl/Targets b/tools/lkl/Targets
-index fdc6bac4a..8c28345ea 100644
+index fdc6bac4a..6aad708c2 100644
 --- a/tools/lkl/Targets
 +++ b/tools/lkl/Targets
 @@ -1 +1,2 @@
 +# Modified for Lumen, 2026-12-15: link the NVMe test with libmd.
  libs-y += lib/liblkl
-@@ -35,2 +36,3 @@ ifneq ($(LKL_HOST_CONFIG_BSD),y)
+@@ -33,4 +34,5 @@ tests-y := tests/disk
+ tests-y += tests/boot
+-ifneq ($(LKL_HOST_CONFIG_BSD),y)
++ifeq ($(LKL_HOST_CONFIG_VFIO_PCI),y)
  tests-y += tests/disk-vfio-pci
 +LDLIBS_tests/disk-vfio-pci-y += -lmd
  endif
 diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
-index 3e4b0ed39..b48e8a670 100644
+index 3e4b0ed39..d90bf1965 100644
 --- a/tools/lkl/lib/posix-host.c
 +++ b/tools/lkl/lib/posix-host.c
 @@ -1,2 +1,3 @@
  // SPDX-License-Identifier: GPL-2.0-only
 +/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
  #define _GNU_SOURCE
-@@ -453,2 +454,7 @@ static void panic(void)
+@@ -453,2 +454,8 @@ static void panic(void)
  
 +#ifdef LKL_HOST_CONFIG_VFIO_PCI
++extern unsigned long lkl_vfio_ram_size(void);
 +extern void *lkl_vfio_ram(lkl_ulong_t size);
 +extern void lkl_vfio_release_ram(void);
 +#endif
 +
  static void *page_alloc(lkl_ulong_t size)
-@@ -457,2 +463,7 @@ static void *page_alloc(lkl_ulong_t size)
+@@ -457,2 +464,7 @@ static void *page_alloc(lkl_ulong_t size)
  
 +#ifdef LKL_HOST_CONFIG_VFIO_PCI
-+	if (lkl_host_ops.bootmem_size)
++	if (lkl_vfio_ram_size())
 +		return lkl_vfio_ram(size);
 +#endif
 +
  	addr = mmap(NULL, size, PROT_READ | PROT_WRITE,
-@@ -468,2 +479,8 @@ static void page_free(void *addr, lkl_ulong_t size)
+@@ -468,2 +480,8 @@ static void page_free(void *addr, lkl_ulong_t size)
  {
 +#ifdef LKL_HOST_CONFIG_VFIO_PCI
 +	if (addr && addr == lkl_vfio_ram(size)) {
@@ -364,28 +398,38 @@ index 3e4b0ed39..b48e8a670 100644
 +	}
 +#endif
  	munmap((void *)addr, size);
+@@ -628,2 +646,3 @@ struct lkl_host_operations lkl_host_ops = {
+ #ifdef LKL_HOST_CONFIG_VFIO_PCI
++	.bootmem_size = lkl_vfio_ram_size,
+ 	.pci_ops = &vfio_pci_ops,
 diff --git a/tools/lkl/lib/vfio_pci.c b/tools/lkl/lib/vfio_pci.c
-index 49deabd40..ee56c7a03 100644
+index 49deabd40..c0422f62b 100644
 --- a/tools/lkl/lib/vfio_pci.c
 +++ b/tools/lkl/lib/vfio_pci.c
 @@ -1,2 +1,3 @@
  // SPDX-License-Identifier: GPL-2.0
 +/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
  #include <stdlib.h>
-@@ -21,2 +22,96 @@
+@@ -21,2 +22,102 @@
  
 +struct lumen_vfio_dma_info { uint64_t phys, size; };
 +#define LUMEN_VFIO_DMA_INFO _IOR('L', 0x01, struct lumen_vfio_dma_info)
 +
 +static void *mapped_ram;
++static size_t reserved_ram;
 +static struct lumen_vfio_dma_info block;
 +static int container = -1, group_fd_saved = -1;
 +static char pci_name[64];
 +int lkl_vfio_bar_fallback;
 +
++unsigned long lkl_vfio_ram_size(void)
++{
++	return reserved_ram;
++}
++
 +void *lkl_vfio_ram(lkl_ulong_t size)
 +{
-+	return size == lkl_host_ops.bootmem_size ? mapped_ram : NULL;
++	return size == lkl_vfio_ram_size() ? mapped_ram : NULL;
 +}
 +
 +void lkl_vfio_release_ram(void)
@@ -397,7 +441,7 @@ index 49deabd40..ee56c7a03 100644
 +	if (container >= 0)
 +		close(container);
 +	mapped_ram = NULL;
-+	lkl_host_ops.bootmem_size = 0;
++	reserved_ram = 0;
 +	container = group_fd_saved = -1;
 +}
 +
@@ -451,7 +495,7 @@ index 49deabd40..ee56c7a03 100644
 +	if (ram == MAP_FAILED)
 +		goto fail;
 +	mapped_ram = ram;
-+	lkl_host_ops.bootmem_size = mem;
++	reserved_ram = mem;
 +	lkl_vfio_bar_fallback = 0;
 +	snprintf(pci_name, sizeof(pci_name), "vfio-noiommu%u@%s", group, bdf);
 +	return 0;
@@ -469,12 +513,17 @@ index 49deabd40..ee56c7a03 100644
 +}
 +
  struct vfio_pci_msi_vector {
-@@ -51,3 +146,3 @@ struct lkl_pci_dev {
+@@ -27,2 +128,4 @@ struct vfio_pci_msi_vector {
+ struct lkl_pci_dev {
++	struct vfio_pci_resource *resources;
++	int group_fd, container_fd;
+ 	struct lkl_sem *thread_init_sem;
+@@ -51,3 +154,3 @@ struct lkl_pci_dev {
   *
 - * @name - PCI device name (as %x:%x:%x.%x format)
 + * @name - vfio<BDF> for type1 or vfio-noiommu<group>@<BDF> after setup
   * @kernel_ram - the start address of kernel memory needed to be mapped for DMA.
-@@ -83,2 +178,17 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -83,2 +186,17 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  
 +	if (mapped_ram || !strncmp(name, "vfio-noiommu", 12)) {
 +		step = "match no-IOMMU setup";
@@ -492,23 +541,29 @@ index 49deabd40..ee56c7a03 100644
 +	}
 +
  	container_fd = open("/dev/vfio/vfio", O_RDWR);
-@@ -159,2 +269,3 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -159,2 +277,3 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  		 funcn);
 +get_device:
  	step = "get device fd";
-@@ -187,3 +298,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -180,2 +299,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+ 
++	/* The no-IOMMU group and container belong to the RAM reservation. */
++	dev->group_fd = container_fd >= 0 ? group_fd : -1;
++	dev->container_fd = container_fd;
+ 	return dev;
+@@ -187,3 +309,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  		close(container_fd);
 -	if (group_fd >= 0)
 +	if (dev->fd >= 0)
 +		close(dev->fd);
 +	if (group_fd >= 0 && group_fd != group_fd_saved)
  		close(group_fd);
-@@ -302,3 +415,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -302,3 +426,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  	if (dev->device_info.num_irqs <= VFIO_PCI_INTX_IRQ_INDEX)
 -		return 0;
 +		return 1;
  
-@@ -306,9 +419,10 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -306,9 +430,10 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  
 -	if (ioctl(dev->fd, VFIO_DEVICE_GET_IRQ_INFO, &irq) || irq.count != 1)
 -		/*
@@ -526,7 +581,7 @@ index 49deabd40..ee56c7a03 100644
 +	if (!irq.count)
 +		return 1;
  
-@@ -367,4 +481,9 @@ static int vfio_pci_irq_init(struct lkl_pci_dev *dev, int irq)
+@@ -367,4 +492,9 @@ static int vfio_pci_irq_init(struct lkl_pci_dev *dev, int irq)
  {
 +	int ret;
 +
@@ -537,13 +592,53 @@ index 49deabd40..ee56c7a03 100644
 +		dev->irq = 0;
 +	return ret;
  }
-@@ -609,3 +728,4 @@ static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
+@@ -598,10 +728,2 @@ static void vfio_pci_msi_teardown(struct lkl_pci_dev *dev, int type)
+ 
+-static void vfio_pci_remove(struct lkl_pci_dev *dev)
+-{
+-	vfio_pci_stop_msi(dev, 0);
+-	vfio_pci_stop_intx(dev);
+-	close(dev->fd);
+-	free(dev);
+-}
+-
+ static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
+@@ -609,3 +731,4 @@ static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
  {
 -	return (unsigned long long)vaddr - dev->dma_map.vaddr;
 +	return lkl_dma_range(dev->dma_map.vaddr, dev->dma_map.iova,
 +			     dev->dma_map.size, (uintptr_t)vaddr, size);
  }
-@@ -758,4 +878,6 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
+@@ -618,2 +741,4 @@ static void vfio_unmap_page(struct lkl_pci_dev *dev,
+ struct vfio_pci_resource {
++	struct vfio_pci_resource *next;
++	void *iomem;
+ 	struct lkl_pci_dev *dev;
+@@ -624,2 +749,23 @@ struct vfio_pci_resource {
+ 
++static void vfio_pci_remove(struct lkl_pci_dev *dev)
++{
++	struct vfio_pci_resource *bar;
++
++	vfio_pci_stop_msi(dev, 0);
++	vfio_pci_stop_intx(dev);
++	while ((bar = dev->resources)) {
++		dev->resources = bar->next;
++		unregister_iomem(bar->iomem);
++		if (bar->mmap_addr)
++			munmap(bar->mmap_addr, bar->size);
++		free(bar);
++	}
++	close(dev->fd);
++	if (dev->group_fd >= 0)
++		close(dev->group_fd);
++	if (dev->container_fd >= 0)
++		close(dev->container_fd);
++	free(dev);
++}
++
+ static int vfio_pci_read(struct lkl_pci_dev *dev, int where, int size,
+@@ -758,4 +904,6 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
  	 */
 -	if (mmio_addr == MAP_FAILED)
 +	if (mmio_addr == MAP_FAILED) {
@@ -551,8 +646,17 @@ index 49deabd40..ee56c7a03 100644
  		mmio_addr = NULL;
 +	}
  
+@@ -771,4 +919,8 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
+ 		free(resource);
++		return NULL;
+ 	}
+ 
++	resource->iomem = mmio_addr;
++	resource->next = dev->resources;
++	dev->resources = resource;
+ 	return mmio_addr;
 diff --git a/tools/lkl/tests/disk-vfio-pci.c b/tools/lkl/tests/disk-vfio-pci.c
-index bf5b9b7a3..380121461 100644
+index bf5b9b7a3..8e701e2d3 100644
 --- a/tools/lkl/tests/disk-vfio-pci.c
 +++ b/tools/lkl/tests/disk-vfio-pci.c
 @@ -1,3 +1,5 @@
@@ -591,9 +695,9 @@ index bf5b9b7a3..380121461 100644
  static char bootparams[128];
 +#define RAM_MIB 128UL
  
-@@ -97,2 +107,44 @@ static int wait_for_nvme_blkdev(unsigned int *dev)
+@@ -97,2 +107,97 @@ static int wait_for_nvme_blkdev(unsigned int *dev)
  
-+static int read_pass(int fd, uint64_t size, int first)
++static int read_pass(int fd, uint64_t size, uint64_t pass)
 +{
 +	char buffer[64*1024], hex[65];
 +	SHA2_CTX ctx;
@@ -615,7 +719,7 @@ index bf5b9b7a3..380121461 100644
 +				      pos, -err, n ? lkl_strerror(err) : "unexpected EOF");
 +			return -1;
 +		}
-+		if (cla.loop && first && !pos) {
++		if (cla.loop && pass == 1 && !pos) {
 +			int marker = open(cla.loop, O_WRONLY | O_CREAT | O_EXCL, 0600);
 +
 +			if (marker < 0 || close(marker)) {
@@ -630,26 +734,86 @@ index bf5b9b7a3..380121461 100644
 +		pos += n;
 +	}
 +	SHA256End(&ctx, hex);
-+	if (first)
++	if (cla.hash && strcmp(cla.hash, hex)) {
++		lkl_test_logf("pass %" PRIu64 " sha256=%s, expected %s\n",
++			      pass, hex, cla.hash);
++		return -1;
++	}
++	if (pass == 1)
 +		lkl_test_logf("read %" PRIu64 " bytes sha256=%s\n", pos, hex);
-+	return cla.hash && strcmp(cla.hash, hex) ? -1 : 0;
++	return 0;
++}
++
++static int print_handshake(const char *path)
++{
++	char buf[4096];
++	const char *step = "open";
++	int err, fd = open(path, O_RDONLY);
++	ssize_t n, pos;
++
++	if (fd < 0)
++		goto fail;
++	/* Drain the TAP stream before writing the exact bytes to its fd. */
++	step = "flush stdout";
++	errno = 0;
++	if (fflush(stdout) || ferror(stdout))
++		goto fail;
++	for (;;) {
++		step = "read";
++		n = read(fd, buf, sizeof(buf));
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n < 0)
++			goto fail;
++		if (!n)
++			break;
++		step = "write stdout";
++		for (pos = 0; pos < n; ) {
++			ssize_t written = write(STDOUT_FILENO, buf + pos, n - pos);
++
++			if (written < 0 && errno == EINTR)
++				continue;
++			if (!written)
++				errno = EIO;
++			if (written <= 0)
++				goto fail;
++			pos += written;
++		}
++	}
++	if (!close(fd))
++		return TEST_SUCCESS;
++	fd = -1;
++	step = "close";
++fail:
++	err = errno ? errno : EIO;
++	if (fd >= 0)
++		close(fd);
++	lkl_test_logf("%s handshake %s: errno %d (%s)\n", step, path, err, strerror(err));
++	return TEST_FAILURE;
 +}
 +
  static int lkl_test_blkdev(void)
-@@ -100,4 +152,5 @@ static int lkl_test_blkdev(void)
+@@ -100,4 +205,4 @@ static int lkl_test_blkdev(void)
  	char dev_str[] = { "/dev/xxxxxxxx" };
 -	char buffer[64*1024];
 -	uint64_t size, read = 0;
 +	char capacity[32];
-+	uint64_t size;
-+	int first = 1;
++	uint64_t size, pass = 1;
  	unsigned int dev;
-@@ -126,3 +179,3 @@ static int lkl_test_blkdev(void)
+@@ -107,4 +212,6 @@ static int lkl_test_blkdev(void)
+ 	err = wait_for_nvme_blkdev(&dev);
+-	if (err < 0)
++	if (err < 0) {
++		lkl_test_logf("find NVMe disk: errno %d (%s)\n", -err, lkl_strerror(err));
+ 		return TEST_FAILURE;
++	}
+ 
+@@ -126,3 +233,3 @@ static int lkl_test_blkdev(void)
  	if (err < 0) {
 -		lkl_test_logf("BLKGETSIZE64 failed: %s\n", lkl_strerror(fd));
 +		lkl_test_logf("BLKGETSIZE64 failed: %s\n", lkl_strerror(err));
  		lkl_sys_close(fd);
-@@ -131,16 +184,33 @@ static int lkl_test_blkdev(void)
+@@ -131,20 +238,33 @@ static int lkl_test_blkdev(void)
  
 -	while (read < size) {
 -		err = lkl_sys_read(fd, buffer,
@@ -657,48 +821,46 @@ index bf5b9b7a3..380121461 100644
 -		if (err <= 0) {
 -			lkl_test_logf("read failed: %s\n", lkl_strerror(err));
 -			lkl_sys_close(fd);
+-			return TEST_FAILURE;
+-		}
+-		read += err;
 +	snprintf(capacity, sizeof(capacity), "%" PRIu64, size);
-+	err = !size || (cla.size && strcmp(capacity, cla.size)) ||
-+	      (cla.mmap && lkl_vfio_bar_fallback);
-+	while (!err) {
-+		err = read_pass(fd, size, first);
-+		if (err || !cla.loop)
-+			break;
-+		first = 0;
++	if (!size || (cla.size && strcmp(capacity, cla.size))) {
++		lkl_test_logf("capacity %s bytes, expected %s\n", capacity,
++			      cla.size ? cla.size : "a nonempty disk");
++		err = -1;
 +	}
-+	lkl_sys_close(fd);
++	if (cla.mmap && lkl_vfio_bar_fallback) {
++		lkl_test_logf("BAR mmap required, observed positional I/O fallback\n");
++		err = -1;
++	}
++	while (!err) {
++		err = read_pass(fd, size, pass++);
++		if (!cla.loop)
++			break;
+ 	}
+-
+ 	lkl_sys_close(fd);
+-	lkl_test_logf("read %" PRIu64 " bytes\n", read);
 +	if (err)
 +		return TEST_FAILURE;
-+	if (cla.print) {
-+		FILE *file = fopen(cla.print, "r");
-+		char line[512];
++	return cla.print ? print_handshake(cla.print) : TEST_SUCCESS;
++}
 +
-+		if (!file)
- 			return TEST_FAILURE;
-+		while (fgets(line, sizeof(line), file)) {
-+			if (fputs(line, stdout) == EOF) {
-+				err = 1;
-+				break;
-+			}
- 		}
--		read += err;
-+		err |= ferror(file);
-+		if (fclose(file))
-+			err = 1;
-+		if (fflush(stdout) || ferror(stdout) || err)
-+			return TEST_FAILURE;
- 	}
++static int lkl_test_start_kernel(void)
++{
++	int err = lkl_start_kernel("%s", bootparams);
  
--	lkl_sys_close(fd);
--	lkl_test_logf("read %" PRIu64 " bytes\n", read);
--
- 	return TEST_SUCCESS;
-@@ -148,3 +218,3 @@ static int lkl_test_blkdev(void)
+-	return TEST_SUCCESS;
++	if (!err)
++		return TEST_SUCCESS;
++	lkl_test_logf("lkl_start_kernel failed: %d (%s)\n", err, lkl_strerror(err));
++	return TEST_BAILOUT;
+ }
  
 -LKL_TEST_CALL(start_kernel, lkl_start_kernel, 0, bootparams);
-+LKL_TEST_CALL(start_kernel, lkl_start_kernel, 0, "%s", bootparams);
  LKL_TEST_CALL(stop_kernel, lkl_sys_halt, 0);
-@@ -160,20 +230,29 @@ int main(int argc, const char **argv)
+@@ -160,20 +280,29 @@ int main(int argc, const char **argv)
  	int ret;
 +	const char *last = argv[argc - 1];
  

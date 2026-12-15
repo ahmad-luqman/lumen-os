@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from lumen_harness import REPO_ROOT
+from test_ci_config import ci_step
 
 TOOLS = REPO_ROOT / "tools"
 SPEC = importlib.util.spec_from_file_location("lkl_lock", TOOLS / "lkl/lock.py")
@@ -109,6 +110,25 @@ def test_reject_placeholder_pin(tools, placeholder):
     assert result.returncode != 0 and "invalid asset sha256" in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("\n[inputs]", '\n[inputs]\n"gcc.version" = "14"', "unknown input gcc.version"),
+        (
+            'KBUILD_BUILD_VERSION = "1"',
+            "KBUILD_BUILD_VERSION = 1",
+            "input KBUILD_BUILD_VERSION must be a string",
+        ),
+    ],
+    ids=["unknown-key", "non-string"],
+)
+def test_reject_unsupported_input(tools, old, new, message):
+    path = tools / "lkl.lock"
+    path.write_text(path.read_text().replace(old, new))
+    result = cli(tools, "inputs", check=False)
+    assert result.returncode != 0 and message in result.stderr
+
+
 def test_docker_uses_pinned_builder(tools, tmp_path, monkeypatch):
     path = tools / "lkl.lock"
     inputs = tomllib.loads(path.read_text())["inputs"]
@@ -135,27 +155,34 @@ def test_docker_uses_pinned_builder(tools, tmp_path, monkeypatch):
     assert (tmp_path / "build/lkl" / expected / "lkl.tar.gz").read_bytes() == b"built"
 
 
-def test_verify_asset_before_install(tmp_path, monkeypatch):
-    path = tmp_path / "lkl.tar.gz"
-    expected = digest(b"correct")
-    tag = digest(b"inputs")
-    payload = b"corrupt"
-    calls = []
-
-    def curl(args, *, check):
-        assert check and args[0] == "curl"
-        calls.append(args[-1])
-        Path(args[args.index("-o") + 1]).write_bytes(payload)
-
-    monkeypatch.setattr(subprocess, "run", curl)
+def test_verify_asset_before_install(tools, tmp_path, monkeypatch):
+    pin = tools / "lkl.lock"
+    old = tomllib.loads(pin.read_text())["asset"]["sha256"]
+    pin.write_text(pin.read_text().replace(old, digest(b"correct")))
+    tag = cli(tools, "tag").stdout.strip()
+    path = tmp_path / "build/lkl" / tag / "lkl.tar.gz"
+    path.parent.mkdir(parents=True)
+    curl = tmp_path / "curl"
+    curl.write_text(
+        """#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+echo "$3" >> calls
+printf '%s' "$PAYLOAD" > "$2"
+"""
+    )
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("PAYLOAD", "corrupt")
     path.write_bytes(b"old")
-    with pytest.raises(ValueError, match="sha256 mismatch"):
-        lock.fetch(path, tag, expected)
+    result = cli(tools, "fetch", check=False)
+    assert result.returncode != 0 and "sha256 mismatch" in result.stderr
     assert path.read_bytes() == b"old"
-    payload = b"correct"
-    lock.fetch(path, tag, expected)
-    assert path.read_bytes() == payload
-    lock.fetch(path, tag, expected)
+    monkeypatch.setenv("PAYLOAD", "correct")
+    cli(tools, "fetch")
+    assert path.read_bytes() == b"correct"
+    cli(tools, "fetch")
+    calls = (tmp_path / "calls").read_text().splitlines()
     assert (
         calls
         == [f"https://github.com/ahmad-luqman/lumen-os/releases/download/{tag}/lkl.tar.gz"] * 2
@@ -191,7 +218,7 @@ def release(tools, tmp_path):
         folder = src / package
         folder.mkdir()
         (folder / "version").write_text(f"{package}=1")
-        (folder / "copyright").write_text("notices")
+        (folder / "copyright").write_text(f"{package} notices")
         files = []
         for suffix in ("orig.tar.xz", "debian.tar.xz"):
             file = folder / f"{package}_1.{suffix}"
@@ -235,6 +262,8 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
             return archive.extractfile(name).read()
 
         assert read("GPL-2.0") == (tools / "lkl/GPL-2.0").read_bytes()
+        assert read("source/tools/lkl/GPL-2.0") == read("GPL-2.0")
+        assert read("source/kernel.config") == b"kernel"
         assert b"GNU GENERAL PUBLIC LICENSE" in read("GPL-2.0")
         assert read("COPYING") == b"upstream"
         assert read("LGPL-2.1") == b"lesser"
@@ -244,6 +273,7 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
         assert bundled == {"inputs": pin["inputs"]}
         assert cli(release / "source/tools", "tag").stdout.strip() == tag
         for package in ("glibc", "libmd"):
+            assert read(f"source/{package}/copyright") == f"{package} notices".encode()
             for suffix in ("dsc", "orig.tar.xz", "debian.tar.xz"):
                 name = f"source/{package}/{package}_1.{suffix}"
                 assert read(name) == (release / name).read_bytes()
@@ -273,11 +303,19 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
         assert os.access(dest / name, os.X_OK) and (dest / name).read_text() == name
 
 
-def test_incomplete_glibc_source_refused(tools, release, tmp_path):
-    source = release / "source/glibc/glibc_1.debian.tar.xz"
+@pytest.mark.parametrize("package", ["glibc", "libmd"])
+def test_corrupt_debian_source_refused(tools, release, tmp_path, package):
+    source = release / "source" / package / f"{package}_1.debian.tar.xz"
     source.write_bytes(b"X" + source.read_bytes()[1:])
     result = bundle(tools, release, tmp_path / "bad.tar.gz", check=False)
-    assert result.returncode != 0 and "bad source file glibc_1.debian.tar.xz" in result.stderr
+    assert result.returncode != 0 and f"bad source file {source.name}" in result.stderr
+
+
+def test_substituted_linux_tarball_refused(tools, release, tmp_path):
+    with tarfile.open(release / "source/linux.tar", "a") as linux:
+        put(linux, "linux/extra", b"unverified")
+    result = bundle(tools, release, tmp_path / "bad.tar.gz", check=False)
+    assert result.returncode != 0 and "wrong LKL source" in result.stderr
 
 
 def test_wrong_debian_version_refused(tools, release, tmp_path):
@@ -349,8 +387,7 @@ def test_stage_rejects_corruption_and_symlinks(tmp_path):
     ],
 )
 def test_ci_builds_only_unpublished_releases(tmp_path, status, fetch_exit, target, success):
-    workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
-    step = workflow.split("id: lkl-fetch\n", 1)[1].split("\n      - ", 1)[0]
+    step = ci_step("id: lkl-fetch\n", "ci")
     script = textwrap.dedent(step.split("run: |\n", 1)[1])
     # Run the actual conditional with only shell functions on the search path.
     stubs = """
@@ -369,35 +406,57 @@ def test_ci_builds_only_unpublished_releases(tmp_path, status, fetch_exit, targe
     assert (result.returncode == 0) == success
 
 
-def test_image_requires_current_release_and_executables(monkeypatch):
+@pytest.mark.parametrize("required", [False, True])
+def test_image_requires_current_release_and_executables(tmp_path, monkeypatch, required):
     spec = importlib.util.spec_from_file_location(
         "lkl_scenario", REPO_ROOT / "tests/scenarios/test_lkl.py"
     )
     scenario = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(scenario)
-    identity = f"{digest(b'inputs')} {digest(b'asset')}\n"
+    if required:
+        monkeypatch.setenv("LUMEN_LKL_REQUIRED", "1")
+        unavailable = pytest.fail.Exception
+    else:
+        monkeypatch.delenv("LUMEN_LKL_REQUIRED", raising=False)
+        unavailable = pytest.skip.Exception
+    identity = cli(TOOLS, "identity").stdout
+    tag, _ = identity.split()
+    monkeypatch.setattr(scenario, "BUILD_DIR", tmp_path)
+    monkeypatch.setattr(scenario, "copy_dev_rootfs", lambda tmp_path, src, name: src)
+    prepare = scenario.lkl_disk.__wrapped__
+    with pytest.raises(unavailable, match="run make deps-lkl"):
+        prepare(tmp_path)
+    asset = tmp_path / "lkl" / tag / "lkl.tar.gz"
+    asset.parent.mkdir(parents=True)
+    asset.touch()
+    with pytest.raises(unavailable, match="run make rootfs-lkl"):
+        prepare(tmp_path)
+    image = tmp_path / "alpine-lkl.ext4"
+    image.touch()
     modes = dict.fromkeys(BINS, "100755")
+    marker = identity
 
     def inspect(image, request):
         if request == "ls -p /opt/lkl":
             return "".join(f"/1/{mode}/0/0/{name}/42/\n" for name, mode in modes.items())
         assert request == "cat /opt/lkl/RELEASE"
-        return identity
+        return marker
 
     monkeypatch.setattr(scenario, "debugfs", inspect)
-    image = Path("image.ext4")
-    with pytest.raises(pytest.skip.Exception, match="run make rootfs-lkl"):
-        scenario._check_release(image, identity)
+    with pytest.raises(unavailable, match="run make rootfs-lkl"):
+        prepare(tmp_path)
     modes["RELEASE"] = "100644"
-    scenario._check_release(image, identity)
+    assert prepare(tmp_path) == image
     for field in identity.split():
-        with pytest.raises(pytest.skip.Exception, match="run make rootfs-lkl"):
-            scenario._check_release(image, identity.replace(field, digest(b"changed")))
+        marker = identity.replace(field, digest(b"changed"))
+        with pytest.raises(unavailable, match="run make rootfs-lkl"):
+            prepare(tmp_path)
+    marker = identity
     for name in BINS:
         del modes[name]
         with pytest.raises(AssertionError, match=name):
-            scenario._check_release(image, identity)
+            prepare(tmp_path)
         modes[name] = "100644"
         with pytest.raises(AssertionError, match=name):
-            scenario._check_release(image, identity)
+            prepare(tmp_path)
         modes[name] = "100755"

@@ -65,7 +65,18 @@ jobs:
           make deps deps-zig build iso rootfs-lkl
           test -s build/alpine-lkl.ext4
           test -s "build/lkl/$(uv run --frozen python tools/lkl/lock.py tag)/lkl.tar.gz"
-          uv run --frozen pytest tests/harness/test_lkl_lock.py tests/scenarios/test_lkl.py -x
+          uv run --frozen pytest tests/harness/test_lkl_lock.py -x
+          LUMEN_LKL_REQUIRED=1 uv run --frozen pytest -x --junitxml=build/lkl-guests.xml \
+            tests/scenarios/test_lkl.py::test_lkl_boot_and_disk \
+            tests/scenarios/test_lkl.py::test_lkl_pci_kunit
+          uv run --frozen python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("build/lkl-guests.xml").findall(".//testcase")
+          passed = {case.get("name") for case in cases
+                    if not any(case.find(tag) is not None for tag in ("skipped", "error", "failure"))}
+          if passed != {"test_lkl_boot_and_disk", "test_lkl_pci_kunit"}:
+              raise SystemExit(f"Both LKL guest scenarios must pass, got {sorted(passed)}")
+          PY
 
   publish:
     needs: [build, scenarios]

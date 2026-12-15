@@ -1,5 +1,6 @@
 """The pinned Linux Kernel Library runs in a userspace process on Lumen (#732)."""
 
+import os
 import re
 import stat
 import subprocess
@@ -14,6 +15,12 @@ from lumen_harness.rootfs import copy_dev_rootfs, debugfs, find_e2fsprogs
 from lumen_harness.shell import PROMPT, run
 
 
+def _unavailable(reason: str) -> None:
+    if os.environ.get("LUMEN_LKL_REQUIRED") == "1":
+        pytest.fail(reason)
+    pytest.skip(reason)
+
+
 def _check_release(image: Path, identity: str) -> None:
     # debugfs ls -p emits /inode/mode/uid/gid/name/size/ for each directory entry.
     rows = (line.split("/") for line in debugfs(image, "ls -p /opt/lkl").splitlines())
@@ -22,7 +29,7 @@ def _check_release(image: Path, identity: str) -> None:
         not stat.S_ISREG(modes.get("RELEASE", 0))
         or debugfs(image, "cat /opt/lkl/RELEASE") != identity
     ):
-        pytest.skip("stale LKL image (run make rootfs-lkl)")
+        _unavailable("stale LKL image (run make rootfs-lkl)")
     for name in ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit"):
         mode = modes.get(name, 0)
         assert stat.S_ISREG(mode) and mode & 0o111, f"missing executable /opt/lkl/{name}"
@@ -35,10 +42,10 @@ def lkl_disk(tmp_path: Path) -> Path:
     )
     tag, _ = identity.split()
     if not (BUILD_DIR / "lkl" / tag / "lkl.tar.gz").is_file():
-        pytest.skip("no LKL asset (run make deps-lkl or make lkl-build, then make rootfs-lkl)")
+        _unavailable("no LKL asset (run make deps-lkl or make lkl-build, then make rootfs-lkl)")
     image = BUILD_DIR / "alpine-lkl.ext4"
     if not image.is_file():
-        pytest.skip("no build/alpine-lkl.ext4 (run make rootfs-lkl)")
+        _unavailable("no build/alpine-lkl.ext4 (run make rootfs-lkl)")
     disk = copy_dev_rootfs(tmp_path, src=image, name=image.name)
     _check_release(disk, identity)
     return disk

@@ -56,12 +56,7 @@ def refresh() -> None:
 def load(*, require_asset: bool = True) -> tuple[dict[str, str], str]:
     lock = tomllib.loads(LOCK.read_text())
     inputs = lock["inputs"]
-    # The corresponding-source bundle can rebuild itself with [inputs] alone.
-    asset = lock.get("asset", {}).get("sha256", "")
-    for key, name in FILES.items():
-        if inputs[key + "_sha256"] != sha256(HERE / name):
-            raise ValueError(f"stale {key}_sha256 for {name} in {LOCK}")
-    for key, pattern in {
+    patterns = {
         "commit": "[a-f0-9]{40}",
         "source_sha256": "[a-f0-9]{64}",
         "builder": r"debian:trixie@sha256:[a-f0-9]{64}",
@@ -72,12 +67,29 @@ def load(*, require_asset: bool = True) -> tuple[dict[str, str], str]:
         "KBUILD_BUILD_TIMESTAMP": ".+",
         "KBUILD_BUILD_USER": ".+",
         "KBUILD_BUILD_HOST": ".+",
-    }.items():
+    }
+    if not isinstance(inputs, dict):
+        raise TypeError(f"expected [inputs] in {LOCK}")
+    unknown = inputs.keys() - patterns.keys() - {f"{key}_sha256" for key in FILES}
+    if unknown:
+        raise ValueError(f"unknown input {min(unknown)} in {LOCK}")
+    for key, value in inputs.items():
+        if not isinstance(value, str):
+            raise TypeError(f"input {key} must be a string in {LOCK}")
+    for key, name in FILES.items():
+        if inputs[key + "_sha256"] != sha256(HERE / name):
+            raise ValueError(f"stale {key}_sha256 for {name} in {LOCK}")
+    for key, pattern in patterns.items():
         if not re.fullmatch(pattern, inputs[key]):
             raise ValueError(f"invalid {key} in {LOCK}")
-    if (require_asset or "asset" in lock) and not re.fullmatch("[a-f0-9]{64}", asset):
+    # The corresponding-source bundle can rebuild itself with [inputs] alone.
+    section = lock.get("asset", {})
+    asset = section.get("sha256") if isinstance(section, dict) else None
+    if (require_asset or "asset" in lock) and (
+        not isinstance(asset, str) or not re.fullmatch("[a-f0-9]{64}", asset)
+    ):
         raise ValueError(f"invalid asset sha256 in {LOCK}")
-    return inputs, asset
+    return inputs, asset or ""
 
 
 def fetch(path: Path, release: str, expected: str) -> None:
@@ -187,5 +199,12 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as exc:
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        tarfile.TarError,
+        subprocess.CalledProcessError,
+    ) as exc:
         raise SystemExit(f"lkl: {exc}") from exc
