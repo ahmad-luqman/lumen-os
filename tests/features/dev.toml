@@ -140,12 +140,13 @@ tests = [
 ]
 
 [[feature]]
-name = "VFIO no-IOMMU nodes (#735) require initial-namespace RAWIO, root and an unsandboxed caller. Device mappings pin authority across shared address spaces. Exec closes descriptions and SCM_RIGHTS refuses them. The probe checks DMA and BAR mappings, filtered config, MSI-X shadows, mask counts and last-mapping release. Host tests check atomic rebind and rollback. Kernel tests check SET_IOMMU serialization and delivery to the old eventfd after a failed MSI-X unmask."
+name = "VFIO no-IOMMU nodes (#735) require initial-namespace RAWIO, root and an unsandboxed caller. Device mappings pin authority across shared address spaces. Exec closes descriptions and SCM_RIGHTS refuses them. The probe checks DMA and BAR mappings, filtered config, MSI-X shadows, mask counts and last-mapping release. Host tests check atomic rebind and rollback. Kernel tests check serialization of SET_IOMMU and MSI-X shadow accesses, plus delivery to the old eventfd after a failed MSI-X unmask."
 milestone = "M12"
 tests = [
     "cargo:lumen-vfio",
     "cargo:lumen-eventfd",
     "ktest:lumen_kernel::vfs::vfio::*",
+    "ktest:lumen_kernel::pci::passthrough::msix_shadow_read_waits_for_write",
     "ktest:lumen_kernel::pci::passthrough::pending_interrupts_follow_rebind",
     "ktest:lumen_kernel::linux::sandbox::sandbox_setup_denies_vfio",
     "scenario:test_lkl::test_vfio_access_control",

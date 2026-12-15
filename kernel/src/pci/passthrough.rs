@@ -928,10 +928,14 @@ impl Group {
                 start
             }
         };
-        let shadow = SpinLock::new(shadow);
+        let shadow = Shadow {
+            frame: SpinLock::new(shadow),
+            #[cfg(feature = "ktest")]
+            probe: None,
+        };
         // SAFETY: open is exclusive through the previous release and shootdown.
         // All shadow pages are allocator RAM covered by the direct map.
-        unsafe { mm::phys_to_virt(shadow.lock().start()).as_mut_ptr::<u8>().write_bytes(0, shadow_len as usize) };
+        unsafe { mm::phys_to_virt(shadow.frame.lock().start()).as_mut_ptr::<u8>().write_bytes(0, shadow_len as usize) };
         let apic = u8::try_from(crate::smp::online_lapic_id(0).ok_or(errno::EIO)?).map_err(|_| errno::EIO)?;
         let session = Arc::new(Session {
             group,
@@ -1069,10 +1073,16 @@ struct Interrupts {
     filter: ConfigFilter,
 }
 
+struct Shadow {
+    frame: SpinLock<PhysFrame>,
+    #[cfg(feature = "ktest")]
+    probe: Option<ShadowProbe>,
+}
+
 struct Session {
     group: usize,
     hw: Hardware<'static>,
-    shadow: SpinLock<PhysFrame>,
+    shadow: Shadow,
     messages: [msix::Message; VECTORS],
     update: SleepMutex<()>,
     irq: SpinLock<Interrupts>,
@@ -1304,7 +1314,8 @@ impl Device {
     /// page of every table and pending-bit entry.
     pub fn page(&self, pos: u64) -> Option<(PhysFrame, bool)> {
         let (bar, off) = abi::Region::access(self.bars(), pos, abi::PAGE, true)?;
-        let shadow = abi::shadow_offset(self.0.hw.msix, bar, off).map(|delta| self.0.shadow.lock().as_u64() + delta);
+        let shadow =
+            abi::shadow_offset(self.0.hw.msix, bar, off).map(|delta| self.0.shadow.frame.lock().as_u64() + delta);
         let Some(Bar::Memory { phys, .. }) = self.bars()[bar as usize] else { return None };
         Some((PhysFrame::from_u64(shadow.unwrap_or(phys + off))?, shadow.is_some()))
     }
@@ -1348,19 +1359,25 @@ impl Device {
             self.0.irq.lock().filter = filter;
             return Ok(());
         }
-        self.transfer_bar(index, off, bytes, write)?;
+        self.0.hw.transfer_bar(&self.0.shadow, index, off, bytes, write)?;
         if write { Ok(()) } else { copy_out(bytes) }
     }
+}
 
-    fn transfer_bar(&self, index: u32, off: u64, bytes: &mut [u8], write: bool) -> Result<(), u32> {
-        let addr = self.0.hw.info.addr;
+impl Hardware<'_> {
+    fn transfer_bar(&self, shadow: &Shadow, index: u32, off: u64, bytes: &mut [u8], write: bool) -> Result<(), u32> {
+        let addr = self.info.addr;
         let len = bytes.len() as u64;
         // As for shared page-cache RAM, serialize all kernel accesses.
         // Ring-3 loads and stores through a mapping remain ordinary memory.
-        let shadow;
-        let at = if let Some(delta) = abi::shadow_offset(self.0.hw.msix, index, off) {
-            shadow = self.0.shadow.lock();
-            let phys = shadow.as_u64() + delta;
+        let frame;
+        let at = if let Some(delta) = abi::shadow_offset(self.msix, index, off) {
+            frame = shadow.frame.lock();
+            let phys = frame.as_u64() + delta;
+            #[cfg(feature = "ktest")]
+            if write && let Some(probe) = &shadow.probe {
+                probe.park_writer(&shadow.frame);
+            }
             mm::phys_to_virt(lumen_mm::PhysAddr::new(phys).ok_or(errno::EIO)?)
         } else {
             let bar = mapped_bar(addr, index as usize).map_err(|_| errno::EIO)?;
@@ -1390,6 +1407,72 @@ impl Device {
         Ok(())
     }
 }
+
+#[cfg(feature = "ktest")]
+#[derive(Default)]
+struct ShadowProbe {
+    parked: AtomicBool,
+    read_done: AtomicBool,
+    reader_excluded: AtomicBool,
+}
+
+#[cfg(feature = "ktest")]
+impl ShadowProbe {
+    fn park_writer(&self, frame: &SpinLock<PhysFrame>) {
+        self.parked.store(true, Ordering::Release);
+        // This fresh lock has only one possible waiter. If the guard was
+        // dropped after address lookup, let the read finish before writing
+        // even in that broken case, so the test itself never races on RAM.
+        while frame.waits_started() == 0 && !self.read_done.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        // Snapshot exclusion before letting the writer finish and unlock.
+        self.reader_excluded.store(!self.read_done.load(Ordering::Acquire), Ordering::Release);
+    }
+}
+
+crate::ktest!(
+    fn msix_shadow_read_waits_for_write() {
+        use crate::{kassert, kassert_eq};
+        let (d, mut e) = fake_config();
+        let hw = Hardware::inspect(&d, &mut e).map_err(|_| "inspect")?;
+        let (bar, off, _) = abi::shadow_regions(hw.msix)[0];
+        let bar = u32::from(bar);
+        let page = DmaRun::cpu_alloc(1).map_err(|_| "shadow page")?;
+        let shadow = Shadow {
+            frame: SpinLock::new(PhysFrame::from_u64(page.phys()).ok_or("frame")?),
+            probe: Some(ShadowProbe::default()),
+        };
+        let probe = shadow.probe.as_ref().unwrap();
+        let other = (0..crate::arch::MAX_CPUS)
+            .find(|&cpu| cpu != crate::arch::cpu_index() && sched::running_on(cpu))
+            .ok_or("need a second CPU")?;
+        let mut value = 0xfee0_1000u32.to_le_bytes();
+        let mut bytes = [0; 4];
+        let mut read = None;
+        let written = sched::scope(|scope| {
+            scope.spawn_on(other, "shadow-reader", || {
+                while !probe.parked.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+                read = Some(hw.transfer_bar(&shadow, bar, off, &mut bytes, false));
+                probe.read_done.store(true, Ordering::Release);
+            })?;
+            let result = hw.transfer_bar(&shadow, bar, off, &mut value, true);
+            // If the write skipped the hook, still join the reader and fail
+            // the exclusion assertion instead of leaving the reader spinning.
+            probe.parked.store(true, Ordering::Release);
+            Ok::<_, sched::SpawnError>(result)
+        })
+        .map_err(|_| "scope")?
+        .map_err(|_| "spawn reader")?;
+        kassert!(probe.reader_excluded.load(Ordering::Acquire));
+        kassert_eq!(written, Ok(()));
+        kassert_eq!(read, Some(Ok(())));
+        kassert_eq!(bytes, value);
+        Ok(())
+    }
+);
 
 /// The whole real table is inside a permanently mapped memory BAR.
 struct Table<'a> {
