@@ -174,6 +174,20 @@ fn configure_eth_reports_route_capacity_error() {
     assert_eq!(s.eth_default_router(), Some(Ipv4Address::new(10, 0, 0, 3)));
 }
 #[test]
+fn pause_removes_default_route_and_cached_gateway() {
+    let mut s = stack();
+    eth(&mut s, 0);
+    let gateway = Some(Ipv4Address::new(10, 0, 0, 2));
+    s.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 1), 24)), gateway).unwrap();
+    assert_eq!(s.gateway, gateway);
+    assert_eq!(s.eth_default_router(), gateway);
+    let generation = s.address_generation();
+    s.pause_eth(Instant::from_secs(1));
+    assert_eq!(s.address_generation(), generation + 1);
+    assert_eq!(s.gateway, None);
+    assert_eq!(s.eth_default_router(), None);
+}
+#[test]
 fn time_wait_deadline_is_poll_at_and_bind_expires_without_poll() {
     // Linux v6.12 net/ipv4/inet_timewait_sock.c, inet_twsk_alloc:205-206
     // preserves creator reuse flags; expiry releases the reservation.
@@ -511,6 +525,15 @@ fn keepalive_counts_transmissions_and_retuning_preserves_armed_probe_time() {
 }
 #[test]
 fn failed_dhcp_configuration_is_retained_for_retry() {
+    check_route_retry(false);
+}
+
+#[test]
+fn expired_dhcp_candidate_is_not_installed_on_retry() {
+    check_route_retry(true);
+}
+
+fn check_route_retry(expires: bool) {
     let mut s = stack();
     s.attach_eth(
         TestDevice { frames: 0, received: 0, ready: true, last: [0; ETH_FRAME_MAX], last_len: 0 },
@@ -543,6 +566,7 @@ fn failed_dhcp_configuration_is_retained_for_retry() {
     // egress request and must still preserve the 1 s DHCP retry deadline.
     s.eth.as_mut().unwrap().device.ready = false;
     let t_fail = Instant::from_secs(2);
+    s.pending_expiry = Some(t_fail + Duration::from_secs(if expires { 1 } else { 2 }));
     let failed = s.poll_round(t_fail);
     assert_eq!(s.pending_lease, Some(event));
     assert_eq!(failed.lease, Some(Err(NetError::NoBufs)));
@@ -557,6 +581,13 @@ fn failed_dhcp_configuration_is_retained_for_retry() {
     let retried = s.poll_round(expected_retry);
     assert_eq!(s.pending_lease, None);
     assert_eq!(s.dhcp_retry_at, None);
+    if expires {
+        assert_eq!(retried.lease, None);
+        assert_eq!(s.iface_addr(IfaceId::Eth0, false), None);
+        assert_eq!(s.eth_default_router(), None);
+        assert_eq!(s.lease_expiry(), None);
+        return;
+    }
     assert_eq!(retried.lease, Some(Ok(event)));
     assert_eq!(s.iface_addr(IfaceId::Eth0, false), Some(IpAddress::v4(10, 0, 0, 1)));
     assert_eq!(s.eth_default_router(), Some(Ipv4Address::new(10, 0, 0, 2)));
@@ -998,6 +1029,13 @@ fn dhcp_socket_is_excluded_from_socket_count_but_keeps_slot_cap() {
 
 #[test]
 fn dhcp_wire_lease_sets_address_route_and_dns_and_expiry_clears_them() {
+    wire_lease(false);
+}
+#[test]
+fn rejected_ack_cancels_route_retry() {
+    wire_lease(true);
+}
+fn wire_lease(reject: bool) {
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::wire::{
         DhcpMessageType, DhcpPacket, DhcpRepr, EthernetFrame, EthernetProtocol, EthernetRepr, IpProtocol, Ipv4Packet,
@@ -1027,7 +1065,7 @@ fn dhcp_wire_lease_sets_address_route_and_dns_and_expiry_clears_them() {
             Ok(f(&mut self.last_tx[..len]))
         }
     }
-    fn build_reply(xid: u32, kind: DhcpMessageType) -> alloc::vec::Vec<u8> {
+    fn build_reply(xid: u32, kind: DhcpMessageType, router: u8) -> alloc::vec::Vec<u8> {
         let mut dhcp = DhcpRepr {
             message_type: kind,
             transaction_id: xid,
@@ -1036,7 +1074,7 @@ fn dhcp_wire_lease_sets_address_route_and_dns_and_expiry_clears_them() {
             client_ip: Ipv4Address::UNSPECIFIED,
             your_ip: Ipv4Address::new(10, 0, 2, 15),
             server_ip: Ipv4Address::new(10, 0, 2, 2),
-            router: Some(Ipv4Address::new(10, 0, 2, 2)),
+            router: Some(Ipv4Address::new(10, 0, 2, router)),
             subnet_mask: Some(Ipv4Address::new(255, 255, 255, 0)),
             relay_agent_ip: Ipv4Address::UNSPECIFIED,
             broadcast: true,
@@ -1096,13 +1134,35 @@ fn dhcp_wire_lease_sets_address_route_and_dns_and_expiry_clears_them() {
     let xid = u32::from_be_bytes(tx[46..50].try_into().unwrap());
 
     // Deliver DHCPOFFER -> client transmits DHCPREQUEST.
-    s.eth.as_mut().unwrap().device.rx = Some(build_reply(xid, DhcpMessageType::Offer));
+    s.eth.as_mut().unwrap().device.rx = Some(build_reply(xid, DhcpMessageType::Offer, 2));
     let r2 = s.poll_round(Instant::from_secs(2));
     assert_eq!(r2.lease, None);
 
     // Deliver DHCPACK -> lease configured with 10.0.2.15/24, router 10.0.2.2, DNS 10.0.2.3.
     let t3 = Instant::from_secs(3);
-    s.eth.as_mut().unwrap().device.rx = Some(build_reply(xid, DhcpMessageType::Ack));
+    s.eth.as_mut().unwrap().device.rx = Some(build_reply(xid, DhcpMessageType::Ack, 2));
+    if reject {
+        s.interfaces[1].as_mut().unwrap().iface.routes_mut().update(|r| {
+            for n in [1, 2] {
+                r.push(smoltcp::iface::Route {
+                    cidr: IpCidr::new(IpAddress::v4(192, 0, n, 0), 24),
+                    via_router: IpAddress::v4(10, 0, 2, 2),
+                    preferred_until: None,
+                    expires_at: None,
+                })
+                .unwrap();
+            }
+        });
+        assert_eq!(s.poll_round(t3).lease, Some(Err(NetError::NoBufs)));
+        s.eth.as_mut().unwrap().device.rx = Some(build_reply(xid, DhcpMessageType::Ack, 15));
+        assert_eq!(s.poll_round(Instant::from_millis(3500)).lease, None);
+        assert_eq!(s.bad_leases(), 1);
+        s.interfaces[1].as_mut().unwrap().iface.routes_mut().update(|r| r.clear());
+        assert_eq!(s.poll_round(Instant::from_secs(4)).lease, None);
+        assert!(s.interface_addresses(IfaceId::Eth0).is_empty());
+        assert_eq!(s.dhcp_retry_at, None);
+        return;
+    }
     let r3 = s.poll_round(t3);
     assert_eq!(
         r3.lease,

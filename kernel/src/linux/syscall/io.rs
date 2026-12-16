@@ -47,6 +47,9 @@ fn nonnegative(offset: u64) -> Result<u64, u32> {
 fn positional_file(fd: Fd) -> Result<IoFile, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
+    // Linux 6.18 fs/open.c:do_dentry_open clears only FMODE_LSEEK
+    // for missing llseek. drivers/net/tun.c:tun_chr_open and tun_fops
+    // retain FMODE_PREAD/PWRITE. Both iterators ignore the input offset.
     if file.inode().is_tty()
         || matches!(file.inode().inode_type(), InodeType::Fifo | InodeType::Socket)
         || (file.inode().inode_type() == InodeType::Anon && !file.is_vfio())
@@ -92,6 +95,9 @@ fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = file?;
     file.require_readable().map_err(vfs)?;
+    if let Some(tun) = file.tun() {
+        return tun.transfer(buf.addr(), count, false, false, file.is_nonblock(), pos);
+    }
     // Linux v6.12 `fs/nsfs.c`: `nsfs` has no `llseek`, so `do_dentry_open`
     // clears only `FMODE_LSEEK` and keeps `FMODE_PREAD`; `vfs_read` then
     // rejects `nsfs` via `!FMODE_CAN_READ` (`-EINVAL`) rather than `-ESPIPE`.
@@ -165,6 +171,9 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
         return Err(errno::ESPIPE);
     }
     file.require_writable().map_err(vfs)?;
+    if let Some(tun) = file.tun() {
+        return tun.transfer(buf.addr(), count, false, true, file.is_nonblock(), pos);
+    }
     let limit = transfer_len(buf, pos, count, write_cap(&**file.inode()))?;
     let append = file.status_flags() & OpenFlags::O_APPEND != 0;
     if limit == 0 && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount {
@@ -1713,6 +1722,9 @@ fn positional_vector_file(file: &IoFile, iov: UserPtr, iovcnt: u64, pos: u64, wr
     }
     if file.is_nsfs() {
         return Err(errno::EINVAL);
+    }
+    if let Some(tun) = file.tun() {
+        return tun.transfer(iov.addr(), iovcnt, true, write, file.is_nonblock(), pos);
     }
     let spans = super::copy_iovecs(iov.addr(), iovcnt)?;
     let planned: u64 = spans.iter().map(|span| span.len).sum();

@@ -16,6 +16,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/features/net.toml`).
 - `crates/lumen-net` (#459 PR 2, M9): Linux TCP/UDP semantics over the
   pinned smoltcp, with separate loopback and Ethernet interfaces/socket sets.
+  #745 T1 adds `tun.rs` for the x86-64 TAP ABI, validated `Mac`, frame
+  limits, fixed FIFOs and counters. `lease.rs` validates static and DHCP addresses.
+  `stack/link.rs` owns Ethernet suspension, address generations, DHCP
+  isolation, validation before egress and installed lease expiry.
+  `stack/outgoing.rs` owns the Ethernet UDP queues, including empty datagrams,
+  policy and broadcast rechecks, staging and retirement. `stack.rs` records
+  the arrival address for queued UDP. `stack/link.rs` expires retired
+  UDP and ICMP before Ethernet dispatch, leaving TCP resets for egress.
+  `memory.rs` reserves the queue storage
+  and `port.rs` checks address changes against existing bindings.
   M11 S3 (#657): `namespace.rs` owns `NetPolicy`, `IpPrefix`, `Peer`,
   protocol/port matching, mapped IPv4 normalization and fixed `StackChoice`;
   `tests/namespaces.rs` checks isolated stacks and unbound-state migration.
@@ -957,7 +967,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `UserThreadState::linux`, so a syscall finds it lock-free through
   `current_thread`/`current_process`), `KernelFile` (`id()` exposing
   `OpenFile::id` from `lumen_vfs::next_open_file_id`, combined `end_refs`
-  released via `release_end` (running `epoll::release_file` first, #476),
+  released via `release_end` (running `epoll::release_file` first, #476).
+  TAP (#745, §10) detaches and removes watches in `dec_fd_ref` at the
+  last descriptor even with an outstanding `IoFile`. A racing ADD to
+  the detached description gets `EBADFD`. Other fields include the
   in-flight `IoFile` refcount guard (`file_ref()` metadata-only clone),
   `epitems: SpinLock<EpWatchers>` (10c leaf, #476),
   `obj: Option<FileObj>` holding `Pipe(PipePoll)`, `Tty(TtyPoll)`,
@@ -1239,10 +1252,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   IRQ kicks and shell diagnostics to the stack; `rng::can_retry_seed`
   reports whether an existing entropy source can still answer;
   `virtio::Doorbell::note_missed_info` counts polling recovery without a
-  warning for an IRQ still in flight) and
+  warning for an IRQ still in flight).
+  #745 T1 adds `net/stack/tap.rs` for `EthDevice`, late attachment, link
+  transitions and the snapshot shared by `net` and `/proc/lumen/net`.
+  `vfs/devfs.rs` publishes `/dev/net/tun`. `vfs/tun.rs` owns authority,
+  frame I/O, waits and ioctls. `linux/process.rs` reserves thread scratch,
+  wakes waiters on authority changes and detaches at last descriptor close.
+  `linux/epoll.rs` checks TAP authority on ADD and MOD, samples shared
+  device readiness and latches terminal events per watch for blocked waits.
+  `net/namespace.rs` samples boot locality
+  and `net/inet.rs` commits migrations under the generation check.
+  `tests/scenarios/test_net.py` boots the filtered TAP ktests without
+  a PCI NIC and runs the static `tools/linux-ld/tun-probe.c` access and
+  restart checks on the ordinary image.
   `net/stack.rs` (#474, #475: `NetStack::inner`, boot-reserved weak socket table,
-  fixed SocketSets (499,712 bytes each on x86-64) and shared buffer budget;
-  `net/stack.rs` (#474: `NetStack::inner`, boot-reserved weak socket table,
   fixed SocketSets (499,712 bytes each on x86-64) and a reference to
   `net::socket_budget()`, initialized by `net::init` before stack startup
   and shared with AF_UNIX (#478), with use/limit visible even if inet fails;
@@ -1252,8 +1275,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   deferred initialization only while an entropy source can still answer;
   startup reserves the vectors and spawns before device handoff/publication,
   attaches `eth0` from `net/config.rs` (`dhcp`, static, or unattached for `off`,
-  warning once if a static config has no NIC and logging INFO if explicit `dhcp`
-  has none), the sole `net` polling thread applies lease outcomes from
+  retaining DHCP or static configuration and logging that it is waiting for
+  a device if no NIC is present). The sole `net` polling thread applies lease outcomes from
   `Round::lease` (`Option<Result<Lease, NetError>>`) under the lock and logs
   them (plus warn-once DHCP configuration failures) after, post-lock readiness
   notifications, deadline-preserving idle polling, generation-checked
@@ -2397,6 +2420,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Devices`, including `Devices.snapstore`
   and `Machine.snapstore_image` kept across boots (#655); `press`/`type_text` for keys,
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
+  #745 `net_model="none"` emits `-nic none` and rejects networking requests,
   `Devices.services` TCP guest forwards to per-run Unix sockets (`Service`
   port/path tuples), `_user_netdev` shared option builder,
   `require_user_network` slirp capability check, `wait_restricted_dhcp_lease`

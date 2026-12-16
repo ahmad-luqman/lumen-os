@@ -151,9 +151,8 @@ impl AnonObj {
     /// idempotent.
     ///
     /// Target-side `epoll::release_file` (detaching a watched description from
-    /// every watching epoll instance) runs for every description kind (pipes,
-    /// ttys, sockets, anonymous objects and inode-pollable files), so B5 hooks
-    /// it in [`KernelFile::release_end`] before matching `self.obj`, not here.
+    /// every watching epoll instance) normally runs in [`KernelFile::release_end`].
+    /// TAP runs it in [`KernelFile::dec_fd_ref`] at the last descriptor (§10).
     pub fn release(&self) {
         match self {
             Self::Epoll(ep) => ep.close(),
@@ -196,6 +195,7 @@ impl Pollable for TtyPoll {
 ///
 /// B5 (`epoll`) appends its variant to [`AnonObj`].
 enum FileObj {
+    Tun(alloc::boxed::Box<crate::vfs::tun::File>),
     Vfio(SpinLock<Option<Arc<crate::vfs::vfio::File>>>),
     ProcSeq(crate::vfs::procfs::ReadSequence),
     Pipe(PipePoll),
@@ -259,6 +259,10 @@ impl KernelFile {
     /// Wrap an already-checked VFS open (`open_inode_guarded`).
     pub fn from_opened(opened: lumen_vfs::Opened) -> Result<Self, VfsError> {
         let mut file = Self::from_open_file(OpenFile::from_opened(opened)?);
+        if crate::vfs::devfs::tun_node(&**file.inode()) {
+            crate::vfs::tun::check().map_err(|_| VfsError::Perm)?;
+            file.obj = Some(FileObj::Tun(alloc::boxed::Box::new(crate::vfs::tun::File::new(file.id()))));
+        }
         if let Some(index) = crate::vfs::devfs::vfio_node(&**file.inode()) {
             // O_PATH holds only the name. Keep the exec and SCM_RIGHTS
             // restrictions without taking exclusive ownership of a group.
@@ -273,6 +277,12 @@ impl KernelFile {
         Ok(file)
     }
 
+    pub(crate) fn tun(&self) -> Option<&crate::vfs::tun::File> {
+        match &self.obj {
+            Some(FileObj::Tun(f)) => Some(f),
+            _ => None,
+        }
+    }
     pub(crate) fn vfio(&self) -> Option<Arc<crate::vfs::vfio::File>> {
         match &self.obj {
             Some(FileObj::Vfio(slot)) => slot.lock().clone(),
@@ -432,6 +442,7 @@ impl KernelFile {
             Some(FileObj::Tty(tty)) => Some(tty),
             Some(FileObj::Anon(anon)) => Some(anon.pollable()),
             Some(FileObj::Sock(sock)) => Some(&**sock),
+            Some(FileObj::Tun(t)) => Some(&**t),
             Some(FileObj::Vfio(_)) => None,
             Some(FileObj::ProcSeq(_)) | None => self.inner.inode().pollable(),
         }
@@ -454,6 +465,12 @@ impl KernelFile {
     /// May take Lock 00/0: never hold locks 00–10 or OpenFile::pos here.
     pub fn dec_fd_ref(&self) -> u32 {
         let rem = self.inner.dec_fd_ref();
+        if rem == 0
+            && let Some(tun) = self.tun()
+        {
+            tun.detach();
+            crate::linux::epoll::release_file(self);
+        }
         if self.end_refs.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.release_end();
         }
@@ -495,11 +512,11 @@ impl KernelFile {
     }
 
     fn release_end(&self) {
-        // Target-side `epoll::release_file` runs first, before matching
-        // `self.obj`, so every watched description kind (pipes, ttys, sockets,
-        // anonymous objects and inode-pollable files) detaches from watching
-        // epoll instances (B5 #476; ARCHITECTURE section 10).
-        crate::linux::epoll::release_file(self);
+        // TAP already detached its watches at last descriptor close, even
+        // if an IoFile held end_refs above zero (§10).
+        if self.tun().is_none() {
+            crate::linux::epoll::release_file(self);
+        }
         match &self.obj {
             Some(FileObj::Pipe(pipe)) => {
                 let end = pipe.end.lock().take();
@@ -514,6 +531,7 @@ impl KernelFile {
                 let file = slot.lock().take();
                 drop(file);
             }
+            Some(FileObj::Tun(_)) => {}
             Some(FileObj::ProcSeq(seq)) => seq.clear(),
             None => {}
         }
@@ -567,7 +585,11 @@ impl Drop for KernelFile {
                     sock.release();
                 }
             }
-            Some(FileObj::Vfio(_)) | Some(FileObj::ProcSeq(_)) | Some(FileObj::Tty(_)) | None => {}
+            Some(FileObj::Tun(_))
+            | Some(FileObj::Vfio(_))
+            | Some(FileObj::ProcSeq(_))
+            | Some(FileObj::Tty(_))
+            | None => {}
         }
         // Uninstalled descriptions (e.g. interrupted FIFO open, failed devpts::open,
         // -ENXIO on anon/socket) skip `release_end` but still hold an OpenGuard;
@@ -905,6 +927,7 @@ pub struct Process {
     /// Namespace and fs_struct are published/snapshotted together under one
     /// 10c leaf. Retired references always leave the guard before dropping.
     fs_context: SpinLock<ProcessFs>,
+    pub(crate) tun_authority: crate::vfs::KernelPollHead,
     net_ns: SpinLock<Arc<crate::net::namespace::NetNs>>,
     /// Its signal dispositions, and each thread's mask.
     signal: SpinLock<SignalState>,
@@ -1134,6 +1157,7 @@ impl Process {
             files: SpinLock::new(files),
             files_access: FilesAccess::new(),
             fs_context: SpinLock::new(ProcessFs { fs, mnt_ns }),
+            tun_authority: crate::vfs::KernelPollHead::new(),
             net_ns: SpinLock::new(crate::net::namespace::NetNs::initial()),
             signal: SpinLock::new(signal),
             rlimit_as_soft,
@@ -1190,6 +1214,16 @@ impl Process {
     pub fn install_net_namespace(&self, namespace: Arc<crate::net::namespace::NetNs>) {
         let old = core::mem::replace(&mut *self.net_ns.lock(), namespace);
         drop(old);
+        self.notify_tun_authority();
+    }
+    fn notify_tun_authority(&self) {
+        self.tun_authority.notify(lumen_vfs::PollMask::ERR);
+    }
+    /// Mark the process sandboxed and wake TAP waiters to recheck their
+    /// authority, as a credential or namespace change does (#749).
+    pub fn set_sandboxed(&self) {
+        self.sandboxed.store(true, Ordering::Release);
+        self.notify_tun_authority();
     }
 
     /// Per-process exact Linux trace counters (M11, X).
@@ -1336,6 +1370,8 @@ impl Process {
             }
             drop(table);
             drop(retired);
+            drop(_gate);
+            self.notify_tun_authority();
             return Ok(result);
         }
     }
@@ -1854,13 +1890,14 @@ pub fn set_exe_path(path: Option<Arc<[u8]>>) {
     drop(old);
 }
 
-/// Close VFIO and open CLOEXEC slots through release_fd; reset handled dispositions,
+/// Close every VFIO and TAP descriptor and all CLOEXEC slots. Reset handled dispositions,
 /// alternate stack and fault/frame diagnostics, preserving masks and pending signals.
 pub fn finish_exec() {
     let process = current_process();
     let mut next = 0;
-    while let Some(fd) =
-        process.with_files(|table| table.next_matching(next, |e| e.cloexec || e.file.is_vfio())).flatten()
+    while let Some(fd) = process
+        .with_files(|table| table.next_matching(next, |e| e.cloexec || e.file.is_vfio() || e.file.tun().is_some()))
+        .flatten()
     {
         close_current_fd(fd).expect("exec owns its unshared descriptor table");
         next = fd as usize + 1;
@@ -2162,6 +2199,7 @@ impl VforkDone {
 /// One ring-3 thread's Linux identity: held by its scheduler thread's user
 /// state (`sched::current_user_thread`) and by `PROCS` while it lives.
 pub struct UserThread {
+    pub(crate) tun_scratch: crate::sync::SleepMutex<Vec<u8>>,
     /// Stored once (`set_tid`), in the `PROCS` hold that allocates it,
     /// before the thread enters ring 3. The leader's is the pid.
     tid: AtomicU32,
@@ -2210,6 +2248,7 @@ pub(crate) struct PendingTraceSyscall {
 impl UserThread {
     fn new(process: Arc<Process>) -> Self {
         Self {
+            tun_scratch: crate::sync::SleepMutex::new(alloc::vec![0; crate::vfs::tun::SCRATCH_BYTES]),
             tid: AtomicU32::new(0),
             process,
             clear_child_tid: AtomicU64::new(0),

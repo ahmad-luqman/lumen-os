@@ -462,3 +462,13 @@ tests = [
     "ktest:lumen_kernel::vfs::procfs::procfs_local_port_range_read_write_and_einval",
     "ktest:lumen_kernel::net::inet::udp_blocking_send_autobind_exhaustion_returns_eagain",
 ]
+
+[[feature]]
+name = "TAP on the boot stack without a NIC"
+milestone = "M12"
+tests = [
+    "cargo:lumen-net",
+    "scenario:test_net::test_tun_ktests",
+    "scenario:test_net::test_tun_access_control",
+    "scenario:test_net::test_tun_static_restart",
+]

@@ -144,7 +144,8 @@ $(M11_LINUX_OUT): $(BUILD)/linux/%: tools/linux-m11/%.rs $(BUILD)/deps/alpine-mi
 # Every Linux test binary: built by `build`, staged by both images.
 $(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem $(BUILD)/linux/m11_undo: $(BUILD)/linux/%: tools/linux-m11/%.c
 $(BUILD)/linux/m12_vdso: tools/linux-m12/vdso_probe.c
-$(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem $(BUILD)/linux/m11_undo $(BUILD)/linux/m12_vdso:
+$(BUILD)/linux/tun-probe: tools/linux-ld/tun-probe.c
+$(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem $(BUILD)/linux/m11_undo $(BUILD)/linux/m12_vdso $(BUILD)/linux/tun-probe:
 	@mkdir -p $(BUILD)/linux
 	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
 
@@ -159,7 +160,7 @@ $(BUILD)/gui/wl_probe: tools/linux-m12/wl_probe.c
 	@mkdir -p $(BUILD)/gui
 	$(BUILD)/deps/zig/zig cc -target x86_64-linux-musl -static -O2 -Wall -Wextra -Werror $< -o $@
 
-LINUX_TEST_BINS := $(BUILD)/linux/m12_vdso $(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_xray $(BUILD)/linux/m11_undo $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7_vfs $(BUILD)/linux/libm7.so $(M8_LINUX_OUT) $(BUILD)/linux/m8_post_m10 $(M9_LINUX_OUT) $(M11_LINUX_OUT) $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem
+LINUX_TEST_BINS := $(BUILD)/linux/tun-probe $(BUILD)/linux/m12_vdso $(BUILD)/linux/m11_cred $(BUILD)/linux/m11_escape $(BUILD)/linux/m11_xray $(BUILD)/linux/m11_undo $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7_vfs $(BUILD)/linux/libm7.so $(M8_LINUX_OUT) $(BUILD)/linux/m8_post_m10 $(M9_LINUX_OUT) $(M11_LINUX_OUT) $(BUILD)/linux/m11_net $(BUILD)/linux/m11_mem
 
 # Two kernels: the normal one (the shells) and the in-kernel test build.
 # `| apps`: built first (order-only: the kernel rebuilds when cargo says).

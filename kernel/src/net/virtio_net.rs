@@ -959,26 +959,31 @@ pub(super) fn print_snapshot(ctx: &mut crate::shell::Ctx<'_>, s: Snapshot) {
         BELL.rings()
     );
 }
-pub(super) fn stack_selftest(net: &super::stack::NetStack, ctx: &mut crate::shell::Ctx<'_>) {
-    let _serial = SELFTEST_SERIAL.lock();
-    let requested = net.with(|stack| {
-        let Some(device) = stack.device_mut() else {
-            return false;
+pub(super) fn request_selftest(net: &super::stack::NetStack) -> Result<(), &'static str> {
+    net.with(|stack| {
+        let device = match stack.device_mut() {
+            Some(super::stack::EthDevice::Virtio(d)) => d,
+            Some(super::stack::EthDevice::Tap(_)) => return Err("net selftest: requires virtio-net"),
+            None => return Err("net: no device"),
         };
         SELFTEST_READY.store(false, Ordering::Release);
         device.reply = None;
         device.selftest = Selftest::Requested;
-        true
-    });
-    if !requested {
-        return ctx.fail("net: no device");
+        Ok(())
+    })
+}
+pub(super) fn stack_selftest(net: &super::stack::NetStack, ctx: &mut crate::shell::Ctx<'_>) {
+    let _serial = SELFTEST_SERIAL.lock();
+    if let Err(msg) = request_selftest(net) {
+        return ctx.fail(msg);
     }
     net.kick();
     let _ = SELFTEST_WAIT.wait_until_or_deadline(crate::time::now_ns().saturating_add(SELFTEST_TIMEOUT_NS), || {
         SELFTEST_READY.load(Ordering::Acquire)
     });
     let reply = net.with(|stack| {
-        let device = stack.device_mut().expect("selftest owns an attached device");
+        let device =
+            stack.device_mut().and_then(super::stack::EthDevice::virtio).expect("selftest owns an attached device");
         device.finish_selftest()
     });
     match selftest_result(reply) {
@@ -1015,7 +1020,7 @@ impl FailedDevice {
     pub(super) fn new() -> Result<Self, &'static str> {
         static FAILED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0x8f);
         super::stack::NetStack::get().with(|s| {
-            let d = s.device_mut().ok_or("no Ethernet device")?;
+            let d = s.device_mut().and_then(super::stack::EthDevice::virtio).ok_or("no Ethernet device")?;
             let restore = Self { status: d.device.status, health: d.device.health };
             d.device.status = StatusHandle::ktest_reading(&FAILED, None);
             // Suppress a second warning from this test fixture; the B2 test
@@ -1029,7 +1034,7 @@ impl FailedDevice {
 impl Drop for FailedDevice {
     fn drop(&mut self) {
         super::stack::NetStack::get().with(|s| {
-            if let Some(d) = s.device_mut() {
+            if let Some(d) = s.device_mut().and_then(super::stack::EthDevice::virtio) {
                 d.device.status = self.status;
                 d.device.health = self.health;
             }
@@ -1054,7 +1059,7 @@ crate::ktest!(
         kassert!(selftest_result(SelftestOutcome::Broken).unwrap_err().contains("link down (Broken)"));
         let _failed = FailedDevice::new()?;
         super::stack::NetStack::get().with(|s| {
-            let d = s.device_mut().unwrap();
+            let d = s.device_mut().and_then(super::stack::EthDevice::virtio).unwrap();
             for state in [Selftest::Requested, Selftest::Watching] {
                 SELFTEST_READY.store(false, Ordering::SeqCst);
                 d.reply = None;
@@ -1076,7 +1081,7 @@ crate::ktest!(
         let _serial = SELFTEST_SERIAL.lock();
         let net = super::stack::NetStack::get();
         net.with(|s| {
-            let d = s.device_mut().unwrap();
+            let d = s.device_mut().and_then(super::stack::EthDevice::virtio).unwrap();
             d.reply = None;
             d.selftest = Selftest::Watching;
             SELFTEST_READY.store(false, Ordering::Release);
@@ -1085,7 +1090,7 @@ crate::ktest!(
         kassert_eq!(SELFTEST_WAIT.wait_until_or_deadline(0, || SELFTEST_READY.load(Ordering::Acquire)), false);
         let mac = [2, 3, 4, 5, 6, 7];
         let reply = net.with(|s| {
-            let d = s.device_mut().unwrap();
+            let d = s.device_mut().and_then(super::stack::EthDevice::virtio).unwrap();
             d.complete_selftest(SelftestOutcome::Reply(mac));
             d.finish_selftest()
         });

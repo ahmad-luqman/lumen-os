@@ -3,8 +3,8 @@
 //!
 //! `lumen.net=` on the kernel command line selects `eth0`'s configuration:
 //! - `off`: leave `eth0` unattached and down while `lo` stays up;
-//! - `dhcp`: acquire an IPv4 lease via smoltcp's DHCPv4 client (default when a
-//!   virtio-net device is present);
+//! - `dhcp`: acquire an IPv4 lease via smoltcp's DHCPv4 client (default
+//!   for virtio-net and late TAP attachment);
 //! - `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]`: configure a static IPv4
 //!   address and optional default router; `dns=` is recorded and reported for
 //!   diagnostics only (musl's resolver reads `/etc/resolv.conf` from the root
@@ -291,10 +291,10 @@ pub fn parse_value(value: &str) -> Result<NetConfig, ConfigError> {
     Ok(NetConfig::Static(StaticConfig { addr, router, dns }))
 }
 
-fn parse_cmdline_raw(line: &str) -> Result<(NetConfig, bool), (&str, ConfigError)> {
+fn parse_cmdline_raw(line: &str) -> Result<NetConfig, (&str, ConfigError)> {
     match crate::cmdline::value_in(line, CMDLINE_KEY) {
-        None => Ok((NetConfig::Dhcp, false)),
-        Some(raw) => parse_value(raw).map(|cfg| (cfg, true)).map_err(|err| (raw, err)),
+        None => Ok(NetConfig::Dhcp),
+        Some(raw) => parse_value(raw).map_err(|err| (raw, err)),
     }
 }
 
@@ -302,19 +302,16 @@ fn parse_cmdline_raw(line: &str) -> Result<(NetConfig, bool), (&str, ConfigError
 /// defaults to [`NetConfig::Dhcp`].
 #[cfg(feature = "ktest")]
 pub fn parse_cmdline(line: &str) -> Result<NetConfig, ConfigError> {
-    parse_cmdline_raw(line).map(|(cfg, _)| cfg).map_err(|(_, err)| err)
+    parse_cmdline_raw(line).map_err(|(_, err)| err)
 }
 
-/// Reads `lumen.net=` from the booted kernel command line once, returning the
-/// policy and whether `lumen.net=` was explicitly specified and accepted.
-/// Invalid values log one warning and fall back to [`NetConfig::Dhcp`] (not
-/// marked explicit).
-pub fn from_cmdline() -> (NetConfig, bool) {
+/// Invalid boot settings log one warning and fall back to DHCP.
+pub fn from_cmdline() -> NetConfig {
     match parse_cmdline_raw(crate::cmdline::get()) {
         Ok(parsed) => parsed,
         Err((raw, err)) => {
             log::warn!(target: "net", "{CMDLINE_KEY}={raw}: {err}, ignored; using dhcp");
-            (NetConfig::Dhcp, false)
+            NetConfig::Dhcp
         }
     }
 }
@@ -374,13 +371,7 @@ fn validate_gateway(subnet: Ipv4Cidr, gw: Ipv4Address) -> Result<(), ConfigError
     Ok(())
 }
 
-fn is_usable_unicast(addr: Ipv4Address) -> bool {
-    !(addr.is_unspecified() || addr.is_loopback() || addr.is_multicast() || addr.is_broadcast())
-}
-
-fn is_usable_dns(addr: Ipv4Address) -> bool {
-    !(addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast())
-}
+use lumen_net::lease::{is_usable_dns, is_usable_unicast};
 
 impl EthState {
     /// Initial state for an attached DHCPv4 interface before any lease arrives.
@@ -478,18 +469,16 @@ impl EthState {
     }
 }
 
-/// Logs once when an explicit `lumen.net=` configuration could not be applied
-/// because no virtio-net device is present. Must be called outside
-/// `NetStack::inner`.
-pub fn log_no_device(cfg: NetConfig, explicit: bool) {
+/// Log the configuration retained for late attachment outside `NetStack::inner`.
+pub fn log_no_device(cfg: NetConfig) {
     match cfg {
         NetConfig::Static(static_cfg) => {
-            log::warn!(target: "net", "eth0 static {static_cfg}: no virtio-net device, ignored");
+            log::info!(target: "net", "eth0 static {static_cfg}: waiting for a device");
         }
-        NetConfig::Dhcp if explicit => {
-            log::info!(target: "net", "eth0 dhcp: no virtio-net device, ignored");
+        NetConfig::Dhcp => {
+            log::info!(target: "net", "eth0 dhcp: waiting for a device");
         }
-        NetConfig::Off | NetConfig::Dhcp => {}
+        NetConfig::Off => {}
     }
 }
 

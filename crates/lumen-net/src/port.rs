@@ -172,6 +172,15 @@ impl PortTable {
                 || req.reuse_addr && b.req.reuse_addr && (proto != Proto::Tcp || !b.listening))
         })
     }
+    pub fn repin(&mut self, id: SockId, proto: Proto, req: Bound) -> bool {
+        if self.conflict(id, proto, req) {
+            return false;
+        }
+        if let Some(b) = self.slots.iter_mut().flatten().find(|b| b.id == id) {
+            b.req = req;
+        }
+        true
+    }
     pub fn unlisten(&mut self, id: SockId) {
         if let Some(b) = self.slots.iter_mut().flatten().find(|b| b.id == id) {
             b.listening = false;

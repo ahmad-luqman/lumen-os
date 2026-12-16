@@ -121,6 +121,9 @@ pub(super) fn sys_epoll_ctl(epfd: Fd, op: i32, fd: Fd, event: UserPtr) -> u64 {
         if target_io.is_path() {
             return Err(errno::EBADF);
         }
+        if matches!(op_u32, EPOLL_CTL_ADD | EPOLL_CTL_MOD) && target_io.tun().is_some() {
+            crate::vfs::tun::check()?;
+        }
         let pollable = target_io.pollable().ok_or(errno::EPERM)?;
         if ep_io.id() == target_io.id() {
             return Err(errno::EINVAL);

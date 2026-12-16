@@ -78,7 +78,11 @@ pub struct TcpPrep {
 }
 /// Prepared UDP packet storage and its budget reservation.
 pub struct UdpPrep {
+    pub(crate) eth_udp: Vec<crate::stack::outgoing::EthUdp>,
     pub(crate) socket: udp::Socket<'static>,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) metadata: Vec<udp::PacketMetadata>,
+    pub(crate) tx: udp::PacketBuffer<'static>,
     pub(crate) charge: Charge,
 }
 /// Prepared ICMP packet storage, receive header cache and budget reservation.
@@ -87,10 +91,6 @@ pub struct IcmpPrep {
     pub(crate) charge: Charge,
     pub(crate) head: Vec<u8>,
 }
-#[expect(
-    clippy::large_enum_variant,
-    reason = "prepared sockets move inline into fixed slots without another allocation"
-)]
 /// One typed transport preparation for connect.
 pub enum ConnectPrep {
     /// TCP transport storage.
@@ -115,18 +115,26 @@ pub fn prepare_tcp(budget: &'static Budget, sizes: BufSizes) -> Result<TcpPrep, 
         charge,
     })
 }
+pub(crate) const UDP_SLOTS: usize = 32;
+
 /// Allocates charged payload buffers and 32 packet metadata slots in each direction.
 pub fn prepare_udp(budget: &'static Budget, sizes: BufSizes) -> Result<UdpPrep, NetError> {
     let bytes = sizes
         .rx
         .checked_add(sizes.tx)
-        .and_then(|n| n.checked_add(64 * size_of::<udp::PacketMetadata>()))
+        .and_then(|n| n.checked_add(2 * UDP_SLOTS * size_of::<udp::PacketMetadata>()))
         .ok_or(NetError::NoBufs)?;
     let charge = budget.try_charge(bytes)?;
     Ok(UdpPrep {
+        eth_udp: crate::stack::outgoing::EthUdp::prepare(budget, sizes.tx)?,
+        payload: filled(sizes.rx, || 0)?,
+        metadata: filled(UDP_SLOTS, || udp::PacketMetadata::EMPTY)?,
+        tx: udp::PacketBuffer::new(filled(UDP_SLOTS, || udp::PacketMetadata::EMPTY)?, filled(sizes.tx, || 0)?),
+        // Ethernet stages one receive at a time. Loopback replaces this
+        // socket with a conventional pair of packet buffers at bind.
         socket: udp::Socket::new(
-            udp::PacketBuffer::new(filled(32, || udp::PacketMetadata::EMPTY)?, filled(sizes.rx, || 0)?),
-            udp::PacketBuffer::new(filled(32, || udp::PacketMetadata::EMPTY)?, filled(sizes.tx, || 0)?),
+            udp::PacketBuffer::new(filled(1, || udp::PacketMetadata::EMPTY)?, filled(crate::ETH_FRAME_MAX, || 0)?),
+            udp::PacketBuffer::new(Vec::new(), Vec::new()),
         ),
         charge,
     })

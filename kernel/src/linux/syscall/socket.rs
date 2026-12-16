@@ -378,7 +378,7 @@ fn parse_send_cmsgs(
                 }
                 for raw_fd in fds {
                     let right = InFlightFile::from_fd(raw_fd)?;
-                    if right.file().is_vfio() {
+                    if right.file().is_vfio() || right.file().tun().is_some() {
                         return Err(errno::EPERM);
                     }
                     rights.push(right);

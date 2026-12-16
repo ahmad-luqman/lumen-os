@@ -447,9 +447,37 @@ linux /usr/bin/python3 -c "print(2 ** 100)"
 linux /bin/busybox ash -i          # then: cc, make, git, vim, sqlite3, ...
 ```
 
-`make run` has no network card. The network stack (virtio-net,
-TCP/UDP, DHCP) is used by the test scenarios, so `net` and `curl` have no
-network to reach under `make run`.
+`make run` keeps QEMU's default NIC. Lumen has no native driver for
+that card, so the boot stack waits for a device. Only the harness setting
+`net_model="none"` suppresses the default NIC with `-nic none`. A trusted process can supply Ethernet frames through
+`/dev/net/tun` (#745). Open it read/write and use `TUNSETIFF` with
+`IFF_TAP | IFF_NO_PI` and an empty name or `eth0`. Each read or write
+transfers one Ethernet frame of up to 1514 bytes. A short read discards
+the rest of the frame. Writes of 1515 through 65536 bytes consume the
+entire input and report its length on success, but discard the frame
+and count one RX drop. Larger writes fail with `EINVAL`. The two queues
+hold 16 frames each.
+An attached pump must provide the connection to a network.
+
+Only unsandboxed root with `CAP_NET_ADMIN` in the initial user and
+network namespaces can use the device. A native NIC owns `eth0` even
+when its link is down. Closing the last descriptor lowers carrier and
+flushes the queues. Reattaching restarts DHCP by default or reinstalls
+the boot setting, for example
+`lumen.net=10.0.2.20/24,gw=10.0.2.2,dns=10.0.2.3`.
+`lumen.net=off` disables attachment. Use `net` or read
+`/proc/lumen/net` for link and lease state, generations, queue depths
+and cumulative drops. `net selftest` requires virtio-net.
+
+After `make build iso rootfs`, run
+`uv run pytest tests/scenarios/test_net.py -k test_tun`.
+The harness uses `net_model="none"` (`-nic none`) and RNG for the
+no-NIC boots. `test_tun_ktests` selects
+`lumen.ktest=lumen_kernel::vfs::tun::,lumen_kernel::net::stack::tun_`
+with `lumen.net=dhcp`. `test_tun_access_control` checks permissions,
+inheritance and exclusive ownership, including separate native and
+disabled boots. `test_tun_static_restart` exchanges ARP frames with
+`/usr/local/bin/tun-probe` before and after closing the last descriptor.
 
 **The GUI image** (M12, #695) adds `weston-simple-shm` (filtered from
 `weston-clients`) and the static `wl_probe` client. The in-kernel Wayland

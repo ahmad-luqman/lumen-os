@@ -278,6 +278,11 @@ fn wait_ready(
 /// Read the current readiness of an open, non-`O_PATH` descriptor, subscribing
 /// `waker` when provided and pushing any returned [`PollGuard`] onto `guards`.
 fn poll_file(file: &KernelFile, waker: Option<&Arc<dyn PollWaker>>, guards: &mut Vec<PollGuard>) -> PollMask {
+    if file.tun().is_some()
+        && let Some(w) = waker
+    {
+        guards.push(process::current_process().tun_authority.subscribe(w.clone()));
+    }
     static WARNED_NO_GUARD: AtomicBool = AtomicBool::new(false);
     match file.pollable() {
         Some(pollable) => {

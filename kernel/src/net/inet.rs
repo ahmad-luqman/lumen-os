@@ -6,8 +6,8 @@
 
 use super::namespace::NetNs;
 use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, block_on};
+use super::stack::EthDevice;
 use super::stack::{NetStack, now};
-use super::virtio_net::VirtioNet;
 use crate::linux::errno;
 use crate::sync::{SleepMutex, SpinLock};
 use crate::vfs::KernelPollHead;
@@ -247,62 +247,78 @@ impl InetSocket {
         if matches!(self.proto, Proto::Tcp(_)) { Protocol::Tcp } else { Protocol::Udp }
     }
     fn select(&self, addr: Option<IpAddress>) -> Result<(), u32> {
-        self.select_route(addr)
-    }
-    fn select_route(&self, addr: Option<IpAddress>) -> Result<(), u32> {
         let _route = self.route_lock.lock();
-        let old = *self.location.lock();
-        let ephemeral = self.udp_ephemeral.load(Ordering::Acquire);
-        let rehome = ephemeral
-            && old.choice == Some(StackChoice::Own)
-            && addr.is_some_and(|a| !a.is_unspecified() && !loopback(a));
+        let current = *self.location.lock();
+        let choice = choose_stack(current.choice, self.namespace.is_initial(), self.namespace.policy().is_some(), addr)
+            .map_err(net_errno)?;
+        if choice == StackChoice::Uplink {
+            return Err(errno::EACCES);
+        }
+        self.location.lock().choice = Some(choice);
+        Ok(())
+    }
+
+    /// Reserve a provisional uplink slot. No observer sees the new identity
+    /// until the caller accepts the operation under the address generation.
+    fn provisional(&self, old: Location, peer: IpEndpoint) -> Result<Location, NetError> {
+        if lumen_net::canonical(peer.addr).is_unspecified() || (peer.port == 0 && !matches!(self.proto, Proto::Icmp(_)))
+        {
+            return Ok(old);
+        }
+        let rehome =
+            self.udp_ephemeral.load(Ordering::Acquire) && old.choice == Some(StackChoice::Own) && !loopback(peer.addr);
         let choice = choose_stack(
             if rehome { None } else { old.choice },
             self.namespace.is_initial(),
             self.namespace.policy().is_some(),
-            addr,
-        )
-        .map_err(net_errno)?;
+            Some(peer.addr),
+        )?;
         if choice == StackChoice::Uplink && matches!(self.proto, Proto::Icmp(_)) {
-            return Err(errno::EACCES);
+            return Err(NetError::Acces);
         }
         if old.choice.is_some() && !rehome {
-            return Ok(());
+            return Ok(old);
         }
         if choice != StackChoice::Uplink {
-            self.location.lock().choice = Some(choice);
-            return Ok(());
+            return Ok(Location { id: old.id, choice: Some(choice) });
         }
-        let own = self.namespace.stack();
-        let state = own
-            .with(|s| if rehome { s.udp_rehome_state(old.id) } else { s.unbound_state(old.id) })
-            .map_err(net_errno)?;
-        let boot = NetStack::get();
-        let id = boot
-            .with(|s| {
-                let id = s.open(transport_family(self.family).expect("inet family"), self.proto.transport())?;
-                s.install_unbound_state(id, state).expect("fresh slot");
-                if let Err(error) = s.restrict_to_eth(id, addr.expect("uplink destination")) {
-                    s.close(id, false, now());
-                    return Err(error);
-                }
-                Ok(id)
-            })
-            .map_err(net_errno)?;
-        *self.location.lock() = Location { id, choice: Some(choice) };
-        self.udp_ephemeral.store(false, Ordering::Release);
-        boot.register(id, &self.weak.upgrade().expect("live socket"));
-        #[cfg(feature = "ktest")]
-        self.old_alive_at_publish.store(own.with(|s| s.contains(old.id)), Ordering::Relaxed);
-        own.unregister(old.id);
-        own.with(|s| s.close(old.id, false, now()));
-        Ok(())
+        let state = self
+            .namespace
+            .stack()
+            .with(|s| if rehome { s.udp_rehome_state(old.id) } else { s.unbound_state(old.id) })?;
+        NetStack::get().with(|s| {
+            let id = s.open(transport_family(self.family).expect("inet family"), self.proto.transport())?;
+            s.install_unbound_state(id, state).expect("fresh slot");
+            if let Err(e) = s.restrict_to_eth(id, peer.addr) {
+                s.cancel_open(id, now());
+                return Err(e);
+            }
+            Ok(Location { id, choice: Some(choice) })
+        })
     }
-    /// Called under `with`'s route lock. A failed bind never publishes a
-    /// stack choice; an explicit private bind can only use its own stack.
+
+    fn finish_route(&self, old: Location, next: Location, accepted: bool) {
+        let migrated = next.choice == Some(StackChoice::Uplink) && old.choice != next.choice;
+        if !accepted {
+            if migrated {
+                NetStack::get().with(|s| s.cancel_open(next.id, now()));
+            }
+            return;
+        }
+        *self.location.lock() = next;
+        self.udp_ephemeral.store(false, Ordering::Release);
+        if migrated {
+            let own = self.namespace.stack();
+            NetStack::get().register(next.id, &self.weak.upgrade().expect("live socket"));
+            #[cfg(feature = "ktest")]
+            self.old_alive_at_publish.store(own.with(|s| s.contains(old.id)), Ordering::Relaxed);
+            own.unregister(old.id);
+            own.with(|s| s.close(old.id, false, now()));
+        }
+    }
     pub(super) fn bind_commit(
         &self,
-        stack: &mut lumen_net::Stack<VirtioNet>,
+        stack: &mut lumen_net::Stack<EthDevice>,
         id: SockId,
         req: lumen_net::BindReq,
         preps: Preps<'_>,
@@ -321,22 +337,6 @@ impl InetSocket {
         Ok(())
     }
 
-    pub(super) fn check_destination(&self, ep: IpEndpoint) -> Result<(), u32> {
-        self.namespace.check_peer(ep, self.protocol())?;
-        // Invalid destinations retain the stack's errno and cannot migrate.
-        if lumen_net::canonical(ep.addr).is_unspecified() || (ep.port == 0 && !matches!(self.proto, Proto::Icmp(_))) {
-            return Ok(());
-        }
-        self.select(Some(ep.addr))
-    }
-    fn policy_endpoint(&self, addr: &SockAddr) -> Result<IpEndpoint, u32> {
-        // Linux's dual-stack UDP accepts a plain AF_INET destination too.
-        if matches!(self.proto, Proto::Udp) && self.family == Family::Inet6 && matches!(addr, SockAddr::Inet(_)) {
-            endpoint(Family::Inet, addr)
-        } else {
-            endpoint(self.family, addr)
-        }
-    }
     #[cfg(feature = "ktest")]
     pub(super) fn proto(&self) -> &Proto {
         &self.proto
@@ -353,7 +353,7 @@ impl InetSocket {
     /// `Stack::dirty` for the net thread or an inline loopback drain.
     /// Never drop an InetSocket or call from_id_in inside this closure.
     /// This takes the sleeping route lock; poll callbacks must use query().
-    pub fn with<R>(&self, f: impl FnOnce(&mut lumen_net::Stack<VirtioNet>, SockId) -> R) -> R {
+    pub fn with<R>(&self, f: impl FnOnce(&mut lumen_net::Stack<EthDevice>, SockId) -> R) -> R {
         let route = self.route_lock.lock();
         let net = self.net();
         let result = net.with(|stack| f(stack, self.id()));
@@ -364,11 +364,11 @@ impl InetSocket {
     }
     /// Reads stack state without notifying or kicking the worker.
     /// Never drop an InetSocket or call from_id_in/accepted inside this closure.
-    pub fn query<R>(&self, f: impl FnOnce(&lumen_net::Stack<VirtioNet>, SockId) -> R) -> R {
+    pub fn query<R>(&self, f: impl FnOnce(&lumen_net::Stack<EthDevice>, SockId) -> R) -> R {
         let location = *self.location.lock();
         self.query_from(location, f)
     }
-    fn query_from<R>(&self, mut location: Location, f: impl FnOnce(&lumen_net::Stack<VirtioNet>, SockId) -> R) -> R {
+    fn query_from<R>(&self, mut location: Location, f: impl FnOnce(&lumen_net::Stack<EthDevice>, SockId) -> R) -> R {
         // A snapshot taken just before migration may wait for the old stack.
         // Revalidate under 9b before reading its slot; never sleep on route_lock.
         let mut f = Some(f);
@@ -762,9 +762,6 @@ impl SockOps for InetSocket {
         if matches!(self.proto, Proto::Tcp(_)) && self.query(|s, id| s.connect_in_progress(id)) {
             return Err(errno::EALREADY);
         }
-        if !self.namespace.is_initial() {
-            self.check_destination(self.policy_endpoint(addr)?)?;
-        }
         let result = match &self.proto {
             Proto::Tcp(_) => super::tcp::connect(self, addr, nonblock),
             Proto::Udp => super::udp::connect(self, addr, nonblock),
@@ -923,43 +920,79 @@ pub(super) fn unspecified_endpoint(family: Family) -> IpEndpoint {
     )
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Route {
+    Local,
+    Connect(IpEndpoint),
+    Send(Option<IpEndpoint>),
+}
+
 /// Prepare transport buffers outside `NetStack::inner`, re-check the plan in
 /// the commit hold, and drop any unused preparations after releasing
 /// `NetStack::inner`. Shared with C3/C4/C6.
 pub(super) fn prepared<P, S: PartialEq, R>(
     socket: &InetSocket,
-    mut plan: impl FnMut(&lumen_net::Stack<VirtioNet>, SockId) -> Result<(usize, S), NetError>,
+    route: Route,
+    mut plan: impl FnMut(&lumen_net::Stack<EthDevice>, SockId) -> Result<(usize, S), NetError>,
     mut make: impl FnMut(&S) -> Result<P, NetError>,
     mut commit: impl FnMut(
-        &mut lumen_net::Stack<VirtioNet>,
+        &mut lumen_net::Stack<EthDevice>,
         SockId,
         usize,
         &S,
         &mut alloc::vec::IntoIter<P>,
+        Option<Arc<lumen_net::namespace::NetPolicy>>,
     ) -> Result<R, NetError>,
 ) -> Result<R, NetError> {
     loop {
-        let (count, state) = socket.query(|s, id| plan(s, id))?;
-        let mut preps = Vec::new();
-        preps.try_reserve_exact(count).map_err(|_| NetError::NoMem)?;
-        for _ in 0..count {
-            preps.push(make(&state)?);
-        }
-        let mut iter = preps.into_iter();
-        let result = socket.with(|s, id| {
-            let (needed, current) = match plan(s, id) {
-                Ok(pair) => pair,
-                Err(e) => return Some(Err(e)),
-            };
-            if current != state || needed > iter.len() {
-                return None;
+        let guard = socket.route_lock.lock();
+        let old = *socket.location.lock();
+        let peer = match route {
+            Route::Local => None,
+            Route::Connect(ep) => Some(ep),
+            Route::Send(to) => to.or_else(|| socket.query(|s, id| s.remote_endpoint(id))),
+        };
+        let (next, grant) = if let Some(peer) = peer {
+            let grant = socket.namespace.check_peer(peer, socket.protocol())?;
+            (socket.provisional(old, peer)?, grant)
+        } else {
+            (old, None)
+        };
+        let net = socket.stack_for(next.choice);
+        let id = next.id;
+        let result = (|| {
+            let (count, state) = net.with(|s| plan(s, id))?;
+            let mut preps = Vec::new();
+            preps.try_reserve_exact(count).map_err(|_| NetError::NoMem)?;
+            for _ in 0..count {
+                preps.push(make(&state)?);
             }
-            Some(commit(s, id, needed, &current, &mut iter))
-        });
-        // Unused preparations are freed here, outside NetStack::inner.
-        drop(iter);
-        if let Some(result) = result {
-            return result;
+            let mut iter = preps.into_iter();
+            #[cfg(feature = "ktest")]
+            if grant.is_some() {
+                super::stack::tun_tests::before_commit();
+            }
+            net.with(|s| {
+                if grant.as_ref().is_some_and(|(g, _)| *g != s.address_generation())
+                    || (matches!(route, Route::Send(None)) && peer != s.remote_endpoint(id))
+                {
+                    return Ok(None);
+                }
+                let (needed, current) = plan(s, id)?;
+                if state != current || needed > iter.len() {
+                    return Ok(None);
+                }
+                commit(s, id, needed, &current, &mut iter, grant.map(|(_, policy)| policy)).map(Some)
+            })
+        })();
+        if peer.is_some() {
+            socket.finish_route(old, next, matches!(result, Ok(Some(_)) | Err(NetError::InProgress)));
+        }
+        drop(guard);
+        socket.notify();
+        net.kick();
+        if let Some(r) = result? {
+            return Ok(r);
         }
     }
 }
@@ -1028,8 +1061,14 @@ pub(super) fn fionread_datagram(socket: &InetSocket) -> Result<usize, u32> {
 /// preparations after unlocking. The transport kind comes from `socket.proto`.
 pub(super) fn prepared_datagram<R>(
     socket: &InetSocket,
-    mut needed: impl FnMut(&lumen_net::Stack<VirtioNet>, SockId) -> usize,
-    mut commit: impl FnMut(&mut lumen_net::Stack<VirtioNet>, SockId, Preps<'_>) -> Result<R, NetError>,
+    route: Route,
+    mut needed: impl FnMut(&lumen_net::Stack<EthDevice>, SockId) -> usize,
+    mut commit: impl FnMut(
+        &mut lumen_net::Stack<EthDevice>,
+        SockId,
+        Preps<'_>,
+        Option<Arc<lumen_net::namespace::NetPolicy>>,
+    ) -> Result<R, NetError>,
 ) -> Result<R, NetError> {
     let budget = NetStack::get().budget();
     match &socket.proto {
@@ -1037,16 +1076,18 @@ pub(super) fn prepared_datagram<R>(
             let sizes = socket.buffer_sizes();
             prepared(
                 socket,
+                route,
                 |s, id| Ok((needed(s, id), ())),
                 |()| lumen_net::prepare_udp(budget, sizes),
-                |s, id, _, (), iter| commit(s, id, Preps::Udp(iter)),
+                |s, id, _, (), iter, policy| commit(s, id, Preps::Udp(iter), policy),
             )
         }
         Proto::Icmp(_) => prepared(
             socket,
+            route,
             |s, id| Ok((needed(s, id), ())),
             |()| lumen_net::prepare_icmp(budget),
-            |s, id, _, (), iter| commit(s, id, Preps::Icmp(iter)),
+            |s, id, _, (), iter, policy| commit(s, id, Preps::Icmp(iter), policy),
         ),
         Proto::Tcp(_) => {
             debug_assert!(false, "prepared_datagram called on TCP socket");
@@ -1073,23 +1114,15 @@ pub(super) fn send_datagram(
     inline_loopback: bool,
 ) -> Result<usize, u32> {
     let dl = deadline(socket.opts().lock().sndtimeo);
-    let mut checked_peer = None;
     loop {
         let send = socket.send_lock.lock();
-        let peer = to.or_else(|| socket.query(|s, id| s.remote_endpoint(id)));
-        if let Some(peer) = peer.filter(|peer| Some(*peer) != checked_peer) {
-            socket.check_destination(peer)?;
-            checked_peer = Some(peer);
-        }
-        // Check once for this destination. A concurrent UDP connect may
-        // change the peer across a blocking wait and needs a fresh check;
-        // disconnect must still make an unnamed send return EDESTADDRREQ.
         let result = prepared_datagram(
             socket,
+            Route::Send(to),
             |s, id| s.preps_needed(id, PrepFor::Send(to)),
-            |s, id, p| {
+            |s, id, p, policy| {
                 let is_lo = s.routes_to_loopback(id, to);
-                s.send(id, data, to, p, now()).map(|n| (n, is_lo))
+                s.send_authorized(id, data, to, p, now(), policy).map(|n| (n, is_lo))
             },
         );
         drop(send);
@@ -1682,10 +1715,17 @@ crate::ktest!(
             let denied = IpEndpoint::new(allowed.addr, 80);
             kassert_eq!(send_datagram(&socket, b"blocked", Some(denied), true, 0, false), Err(errno::EACCES));
             kassert!(socket.location.lock().choice.is_none());
-            socket.check_destination(allowed).map_err(|_| "allowed")?;
+            send_datagram(&socket, b"ok", Some(allowed), true, 0, false).map_err(|_| "allowed")?;
             kassert_eq!(socket.location.lock().choice, Some(StackChoice::Uplink));
             kassert_eq!(
-                socket.check_destination(IpEndpoint::new(lumen_net::IpAddress::v4(127, 0, 0, 1), 7)),
+                send_datagram(
+                    &socket,
+                    b"x",
+                    Some(IpEndpoint::new(lumen_net::IpAddress::v4(127, 0, 0, 1), 7)),
+                    true,
+                    0,
+                    false
+                ),
                 Err(errno::ENETUNREACH)
             );
             p.install_net_namespace(old);
@@ -1822,7 +1862,8 @@ crate::ktest!(
                 Some(errno::EACCES)
             );
             let udp = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "udp")?;
-            udp.check_destination(IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 7)).map_err(|_| "uplink")?;
+            send_datagram(&udp, b"x", Some(IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 7)), true, 0, false)
+                .map_err(|_| "uplink")?;
             let va = crate::linux::process::KTEST_USER_VA;
             let mut ifreq = [0; crate::linux::ifreq::IFREQ_LEN];
             ifreq[..4].copy_from_slice(b"eth0");
@@ -1913,7 +1954,7 @@ crate::ktest!(
                     EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, UdpPacket,
                 };
                 receiver.net().with(|stack| {
-                    let device = stack.device_mut().expect("Ethernet");
+                    let Some(EthDevice::Virtio(device)) = stack.device_mut() else { panic!("expected virtio-net") };
                     let mut bytes = [0u8; 14 + 20 + 8 + 5];
                     let mut eth = EthernetFrame::new_unchecked(&mut bytes[..]);
                     eth.set_dst_addr(EthernetAddress(device.info().mac));
@@ -1962,7 +2003,7 @@ fn namespace_test_peer_arp() {
     use lumen_net::NetDevice;
     use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol};
     NetStack::get().with(|stack| {
-        let device = stack.device_mut().expect("Ethernet");
+        let Some(EthDevice::Virtio(device)) = stack.device_mut() else { panic!("expected virtio-net") };
         let mut arp = [0u8; 42];
         let mut eth = EthernetFrame::new_unchecked(&mut arp[..]);
         eth.set_dst_addr(EthernetAddress(device.info().mac));

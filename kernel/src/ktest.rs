@@ -4,9 +4,10 @@
 //! Each one places a [`KTest`] descriptor in the `.ktests` linker section, so
 //! adding a test never means editing a shared list (important when several
 //! agents add tests in parallel). With `--features ktest` the kernel runs
-//! every test after boot (or those `lumen.ktest=` selects), prints TAP
+//! the selected tests after boot and prints TAP
 //! version 14 over serial, and, with `lumen.qemu_exit`, exits QEMU with
-//! `Success` or `Failure` (else halts).
+//! `Success` or `Failure` (else halts). The default boot omits the TAP
+//! device cases. `test_net::test_tun_ktests` selects them without a NIC.
 //!
 //! A test returns `Ok(())` or `Err(reason)`. A panic or CPU exception inside a
 //! test is caught by the crash reporter, which exits with `Crash`; the harness
@@ -109,12 +110,17 @@ fn registered() -> &'static [KTest] {
 
 /// Is the test `name` run, with `lumen.ktest=` set to `only` (a
 /// comma-separated list of name prefixes, e.g.
-/// `lumen_kernel::time::,lumen_kernel::sched::`; without it, every test)? A
+/// `lumen_kernel::time::,lumen_kernel::sched::`; without it, all except the no-NIC TAP cases)? A
 /// prefix should end in `::` to mean a whole module: `lumen_kernel::time`
 /// would also select a `lumen_kernel::timer`. An empty item (a stray comma) matches no test, so a bare
 /// `lumen.ktest=` selects none.
 #[cfg(feature = "ktest")]
 fn selected(name: &str, only: Option<&str>) -> bool {
+    if only.is_none()
+        && (name.starts_with("lumen_kernel::vfs::tun::") || name.starts_with("lumen_kernel::net::stack::tun_"))
+    {
+        return false;
+    }
     only.is_none_or(|prefixes| prefixes.split(',').any(|p| !p.is_empty() && name.starts_with(p)))
 }
 
@@ -158,7 +164,7 @@ fn run_test(t: &KTest, out: &mut impl Write) -> TestResult {
     result
 }
 
-/// Run every registered test, or only those `lumen.ktest=` selects (for a
+/// Run the default suite or the tests `lumen.ktest=` selects (for a
 /// scenario that checks only some, so the rest don't run under conditions
 /// they don't claim to hold up in), [`FIRST`]'s first. Returns true if at
 /// least one test ran and every one that ran passed.

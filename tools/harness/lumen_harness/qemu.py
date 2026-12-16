@@ -212,6 +212,16 @@ def sets_memory(arg: str) -> bool:
     return arg in ("-m", "--m") or arg.startswith(("-m=", "--m="))
 
 
+def _validate_device_models(blk_model: str, net_model: str, input_model: str) -> None:
+    for name, model, valid in (
+        ("blk_model", blk_model, ("virtio", "nvme")),
+        ("net_model", net_model, ("virtio", "e1000e", "none")),
+        ("input_model", input_model, ("virtio", "usb")),
+    ):
+        if model not in valid:
+            raise ValueError(f"invalid {name}: {model!r}")
+
+
 @dataclass
 class QemuOptions:
     iso: Path
@@ -283,13 +293,11 @@ class QemuOptions:
     input_model: str = "virtio"
 
     def __post_init__(self) -> None:
-        for name, native in (
-            ("blk_model", "nvme"),
-            ("net_model", "e1000e"),
-            ("input_model", "usb"),
+        _validate_device_models(self.blk_model, self.net_model, self.input_model)
+        if self.net_model == "none" and (
+            self.net_forwards is not None or self.net_services or not self.net_restrict
         ):
-            if getattr(self, name) not in ("virtio", native):
-                raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
+            raise ValueError("net_model=none conflicts with user networking")
         if self.net_services and self.net_forwards is None:
             raise ValueError("net_services requires net_forwards (use {} for no host forwards)")
         if self.sound_wav and self.host_audio:
@@ -458,7 +466,9 @@ def device_args(o: QemuOptions) -> list[str]:
             "-drive", f"if=none,id=lumen-snapstore-disk,format=raw,file={_opt(o.snapstore_image)}",
             "-device", (f"nvme,serial=lumen-nvme1,id={ids['snapstore']},drive=lumen-snapstore-disk" if blk == "nvme" else f"virtio-blk-pci,id={ids['snapstore']},drive=lumen-snapstore-disk"),
         ]  # fmt: skip
-    if o.net_forwards is not None:
+    if o.net_model == "none":
+        args += ["-nic", "none"]
+    elif o.net_forwards is not None:
         # `romfile=` (empty): no iPXE option ROM is loaded; nothing here boots
         # from the network.
         args += [
@@ -591,13 +601,7 @@ class Devices:
             if self.blk_readonly and "lumen-nvme0" in serials:
                 raise ValueError("nvme_writable: lumen-nvme0 conflicts with blk_readonly")
             object.__setattr__(self, "nvme_writable", serials)
-        for name, native in (
-            ("blk_model", "nvme"),
-            ("net_model", "e1000e"),
-            ("input_model", "usb"),
-        ):
-            if getattr(self, name) not in ("virtio", native):
-                raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
+        _validate_device_models(self.blk_model, self.net_model, self.input_model)
         if self.blk_mib is not None and self.blk_image is not None:
             raise ValueError("blk_mib and blk_image: give one (a fresh image or an existing one)")
         if self.blk_mib is not None and not (_is_int(self.blk_mib) and self.blk_mib > 0):
@@ -646,6 +650,8 @@ class Devices:
         if any(len(os.fsencode(path)) >= 104 for _, path in services):
             raise ValueError("services: Unix socket paths must be shorter than 104 bytes")
         object.__setattr__(self, "services", services)
+        if self.net_model == "none" and (self.wants_net or not self.restrict):
+            raise ValueError("net_model=none conflicts with user networking")
         if not self.restrict and not self.wants_net:
             raise ValueError("restrict=False disables isolation and requires a network device")
 
@@ -1329,3 +1335,16 @@ class Machine:
                 return path
             time.sleep(0.05)
         raise AssertionError(f"screendump did not produce {path}")
+
+
+def pci_devices(m: Machine) -> list[dict]:
+    """Every device QMP's `query-pci` reports, behind bridges too."""
+
+    def walk(devices: list[dict]) -> list[dict]:
+        found = []
+        for d in devices:
+            found.append(d)
+            found += walk(d.get("pci_bridge", {}).get("devices", []))
+        return found
+
+    return [d for bus in m.qmp().command("query-pci") for d in walk(bus["devices"])]

@@ -22,6 +22,7 @@ pub(crate) mod snap_gate;
 #[cfg(feature = "ktest")]
 mod tests;
 pub mod tmpfs;
+pub mod tun;
 pub mod vfio;
 
 #[allow(unused_imports)] // the file-backed VM's way in (#255); until then only ktests use it

@@ -10,11 +10,13 @@ extern crate alloc;
 extern crate std;
 
 pub mod device;
+pub mod lease;
 mod memory;
 pub mod namespace;
 mod packet;
 mod port;
 mod stack;
+pub mod tun;
 
 pub use device::{ETH_FRAME_MAX, Loopback, NetDevice, NetInfo, TxError};
 pub use memory::{
@@ -413,6 +415,8 @@ pub enum NetError {
     NoMem,
     /// Invalid state, option, preparation kind or socket identity.
     Inval,
+    /// The socket refuses this address family.
+    AfNotSupp,
     /// The protocol does not support this operation.
     OpNotSupp,
     /// An unconnected datagram send has no destination.
@@ -446,6 +450,7 @@ impl NetError {
             Self::NoBufs => 105,
             Self::NoMem => 12,
             Self::Inval => 22,
+            Self::AfNotSupp => 97,
             Self::OpNotSupp => 95,
             Self::DestAddrReq => 89,
             Self::Acces => 13,
@@ -475,6 +480,7 @@ impl core::fmt::Display for NetError {
             Self::NoBufs => "no buffer or route space",
             Self::NoMem => "out of memory",
             Self::Inval => "invalid argument",
+            Self::AfNotSupp => "address family not supported",
             Self::OpNotSupp => "operation not supported",
             Self::DestAddrReq => "destination address required",
             Self::Acces => "permission denied",
@@ -493,7 +499,7 @@ pub struct Round {
     /// DHCP lease outcome for this poll round: `Some(Ok(lease))` when a lease
     /// (including smoltcp's initial `Deconfigured`, which the owner deduplicates)
     /// was applied, or `Some(Err(err))` when `configure_eth` failed (the event
-    /// is kept and retried every 1 s).
+    /// is retried every second until superseded or expired, never at expiry).
     pub lease: Option<Result<Lease, NetError>>,
 }
 #[must_use = "handle any remaining work or tightened timer deadline"]

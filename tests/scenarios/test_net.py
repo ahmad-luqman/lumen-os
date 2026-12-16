@@ -11,6 +11,7 @@ from lumen_harness.qemu import (
     EXIT_SUCCESS,
     SERVICE_ADDRESS,
     Devices,
+    pci_devices,
     require_user_network,
     wait_restricted_dhcp_lease,
 )
@@ -32,6 +33,7 @@ def test_virtio_net_frames(boot):
     # QEMU's configured MAC is the independent control for config-space reads.
     mac = m.qmp().command("qom-get", path="/machine/peripheral/lumen-nic", property="mac")
     state = run(m, "net")
+    assert "net: bad_leases=0\n" in state, state
     assert f"net: mac {mac}, link up (Up), mtu 1500\n" in state
     assert "127.0.0.1/8" in state and "::1/128" in state, state
     limit = re.search(r"INFO  net: lo .*; memory limit (\d+)\n", m.output)
@@ -859,3 +861,104 @@ def test_bsd_socket_options_and_nonblocking(boot, tmp_path):
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
     e2fsck_check(disk)
+
+
+TUN_PROBE = "/usr/local/bin/tun-probe"
+TUN_STATIC = "lumen.net=10.0.2.20/24,gw=10.0.2.2,dns=10.0.2.3"
+
+
+def _no_pci_network(m):
+    functions = pci_devices(m)
+    assert functions
+    assert not [d for d in functions if d["class_info"]["class"] >> 8 == 2], functions
+
+
+def test_tun_ktests(boot):
+    """Exercise the shared boot stack without a PCI Ethernet function."""
+
+    def checked_boot(variant, **kwargs):
+        # Inspect every attempt before the vCPUs can reach isa-debug-exit.
+        m = boot(variant, extra=["-S"], **kwargs)
+        assert not m.qmp().command("query-status")["running"]
+        _no_pci_network(m)
+        m.qmp().command("cont")
+        return m
+
+    m = boot_with_virtio_rng(
+        checked_boot,
+        "ktest",
+        node=boot.node,
+        cmdline="lumen.net=dhcp lumen.ktest=lumen_kernel::vfs::tun::,lumen_kernel::net::stack::tun_",
+        devices=Devices(net_model="none", rng=True),
+    )
+    assert m.wait_exit(180) == EXIT_SUCCESS
+    assert "eth0 dhcp: waiting for a device" in m.output
+    report = tap.parse(m.output)
+    assert report.complete and report.all_passed, report.summary()
+    vfs = (
+        "io_and_poll",
+        "readv_faults",
+        "vectored_no_alloc",
+        "blocking_io",
+        "authority_wakes_waiters",
+        "last_close_wakes_waiters",
+    )
+    stack = (
+        "attach_detach_and_reuse",
+        "exclusive_attach",
+        "queue_drops",
+        "uplink_keeps_peer_policy",
+        "peer_generation",
+    )
+    expected = [f"lumen_kernel::vfs::tun::tun_{name}" for name in vfs]
+    expected += [f"lumen_kernel::net::stack::tun_{name}" for name in stack]
+    assert sorted(case.name for case in report.cases) == sorted(expected)
+
+
+def _tun_boot(boot, disk, config=TUN_STATIC, *, native=False):
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        devices=Devices(
+            blk_image=disk, net=native, net_model="virtio" if native else "none", rng=True
+        ),
+        cmdline=config,
+    )
+    if not native:
+        _no_pci_network(m)
+    m.expect(SHELLS, 60)
+    m.expect(PROMPT, 60)
+    return m
+
+
+def _probe(m, mode):
+    out = run(m, f"linux {TUN_PROBE} {mode}", 120)
+    assert "FAIL" not in out and f"PASS {mode}" in out and "exit=0" in out, out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+    return out
+
+
+def test_tun_access_control(boot, tmp_path):
+    disk = copy_rootfs(tmp_path)
+    m = _tun_boot(boot, disk)
+    sandbox = run(m, "sandbox -- tun-probe sandbox", 90)
+    assert "PASS sandbox" in sandbox and "sandbox: exit=0" in sandbox, sandbox
+    _probe(m, "access")
+    _probe(_tun_boot(boot, disk, "lumen.net=off"), "off")
+    require_user_network()
+    _probe(_tun_boot(boot, disk, native=True), "native")
+
+
+def test_tun_static_restart(boot, tmp_path):
+    m = _tun_boot(boot, copy_rootfs(tmp_path))
+    assert "eth0 static 10.0.2.20/24 router 10.0.2.2 dns 10.0.2.3: waiting for a device" in m.output
+    initial = (
+        "tap attached=0 generation=0 address_generation=0 link=down mac=none mode=static "
+        "address=none router none dns none lease=none server=none rx=0 tx=0 rx_depth=0 "
+        "tx_depth=0 rx_full=0 tx_full=0 rx_drops=0 tx_drops=0 bad_leases=0 socket_drops=0"
+    )
+    assert initial in run(m, "net")
+    out = _probe(m, "restart")
+    assert initial in out
+    assert out.count("mode=static address=10.0.2.20/24 router 10.0.2.2 dns 10.0.2.3") == 2, out
