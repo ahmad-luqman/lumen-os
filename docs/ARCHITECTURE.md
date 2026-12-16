@@ -7756,7 +7756,10 @@ caller rule with `CAP_NET_ADMIN` (12) in place of `CAP_SYS_RAWIO` (17).
 Linux `drivers/net/tun.c:tun_set_iff` checks `CAP_NET_ADMIN` in the
 owning user namespace for creation. Lumen checks the following on open,
 every ioctl (including `FIONBIO`), `fcntl(F_SETFL)`, scalar and vectored
-I/O and readiness, including after a wait. Both flag setters can change
+I/O, `poll`/`ppoll` readiness and `EPOLL_CTL_ADD`/`MOD`, including after a
+wait. An existing epoll watch is exempt: it samples the device's
+readiness directly (`tun::File::readiness`), never the caller-checking
+`Pollable::poll` path, and subscribes to no authority changes. Both flag setters can change
 the shared `O_NONBLOCK` bit (`linux/syscall/fd.rs` and `lock.rs`).
 
 - Effective uid 0 and `Creds::capable(CAP_NET_ADMIN)` in the initial user
@@ -7771,15 +7774,24 @@ the shared `O_NONBLOCK` bit (`linux/syscall/fd.rs` and `lock.rs`).
   DAC can return `-EACCES` first. As for VFIO, `chmod`, `chown` and
   time setters on the node give `-EROFS`. Omit it from sandbox devfs.
 
-Subscribe waiters to changes in the caller's authority and network
-namespace before checking either. After `process.rs:update_creds_with`
+Subscribe blocked I/O and `poll` waiters to changes in the caller's
+authority and network namespace before checking either. Setting the
+sandbox flag (`linux/sandbox.rs`) publishes the same notification as a
+credential or namespace change, so a sandbox-only revocation wakes them. After `process.rs:update_creds_with`
 or `install_net_namespace` publishes a change, wake affected I/O and poll
 waits to recheck, even with idle queues. Epoll keeps no per-caller
 denial state (#748): an epoll instance's watches are shared by every
 holder, and per-caller denial edges across nesting, `EPOLLET` and
 `EPOLLONESHOT` did not converge in review (three rounds of new P1s).
-Readiness tells a holder only that a frame is queued, which a process
-already holding the descriptor may learn; every path that moves data or
+**What a watch still reveals.** Whoever can wait on an epoll that
+already watches a TAP sees the device's readiness: that a frame is
+queued, that RX space is free, and with `EPOLLET` each new burst of
+traffic, plus the watch's user `data`. That holds even after the holder
+closed its own TAP descriptor, and for anyone the epoll is shared with
+(`fork`, `SCM_RIGHTS` of the epoll, an epoll kept across exec). Sharing
+an epoll that watches a TAP therefore delegates traffic-timing
+visibility, independently of owning the TAP. No frame contents,
+addresses or device state are exposed: every path that moves data or
 changes the device stays refused. A TAP watch's terminal event is still
 kept per watch (see last close).
 
@@ -19315,7 +19327,11 @@ interface above.
     `-EINVAL`. Then `EPOLLEXCLUSIVE` on an epoll target is `-EINVAL`, a loop or depth past
     4 `-ELOOP` (`LoopCheck` under `EPOLL_LOOPS`), and `EpollSet::add`'s
     `-EEXIST`, `-ENOMEM` and `EPOLLEXCLUSIVE` checks follow, as
-    lumen-epoll lists them.
+    lumen-epoll lists them. **Phase 4 TAP (#729):** for a TAP target,
+    `ADD` and `MOD` check the caller's TAP authority (`tun::check`) right
+    after the `-EBADF` checks and before the duplicate lookup and any
+    change to the shared watch: a denied caller gets `-EPERM`, never
+    `-EEXIST`, and its `MOD` changes nothing. `DEL` is not checked.
   - **`ADD`, `MOD`, `DEL`** run exactly as lumen-epoll's docs give them,
     including the poll after linking (`ADD`) or after `apply` (`MOD`), and
     the wake that poll's result calls for, as lumen-epoll's docs give it. `ADD`
@@ -19358,10 +19374,9 @@ interface above.
     `EPOLLEXCLUSIVE_OK_BITS` rule) and every waiter is woken. Wake-one
     isn't modelled (a deviation; correct, only less efficient).
 - **`epoll_wait`, `epoll_pwait`, `epoll_pwait2`:**
-  - **Phase 4 TAP (#729):** Rescan guarded interests for caller denial
-    before sleeping, even on an empty queue and with `EPOLLET`.
-    Authority and namespace changes wake waiters for that check
-    (`test_tun_access_control`, `tun_authority_wakes_waiters`).
+  - **Phase 4 TAP (#729):** no caller-specific readiness: a TAP watch
+    reports the device's readiness to every waiter, and authority
+    changes do not wake epoll waits (section 7, "Who can attach").
   - **The wait:** snapshot `wake_seq` before inspecting
     `ReadyQueue::events_available`, then use B2's `wait_interruptible` on
     `wq` with the deadline and predicate `wake_seq != seen`. Every waiter
