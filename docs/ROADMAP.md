@@ -495,14 +495,17 @@ drive a real PCI function, the way HongMeng's Linux driver container does.
 2. **This design.**
 3. **Lanes X1, X2, X3a, X3b:** a Linux NVMe driver in a Lumen process reads
    QEMU's second NVMe.
-4. **Networking:** Lumen's `/dev/net/tun`, with LKL bridging `e1000e`. It
-   gets its own design PR.
+4. **[Networking through the driver container](ARCHITECTURE.md#networking-through-the-driver-container-phase-4-729).**
+   The `lkl-net` frame pump connects QEMU's `igb` to Lumen's `eth0` through
+   `/dev/net/tun` (TAP). Both ends use the NIC's MAC. Lumen runs DHCP.
 5. **Wi-Fi on machine A:** `iwlwifi`, its firmware and `wpa_supplicant`. A
    checklist report, never "verified" (QEMU has no such card).
 6. **VT-d:** confines a container's DMA (the patched backend stays, since
    Lumen has no `/sys/bus/pci`).
 
-**Waves:** X1, X2 and X3a together, then X3b. Each exit is in its row.
+**Waves.** X1, X2 and X3a together, then X3b. T0 and T1 run together
+after X3b. T2 waits for T1 and T0's published release. Run at most two
+heavy jobs at once.
 
 | Feature | Exit criteria (tests) |
 |---|---|
@@ -510,6 +513,9 @@ drive a real PCI function, the way HongMeng's Linux driver container does.
 | X2: the opt-in and the PCI side. `lumen.passthrough=<bdf>@<vendor>:<device>` (default none; validated models only, starting with QEMU's NVMe), `lumen.passthrough_mem=`, a claim that resets the function and never sets Bus Master, the DMA block reserved at boot, the config-space filter, 8 boot-reserved vectors per function, the release state machine, `/proc/lumen/passthrough` and the `passthrough` command | `cargo:lumen-vfio`, `cargo:lumen-pci`, `ktest:lumen_kernel::pci::passthrough::*`, `ktest:lumen_kernel::mm::dma::*passthrough*`, `scenario:test_pci::test_passthrough_opt_in[*]` |
 | X3a: device mappings. `Backing::Device` through an object registry, `PTE_DEVICE` leaves with a kept cache attribute, the fork, `mprotect`, `mremap`, `madvise`, `munmap`, `mlock` and futex rules | `cargo:lumen-vm`, `cargo:lumen-mm`, `ktest:lumen_kernel::mm::user_vm::*device*` |
 | X3b: the VFIO nodes. `/dev/vfio/vfio` and `/dev/vfio/noiommu-<n>` (euid 0 with `CAP_SYS_RAWIO`, checked on every descriptor use and kept while a device mapping exists; never in a sandbox; no `SCM_RIGHTS`; closed on exec), the container, group and device ioctls, MSI-X shadow pages, eventfd interrupts, release with an FLR, quarantine | `ktest:lumen_kernel::vfs::vfio::*`, `scenario:test_lkl::test_nvme_passthrough`, `scenario:test_lkl::test_nvme_passthrough_kill_and_reuse`, `scenario:test_lkl::test_vfio_access_control`, `scenario:test_lkl::test_vfio_probe` |
+| T0: LKL networking config. Build in Ethernet, igb and packet sockets. Re-pin, build and publish. | `harness:test_lkl_lock::*` including `harness:test_lkl_lock::test_lkl_network_config` on the release's `source/kernel.config`, `scenario:test_lkl::test_lkl_boot_and_disk`, `scenario:test_lkl::test_lkl_pci_kunit`. After publication fetch with `make deps-lkl` into empty `build/lkl`, check the pinned sha256 and repeat the config test. |
+| T1: Lumen's `/dev/net/tun`. The TAP ABI and queues, `EthDevice`, authority, last close, link state and DHCP restart. | `cargo:lumen-net` (`tun_ioctl_numbers_and_ifreq`, `tun_one_frame_per_call`, `tun_ring_wrap_full_and_flush`, `tap_link_cycle_preserves_sockets`, `tap_detached_cleanup`, `tap_prefix_renewal`, `tap_address_withdrawal`, `tap_dhcp_before_egress`, `tap_bad_renewal_expiry`, `tap_rejects_bad_leases`, `tap_dhcp_slot_limit`). `scenario:test_net::test_tun_ktests` gates the filtered `-nic none` boot (no PCI network function) with `vfs::tun` cases `tun_io_and_poll`, `tun_readv_faults`, `tun_vectored_no_alloc`, `tun_blocking_io`, `tun_authority_wakes_waiters`, `tun_last_close_wakes_waiters` and `net::stack` cases `tun_attach_detach_and_reuse`, `tun_exclusive_attach`, `tun_queue_drops`, `tun_uplink_keeps_peer_policy`, `tun_peer_generation`. `scenario:test_net::test_tun_access_control`, `scenario:test_net::test_tun_static_restart`. Keep `scenario:test_net::test_virtio_net_frames`, `scenario:test_net::test_dhcp_dns_and_loopback`, `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`, `ktest:lumen_kernel::net::virtio_net::stack_selftest_preserves_failure_reasons`, `ktest:lumen_kernel::net::virtio_net::stack_selftest_reports_a_reply_after_the_wait_deadline`, `ktest:lumen_kernel::linux::syscall::dir::dir_getdents64_types_on_proc_dev_and_ext4` and `ktest:lumen_kernel::vfs::procfs::procfs_root_listing_keeps_its_inodes_and_agrees_with_lookup`. |
+| T2: the static `lkl-net` frame pump and its release, `igb` in `VALIDATED`, slot 3 on restricted QEMU user-net, DHCP and a host file checked by sha256 before and after SIGKILL. | First record the Alpine Linux VFIO and TAP control on #729 (one-off, outside CI). Then `harness:test_lkl_lock::*` including `test_lkl_lock_fields`, `test_corresponding_source_and_relink_bundle` and `test_image_requires_current_release_and_executables`, `cargo:lumen-vfio` (`igb_requires_the_validated_class_and_layout`, `all_entries_masked_before_programming_and_bad_readback_disables`), `ktest:lumen_kernel::pci::msix::passthrough_counts_unmasked_entries_beyond_the_guest_limit`, `harness:test_qemu::test_igb_passthrough_args`, `scenario:test_lkl::test_igb_passthrough_network` (including `lkl-net --selftest` for aggregation readback, forwarding, busy shutdown and VFIO error propagation), `scenario:test_lkl::test_igb_passthrough_network_kill_and_reuse`. Both scenarios require fresh MSI-X delivery inside LKL on RX and TX at every launch. Check live PCI state after TAP close and before each orderly halt. Repeat T0's cold fetch, digest and `harness:test_lkl_lock::test_lkl_network_config` after publication. |
 
 ## M13: ARM64 port
 
