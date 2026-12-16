@@ -7936,7 +7936,11 @@ smoltcp overwrites its private timers on ACK and loses them on
 `reset()`. Reserve a frame-sized buffer for `set_receive_packet_buffer`
 once and reuse the client across attaches. This makes even unchanged
 renewals produce `Configured`. Read the ACK from `Config::packet`
-before the next frame. Add its lease duration to its arrival time.
+before the next frame, bounded to that frame's UDP payload length: the
+reused buffer keeps bytes from earlier, longer packets, and smoltcp's
+option parser accepts running out of bytes without an END option
+(`src/wire/dhcpv4.rs`), so an unbounded parse could inherit an old
+option 51. Add its lease duration to its arrival time.
 Use `parse_ack`'s 120-second default if the duration is absent. Apply
 any configured cap. Keep this deadline with a validated candidate
 through route retries. Never install an expired candidate.
@@ -8083,6 +8087,9 @@ In `cargo:lumen-net` drive DHCP with made-up packets and time.
   Repeat with a valid replacement before expiry. Also renew an
   unchanged lease without a rejection. In both cases require the
   new deadline and no withdrawal at the old one.
+  Finally inject a long ACK with option 51, then a shorter ACK with no
+  lease duration and no END; require the 120-second default, not the
+  earlier packet's duration.
 - `tap_rejects_bad_leases` injects ACKs with router `0.0.0.0`, an
   off-subnet router, self and subnet endpoints. Feed invalid host,
   server and DNS values directly to the same lease validator too.
