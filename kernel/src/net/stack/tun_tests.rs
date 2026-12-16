@@ -6,7 +6,6 @@ use crate::{
         errno,
         general::*,
         process::{self, KTEST_USER_VA as BASE},
-        syscall::poll::ktest_pollable::wait_for,
     },
     net::{
         inet::{Proto, send_datagram},
@@ -61,7 +60,7 @@ pub(super) fn exclusive() -> TestResult {
         let first = tap::reserve(held.tun().unwrap()).map_err(|_| "reserve")?;
         kassert_eq!(attach(other), neg(errno::EBUSY));
         close(fd);
-        let mac = [2; 6];
+        let mac = Mac::new([2; 6]).unwrap();
         kassert_eq!(
             tap::commit(held.tun().unwrap(), first.then(|| Tap::new(mac).unwrap()), mac, 1),
             Err(errno::EBADFD)
@@ -167,6 +166,14 @@ pub(super) fn policy() -> TestResult {
         kassert_eq!(send(&s, 100), Err(errno::ENETUNREACH));
         s.release();
         let ns = private(Some("10.0.2.100:7"));
+        // A refusal after the preliminary plain-v4 check must leave the
+        // private socket eligible for its first authorized external route.
+        let dual = InetSocket::new(Family::Inet6, Proto::Udp).map_err(|_| "dual")?;
+        kassert_eq!(crate::net::udp::connect_after_v6only_change(&dual), Err(errno::EAFNOSUPPORT));
+        kassert_eq!(dual.with(|s, id| s.set_opt(id, lumen_net::NetOpt::V6Only(false), now())), Ok(()));
+        kassert_eq!(dual.connect(&addr(100), true), Ok(()));
+        kassert!(core::ptr::eq(dual.net(), NetStack::get()));
+        dual.release();
         let connected = udp();
         kassert_eq!(connected.connect(&addr(101), true), Err(errno::EACCES));
         kassert_eq!(connected.connect(&addr(100), true), Ok(()));
@@ -232,10 +239,10 @@ pub(super) fn policy() -> TestResult {
         fill(&s, 100)?;
         let other = s.clone();
         let t = process::spawn_test_thread(move |_| send_datagram(&other, b"x", Some(endpoint(100)), false, 0, false))?;
-        wait_for(|| t.blocked())?;
+        wait_for(|| t.blocked());
         p.install_net_namespace(boot);
         close(fd);
-        wait_for(|| t.finished())?;
+        wait_for(|| t.finished());
         kassert_eq!(t.join()?, Err(errno::ENETUNREACH));
         s.release();
         kassert_eq!(open(true), fd);
@@ -305,11 +312,11 @@ pub(super) fn generation() -> TestResult {
         retired.release();
         let other = live.clone();
         let t = process::spawn_test_thread(move |_| send_datagram(&other, b"x", Some(endpoint(16)), false, 0, false))?;
-        wait_for(|| t.blocked())?;
+        wait_for(|| t.blocked());
         let drops = net.with(|s| s.socket_drops());
         configure(16);
         live.notify();
-        wait_for(|| t.finished())?;
+        wait_for(|| t.finished());
         kassert_eq!(t.join()?, Err(errno::EACCES));
         round();
         round();

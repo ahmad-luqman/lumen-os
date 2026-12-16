@@ -66,6 +66,9 @@ impl<D: NetDevice> Stack<D> {
 
     /// Recreate interface-local state (including neighbors and RNG), preserving the socket set.
     pub fn resume_eth(&mut self, config: EthConfig, now: Instant, seed: u64) -> Result<(), NetError> {
+        if matches!(config, EthConfig::Dhcp) != self.dhcp.is_some() {
+            return Err(NetError::Inval);
+        }
         let adapter = self.eth.as_mut().ok_or(NetError::NetUnreach)?;
         adapter.refresh();
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(adapter.info().mac)));
@@ -79,6 +82,7 @@ impl<D: NetDevice> Stack<D> {
             EthConfig::Dhcp => {
                 self.isolate(true);
                 self.reset_dhcp();
+                self.eth.as_mut().unwrap().restarting_dhcp = true;
                 Ok(())
             }
         }
@@ -130,7 +134,16 @@ impl<D: NetDevice> Stack<D> {
         } else {
             s.iface.routes_mut().remove_default_ipv4_route();
         }
-        s.iface.update_ip_addrs(|a| {
+        let old = self.previous_cidr.map(|c| c.address());
+        let new = addr.map(|c| c.address());
+        if changed && old.is_some() && old != new {
+            s.iface.update_ip_addrs(|a| a.clear());
+            self.eth.as_mut().unwrap().device.discard_tx();
+            self.discard_datagrams();
+            self.discard_icmp();
+            self.retain_rx(1, false);
+        }
+        self.interfaces[1].as_mut().unwrap().iface.update_ip_addrs(|a| {
             a.clear();
             if let Some(addr) = addr {
                 a.push(IpCidr::Ipv4(addr)).unwrap();
@@ -138,19 +151,13 @@ impl<D: NetDevice> Stack<D> {
         });
         if changed {
             self.changed_address();
-            let old = self.previous_cidr.map(|c| c.address());
-            let new = addr.map(|c| c.address());
-            if old.is_some() && old != new {
-                self.eth.as_mut().unwrap().device.discard_tx();
-                self.discard_datagrams();
-                self.retain_rx(1, false);
-            }
             self.previous_cidr = addr;
             if let Some(ip) = new {
                 self.repin_datagrams(ip.into());
             }
         }
         if addr.is_some() {
+            self.eth.as_mut().unwrap().restarting_dhcp = false;
             self.isolate(false);
         }
         self.gateway = router;
@@ -159,6 +166,37 @@ impl<D: NetDevice> Stack<D> {
             self.expiry = None;
         }
         Ok(())
+    }
+
+    // smoltcp 0.14 ICMP dispatch dequeues one request without emitting it
+    // when there is no IPv4 source. Isolate each socket to clear neighbor
+    // backoff and preserve its RX queue. Ethernet carries only IPv4.
+    fn discard_icmp(&mut self) {
+        let state = self.interfaces[1].as_mut().unwrap();
+        debug_assert!(state.iface.ip_addrs().is_empty());
+        let mut drain = |handle: &mut SocketHandle| {
+            if state.sockets.get::<icmp::Socket>(*handle).send_queue() == 0 {
+                return;
+            }
+            let h = self.empty.add(state.sockets.remove(*handle));
+            while self.empty.get::<icmp::Socket>(h).send_queue() != 0 {
+                state.iface.poll_egress(self.now, self.eth.as_mut().unwrap(), &mut self.empty);
+                self.socket_drops += 1;
+            }
+            *handle = state.sockets.add(self.empty.remove(h));
+        };
+        for e in self.entries.iter_mut().flatten() {
+            if matches!(e.proto, Proto::IcmpEcho { .. })
+                && let Some(h) = &mut e.handles[1]
+            {
+                drain(h);
+            }
+        }
+        for r in &mut self.retired_icmp {
+            if r.iface == 1 {
+                drain(&mut r.handle);
+            }
+        }
     }
 
     // Poll after each frame. The packet buffer ceases to describe this ACK
@@ -239,6 +277,27 @@ impl<D: NetDevice> Stack<D> {
         if self.paused {
             self.reap_orphans(1, now);
             return;
+        }
+        // reset() retains smoltcp's transaction ID until DISCOVER dispatch.
+        // Never pass queued replies to that client, even on a seed collision.
+        if self.eth.as_ref().unwrap().restarting_dhcp {
+            // One immediate retry for a repeated seed. Further collisions
+            // yield to the worker to keep the poll round bounded.
+            for _ in 0..2 {
+                let dev = self.eth.as_mut().unwrap();
+                if !dev.tx_ready() {
+                    break;
+                }
+                self.interfaces[1].as_mut().unwrap().iface.poll_egress(now, dev, &mut self.discovery);
+                if !dev.restarting_dhcp {
+                    break;
+                }
+                self.reset_dhcp();
+            }
+            if self.eth.as_ref().unwrap().restarting_dhcp {
+                self.reap_orphans(1, now);
+                return;
+            }
         }
         let mut allow = self.poll_dhcp(now, 0, round);
         for n in 0..RX_BUDGET {

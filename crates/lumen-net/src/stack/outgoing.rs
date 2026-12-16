@@ -1,5 +1,6 @@
 //! Datagram records outlive the descriptor and are independent of unread RX.
 use super::*;
+use crate::memory::UDP_SLOTS;
 use alloc::{collections::VecDeque, sync::Arc};
 use namespace::{NetPolicy, Protocol};
 
@@ -9,6 +10,7 @@ struct Datagram {
     peer: IpEndpoint,
     tos: u8,
     ttl: u8,
+    broadcast: bool,
     generation: u64,
     policy: Option<Arc<NetPolicy>>,
 }
@@ -26,7 +28,7 @@ pub(crate) struct Outgoing {
 impl Outgoing {
     fn cost(len: usize) -> usize {
         len.saturating_add(
-            32 * size_of::<Datagram>()
+            UDP_SLOTS * size_of::<Datagram>()
                 + size_of::<Self>()
                 + size_of::<SocketStorage>()
                 + ETH_FRAME_MAX
@@ -38,7 +40,7 @@ impl Outgoing {
         let mut bytes = VecDeque::new();
         bytes.try_reserve_exact(limit).map_err(|_| NetError::NoMem)?;
         let mut records = VecDeque::new();
-        records.try_reserve_exact(32).map_err(|_| NetError::NoMem)?;
+        records.try_reserve_exact(UDP_SLOTS).map_err(|_| NetError::NoMem)?;
         let mut stage = SocketSet::new(filled(1, || SocketStorage::EMPTY)?);
         let handle = stage.add(udp::Socket::new(
             udp::PacketBuffer::new(Vec::new(), Vec::new()),
@@ -49,12 +51,12 @@ impl Outgoing {
         Ok(queue)
     }
     pub(super) fn fits(&self, len: usize) -> bool {
-        self.records.len() < 32 && self.limit - self.bytes.len() >= len
+        self.records.len() < UDP_SLOTS && self.limit - self.bytes.len() >= len
     }
     pub(super) fn pending(&self) -> bool {
         !self.records.is_empty()
     }
-    fn discard(&mut self) -> u64 {
+    pub(super) fn discard(&mut self) -> u64 {
         let n = self.records.len();
         self.bytes.clear();
         self.records.clear();
@@ -72,10 +74,11 @@ impl Outgoing {
         let mut drops = 0;
         while let Some(head) = self.records.front() {
             let denied = head.generation != generation
-                && head
-                    .policy
-                    .as_ref()
-                    .is_some_and(|p| !p.allows(head.peer, Protocol::Udp, iface.has_ip_addr(head.peer.addr)));
+                && ((!head.broadcast && is_broadcast(iface, head.peer.addr))
+                    || head
+                        .policy
+                        .as_ref()
+                        .is_some_and(|p| !p.allows(head.peer, Protocol::Udp, iface.has_ip_addr(head.peer.addr))));
             let off_link = !gateway
                 && head.peer.addr != IpAddress::Ipv4(Ipv4Address::BROADCAST)
                 && !iface.ip_addrs().iter().any(|net| net.contains_addr(&head.peer.addr));
@@ -150,6 +153,7 @@ impl<D: NetDevice> Stack<D> {
             peer,
             tos: e.options.tos,
             ttl: e.options.ttl,
+            broadcast: e.options.broadcast,
             generation,
             policy,
         });
@@ -185,11 +189,6 @@ impl<D: NetDevice> Stack<D> {
     pub(super) fn discard_datagrams(&mut self) {
         for e in self.entries.iter_mut().flatten() {
             if let Some(q) = e.outgoing.first_mut() {
-                self.socket_drops += q.discard();
-            }
-        }
-        for r in &mut self.retired_udp {
-            if let Some(q) = r.outgoing.first_mut() {
                 self.socket_drops += q.discard();
             }
         }

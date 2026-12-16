@@ -151,9 +151,8 @@ impl AnonObj {
     /// idempotent.
     ///
     /// Target-side `epoll::release_file` (detaching a watched description from
-    /// every watching epoll instance) runs for every description kind (pipes,
-    /// ttys, sockets, anonymous objects and inode-pollable files), so B5 hooks
-    /// it in [`KernelFile::release_end`] before matching `self.obj`, not here.
+    /// every watching epoll instance) normally runs in [`KernelFile::release_end`].
+    /// TAP runs it in [`KernelFile::dec_fd_ref`] at the last descriptor (§10).
     pub fn release(&self) {
         match self {
             Self::Epoll(ep) => ep.close(),
@@ -513,10 +512,8 @@ impl KernelFile {
     }
 
     fn release_end(&self) {
-        // Target-side `epoll::release_file` runs first, before matching
-        // `self.obj`, so every watched description kind (pipes, ttys, sockets,
-        // anonymous objects and inode-pollable files) detaches from watching
-        // epoll instances (B5 #476; ARCHITECTURE section 10).
+        // TAP already detached its watches at last descriptor close, even
+        // if an IoFile held end_refs above zero (§10).
         if self.tun().is_none() {
             crate::linux::epoll::release_file(self);
         }

@@ -161,8 +161,8 @@ impl LocalBind {
 
 enum RetiredUdpSocket {
     /// Kept in `interfaces[iface].sockets` while outgoing datagrams await
-    /// `poll_egress` (preserving smoltcp's `eth0` neighbor backoff metadata and
-    /// `poll_at` scheduling, including for zero-length datagrams). Never
+    /// egress. Ethernet keeps its payload, neighbor backoff and deadlines
+    /// in `Outgoing`, including for empty datagrams. Never
     /// receives new packets because `udp_action` only consults `live_entries()`.
     Polling { handle: SocketHandle, deadline: Instant, zero_len: bool },
     /// Removed from `SocketSet` (`count` freed); retained only while unread
@@ -418,6 +418,12 @@ fn quiesce_tcp(s: &mut tcp::Socket) {
     s.set_keep_alive(None);
 }
 
+fn is_broadcast(iface: &Interface, addr: IpAddress) -> bool {
+    let IpAddress::Ipv4(addr) = addr else { return false };
+    addr == Ipv4Address::BROADCAST
+        || iface.ip_addrs().iter().any(|cidr| matches!(cidr, IpCidr::Ipv4(c) if c.broadcast() == Some(addr)))
+}
+
 /// Two independently polled interfaces sharing Linux port and socket state.
 pub struct Stack<D: NetDevice> {
     lo: LoopDevice,
@@ -668,17 +674,7 @@ impl<D: NetDevice> Stack<D> {
         }
     }
     fn broadcast(&self, addr: IpAddress, iface: IfaceId) -> bool {
-        let IpAddress::Ipv4(addr) = addr else {
-            return false;
-        };
-        addr == Ipv4Address::BROADCAST
-            || self.interfaces[iface.index()]
-                .as_ref()
-                .unwrap()
-                .iface
-                .ip_addrs()
-                .iter()
-                .any(|cidr| matches!(cidr, IpCidr::Ipv4(c) if c.broadcast() == Some(addr)))
+        is_broadcast(&self.interfaces[iface.index()].as_ref().unwrap().iface, addr)
     }
     fn resolve(&self, id: SockId, mut remote: IpEndpoint) -> Result<(IpEndpoint, IfaceId), NetError> {
         let e = self.entry(id)?;
@@ -692,6 +688,7 @@ impl<D: NetDevice> Stack<D> {
         if !family_ok(e.options.v6, e.options.v6only, remote.addr) {
             return Err(NetError::NetUnreach);
         }
+        let iface = self.route(remote.addr)?;
         if let Some(addr) = e.bound.addr()
             && !loopback(addr)
             && !self.local(addr)
@@ -699,7 +696,6 @@ impl<D: NetDevice> Stack<D> {
         {
             return Err(NetError::AddrNotAvail);
         }
-        let iface = self.route(remote.addr)?;
         if e.bound.addr().is_some() && e.iface.is_some_and(|f| f != iface) {
             return Err(NetError::NetUnreach);
         }
@@ -1901,7 +1897,9 @@ impl<D: NetDevice> Stack<D> {
         state.count -= 1;
         let owner = self.retired_udp[pos].owner;
         let has_rx = sock.can_recv();
-        self.retired_udp[pos].outgoing.clear();
+        if let Some(mut q) = self.retired_udp[pos].outgoing.pop() {
+            self.socket_drops += q.discard();
+        }
         if owner.is_some() && has_rx && self.detached_udp_count() < NET_SOCKETS {
             self.retired_udp[pos].socket = RetiredUdpSocket::Detached(sock);
             true
@@ -2044,23 +2042,14 @@ impl<D: NetDevice> Stack<D> {
             }
         }
     }
-    fn poll_iface_ingress(&mut self, i: usize, now: Instant) -> (usize, bool) {
-        let mut popped = 0;
-        let mut more = false;
+    fn poll_lo_ingress(&mut self, now: Instant) -> (usize, bool) {
         for n in 0..RX_BUDGET {
-            let len = if i == IfaceId::Lo.index() {
-                receive_frame(&mut self.lo, &mut self.frame, now)
-            } else {
-                receive_frame(self.eth.as_mut().unwrap(), &mut self.frame, now)
+            let Some(len) = receive_frame(&mut self.lo, &mut self.frame, now) else {
+                return (n, false);
             };
-            let Some(len) = len else {
-                break;
-            };
-            popped += 1;
-            more |= n + 1 == RX_BUDGET;
-            self.ingress_frame(i, len, now);
+            self.ingress_frame(IfaceId::Lo.index(), len, now);
         }
-        (popped, more)
+        (RX_BUDGET, true)
     }
     fn poll_iface_egress(&mut self, i: usize, now: Instant) {
         // Retain expiring TIME-WAIT TCP RX buffers before smoltcp's
@@ -2072,21 +2061,19 @@ impl<D: NetDevice> Stack<D> {
         self.note_sent(i);
         self.reap_orphans(i, now);
     }
-    fn poll_iface(&mut self, i: usize, now: Instant, order: IfacePollOrder) -> IfacePoll {
-        let Some(state) = self.interfaces[i].as_mut() else {
-            return IfacePoll { more: false, popped: 0, queued_after_egress: 0 };
-        };
-        state.iface.poll_maintenance(now);
+    fn poll_lo(&mut self, now: Instant, order: IfacePollOrder) -> IfacePoll {
+        let i = IfaceId::Lo.index();
+        self.interfaces[i].as_mut().unwrap().iface.poll_maintenance(now);
         match order {
             IfacePollOrder::IngressThenEgress => {
-                let (popped, more) = self.poll_iface_ingress(i, now);
+                let (popped, more) = self.poll_lo_ingress(now);
                 self.poll_iface_egress(i, now);
                 IfacePoll { more, popped, queued_after_egress: 0 }
             }
             IfacePollOrder::EgressThenIngress => {
                 self.poll_iface_egress(i, now);
-                let queued_after_egress = if i == IfaceId::Lo.index() { self.lo.queued() } else { 0 };
-                let (popped, more) = self.poll_iface_ingress(i, now);
+                let queued_after_egress = self.lo.queued();
+                let (popped, more) = self.poll_lo_ingress(now);
                 // Reap any orphan closed or ACKed by the frames just delivered.
                 self.reap_orphans(i, now);
                 IfacePoll { more, popped, queued_after_egress }
@@ -2104,7 +2091,7 @@ impl<D: NetDevice> Stack<D> {
         if let Some(eth) = self.eth.as_mut() {
             eth.refresh();
         }
-        let mut round = Round { more: self.poll_iface(0, now, IfacePollOrder::IngressThenEgress).more, lease: None };
+        let mut round = Round { more: self.poll_lo(now, IfacePollOrder::IngressThenEgress).more, lease: None };
         self.poll_ethernet(now, &mut round);
         self.update_shortfalls();
         self.refresh_deadlines(now, None);
@@ -2141,7 +2128,7 @@ impl<D: NetDevice> Stack<D> {
         self.ports.expire(now);
         self.deadlines(Some(lo));
         self.lo.sent.clear();
-        let step = self.poll_iface(lo, now, IfacePollOrder::EgressThenIngress);
+        let step = self.poll_lo(now, IfacePollOrder::EgressThenIngress);
         self.update_shortfalls();
         self.refresh_deadlines(now, Some(lo));
         let after_dl = self.timer_deadline();
@@ -2529,7 +2516,8 @@ impl<D: NetDevice> Stack<D> {
     /// blocking. For smoltcp's `PacketBuffer`, a non-empty ring may reject
     /// `len` due to wrap-around fragmentation even when `can_send()` is true,
     /// so non-empty queues require at least `2 * len` free payload bytes (an
-    /// empty queue always resets to full contiguous capacity).
+    /// empty queue always resets to full contiguous capacity). Ethernet UDP
+    /// uses a separate FIFO that needs one record and exactly `len` bytes.
     pub fn writable_to(&self, id: SockId, to: Option<IpEndpoint>, len: usize) -> bool {
         let Ok(e) = self.entry(id) else {
             return true;
@@ -3153,6 +3141,10 @@ impl<D: NetDevice> Stack<D> {
         }
         let remote = to.or(e.peer).ok_or(NetError::DestAddrReq)?;
         let proto = e.proto;
+        // Sends on a withdrawn explicit binding fail even without a route.
+        if !e.uplink && e.bound.addr().is_some_and(|a| !loopback(a) && !self.local(a)) {
+            return Err(NetError::AddrNotAvail);
+        }
         let (remote, iface) = self.resolve(id, remote)?;
         let i = iface.index();
         if proto == Proto::Udp && self.broadcast(remote.addr, iface) && !self.entry(id)?.options.broadcast {

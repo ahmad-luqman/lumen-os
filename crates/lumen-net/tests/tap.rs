@@ -1,56 +1,11 @@
 mod support;
 use lumen_net::*;
 use smoltcp::wire::{Ipv4Packet, UdpPacket};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+#[path = "support/counting.rs"]
+mod counting;
+use counting::counted;
 use std::sync::atomic::Ordering;
 use support::*;
-struct Counting;
-thread_local! { static COUNT: Cell<Option<usize>> = const { Cell::new(None) }; }
-fn record() {
-    let _ = COUNT.try_with(|n| {
-        if let Some(v) = n.get() {
-            n.set(Some(v + 1));
-        }
-    });
-}
-// SAFETY: allocations and deallocations retain System's layouts and pointers;
-// the thread-local counter neither allocates nor alters the allocation.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record();
-        // SAFETY: the caller supplied this valid Layout.
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record();
-        // SAFETY: the caller supplied this valid Layout.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record();
-        // SAFETY: GlobalAlloc's caller guarantees the pointer/layout and new size.
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the caller returns a live System allocation with its original layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-fn counted(f: impl FnOnce()) -> usize {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            COUNT.with(|n| n.set(None));
-        }
-    }
-    COUNT.with(|n| n.set(Some(0)));
-    let _reset = Reset;
-    f();
-    COUNT.with(|n| n.get().unwrap())
-}
 
 fn ip(n: u8) -> Ipv4Address {
     Ipv4Address::new(10, 0, 2, n)
@@ -203,6 +158,11 @@ fn tap_rejects_bad_leases() {
     ] {
         assert!(!lease::valid(Lease::Configured { addr, router: None, server, dns: [Some(dns), None, None] }));
     }
+    for slot in 0..3 {
+        let mut dns = [Some(ip(3)); 3];
+        dns[slot] = Some(Ipv4Address::BROADCAST);
+        assert!(!lease::valid(Lease::Configured { addr: cidr(15, 24), router: None, server: ip(2), dns }));
+    }
     acquire(&mut s, &mut peer, 21, Ack { router: None, ..GOOD });
     assert_eq!(s.eth_default_router(), None);
 }
@@ -247,11 +207,11 @@ fn tap_prefix_renewal() {
 #[test]
 fn tap_link_cycle_preserves_sockets() {
     let mut tap = Stack::try_new(Loopback::try_new(65535, 16).unwrap(), at(0), 12).unwrap();
-    tap.attach_eth(tun::Tap::new([2; 6]).unwrap(), EthConfig::Dhcp, at(0), 13).unwrap();
+    tap.attach_eth(tun::Tap::new(tun::Mac::new([2; 6]).unwrap()).unwrap(), EthConfig::Dhcp, at(0), 13).unwrap();
     let _ = tap.poll_round(at(0));
     assert_eq!(tap.device().unwrap().depths(), (0, 1));
     let mac = [2, 3, 4, 5, 6, 7];
-    tap.device_mut().unwrap().link(Some(mac));
+    tap.device_mut().unwrap().link(Some(tun::Mac::new(mac).unwrap()));
     tap.pause_eth(at(1));
     tap.resume_eth(EthConfig::Dhcp, at(2), 14).unwrap();
     let _ = tap.poll_round(at(2));
@@ -430,6 +390,7 @@ fn tap_detached_cleanup() {
         let _ = s.poll_round(at(t));
         t += 1;
         let u = bind_udp(&mut s, b, Some(ip(15).into()), 7777, false);
+        s.send(u, b"", Some(ep(10)), Preps::None, at(t)).unwrap();
         s.send(u, b"pending", Some(ep(10)), Preps::None, at(t)).unwrap();
         let ping = s.open(Family::V4, Proto::IcmpEcho { raw: false }).unwrap();
         s.connect(ping, ep(10), Some(ConnectPrep::Icmp(prepare_icmp(b).unwrap())), at(t)).unwrap();
@@ -456,7 +417,9 @@ fn tap_detached_cleanup() {
         let _ = s.poll_round(deadline - Duration::from_millis(1));
         assert_eq!(s.poll_at_while_eth_blocked(deadline - Duration::from_millis(1)), Some(deadline));
         assert_eq!(s.socket_count(), 5);
+        assert_eq!(s.socket_drops(), 0);
         let _ = s.poll_round(deadline);
+        assert_eq!(s.socket_drops(), 2);
         assert_eq!(s.socket_count(), 2);
         assert!(b.used() < before);
         assert_eq!(b.used(), 16384);
@@ -484,4 +447,200 @@ fn tap_dhcp_slot_limit() {
     s.close(ids.pop().unwrap(), false, at(5));
     bind(&mut s).unwrap();
     assert_eq!(bind(&mut s), Err(NetError::NoBufs));
+}
+
+#[test]
+fn tap_restart_rejects_previous_transaction() {
+    for seed in [888, 745] {
+        let (mut s, mut peer) = dhcp();
+        let old = acquire(&mut s, &mut peer, 0, GOOD);
+        s.pause_eth(at(3));
+        s.resume_eth(EthConfig::Dhcp, at(4), seed).unwrap();
+        reply(&mut peer, old, 2, GOOD);
+        reply(&mut peer, old, 5, GOOD);
+        assert_eq!(s.poll_round(at(5)).lease, None);
+        assert!(s.interface_addresses(IfaceId::Eth0).is_empty());
+        let new = outgoing(&mut peer, 1);
+        assert_ne!(old, new);
+        reply(&mut peer, new, 2, GOOD);
+        let _ = s.poll_round(at(6));
+        assert_eq!(outgoing(&mut peer, 3), new);
+        reply(&mut peer, old, 5, GOOD);
+        assert_eq!(s.poll_round(at(7)).lease, None);
+        reply(&mut peer, new, 5, GOOD);
+        assert!(matches!(s.poll_round(at(8)).lease, Some(Ok(Lease::Configured { .. }))));
+    }
+}
+
+#[test]
+fn tap_restart_preserves_mode() {
+    for (config, wrong) in [(fixed(15), EthConfig::Dhcp), (EthConfig::Dhcp, fixed(15))] {
+        let (dev, mut peer) = Wire::pair();
+        let mut s = stack();
+        s.attach_eth(dev, config, at(0), 12).unwrap();
+        s.pause_eth(at(1));
+        let generation = s.address_generation();
+        assert_eq!(s.resume_eth(wrong, at(2), 13), Err(NetError::Inval));
+        let _ = s.poll_round(at(3));
+        assert_eq!(s.address_generation(), generation);
+        assert!(s.interface_addresses(IfaceId::Eth0).is_empty());
+        empty(&mut peer);
+        s.resume_eth(config, at(4), 14).unwrap();
+        if config == EthConfig::Dhcp {
+            acquire(&mut s, &mut peer, 5, GOOD);
+        } else {
+            let _ = s.poll_round(at(5));
+            empty(&mut peer);
+        }
+        assert!(s.local(ip(15).into()));
+    }
+}
+
+#[test]
+fn tap_detached_connect_routes_first() {
+    let (mut s, mut peer) = dhcp();
+    acquire(&mut s, &mut peer, 0, GOOD);
+    let id = s.open(Family::V4, Proto::Tcp).unwrap();
+    s.bind(id, BindReq { addr: Some(ip(15).into()), ..Default::default() }, Preps::None, at(3)).unwrap();
+    s.pause_eth(at(4));
+    assert_eq!(s.connect(id, ep(10), None, at(5)), Err(NetError::NetUnreach));
+}
+
+#[test]
+fn tap_broadcast_after_prefix_change() {
+    let (mut s, mut peer) = dhcp();
+    let xid = acquire(&mut s, &mut peer, 0, GOOD);
+    let id = bind_udp(&mut s, budget(), None, 9001, false);
+    s.send(id, b"denied", Some(ep(127)), Preps::None, at(3)).unwrap();
+    s.set_opt(id, NetOpt::Broadcast(true), at(3)).unwrap();
+    s.send(id, b"allowed", Some(ep(127)), Preps::None, at(3)).unwrap();
+    reply(&mut peer, xid, 5, Ack { prefix: 25, ..GOOD });
+    let _ = s.poll_round(at(4));
+    assert_eq!(s.socket_drops(), 1);
+    let mut frame = [0; ETH_FRAME_MAX];
+    let n = peer.receive(&mut frame).unwrap();
+    assert_eq!(&frame[..6], &[255; 6]);
+    assert_eq!(&frame[42..n], b"allowed");
+    empty(&mut peer);
+}
+
+#[test]
+fn tap_uplink_prefix_change_delivers_live_and_retired() {
+    let (mut s, mut peer) = dhcp();
+    let xid = acquire(&mut s, &mut peer, 0, GOOD);
+    let mut other = stack();
+    other.attach_eth(peer, fixed(10), at(3), 23).unwrap();
+    let b = budget();
+    let dst = bind_udp(&mut other, b, None, 7000, false);
+    let policy = std::sync::Arc::new("10.0.2.0/24:7000/udp".parse::<namespace::NetPolicy>().unwrap());
+    for payload in [b"live".as_slice(), b"closed"] {
+        let id = s.open(Family::V4, Proto::Udp).unwrap();
+        s.restrict_to_eth(id, ep(10).addr).unwrap();
+        s.send_authorized(
+            id,
+            payload,
+            Some(ep(10)),
+            Preps::Udp(&mut [udp(b)].into_iter()),
+            at(3),
+            Some(policy.clone()),
+        )
+        .unwrap();
+        if payload == b"closed" {
+            s.close(id, false, at(3));
+        }
+    }
+    reply(other.device_mut().unwrap(), xid, 5, Ack { prefix: 25, ..GOOD });
+    let mut t = 4;
+    wire_steps(&mut s, &mut other, &mut t, 8);
+    t += 1100;
+    wire_steps(&mut s, &mut other, &mut t, 8);
+    assert_eq!(s.interface_addresses(IfaceId::Eth0), &[IpCidr::Ipv4(cidr(15, 25))]);
+    assert_eq!(s.socket_drops(), 0);
+    let mut packets = Vec::new();
+    for _ in 0..2 {
+        let mut buf = [0; 8];
+        let got = other.recv(dst, &mut buf, false).unwrap();
+        assert_eq!(got.from.unwrap().addr, ip(15).into());
+        packets.push(buf[..got.copied].to_vec());
+    }
+    packets.sort();
+    assert_eq!(packets, [b"closed".as_slice(), b"live"]);
+}
+
+#[test]
+fn tap_replacement_discards_icmp() {
+    let (mut s, mut peer) = dhcp();
+    let xid = acquire(&mut s, &mut peer, 0, GOOD);
+    for close in [false, true] {
+        let ping = s.open(Family::V4, Proto::IcmpEcho { raw: false }).unwrap();
+        s.bind(
+            ping,
+            BindReq { addr: Some(ip(15).into()), ..Default::default() },
+            Preps::Icmp(&mut [prepare_icmp(budget()).unwrap()].into_iter()),
+            at(3),
+        )
+        .unwrap();
+        for seq in [1, 2] {
+            s.send(ping, &[8, 0, 0, 0, 0, 0, 0, seq], Some(ep(10)), Preps::None, at(3)).unwrap();
+        }
+        if close {
+            s.close(ping, false, at(3));
+        }
+    }
+    reply(&mut peer, xid, 5, Ack { host: 16, ..GOOD });
+    assert_eq!(
+        counted(|| {
+            let _ = s.poll_round(at(4));
+        }),
+        0
+    );
+    assert_eq!(s.socket_drops(), 4);
+    assert!(s.local(ip(16).into()));
+    let _ = s.poll_round(at(5));
+    empty(&mut peer);
+}
+
+#[test]
+fn tap_replacement_flushes_device_tx() {
+    let mut s = Stack::try_new(Loopback::try_new(65535, 16).unwrap(), at(0), 12).unwrap();
+    s.attach_eth(tun::Tap::new(tun::Mac::new([2; 6]).unwrap()).unwrap(), fixed(15), at(0), 13).unwrap();
+    let id = s.open(Family::V4, Proto::Udp).unwrap();
+    s.set_opt(id, NetOpt::Broadcast(true), at(1)).unwrap();
+    let b = budget();
+    s.send(id, b"old", Some(ep(255)), Preps::Udp(&mut [udp(b), udp(b)].into_iter()), at(1)).unwrap();
+    let _ = s.poll_round(at(2));
+    assert_eq!(s.device().unwrap().depths(), (0, 1));
+    s.configure_eth(Some(cidr(16, 24)), None).unwrap();
+    let tap = s.device_mut().unwrap();
+    assert_eq!(tap.counters.tx_drops, 1);
+    assert_eq!(tap.read(&mut [0; ETH_FRAME_MAX]), None);
+    assert_eq!(s.socket_drops(), 0);
+}
+
+#[test]
+fn tap_dhcp_validates_each_frame() {
+    let (mut s, mut peer) = dhcp();
+    let xid = offer(&mut s, &mut peer, 0, GOOD);
+    reply(&mut peer, xid, 5, GOOD);
+    reply(&mut peer, xid + 1, 5, Ack { lease: None, router: None, ..GOOD });
+    assert!(matches!(s.poll_round(at(2)).lease, Some(Ok(Lease::Configured { .. }))));
+    assert_eq!(s.lease_expiry(), Some(at(60002)));
+    assert_eq!(s.bad_leases(), 0);
+}
+
+#[test]
+fn tap_reacquire_different_ip_preserves_unread_tcp() {
+    let (mut s, mut peer) = dhcp();
+    acquire(&mut s, &mut peer, 0, GOOD);
+    let mut t = 4;
+    let (mut other, c, child) = connected(&mut s, peer, &mut t);
+    other.send(child, b"unread", None, Preps::None, at(t)).unwrap();
+    wire_steps(&mut other, &mut s, &mut t, 12);
+    s.pause_eth(at(t));
+    s.resume_eth(EthConfig::Dhcp, at(t), 73).unwrap();
+    acquire(&mut s, other.device_mut().unwrap(), t, Ack { host: 16, ..GOOD });
+    let mut buf = [0; 6];
+    assert_eq!(s.recv(c, &mut buf, false).unwrap().copied, 6);
+    assert_eq!(&buf, b"unread");
+    assert_eq!(s.recv(c, &mut buf, false), Err(NetError::ConnReset));
 }

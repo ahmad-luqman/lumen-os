@@ -676,7 +676,7 @@ fn start((lo_seed, eth_seed): (u64, u64)) {
     // delta must never turn successful allocation into an overflow panic.
     let fixed_bytes = crate::mm::heap::stats().used.saturating_sub(before);
     log::info!(target: "net", "fixed boot storage {fixed_bytes} bytes (including worker vectors; excluding thread and NIC DMA)");
-    let (eth_config, explicit) = config::from_cmdline();
+    let eth_config = config::from_cmdline();
     // The closure owns the stack and vectors. If spawn fails it is dropped,
     // leaving DEVICE untouched. Only the successfully spawned owner takes
     // the device and publishes the stack; init waits for that publication.
@@ -714,7 +714,7 @@ fn start((lo_seed, eth_seed): (u64, u64)) {
         log::info!(target: "net", "lo 127.0.0.1/8 ::1/128; socket sets {SET_STORAGE_BYTES} bytes; memory limit {}", net.budget.limit());
         eth_state.log_startup();
         if let Some(cfg) = no_device {
-            config::log_no_device(cfg, explicit);
+            config::log_no_device(cfg);
         }
         STARTUP.store(Startup::Up as u8, Ordering::Release);
         STARTED.wake_all();
@@ -757,6 +757,7 @@ pub(super) fn command(net: &NetStack, ctx: &mut crate::shell::Ctx<'_>) {
     };
     if let Some(snapshot) = device {
         virtio_net::print_snapshot(ctx, snapshot);
+        let _ = writeln!(ctx.out, "net: bad_leases={}", tap.bad);
     } else if eth_state != EthState::Off {
         let _ = writeln!(ctx.out, "net: {tap}");
     }
@@ -1087,6 +1088,10 @@ pub(super) fn device_test_guard() -> Option<DeviceTestGuard> {
 pub(crate) struct PausedWorker;
 #[cfg(feature = "ktest")]
 impl PausedWorker {
+    /// Exercise one production worker round, including its notifications.
+    pub(crate) fn poll_once(&self) {
+        NetStack::get().poll_once(&mut Vec::with_capacity(NET_ENTRIES), &mut Vec::with_capacity(2 * NET_ENTRIES));
+    }
     /// Parks the `net` polling thread outside `NetStack::inner` and suppresses
     /// inline loopback polling until dropped, allowing ktests to fill a
     /// loopback transport queue without racing either path.
@@ -1124,6 +1129,8 @@ impl Drop for PausedWorker {
     }
 }
 
+#[cfg(feature = "ktest")]
+pub(crate) use test_support::FrozenClock;
 #[cfg(feature = "ktest")]
 pub(super) use test_support::resources_return_to;
 
@@ -1588,6 +1595,10 @@ crate::ktest!(
         let mut out = Captured::default();
         let history = lumen_shell::History::new(1);
         command(net, &mut Ctx::new(&mut out, false, &history));
+        if matches!(net.lock().stack.device(), Some(EthDevice::Virtio(_))) {
+            let bad = net.with(|s| s.bad_leases());
+            kassert!(out.text.contains(&alloc::format!("net: bad_leases={bad}\n")));
+        }
         let used = net.budget().used();
         kassert!(used > 0);
         kassert_eq!(net.with(|s| s.socket_count()), 4);

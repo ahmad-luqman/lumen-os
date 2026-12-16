@@ -196,6 +196,7 @@ you are changing first, and update it in the same PR. In short:
   the Linux ABI: processes, signals, futexes, pipes, timers and syscall
   handlers (M6 to M8); `tty.rs` line disciplines; `ktest.rs`,
   `crash.rs`, `trace.rs`, `klog.rs`.
+- TAP uses `kernel/src/vfs/tun.rs`, `kernel/src/net/stack/tap.rs`, `crates/lumen-net/src/tun.rs` and `tools/linux-ld/tun-probe.c`.
 - VFIO uses `kernel/src/{pci/passthrough,vfs/vfio}.rs` and `crates/lumen-vfio/`.
 - `crates/lumen-*`: host-tested `no_std` logic the kernel and apps use
   (memory, VFS, block cache, process tree, signals, futexes, pipes, tty,

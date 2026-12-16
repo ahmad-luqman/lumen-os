@@ -292,6 +292,10 @@ class QemuOptions:
                 continue
             if getattr(self, name) not in ("virtio", native):
                 raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
+        if self.net_model == "none" and (
+            self.net_forwards is not None or self.net_services or not self.net_restrict
+        ):
+            raise ValueError("net_model=none conflicts with user networking")
         if self.net_services and self.net_forwards is None:
             raise ValueError("net_services requires net_forwards (use {} for no host forwards)")
         if self.sound_wav and self.host_audio:
@@ -652,6 +656,8 @@ class Devices:
         if any(len(os.fsencode(path)) >= 104 for _, path in services):
             raise ValueError("services: Unix socket paths must be shorter than 104 bytes")
         object.__setattr__(self, "services", services)
+        if self.net_model == "none" and (self.wants_net or not self.restrict):
+            raise ValueError("net_model=none conflicts with user networking")
         if not self.restrict and not self.wants_net:
             raise ValueError("restrict=False disables isolation and requires a network device")
 
@@ -1335,3 +1341,16 @@ class Machine:
                 return path
             time.sleep(0.05)
         raise AssertionError(f"screendump did not produce {path}")
+
+
+def pci_devices(m: Machine) -> list[dict]:
+    """Every device QMP's `query-pci` reports, behind bridges too."""
+
+    def walk(devices: list[dict]) -> list[dict]:
+        found = []
+        for d in devices:
+            found.append(d)
+            found += walk(d.get("pci_bridge", {}).get("devices", []))
+        return found
+
+    return [d for bus in m.qmp().command("query-pci") for d in walk(bus["devices"])]

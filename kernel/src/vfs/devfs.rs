@@ -7,8 +7,9 @@
 //! (`lumen_vfs::fixed_namespace_ops!`; a divergence: devtmpfs takes these
 //! from root, and Linux never answers `-EROFS` on an `rw` mount), and so
 //! does a metadata change on `/dev` or its mountpoint directories (a
-//! divergence too: devtmpfs takes those). VFIO nodes keep their root-only
-//! permissions. Other character nodes take `chmod`,
+//! divergence too: devtmpfs takes those). Unlike Linux devtmpfs, VFIO nodes
+//! and TAP (`/dev/net/tun`) reject metadata changes with `-EROFS` and keep
+//! their root-only permissions. Other character nodes take `chmod`,
 //! `chown` and `utimensat` and keep the new mode, owner and times in
 //! memory until reboot, as devtmpfs does, on any instance's node (#293).
 //! `random` and `urandom` read from `crate::rng` and return `-EAGAIN` while
@@ -275,7 +276,7 @@ pub struct DevfsInode {
 
 impl DevfsInode {
     /// The writable mount permits metadata changes to ordinary character
-    /// devices. Directories and the root-only VFIO nodes stay fixed.
+    /// devices. Directories, VFIO nodes and TAP stay fixed.
     fn changeable_meta(&self) -> Result<SleepMutexGuard<'_, DevfsMeta>, VfsError> {
         if self.kind.is_dir() || matches!(self.kind, DevKind::Tun | DevKind::Vfio(_)) {
             return Err(VfsError::RoFs);

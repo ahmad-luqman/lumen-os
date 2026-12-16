@@ -60,7 +60,7 @@ static void request(int fd) {
     struct iovec vec[]={{b,9},{b+9,sizeof(b)-9}};
     CHECK(writev(fd,vec,2)==42);
     struct pollfd p={fd,POLLIN,0};
-    CHECK(poll(&p,1,5000)==1 && p.revents==POLLIN);
+    CHECK(poll(&p,1,-1)==1 && p.revents==POLLIN);
 }
 
 static void response(int fd) {

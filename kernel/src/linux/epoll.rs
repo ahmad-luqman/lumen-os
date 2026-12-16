@@ -144,11 +144,16 @@ impl EpWatchers {
     }
 }
 
+// A later ADD or MOD in an inner set creates a new denial edge for
+// outer ET watches, even if the caller has stayed unauthorized throughout.
+static NEXT_TAP_ARM: AtomicU64 = AtomicU64::new(1);
+
 /// Payload stored per registered interest in `EpollSet<Key, Interest>`.
 struct Interest {
     // A shared watch must never turn one caller's lost authority into a
     // global edge, or consume another caller's queued packet.
-    denied: Vec<(Weak<crate::linux::process::Process>, u64)>,
+    denied: Vec<(Weak<crate::linux::process::Process>, u64, u64)>,
+    tap_arm: u64,
     disarmed: bool,
     /// Metadata-only reference to the watched description (not counted in
     /// `end_refs`, so an interest never keeps a description open).
@@ -171,7 +176,11 @@ enum Subscription {
 
 /// State protected by [`Epoll::mtx`] (level 00b).
 struct EpState {
-    waiting: Vec<Arc<SpinLock<Option<u64>>>>,
+    waiting: Vec<WaitSlot>,
+    // Caller-specific events cannot disarm or consume the shared ready list.
+    local: Vec<Event>,
+    local_first: bool,
+    local_start: usize,
     set: EpollSet<Key, Interest>,
     /// Reusable handle scratch buffer for `ReadyQueue::begin_scan`.
     scan_buf: Vec<Handle>,
@@ -197,6 +206,9 @@ impl EpState {
     fn new() -> Self {
         Self {
             waiting: Vec::new(),
+            local: Vec::new(),
+            local_first: true,
+            local_start: 0,
             set: EpollSet::new(),
             scan_buf: Vec::new(),
             polled_buf: Vec::new(),
@@ -265,48 +277,90 @@ impl PollWaker for AuthorityWake {
     }
 }
 
+struct WaitSlot {
+    thread: u64,
+    maxevents: usize,
+    terminal: Vec<u64>,
+}
+
 struct Waiting<'a> {
     ep: &'a Epoll,
-    terminal: Arc<SpinLock<Option<u64>>>,
+    thread: u64,
 }
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.ep.mtx.lock().waiting.retain(|w| !Arc::ptr_eq(w, &self.terminal));
+        self.ep.mtx.lock().waiting.retain(|w| w.thread != self.thread);
+    }
+}
+
+// One authority snapshot for a delivery, including all nested peeks.
+// A shared scan always samples TAP device state directly.
+struct Denied {
+    process: Weak<crate::linux::process::Process>,
+    restored: u64,
+}
+impl Denied {
+    fn current() -> Option<Self> {
+        let Some(t) = crate::linux::process::try_current_thread() else {
+            return Some(Self { process: Weak::new(), restored: 0 });
+        };
+        let p = t.process();
+        let restored = p.tun_restored.load(Ordering::Acquire);
+        (!crate::vfs::tun::allowed(p)).then(|| Self { process: Arc::downgrade(p), restored })
     }
 }
 
 impl EpState {
-    // None peeks. A successful copy is the only operation which consumes
-    // the caller's denial edge.
-    fn denied(&mut self, out: Option<u64>) -> Result<bool, u32> {
-        let mut caller = None;
-        for &h in &self.handles {
-            let entry = self.set.get(h).unwrap();
-            if entry.payload.disarmed || entry.payload.target.tun().is_none() {
-                continue;
-            }
-            let (p, allowed) = caller
-                .get_or_insert_with(|| (crate::linux::process::current_process(), crate::vfs::tun::check().is_ok()));
-            let edge = entry.events & (EPOLLET | lumen_epoll::EPOLLONESHOT) != 0;
-            let data = entry.data;
-            let interest = self.set.payload_mut(h).unwrap();
-            let weak = Arc::downgrade(p);
-            let restored = p.tun_restored.load(Ordering::Acquire);
-            interest
-                .denied
-                .retain(|(w, epoch)| w.strong_count() != 0 && (!w.ptr_eq(&weak) || (!*allowed && *epoch == restored)));
-            if *allowed || (edge && interest.denied.iter().any(|(w, _)| w.ptr_eq(&weak))) {
-                continue;
-            }
-            if let Some(addr) = out {
-                copy_to_user(addr, &encode_event(u32::from(PollMask::ERR.bits()), data)).map_err(|_| errno::EFAULT)?;
-                if edge {
-                    interest.denied.push((weak, restored));
-                }
-            }
-            return Ok(true);
+    fn denial(&self, h: Handle, caller: &Denied) -> Option<(Event, u64)> {
+        let entry = self.set.get(h)?;
+        let interest = &entry.payload;
+        if interest.disarmed {
+            return None;
         }
-        Ok(false)
+        let (events, arm) = if interest.target.tun().is_some() {
+            (u32::from(PollMask::ERR.bits()), interest.tap_arm)
+        } else {
+            let inner = interest.target.epoll()?;
+            let mask = entry.watch_mask() & u32::from((PollMask::IN | PollMask::RDNORM).bits());
+            if mask == 0 {
+                return None;
+            }
+            (mask, inner.mtx.lock().latest_denial(caller)?)
+        };
+        if interest
+            .denied
+            .iter()
+            .any(|(w, epoch, seen)| w.ptr_eq(&caller.process) && *epoch == caller.restored && *seen >= arm)
+        {
+            return None;
+        }
+        Some((Event { handle: h, events, data: entry.data }, arm))
+    }
+
+    fn latest_denial(&self, caller: &Denied) -> Option<u64> {
+        self.handles.iter().filter_map(|&h| self.denial(h, caller).map(|(_, arm)| arm)).max()
+    }
+
+    fn collect_denials(&mut self, caller: Option<&Denied>, max: usize) -> Result<(), u32> {
+        self.local.clear();
+        let Some(caller) = caller else { return Ok(()) };
+        for i in 0..self.handles.len() {
+            let h = self.handles[(self.local_start + i) % self.handles.len()];
+            let Some((event, arm)) = self.denial(h, caller) else { continue };
+            if self.set.get(h).unwrap().events & (EPOLLET | lumen_epoll::EPOLLONESHOT) != 0 {
+                let interest = self.set.payload_mut(h).unwrap();
+                interest.tap_arm = arm;
+                let seen = &mut interest.denied;
+                seen.retain(|(w, _, _)| w.strong_count() != 0 && !w.ptr_eq(&caller.process));
+                seen.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+            }
+            self.local.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+            self.local.push(event);
+            if self.local.len() == max {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -381,9 +435,9 @@ impl Epoll {
     /// `EPOLL_CTL_ADD` (Linux v6.12 `fs/eventpoll.c`, `do_epoll_ctl` / `ep_insert`).
     ///
     /// Caller holds `target_io` (`IoFile`) and must drop it only after this
-    /// method returns (all locks released), so any concurrent last close runs
-    /// [`release_file`] after the interest is linked without deadlocking on
-    /// `self.mtx`.
+    /// method returns. Normally this delays [`release_file`] until after linking.
+    /// TAP detaches on last descriptor close (§10). Its adding lock serializes
+    /// linking with detach and a detached target returns `EBADFD`.
     pub(crate) fn ctl_add(
         self: &Arc<Self>,
         target_io: &IoFile,
@@ -433,6 +487,7 @@ impl Epoll {
                 state.prepare_add()?;
                 let placeholder = Interest {
                     denied: Vec::new(),
+                    tap_arm: target_io.tun().map_or(0, |_| NEXT_TAP_ARM.fetch_add(1, Ordering::Relaxed)),
                     disarmed: false,
                     target: target_io.file_ref(),
                     subscription: Subscription::Linking,
@@ -468,7 +523,8 @@ impl Epoll {
             let waker: Arc<dyn PollWaker> = Arc::new(EpWaker { ep: Arc::clone(self), handle });
             let (initial_mask, guard) = pollable.poll(mode, Some(&waker));
             let initial_mask = target_io.tun().map_or(initial_mask, |t| t.readiness());
-            let recheck_changed = guard.is_none() || ConsoleStep::for_file(target_io).is_some();
+            let recheck_changed =
+                target_io.tun().is_some() || guard.is_none() || ConsoleStep::for_file(target_io).is_some();
             if let Some(interest) = state.set.payload_mut(handle) {
                 interest.subscription = match guard {
                     Some(guard) => Subscription::Guard { _guard: guard },
@@ -501,12 +557,16 @@ impl Epoll {
             if let Some(interest) = state.set.payload_mut(modified.handle()) {
                 interest.disarmed = false;
                 interest.denied.clear();
+                if target_io.tun().is_some() {
+                    interest.tap_arm = NEXT_TAP_ARM.fetch_add(1, Ordering::Relaxed);
+                }
                 interest.last_polled = u32::from(mask.bits()) & modified.watch_mask();
             }
             self.rq.lock().wake(modified.handle(), u32::from(mask.bits()))
         };
 
-        self.deliver(wake);
+        // A rearm creates a fresh denial edge even on an idle TAP.
+        self.deliver(if target_io.tun().is_some() { Wake::Queued } else { wake });
         Ok(())
     }
 
@@ -551,9 +611,9 @@ impl Epoll {
 
         let mut last_wait = LastWait::None;
         let waiting = (!timed_out).then(|| {
-            let terminal = Arc::new(SpinLock::new(None));
-            self.mtx.lock().waiting.push(terminal.clone());
-            Waiting { ep: self, terminal }
+            let thread = sched::current_thread_id();
+            self.mtx.lock().waiting.push(WaitSlot { thread, maxevents, terminal: Vec::new() });
+            Waiting { ep: self, thread }
         });
         let _authority = waiting.as_ref().map(|_| {
             crate::linux::process::current_process().tun_authority.subscribe(Arc::new(AuthorityWake(self.clone())))
@@ -566,27 +626,19 @@ impl Epoll {
 
             // Timer-polled sources are real readiness transitions. Defer
             // subscriber notification until after mtx is released.
-            if let Some(data) = waiting.as_ref().and_then(|w| *w.terminal.lock()) {
-                copy_to_user(events_ptr, &encode_event(u32::from(crate::vfs::tun::END.bits()), data))
-                    .map_err(|_| errno::EFAULT)?;
-                return Ok(1);
-            }
             let notify = {
                 let mut state = self.mtx.lock();
-                if state.denied(Some(events_ptr))? {
-                    return Ok(1);
-                }
-                self.poll_guardless_locked(&mut state)
+                // Timer probes populate only the shared list. Delivery
+                // samples the caller after acquiring mtx for the scan.
+                self.poll_guardless_locked(&mut state, None)
             };
             self.deliver(notify);
             let step = self.recheck_step();
 
-            if self.rq.lock().events_available() {
-                let reported = self.send_events(events_ptr, maxevents)?;
-                if reported > 0 {
-                    ConsoleStep::note_ready(step, last_wait, || self.source_seq.load(Ordering::SeqCst) != last_seen);
-                    return Ok(reported as u64);
-                }
+            let reported = self.send_events(events_ptr, maxevents, waiting.as_ref())?;
+            if reported > 0 {
+                ConsoleStep::note_ready(step, last_wait, || self.source_seq.load(Ordering::SeqCst) != last_seen);
+                return Ok(reported as u64);
             }
 
             if !timed_out && deadline.is_some_and(|dl| crate::time::now_ns() >= dl) {
@@ -618,30 +670,41 @@ impl Epoll {
 
     /// Two-phase scan and user copy-out under `self.mtx` (Linux v6.12
     /// `ep_start_scan` / `ep_send_events` / `ep_done_scan`).
-    fn send_events(&self, events_ptr: u64, maxevents: usize) -> Result<usize, u32> {
-        // Linux v6.12 fs/eventpoll.c:1830-1831 (ep_send_events), not the
-        // empty/expired-timeout branch in ep_poll.
-        if sched::with_current(|t| t.fatal_pending()).unwrap_or(false) {
-            return Err(errno::EINTR);
-        }
+    fn send_events(&self, events_ptr: u64, maxevents: usize, waiting: Option<&Waiting<'_>>) -> Result<usize, u32> {
         let (res, wake_waiters) = {
             let mut state = self.mtx.lock();
-            if state.denied(Some(events_ptr))? {
-                return Ok(1);
+            let denial = Denied::current();
+            let caller = denial.as_ref();
+            if let Some(slot) = waiting.and_then(|w| state.waiting.iter().find(|slot| slot.thread == w.thread))
+                && !slot.terminal.is_empty()
+            {
+                let mask = if caller.is_some() { PollMask::ERR } else { crate::vfs::tun::END };
+                for (i, &data) in slot.terminal.iter().enumerate() {
+                    if copy_to_user(events_ptr + (i * EPOLL_EVENT_SIZE) as u64, &encode_event(mask.bits().into(), data))
+                        .is_err()
+                    {
+                        return if i == 0 { Err(errno::EFAULT) } else { Ok(i) };
+                    }
+                }
+                return Ok(slot.terminal.len());
             }
-            let set_len = state.set.len();
+            state.collect_denials(caller, maxevents)?;
+            if state.local.is_empty() && !self.rq.lock().events_available() {
+                return Ok(0);
+            }
+            if sched::with_current(|t| t.fatal_pending()).unwrap_or(false) {
+                return Err(errno::EINTR);
+            }
             state.prepare_scan(maxevents)?;
             self.peek_retry.store(false, Ordering::Release);
-            if set_len == 0 {
-                return Ok(0);
-            }
-            let EpState { set, scan_buf, polled_buf, events_buf, .. } = &mut *state;
+            // Alternate priority when one batch can't fit both lists. Rotate
+            // caller-local watches too, so maxevents=1 makes progress on both.
+            let shared_max = if state.local_first { maxevents - state.local.len() } else { maxevents };
+            let EpState { set, scan_buf, polled_buf, events_buf, local, local_first, local_start, handles, .. } =
+                &mut *state;
 
-            // Phase 1: detach the ready list under level-10e `rq`.
+            // Phase 1: detach the ready list under level-10e rq.
             let scan = self.rq.lock().begin_scan(scan_buf.as_mut_slice());
-            if scan.is_empty() {
-                return Ok(0);
-            }
 
             // Phase 2: poll detached interests under `self.mtx` (no spinlock).
             // Stop once `maxevents` ready interests are found; `finish_scan`
@@ -649,20 +712,31 @@ impl Epoll {
             let mut ready_found = 0usize;
             let mut preserved = false;
             for &h in scan.handles() {
-                let (bits, watch) = self.sample(set, h);
+                if ready_found == shared_max {
+                    break;
+                }
+                let (bits, watch) = self.sample(set, h, caller);
                 preserved |= watch == 0;
                 polled_buf.push(bits);
                 if (bits & watch) != 0 {
                     ready_found += 1;
-                    if ready_found >= maxevents {
-                        break;
-                    }
                 }
             }
 
             // Phase 3: apply polled masks under `rq` (zero allocations because
             // `events_buf` was pre-reserved to `maxevents.min(set_len)`).
-            let done = self.rq.lock().finish_scan(set, scan, polled_buf, maxevents, events_buf);
+            let done = self.rq.lock().finish_scan(set, scan, polled_buf, shared_max, events_buf);
+            if !local.is_empty() {
+                *local_first = !*local_first;
+                for &ev in local.iter() {
+                    if events_buf.len() == maxevents {
+                        break;
+                    }
+                    if !events_buf.iter().any(|e| e.handle == ev.handle) {
+                        events_buf.push(ev);
+                    }
+                }
+            }
 
             // Phase 4: copy out under mtx (00b precedes Lock 1).
             let mut copied = 0;
@@ -673,6 +747,15 @@ impl Epoll {
                     break;
                 }
                 copied += 1;
+                if copied > done.reported {
+                    let caller = caller.unwrap();
+                    if set.get(ev.handle).unwrap().events & (EPOLLET | lumen_epoll::EPOLLONESHOT) != 0 {
+                        let interest = set.payload_mut(ev.handle).unwrap();
+                        interest.denied.push((caller.process.clone(), caller.restored, interest.tap_arm));
+                    }
+                    *local_start = handles.iter().position(|&h| h == ev.handle).unwrap() + 1;
+                    continue;
+                }
                 if set.get(ev.handle).is_some_and(|e| e.events & lumen_epoll::EPOLLONESHOT != 0) {
                     set.payload_mut(ev.handle).unwrap().disarmed = true;
                 }
@@ -689,13 +772,16 @@ impl Epoll {
             }
 
             if copied < events_buf.len() {
-                let wake_after_unreport = self.rq.lock().unreport(events_buf[copied..].iter().map(|e| e.handle));
+                let wake_after_unreport = self
+                    .rq
+                    .lock()
+                    .unreport(events_buf[copied.min(done.reported)..done.reported].iter().map(|e| e.handle));
                 let out = if copied > 0 { Ok(copied) } else { Err(errno::EFAULT) };
                 (out, done.wake_waiters || wake_after_unreport)
             } else {
                 // Requeueing an authorized holder's edge alone must not
                 // wake this denied waiter into a busy loop.
-                (Ok(done.reported), done.wake_waiters && (!preserved || done.reported != 0))
+                (Ok(copied), done.wake_waiters && (!preserved || copied != 0))
             }
         };
 
@@ -711,7 +797,7 @@ impl Epoll {
     /// aggregated wake only after releasing mtx. Guardless ET observes an
     /// edge when its watched mask changes from zero to ready or when the
     /// previous event was reported (a drain/refill can occur between waits).
-    fn poll_guardless_locked(&self, state: &mut EpState) -> Wake {
+    fn poll_guardless_locked(&self, state: &mut EpState, caller: Option<&Denied>) -> Wake {
         let mut notify = Wake::Filtered;
         for &handle in &state.handles {
             let Some(entry) = state.set.get(handle) else {
@@ -722,7 +808,8 @@ impl Epoll {
             {
                 continue;
             }
-            let bits = u32::from(poll_target(&entry.payload.target, entry.payload.mode).bits()) & entry.watch_mask();
+            let Some(mask) = entry.payload.shared_mask(caller) else { continue };
+            let bits = u32::from(mask.bits()) & entry.watch_mask();
             let edge = entry.events & EPOLLET != 0;
             let previous = entry.payload.last_polled;
             if let Some(interest) = state.set.payload_mut(handle) {
@@ -738,39 +825,47 @@ impl Epoll {
         notify
     }
 
-    fn sample(&self, set: &mut EpollSet<Key, Interest>, h: Handle) -> (u32, u32) {
-        if set.get(h).is_some_and(|e| e.payload.target.tun().is_some()) && crate::vfs::tun::check().is_err() {
-            // A wake during a scan preserves this handle for an authorized
-            // waiter, even for EPOLLET. Never report the device bits here.
+    fn sample(&self, set: &mut EpollSet<Key, Interest>, h: Handle, caller: Option<&Denied>) -> (u32, u32) {
+        let entry = set.get(h).expect("scan holds mtx");
+        let Some(mask) = entry.payload.shared_mask(caller) else {
+            // Preserve a shared edge at every level of nested epoll while
+            // the underlying TAP is masked for this caller.
             let _ = self.rq.lock().wake(h, u32::from(PollMask::ERR.bits()));
-            (0, 0)
-        } else {
-            poll_and_record(set, h)
-        }
+            return (0, 0);
+        };
+        let bits = u32::from(mask.bits());
+        let watch = entry.watch_mask();
+        // A zero after a ready timer probe rearms guardless ET.
+        set.payload_mut(h).unwrap().last_polled = bits & watch;
+        (bits, watch)
     }
 
     /// Non-consuming readiness probe (Linux v6.12 fs/eventpoll.c:944-979,
     /// __ep_eventpoll_poll). Allocation failure preserves the ready list and
     /// requests a timed retry, including from poll/select and outer epolls.
     fn peek_ready(&self) -> bool {
+        self.peek_for(Denied::current().as_ref(), true).unwrap_or(false)
+    }
+
+    fn peek_for(&self, caller: Option<&Denied>, include_local: bool) -> Option<bool> {
         let (ready, wake_waiters, notify) = {
             let mut state = self.mtx.lock();
-            if state.denied(None).unwrap_or(false) {
-                return true;
+            if include_local && caller.is_some_and(|c| state.latest_denial(c).is_some()) {
+                return Some(true);
             }
-            let notify = self.poll_guardless_locked(&mut state);
+            let notify = self.poll_guardless_locked(&mut state, caller);
             if state.prepare_scan(0).is_err() {
                 self.peek_retry.store(true, Ordering::Release);
                 drop(state);
                 self.deliver(notify);
-                return false;
+                return None;
             }
             self.peek_retry.store(false, Ordering::Release);
             let EpState { set, scan_buf, polled_buf, .. } = &mut *state;
             let scan = self.rq.lock().begin_scan(scan_buf.as_mut_slice());
             let mut preserved = false;
             for &h in scan.handles() {
-                let (bits, watch) = self.sample(set, h);
+                let (bits, watch) = self.sample(set, h, caller);
                 preserved |= watch == 0;
                 polled_buf.push(bits);
                 if bits & watch != 0 {
@@ -778,7 +873,8 @@ impl Epoll {
                 }
             }
             let done = self.rq.lock().finish_peek(scan, polled_buf);
-            (done.ready, done.wake_waiters && (!preserved || done.ready), notify)
+            let visible = !preserved || done.ready;
+            (visible.then_some(done.ready), done.wake_waiters && visible, notify)
         };
         self.deliver(notify);
         // A scan itself wakes ONLY wq. The notify above is from a source
@@ -833,17 +929,22 @@ impl Epoll {
         {
             let mut loops_guard = released_ep_id.map(|_| EPOLL_LOOPS.lock());
             let mut state = self.mtx.lock();
-            for &h in &state.handles {
-                let e = state.set.get(h).unwrap();
+            let EpState { set, handles, waiting, .. } = &mut *state;
+            let mut terminal = false;
+            for &h in handles.iter() {
+                let e = set.get(h).unwrap();
                 if e.payload.target.id() == file_id && e.payload.target.tun().is_some() && !e.payload.disarmed {
-                    for latch in &state.waiting {
-                        latch.lock().get_or_insert(e.data);
+                    for slot in waiting.iter_mut() {
+                        if slot.terminal.len() < slot.maxevents {
+                            slot.terminal.push(e.data);
+                            terminal = true;
+                        }
                     }
-                    self.wake_waiters();
-                    break;
                 }
             }
-            let EpState { set, handles, .. } = &mut *state;
+            if terminal {
+                self.wake_waiters();
+            }
             for (_key, handle, interest) in set.remove_range((file_id, i32::MIN)..=(file_id, i32::MAX)) {
                 handles.retain(|&h| h != handle);
                 if let (Some(loops), Some(child_id)) = (loops_guard.as_deref_mut(), interest.nested) {
@@ -905,8 +1006,9 @@ impl PollWaker for EpWaker {
 }
 
 /// Target-side description-release hook (Linux v6.12 `eventpoll_release_file`),
-/// called from `KernelFile::release_end` when `end_refs` drops `1 -> 0` before
-/// the description's own object teardown, with no locks 00–10 held.
+/// called without locks 00–10, normally from `KernelFile::release_end`.
+/// TAP calls it in `dec_fd_ref` after detach at the last descriptor (§10),
+/// even when an in-flight syscall still holds an `IoFile`.
 pub(crate) fn release_file(file: &KernelFile) {
     let watchers = file.epitems().lock().take_all();
 
@@ -934,17 +1036,19 @@ fn poll_target(target: &KernelFile, mode: AccessMode) -> PollMask {
     }
 }
 
-fn poll_and_record(set: &mut EpollSet<Key, Interest>, h: Handle) -> (u32, u32) {
-    let (bits, watch) = match set.get(h) {
-        Some(entry) => (u32::from(poll_target(&entry.payload.target, entry.payload.mode).bits()), entry.watch_mask()),
-        None => (0, 0),
-    };
-    // A scan can observe zero after the timer probe saw ready. Preserve that
-    // observation too, or the next guardless ET transition would be lost.
-    if let Some(interest) = set.payload_mut(h) {
-        interest.last_polled = bits & watch;
+impl Interest {
+    /// None means the shared edge must survive this caller's scan.
+    fn shared_mask(&self, caller: Option<&Denied>) -> Option<PollMask> {
+        if let Some(tap) = self.target.tun() {
+            return caller.is_none().then(|| tap.readiness());
+        }
+        if let Some(inner) = self.target.epoll() {
+            return inner
+                .peek_for(caller, false)
+                .map(|ready| if ready { PollMask::IN | PollMask::RDNORM } else { PollMask::EMPTY });
+        }
+        Some(poll_target(&self.target, self.mode))
     }
-    (bits, watch)
 }
 
 pub(crate) fn decode_event(raw: &[u8; EPOLL_EVENT_SIZE]) -> (u32, u64) {

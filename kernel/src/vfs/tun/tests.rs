@@ -7,7 +7,6 @@ use crate::{
         general::*,
         process::{IoFile, KTEST_USER_VA as BASE},
         signal::raise_for_test,
-        syscall::poll::ktest_pollable::wait_for,
     },
     net::sock::ktest_support::{neg, syscall},
 };
@@ -17,6 +16,13 @@ const ARRAY: u64 = BASE + 8192;
 const BAD: u64 = BASE + process::KTEST_USER_LEN;
 const EVENT: u64 = BASE + 128;
 const POLL: u64 = BASE + 256;
+// The outer QEMU watchdog bounds a missing effect even on a stalled host.
+pub(crate) fn wait_for(mut confirmed: impl FnMut() -> bool) {
+    while !confirmed() {
+        crate::time::sleep(1_000_000);
+    }
+}
+
 pub(crate) fn put(addr: u64, data: &[u8]) {
     copy_to_user(addr, data).unwrap();
 }
@@ -98,7 +104,35 @@ pub fn run(f: impl FnOnce(u64) -> TestResult + Send + 'static) -> TestResult {
     })?
 }
 
+fn direction_wakes() -> TestResult {
+    process::in_test_process(|_| {
+        let paused = stack::PausedWorker::new();
+        let fd = open(true);
+        kassert_eq!(attach(fd), 0);
+        let out = watch(fd, WRITE);
+        let input = watch(fd, READ);
+        kassert_eq!(wait(out, 0), 1);
+        let _clock = stack::FrozenClock::new();
+        paused.poll_once(); // DISCOVER arrives with RX space unchanged.
+        kassert_eq!(q(fd, |q| q.depths()), (0, 1));
+        kassert_eq!(wait(input, 0), 1);
+        kassert_eq!(event(), (u32::from(READ.bits()), 97));
+        kassert_eq!(wait(out, 0), 0);
+        full(fd);
+        paused.poll_once(); // Free RX slots while the same DISCOVER remains readable.
+        kassert_eq!(q(fd, |q| q.depths()), (0, 1));
+        kassert_eq!(wait(out, 0), 1);
+        kassert_eq!(event(), (u32::from(WRITE.bits()), 97));
+        kassert_eq!(wait(input, 0), 0);
+        close(input);
+        close(out);
+        close(fd);
+        Ok(())
+    })?
+}
+
 pub(super) fn io_and_poll() -> TestResult {
+    direction_wakes()?;
     run(|fd| {
         kassert_eq!(mask(fd), PollMask::ERR);
         kassert_eq!(ioctl(fd, 0xffee, 0), neg(errno::ENOTTY));
@@ -140,6 +174,8 @@ pub(super) fn io_and_poll() -> TestResult {
         }
         kassert_eq!(call(__NR_read, fd, BUF, 64), 64);
         kassert_eq!(attach(fd), neg(errno::EEXIST));
+        put(BASE, &[0; 40]);
+        kassert_eq!(ioctl(fd, TUNSETIFF, BASE), neg(errno::EEXIST));
         kassert_eq!(ioctl(fd, TUNSETOFFLOAD, 0), 0);
         kassert_eq!(ioctl(fd, TUNSETOFFLOAD, 1), neg(errno::EINVAL));
         kassert_eq!(ioctl(fd, TUNGETIFF, BAD), neg(errno::EFAULT));
@@ -239,6 +275,17 @@ pub(super) fn readv_faults() -> TestResult {
             kassert_eq!(call(__NR_read, fd, BUF, 128), 42);
             kassert_eq!(bytes::<42>(BUF), [6; 42]);
         }
+        // Interleave last close and reattach at the dequeue/scatter boundary.
+        queue(fd, 9, 64);
+        let drops = q(fd, |q| q.counters.tx_drops);
+        let mut frame = [0; 64];
+        kassert_eq!(q(fd, |q| q.read(&mut frame)), Some(64));
+        close(fd);
+        kassert_eq!(open(true), fd);
+        kassert_eq!(attach(fd), 0);
+        let span = [BAD, 64].map(u64::to_ne_bytes);
+        kassert_eq!(File::scatter(span.as_flattened(), &frame), 64);
+        kassert_eq!(q(fd, |q| q.counters.tx_drops), drops + 1);
         Ok(())
     })
 }
@@ -283,26 +330,26 @@ pub(super) fn blocking_io() -> TestResult {
         file(fd).set_nonblock(false).unwrap();
         for interrupt in [false, true] {
             let reader = process::spawn_test_thread(move |_| call(__NR_read, fd, BUF, 64))?;
-            wait_for(|| reader.blocked())?;
+            wait_for(|| reader.blocked());
             if interrupt {
                 raise_for_test(reader.thread(), Signal::USR1);
             } else {
                 queue(fd, 77, 64);
             }
-            wait_for(|| reader.finished())?;
+            wait_for(|| reader.finished());
             kassert_eq!(reader.join()?, if interrupt { neg(errno::EINTR) } else { 64 });
             kassert_eq!(bytes::<64>(BUF), [77; 64]);
         }
         full(fd);
         for interrupt in [true, false] {
             let writer = process::spawn_test_thread(move |_| call(__NR_write, fd, BUF, 64))?;
-            wait_for(|| writer.blocked())?;
+            wait_for(|| writer.blocked());
             if interrupt {
                 raise_for_test(writer.thread(), Signal::USR1);
             } else {
                 kassert_eq!(take(fd), [0; 64]);
             }
-            wait_for(|| writer.finished())?;
+            wait_for(|| writer.finished());
             kassert_eq!(writer.join()?, if interrupt { neg(errno::EINTR) } else { 64 });
             kassert_eq!(q(fd, |q| q.depths()), (SLOTS, 0));
         }
@@ -315,6 +362,14 @@ pub(super) fn blocking_io() -> TestResult {
 }
 
 pub(super) fn waiters(last: bool) -> TestResult {
+    if last {
+        duplicate_terminal(false)?;
+        duplicate_terminal(true)?;
+    } else {
+        sandbox_only()?;
+        denial_fairness()?;
+        denied_rearm_and_nesting()?;
+    }
     for change_ns in [true, false] {
         process::in_test_process(move |_| {
             let _pause = stack::PausedWorker::new();
@@ -333,7 +388,7 @@ pub(super) fn waiters(last: bool) -> TestResult {
                     && poller.blocked()
                     && waiter.blocked()
                     && held.tun().unwrap().head.subscriber_count() == 4
-            })?;
+            });
             let p = process::current_process();
             if last {
                 let old = file(fd);
@@ -341,7 +396,7 @@ pub(super) fn waiters(last: bool) -> TestResult {
                 let adding = held.tun().unwrap().adding.lock();
                 let racing =
                     process::spawn_test_thread(move |_| epoll.ctl_add(&old, old.pollable().unwrap(), 999, 1, 11))?;
-                wait_for(|| racing.blocked())?;
+                wait_for(|| racing.blocked());
                 drop(adding);
                 close(fd);
                 kassert!(matches!(racing.join()?, Ok(()) | Err(errno::EBADFD)));
@@ -361,13 +416,13 @@ pub(super) fn waiters(last: bool) -> TestResult {
                 })
                 .map_err(|_| "capset")?;
             }
-            wait_for(|| reader.finished() && writer.finished() && poller.finished() && waiter.finished())?;
+            wait_for(|| reader.finished() && writer.finished() && poller.finished() && waiter.finished());
             let error = neg(if last { errno::EBADFD } else { errno::EPERM });
             kassert_eq!(reader.join()?, error);
             kassert_eq!(writer.join()?, error);
             kassert_eq!(poller.join()?, 1);
             kassert_eq!(waiter.join()?, 1);
-            let expected = if last { END } else { PollMask::ERR };
+            let expected = if last { PollMask::ERR | PollMask::HUP } else { PollMask::ERR };
             kassert_eq!(u16::from_ne_bytes(bytes(POLL + 6)), expected.bits());
             kassert_eq!(event(), (u32::from(expected.bits()), 97));
             if last {
@@ -384,9 +439,9 @@ pub(super) fn waiters(last: bool) -> TestResult {
                 kassert_eq!(wait(ep, 0), 1);
                 kassert_eq!(event(), (u32::from(PollMask::ERR.bits()), 97));
                 let t = process::spawn_test_thread(move |_| wait(ep, u64::MAX))?;
-                wait_for(|| t.blocked())?;
+                wait_for(|| t.blocked());
                 p.install_net_namespace(crate::net::namespace::NetNs::initial());
-                wait_for(|| t.finished())?;
+                wait_for(|| t.finished());
                 kassert_eq!(t.join()?, 1);
                 kassert_eq!(event(), (u32::from(READ.bits()), 97));
             }
@@ -399,4 +454,153 @@ pub(super) fn waiters(last: bool) -> TestResult {
         }
     }
     Ok(())
+}
+
+fn ctl(ep: u64, op: u64, fd: u64, events: u32, data: u64) {
+    put(EVENT + 64, &crate::linux::epoll::encode_event(events, data));
+    assert_eq!(syscall(__NR_epoll_ctl, [ep, op, fd, EVENT + 64, 0, 0]), 0);
+}
+
+fn wait_two(ep: u64, timeout: u64) -> u64 {
+    syscall(__NR_epoll_wait, [ep, EVENT, 2, timeout, 0, 0])
+}
+
+fn pair() -> [(u32, u64); 2] {
+    let mut events = [event(), crate::linux::epoll::decode_event(&bytes(EVENT + 12))];
+    events.sort_unstable_by_key(|e| e.1);
+    events
+}
+
+fn sandbox_only() -> TestResult {
+    run(|fd| {
+        kassert_eq!(attach(fd), 0);
+        queue(fd, 33, 64);
+        kassert_eq!(call(__NR_write, fd, BUF, 64), 64);
+        let ep = watch(fd, READ | WRITE);
+        let p = process::current_process();
+        kassert!(allowed(&p));
+        let flags = call(__NR_fcntl, fd, F_GETFL.into(), 0);
+        let before = q(fd, |q| (q.depths(), q.counters));
+        iov(0, BUF, 64);
+        p.sandboxed.store(true, Ordering::Release);
+        for n in [__NR_read, __NR_write] {
+            kassert_eq!(call(n, fd, BUF, 64), neg(errno::EPERM));
+        }
+        for n in [__NR_readv, __NR_writev] {
+            kassert_eq!(call(n, fd, ARRAY, 1), neg(errno::EPERM));
+        }
+        put(BASE, &[0; 40]);
+        for cmd in [TUNSETIFF, TUNGETIFF, TUNSETOFFLOAD, SIOCGIFHWADDR, SIOCSIFHWADDR, crate::linux::ioctl::FIONBIO] {
+            kassert_eq!(ioctl(fd, cmd, BASE), neg(errno::EPERM));
+        }
+        kassert_eq!(call(__NR_fcntl, fd, F_SETFL.into(), 0), neg(errno::EPERM));
+        kassert_eq!(mask(fd), PollMask::ERR);
+        kassert_eq!(wait(ep, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 97));
+        p.sandboxed.store(false, Ordering::Release);
+        kassert_eq!(call(__NR_fcntl, fd, F_GETFL.into(), 0), flags);
+        kassert_eq!(q(fd, |q| (q.depths(), q.counters)), before);
+        // Delivery must use the already-authorized readiness path. A second
+        // File::poll here could turn a concurrent revocation into a shared ERR.
+        let held = file(fd);
+        let checks = &held.tun().unwrap().poll_checks;
+        let count = checks.load(Ordering::Relaxed);
+        kassert_eq!(wait(ep, 0), 1);
+        kassert_eq!(checks.load(Ordering::Relaxed), count);
+        kassert_eq!(event(), (u32::from((READ | WRITE).bits()), 97));
+        kassert_eq!(wait(ep, 0), 0);
+        kassert_eq!(call(__NR_read, fd, BUF, 64), 64);
+        kassert_eq!(bytes::<64>(BUF), [33; 64]);
+        close(ep);
+        Ok(())
+    })
+}
+
+fn denial_fairness() -> TestResult {
+    run(|fd| {
+        kassert_eq!(attach(fd), 0);
+        let ep = call(__NR_epoll_create1, 0, 0, 0);
+        kassert_eq!(call(__NR_pipe2, BUF, 0, 0), 0);
+        let r = u32::from_ne_bytes(bytes(BUF)) as u64;
+        let w = u32::from_ne_bytes(bytes(BUF + 4)) as u64;
+        kassert_eq!(call(__NR_write, w, BUF, 1), 1);
+        ctl(ep, 1, fd, lumen_epoll::EPOLLIN, 1);
+        ctl(ep, 1, r, lumen_epoll::EPOLLIN, 2);
+        let p = process::current_process();
+        p.sandboxed.store(true, Ordering::Release);
+        kassert_eq!(wait_two(ep, 0), 2);
+        kassert_eq!(pair(), [(lumen_epoll::EPOLLERR, 1), (lumen_epoll::EPOLLIN, 2)]);
+        kassert_eq!(wait(ep, 0), 1);
+        let first = event();
+        kassert_eq!(wait(ep, 0), 1);
+        kassert!(first != event());
+        p.sandboxed.store(false, Ordering::Release);
+        for f in [r, w, ep] {
+            close(f);
+        }
+        Ok(())
+    })
+}
+
+fn denied_rearm_and_nesting() -> TestResult {
+    run(|fd| {
+        kassert_eq!(attach(fd), 0);
+        let inner = watch(fd, READ);
+        let outer = watch(inner, PollMask::IN);
+        let waiter = process::spawn_test_thread(move |_| wait(outer, u64::MAX))?;
+        kassert!(waiter.settle());
+        let p = process::current_process();
+        p.install_net_namespace(crate::net::namespace::NetNs::new(0, None).map_err(|_| "namespace")?);
+        kassert_eq!(waiter.join()?, 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
+        kassert_eq!(wait(outer, 0), 0);
+        kassert_eq!(wait(inner, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 97));
+        let waiter = process::spawn_test_thread(move |_| wait(inner, u64::MAX))?;
+        kassert!(waiter.settle());
+        ctl(inner, 3, fd, lumen_epoll::EPOLLET | lumen_epoll::EPOLLIN, 98);
+        kassert_eq!(waiter.join()?, 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 98));
+        ctl(inner, 3, fd, lumen_epoll::EPOLLET | lumen_epoll::EPOLLIN, 99);
+        kassert_eq!(wait(outer, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
+        kassert_eq!(wait(inner, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 99));
+        queue(fd, 7, 64);
+        kassert_eq!(wait(outer, 0), 0);
+        p.install_net_namespace(crate::net::namespace::NetNs::initial());
+        kassert_eq!(wait(outer, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
+        kassert_eq!(wait(inner, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 99));
+        close(outer);
+        close(inner);
+        Ok(())
+    })
+}
+
+fn duplicate_terminal(denied: bool) -> TestResult {
+    run(move |fd| {
+        kassert_eq!(attach(fd), 0);
+        let dup = call(__NR_dup, fd, 0, 0);
+        let ep = watch(fd, READ);
+        ctl(ep, 1, dup, lumen_epoll::EPOLLET | lumen_epoll::EPOLLIN, 98);
+        let p = process::current_process();
+        if denied {
+            p.sandboxed.store(true, Ordering::Release);
+            kassert_eq!(wait_two(ep, 0), 2);
+        }
+        let waiter = process::spawn_test_thread(move |_| wait_two(ep, u64::MAX))?;
+        kassert!(waiter.settle());
+        close(fd);
+        close(dup);
+        kassert_eq!(waiter.join()?, 2);
+        let mask = if denied { lumen_epoll::EPOLLERR } else { lumen_epoll::EPOLLERR | lumen_epoll::EPOLLHUP };
+        kassert_eq!(pair(), [(mask, 97), (mask, 98)]);
+        p.sandboxed.store(false, Ordering::Release);
+        kassert_eq!(wait_two(ep, 0), 0);
+        close(ep);
+        kassert_eq!(open(true), fd);
+        Ok(())
+    })
 }

@@ -8,7 +8,7 @@ use crate::vfs::{
 use core::fmt;
 use lumen_net::{
     ETH_FRAME_MAX, NetDevice, NetInfo, TxError,
-    tun::{Counters, Tap},
+    tun::{Counters, Mac, Tap},
 };
 
 #[expect(clippy::large_enum_variant, reason = "virtio storage moves into the reserved stack without allocating")]
@@ -140,7 +140,7 @@ pub(crate) fn cancel(file: &File) {
         }
     }
 }
-pub(crate) fn commit(file: &File, new: Option<Tap>, mac: [u8; 6], seed: u64) -> Result<(), u32> {
+pub(crate) fn commit(file: &File, new: Option<Tap>, mac: Mac, seed: u64) -> Result<(), u32> {
     let net = boot()?;
     let state = {
         let mut inner = net.lock();
@@ -176,7 +176,15 @@ pub(crate) fn queues<R>(file: &File, f: impl FnOnce(&mut Tap) -> R) -> Result<R,
     Ok(f(&mut d.queues))
 }
 
-pub(crate) fn link(file: &File, mac: Option<[u8; 6]>) -> Result<(), u32> {
+/// A dequeued frame belongs to the cumulative device counters even when
+/// last close or reattach wins the race with copying its bytes to userspace.
+pub(crate) fn read_fault() {
+    let mut inner = NetStack::get().lock();
+    let Some(EthDevice::Tap(d)) = inner.stack.device_mut() else { unreachable!() };
+    d.queues.counters.tx_drops += 1;
+}
+
+pub(crate) fn link(file: &File, mac: Option<Mac>) -> Result<(), u32> {
     let net = boot()?;
     let seed = if mac.is_some() { crate::rng::u64().map_err(|_| errno::EAGAIN)? } else { 0 };
     let change = {
@@ -194,7 +202,7 @@ pub(crate) fn link(file: &File, mac: Option<[u8; 6]>) -> Result<(), u32> {
             inner.check_owner(file)?;
         }
         let Some(EthDevice::Tap(d)) = inner.stack.device_mut() else { return Err(errno::EBADFD) };
-        if mac == Some(d.queues.info().mac) {
+        if mac.map(Mac::bytes) == Some(d.queues.info().mac) {
             return Ok(());
         }
         d.queues.link(mac);
@@ -231,7 +239,7 @@ pub(super) struct Snapshot {
     mac: Option<[u8; 6]>,
     counts: Counters,
     depths: (usize, usize),
-    bad: u64,
+    pub(super) bad: u64,
     drops: u64,
     config: NetConfig,
     state: EthState,
@@ -307,11 +315,11 @@ pub(crate) fn report(out: &mut impl fmt::Write) -> fmt::Result {
     if let Some(net) = NetStack::try_get() {
         let snapshot = {
             let inner = net.lock();
-            (!matches!(inner.stack.device(), Some(EthDevice::Virtio(_)))).then(|| Snapshot::get(&inner))
+            (matches!(inner.stack.device(), Some(EthDevice::Virtio(_))), Snapshot::get(&inner))
         };
         match snapshot {
-            Some(tap) => writeln!(out, "{tap}")?,
-            None => writeln!(out, "virtio-net")?,
+            (false, tap) => writeln!(out, "{tap}")?,
+            (true, tap) => writeln!(out, "virtio-net bad_leases={}", tap.bad)?,
         }
     }
     Ok(())

@@ -24,7 +24,7 @@ import socket
 
 import pytest
 from lumen_harness import qemu, tap
-from lumen_harness.qemu import DEVICE_IDS, HOSTFWD_FAILED, Devices, Machine
+from lumen_harness.qemu import DEVICE_IDS, HOSTFWD_FAILED, Devices, Machine, pci_devices
 from lumen_harness.rng import boot_for_devices
 from lumen_harness.screen import PROMPT
 from lumen_harness.shell import run
@@ -32,19 +32,6 @@ from lumen_harness.shell import run
 EVERY_DEVICE = set(DEVICE_IDS.values())
 # The PCI vendor id of every virtio device (Red Hat's).
 VIRTIO_VENDOR = 0x1AF4
-
-
-def pci_devices(m: Machine) -> list[dict]:
-    """Every device QMP's `query-pci` reports, behind bridges too."""
-
-    def walk(devices: list[dict]) -> list[dict]:
-        found = []
-        for d in devices:
-            found.append(d)
-            found += walk(d.get("pci_bridge", {}).get("devices", []))
-        return found
-
-    return [d for bus in m.qmp().command("query-pci") for d in walk(bus["devices"])]
 
 
 def test_boots_with_every_virtio_device(boot):

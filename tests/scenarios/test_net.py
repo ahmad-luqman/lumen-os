@@ -11,6 +11,7 @@ from lumen_harness.qemu import (
     EXIT_SUCCESS,
     SERVICE_ADDRESS,
     Devices,
+    pci_devices,
     require_user_network,
     wait_restricted_dhcp_lease,
 )
@@ -32,6 +33,7 @@ def test_virtio_net_frames(boot):
     # QEMU's configured MAC is the independent control for config-space reads.
     mac = m.qmp().command("qom-get", path="/machine/peripheral/lumen-nic", property="mac")
     state = run(m, "net")
+    assert "net: bad_leases=0\n" in state, state
     assert f"net: mac {mac}, link up (Up), mtu 1500\n" in state
     assert "127.0.0.1/8" in state and "::1/128" in state, state
     limit = re.search(r"INFO  net: lo .*; memory limit (\d+)\n", m.output)
@@ -866,12 +868,7 @@ TUN_STATIC = "lumen.net=10.0.2.20/24,gw=10.0.2.2,dns=10.0.2.3"
 
 
 def _no_pci_network(m):
-    def walk(devices):
-        for device in devices:
-            yield device
-            yield from walk(device.get("pci_bridge", {}).get("devices", []))
-
-    functions = [d for bus in m.qmp().command("query-pci") for d in walk(bus["devices"])]
+    functions = pci_devices(m)
     assert functions
     assert not [d for d in functions if d["class_info"]["class"] >> 8 == 2], functions
 

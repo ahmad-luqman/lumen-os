@@ -35,6 +35,8 @@ pub(crate) struct File {
     pub head: KernelPollHead,
     pub adding: SleepMutex<()>,
     closed: AtomicBool,
+    #[cfg(feature = "ktest")]
+    poll_checks: AtomicU64,
 }
 impl File {
     pub fn new(id: u64) -> Self {
@@ -44,6 +46,8 @@ impl File {
             head: KernelPollHead::new(),
             adding: SleepMutex::new(()),
             closed: AtomicBool::new(false),
+            #[cfg(feature = "ktest")]
+            poll_checks: AtomicU64::new(0),
         }
     }
     pub fn closed(&self) -> bool {
@@ -77,6 +81,9 @@ impl File {
         match cmd {
             TUNSETIFF => {
                 copy_from_user(&mut req, arg).map_err(|_| errno::EFAULT)?;
+                if self.generation.load(Ordering::Acquire) != 0 {
+                    return Err(errno::EEXIST);
+                }
                 if !valid_request(&req) {
                     return Err(errno::EINVAL);
                 }
@@ -85,6 +92,7 @@ impl File {
                     let seed = crate::rng::u64().map_err(|_| errno::EAGAIN)?;
                     let mut mac: [u8; 6] = seed.to_le_bytes()[..6].try_into().unwrap();
                     mac[0] = (mac[0] & !3) | 2;
+                    let mac = Mac::new(mac).expect("locally administered unicast");
                     let queues = first.then(|| Tap::new(mac)).transpose().map_err(|_| errno::ENOMEM)?;
                     copy_to_user(arg, &ifreq(None)).map_err(|_| errno::EFAULT)?;
                     check()?;
@@ -179,12 +187,17 @@ impl File {
         }
         let n = self.wait(nonblock, |q| q.read(&mut frame))?.min(len);
         stack::kick();
+        Ok(Self::scatter(iov, &frame[..n]))
+    }
+
+    fn scatter(iov: &[u8], frame: &[u8]) -> u64 {
+        let n = frame.len();
         let mut at = 0;
         for (base, span) in spans(iov) {
             let end = n.min(at + span);
             if copy_to_user(base as u64, &frame[at..end]).is_err() {
                 // Linux's no-PI path consumes the packet and reports the clamped length.
-                let _ = tap::queues(self, |q| q.counters.tx_drops += 1);
+                tap::read_fault();
                 break;
             }
             at = end;
@@ -192,7 +205,7 @@ impl File {
                 break;
             }
         }
-        Ok(n as u64)
+        n as u64
     }
 
     fn wait<R>(&self, nonblock: bool, mut attempt: impl FnMut(&mut Tap) -> Option<R>) -> Result<R, u32> {
@@ -234,6 +247,8 @@ impl PollWaker for Waiter {
 }
 impl Pollable for File {
     fn poll(&self, _: AccessMode, waker: Option<&Arc<dyn PollWaker>>) -> (PollMask, Option<PollGuard>) {
+        #[cfg(feature = "ktest")]
+        self.poll_checks.fetch_add(1, Ordering::Relaxed);
         let guard = waker.map(|w| self.head.subscribe(w.clone()));
         (if check().is_ok() { self.readiness() } else { PollMask::ERR }, guard)
     }

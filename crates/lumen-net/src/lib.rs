@@ -415,6 +415,8 @@ pub enum NetError {
     NoMem,
     /// Invalid state, option, preparation kind or socket identity.
     Inval,
+    /// The socket refuses this address family.
+    AfNotSupp,
     /// The protocol does not support this operation.
     OpNotSupp,
     /// An unconnected datagram send has no destination.
@@ -448,6 +450,7 @@ impl NetError {
             Self::NoBufs => 105,
             Self::NoMem => 12,
             Self::Inval => 22,
+            Self::AfNotSupp => 97,
             Self::OpNotSupp => 95,
             Self::DestAddrReq => 89,
             Self::Acces => 13,
@@ -477,6 +480,7 @@ impl core::fmt::Display for NetError {
             Self::NoBufs => "no buffer or route space",
             Self::NoMem => "out of memory",
             Self::Inval => "invalid argument",
+            Self::AfNotSupp => "address family not supported",
             Self::OpNotSupp => "operation not supported",
             Self::DestAddrReq => "destination address required",
             Self::Acces => "permission denied",

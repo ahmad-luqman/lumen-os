@@ -78,6 +78,10 @@ pub(super) fn connect(socket: &InetSocket, addr: &SockAddr, _nonblock: bool) -> 
     if socket.query(|s, id| v6only_rejects(s, id, route)) {
         return Err(errno::EAFNOSUPPORT);
     }
+    connect_prechecked(socket, ep, route)
+}
+
+fn connect_prechecked(socket: &InetSocket, ep: IpEndpoint, route: Route) -> Result<(), u32> {
     let sizes = socket.buffer_sizes();
     let budget = NetStack::get().budget();
     prepared(
@@ -96,13 +100,22 @@ pub(super) fn connect(socket: &InetSocket, addr: &SockAddr, _nonblock: bool) -> 
             // (while an IPv4-mapped AF_INET6 address returns -ENETUNREACH at 188-189
             // via lumen-net).
             if v6only_rejects(s, id, route) {
-                return Ok(Err(errno::EAFNOSUPPORT));
+                return Err(lumen_net::NetError::AfNotSupp);
             }
             let prep = iter.next().map(ConnectPrep::Udp);
-            s.connect(id, ep, prep, now()).map(Ok)
+            s.connect(id, ep, prep, now())
         },
     )
-    .map_err(net_errno)?
+    .map_err(net_errno)
+}
+
+#[cfg(feature = "ktest")]
+pub(super) fn connect_after_v6only_change(socket: &InetSocket) -> Result<(), u32> {
+    let _send = socket.send_lock.lock();
+    let ep = IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 7);
+    assert!(!socket.query(|s, id| v6only_rejects(s, id, Route::PlainV4)));
+    socket.with(|s, id| s.set_opt(id, NetOpt::V6Only(true), now())).unwrap();
+    connect_prechecked(socket, ep, Route::PlainV4)
 }
 
 pub(super) fn disconnect(socket: &InetSocket) -> Result<(), u32> {

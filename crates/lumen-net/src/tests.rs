@@ -511,6 +511,15 @@ fn keepalive_counts_transmissions_and_retuning_preserves_armed_probe_time() {
 }
 #[test]
 fn failed_dhcp_configuration_is_retained_for_retry() {
+    check_route_retry(false);
+}
+
+#[test]
+fn expired_dhcp_candidate_is_not_installed_on_retry() {
+    check_route_retry(true);
+}
+
+fn check_route_retry(expires: bool) {
     let mut s = stack();
     s.attach_eth(
         TestDevice { frames: 0, received: 0, ready: true, last: [0; ETH_FRAME_MAX], last_len: 0 },
@@ -543,6 +552,7 @@ fn failed_dhcp_configuration_is_retained_for_retry() {
     // egress request and must still preserve the 1 s DHCP retry deadline.
     s.eth.as_mut().unwrap().device.ready = false;
     let t_fail = Instant::from_secs(2);
+    s.pending_expiry = Some(t_fail + Duration::from_secs(if expires { 1 } else { 2 }));
     let failed = s.poll_round(t_fail);
     assert_eq!(s.pending_lease, Some(event));
     assert_eq!(failed.lease, Some(Err(NetError::NoBufs)));
@@ -557,6 +567,13 @@ fn failed_dhcp_configuration_is_retained_for_retry() {
     let retried = s.poll_round(expected_retry);
     assert_eq!(s.pending_lease, None);
     assert_eq!(s.dhcp_retry_at, None);
+    if expires {
+        assert_eq!(retried.lease, None);
+        assert_eq!(s.iface_addr(IfaceId::Eth0, false), None);
+        assert_eq!(s.eth_default_router(), None);
+        assert_eq!(s.lease_expiry(), None);
+        return;
+    }
     assert_eq!(retried.lease, Some(Ok(event)));
     assert_eq!(s.iface_addr(IfaceId::Eth0, false), Some(IpAddress::v4(10, 0, 0, 1)));
     assert_eq!(s.eth_default_router(), Some(Ipv4Address::new(10, 0, 0, 2)));

@@ -451,7 +451,11 @@ linux /bin/busybox ash -i          # then: cc, make, git, vim, sqlite3, ...
 waits for a device. A trusted process can supply Ethernet frames through
 `/dev/net/tun` (#745). Open it read/write and use `TUNSETIFF` with
 `IFF_TAP | IFF_NO_PI` and an empty name or `eth0`. Each read or write
-transfers one Ethernet frame. The two queues hold 16 frames each.
+transfers one Ethernet frame of up to 1514 bytes. A short read discards
+the rest of the frame. Writes of 1515 through 65536 bytes consume the
+entire input and report its length on success, but discard the frame
+and count one RX drop. Larger writes fail with `EINVAL`. The two queues
+hold 16 frames each.
 An attached pump must provide the connection to a network.
 
 Only unsandboxed root with `CAP_NET_ADMIN` in the initial user and

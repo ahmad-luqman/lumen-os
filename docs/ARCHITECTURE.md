@@ -4324,6 +4324,9 @@ pub trait NetDevice: Send {
     fn receive(&mut self, buf: &mut [u8; ETH_FRAME_MAX]) -> Option<usize>;
     /// `f` writes a frame of `len` bytes into a free transmit slot.
     fn transmit<R>(&mut self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, TxError>;
+    /// Drivers with software TX queues must discard and count all pending
+    /// frames on address withdrawal or replacement, before egress resumes.
+    fn discard_tx(&mut self) {}
     /// Reclaim completed transmissions; returns how many.
     fn reclaim(&mut self) -> usize;
 }
@@ -22324,7 +22327,9 @@ Still planned:
 ## 15. Testing architecture (built)
 
 M12 #719: harness `Devices` and `QemuOptions` expose `blk_model` (virtio/nvme),
-`net_model` (virtio/e1000e), and `input_model` (virtio/usb).
+`net_model` (virtio/e1000e/none), and `input_model` (virtio/usb).
+T1 (#745) uses `net_model="none"` to emit `-nic none` even under the native
+profile. It excludes user networking, forwards and services.
 `LUMEN_HW_PROFILE=native` selects all three native models without changing
 which devices a test requests. Default arguments retain their existing order.
 The profile plumbing is host-tested; native-driver scenario coverage belongs
@@ -23369,7 +23374,21 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   - `harness.toml` (D0);
   - `user.toml` (B0's ABI and census tests, and the gates beside M8's).
   - A parametrized test's row has a `[*]` suffix.
-- **The network fixture:** every `test_net` scenario and gate boots with
+- **TAP without a NIC (#745).** In each no-NIC boot, walk QMP's
+  `query-pci` including unnamed functions and bridges and reject network
+  class 0x02. The boot stack saves `lumen.net=` for late attachment.
+  - `scenario:test_net::test_tun_ktests` boots with RNG and DHCP, checks
+    the waiting log and selects only `lumen_kernel::vfs::tun::` and
+    `lumen_kernel::net::stack::tun_`. Its complete TAP report gates these
+    cases separately from the unfiltered virtio-net boot.
+  - `scenario:test_net::test_tun_access_control` runs `tun-probe` on the
+    ordinary image with static configuration to check frames, permissions,
+    inheritance and sandbox visibility. Separate boots check refusal with
+    `lumen.net=off` and with a native NIC.
+  - `scenario:test_net::test_tun_static_restart` checks the waiting static
+    configuration and two attach, ARP and last-close cycles, including
+    interface state, generations and counters in `/proc/lumen/net`.
+- **The network fixture:** M9 network service scenarios boot with
   #463's `NetFixture` (`Devices(net=True)`, `restrict=on`, `ipv6=off`, its
   services reached over `guestfwd` on per-run Unix sockets, never host
   ports), so parallel workers can't collide. The loopback checks run with

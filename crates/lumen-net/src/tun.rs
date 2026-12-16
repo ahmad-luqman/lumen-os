@@ -25,15 +25,26 @@ pub fn ifreq(mac: Option<[u8; 6]>) -> [u8; 40] {
     }
     req
 }
-pub fn hardware_address(req: &[u8; 40]) -> Result<[u8; 6], NetError> {
+/// A nonzero, unicast Ethernet address suitable for a TAP interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mac([u8; 6]);
+
+impl Mac {
+    pub fn new(bytes: [u8; 6]) -> Result<Self, NetError> {
+        if bytes[0] & 1 != 0 || bytes == [0; 6] {
+            return Err(NetError::AddrNotAvail);
+        }
+        Ok(Self(bytes))
+    }
+    pub fn bytes(self) -> [u8; 6] {
+        self.0
+    }
+}
+pub fn hardware_address(req: &[u8; 40]) -> Result<Mac, NetError> {
     if req[16..18] != [1, 0] {
         return Err(NetError::Inval);
     }
-    let mac = req[18..24].try_into().unwrap();
-    if req[18] & 1 != 0 || mac == [0; 6] {
-        return Err(NetError::AddrNotAvail);
-    }
-    Ok(mac)
+    Mac::new(req[18..24].try_into().unwrap())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,20 +126,20 @@ pub struct Tap {
     pub counters: Counters,
 }
 impl Tap {
-    pub fn new(mac: [u8; 6]) -> Result<Self, NetError> {
+    pub fn new(mac: Mac) -> Result<Self, NetError> {
         Ok(Self {
             rx: Fifo::new()?,
             tx: Fifo::new()?,
-            info: NetInfo { mac, mtu: 1500, link_up: true },
+            info: NetInfo { mac: mac.bytes(), mtu: 1500, link_up: true },
             counters: Counters::default(),
         })
     }
-    pub fn link(&mut self, mac: Option<[u8; 6]>) {
+    pub fn link(&mut self, mac: Option<Mac>) {
         self.counters.rx_drops += self.rx.flush();
         self.flush_tx();
         self.info.link_up = mac.is_some();
         if let Some(mac) = mac {
-            self.info.mac = mac;
+            self.info.mac = mac.bytes();
         }
     }
     pub fn flush_tx(&mut self) {
@@ -212,13 +223,14 @@ mod tests {
         }
         assert_eq!(hardware_address(&req), Err(NetError::Inval));
         for mac in [[0; 6], [1; 6]] {
+            assert_eq!(Mac::new(mac), Err(NetError::AddrNotAvail));
             assert_eq!(hardware_address(&ifreq(Some(mac))), Err(NetError::AddrNotAvail));
         }
-        assert_eq!(hardware_address(&ifreq(Some([2; 6]))), Ok([2; 6]));
+        assert_eq!(hardware_address(&ifreq(Some([2; 6]))), Ok(Mac([2; 6])));
     }
     #[test]
     fn tun_one_frame_per_call() {
-        let mut t = Tap::new([2; 6]).unwrap();
+        let mut t = Tap::new(Mac::new([2; 6]).unwrap()).unwrap();
         let mut frame = [0; ETH_FRAME_MAX];
         let vector = [0u64, 6, 6, 0, 6, 8].map(u64::to_le_bytes);
         for (start, len) in spans(vector.as_flattened()) {
@@ -243,7 +255,7 @@ mod tests {
     }
     #[test]
     fn tun_ring_wrap_full_and_flush() {
-        let mut t = Tap::new([2; 6]).unwrap();
+        let mut t = Tap::new(Mac::new([2; 6]).unwrap()).unwrap();
         let mut out = [0; ETH_FRAME_MAX];
         for i in 0..40u8 {
             t.inject(&[i; 14]).unwrap();

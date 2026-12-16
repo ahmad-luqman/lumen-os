@@ -116,19 +116,21 @@ pub fn prepare_tcp(budget: &'static Budget, sizes: BufSizes) -> Result<TcpPrep, 
         charge,
     })
 }
+pub(crate) const UDP_SLOTS: usize = 32;
+
 /// Allocates charged payload buffers and 32 packet metadata slots in each direction.
 pub fn prepare_udp(budget: &'static Budget, sizes: BufSizes) -> Result<UdpPrep, NetError> {
     let bytes = sizes
         .rx
         .checked_add(sizes.tx)
-        .and_then(|n| n.checked_add(64 * size_of::<udp::PacketMetadata>()))
+        .and_then(|n| n.checked_add(2 * UDP_SLOTS * size_of::<udp::PacketMetadata>()))
         .ok_or(NetError::NoBufs)?;
     let charge = budget.try_charge(bytes)?;
     Ok(UdpPrep {
         outgoing: crate::stack::outgoing::Outgoing::prepare(budget, sizes.tx)?,
         socket: udp::Socket::new(
-            udp::PacketBuffer::new(filled(32, || udp::PacketMetadata::EMPTY)?, filled(sizes.rx, || 0)?),
-            udp::PacketBuffer::new(filled(32, || udp::PacketMetadata::EMPTY)?, filled(sizes.tx, || 0)?),
+            udp::PacketBuffer::new(filled(UDP_SLOTS, || udp::PacketMetadata::EMPTY)?, filled(sizes.rx, || 0)?),
+            udp::PacketBuffer::new(filled(UDP_SLOTS, || udp::PacketMetadata::EMPTY)?, filled(sizes.tx, || 0)?),
         ),
         charge,
     })

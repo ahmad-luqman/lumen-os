@@ -465,7 +465,7 @@ tests = [
 
 [[feature]]
 name = "TAP on the boot stack without a NIC"
-milestone = "M9"
+milestone = "M12"
 tests = [
     "cargo:lumen-net",
     "scenario:test_net::test_tun_ktests",

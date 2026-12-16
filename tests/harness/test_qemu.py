@@ -701,6 +701,26 @@ def test_net_scenarios_are_restricted(tmp_path, mode):
     assert "user,id=lumen-net,restrict=on,ipv6=off" in qemu_args(opts(net_forwards={}))
 
 
+def test_no_nic_rejects_network_requests(tmp_path):
+    services = ((80, Path("/tmp/http.sock")),)
+    for request in ({"net": True}, {"forward": (80,)}, {"services": services}, {"restrict": False}):
+        with pytest.raises(ValueError, match="net_model=none"):
+            Devices(net_model="none", **request)
+    for request in (
+        {"net_forwards": {}},
+        {"net_forwards": {80: 8080}},
+        {"net_services": services},
+        {"net_restrict": False},
+    ):
+        with pytest.raises(ValueError, match="net_model=none"):
+            opts(net_model="none", **request)
+    machine = Machine(Path("x.iso"), tmp_path, devices=Devices(net_model="none"))
+    args = qemu_args(machine.options(Path("v.fd")))
+    assert args[args.index("-nic") + 1] == "none"
+    assert "-netdev" not in args
+    assert not any("lumen-nic" in a for a in args)
+
+
 def test_service_paths_are_quoted_and_qemu_commas_escaped(tmp_path):
     path = Path("/tmp/a,b with 'quotes'.sock")
     machine = Machine(Path("x.iso"), tmp_path, devices=Devices(services=((80, path),)))
