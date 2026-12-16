@@ -7374,7 +7374,7 @@ Model {
 }
 ```
 
-N2 adds that entry. Keep the BDF and ID match, class, FLR, inactive VF,
+T2 adds that entry. Keep the BDF and ID match, class, FLR, inactive VF,
 page and overlap checks. Neither Intel NIC has a native Lumen driver.
 M12 chose USB CDC-ECM instead. `cargo:lumen-vfio` adds
 `igb_requires_the_validated_class_and_layout` with the measured BARs,
@@ -7400,7 +7400,7 @@ causes including link changes. Entry 1 serves RX and entry 2 serves TX.
 `igb_main.c:igb_alloc_q_vectors` assigns RX first and
 `igb_main.c:igb_request_msix` starts queue vectors at 1. Record the
 driver request separately from the VFIO eventfd count in the Linux
-control and both N2 scenarios.
+control and both T2 scenarios.
 
 An exact request above eight can't fit. Lumen rejects a VFIO
 `SET_IRQS` crossing eight or growing an active index with `-EINVAL`.
@@ -7413,7 +7413,7 @@ MSI-X even on restart.
 
 #### Building and running the pump
 
-**N0.** Keep LKL `642b93a7`, no MMU and the X1 patch.
+**T0.** Keep LKL `642b93a7`, no MMU and the X1 patch.
 `tools/lkl/config.fragment` already sets `CONFIG_PCI=y` and
 `CONFIG_PCI_MSI=y` alongside NVMe, ext4 and KUnit. Add `CONFIG_IGB=y`
 and `CONFIG_PACKET=y`. Require `CONFIG_NET`, `CONFIG_NETDEVICES`,
@@ -7438,10 +7438,10 @@ above and X1's `CONFIG_PCI=y`, `CONFIG_PCI_MSI=y` and
 Exercise missing and disabled lines with tiny offline archives in the
 host suite. Require the real asset in `lkl.yml`. After publication on
 main, start with an empty `build/lkl`, run `make deps-lkl`, verify the
-download against the pinned sha256 and repeat the config test. N2 waits
-for that check. Repeat it from an empty cache after N2 publishes too.
+download against the pinned sha256 and repeat the config test. T2 waits
+for that check. Repeat it from an empty cache after T2 publishes too.
 
-**N2.** Add `tools/lkl/net.c` beside `kunit.c`. Build `net-in.o` against
+**T2.** Add `tools/lkl/net.c` beside `kunit.c`. Build `net-in.o` against
 the generated headers and statically link `lkl-net` with the same
 `liblkl.a` and pthreads. Adding a fifth program changes inputs again.
 Extend the pinned patch with the VFIO readback, cleanup errors and
@@ -7559,7 +7559,7 @@ successful halt and clean teardown print `lkl-net: joined=2 halted=1`
 and exit zero on an orderly stop. On setup, forwarding or cleanup
 failure exit nonzero without that record. `SIGKILL` leaves cleanup to Lumen.
 
-**Linux control, N2's first acceptance step.** Before the Lumen run, run
+**Linux control, T2's first acceptance step.** Before the Lumen run, run
 the same static binary on Alpine `lts` in QEMU with `intel-iommu`, the
 82576 bound to `vfio-pci` and a real Linux `/dev/net/tun`. Use X1's
 type1 path (`lkl_pci=vfio<bdf>`, `tools/lkl/lib/vfio_pci.c:vfio_pci_add`).
@@ -7574,7 +7574,7 @@ in `tun_readv_faults`, tail discard, the next intact frame and the
 13, 14, 1514 and 1515-byte write results.
 This is a one-off control like phase 1, outside CI.
 
-#### Lumen's `/dev/net/tun` (N1)
+#### Lumen's `/dev/net/tun` (T1)
 
 **What bounds the ABI.** At the same Linux 6.18 pin,
 `tools/lkl/lib/virtio_net_tap.c:lkl_netdev_tap_create` and
@@ -7695,7 +7695,7 @@ to `tests/features/net.toml` with
 `tests/scenarios/test_pci.py`. Boot the ktest kernel with RNG,
 `net_model="none"`, `lumen.net=dhcp` and
 `lumen.ktest=lumen_kernel::vfs::tun::,lumen_kernel::net::stack::tun_`.
-N1 adds `none` to `Devices` and `QemuOptions`. Pass `-nic none` to
+T1 adds `none` to `Devices` and `QemuOptions`. Pass `-nic none` to
 suppress QEMU's default NIC. Emit no NIC device or netdev. In every
 no-NIC boot here walk QMP `query-pci` as in `test_pci.py:pci_devices`.
 Include unnamed functions and children of bridges. Reject any PCI
@@ -7821,7 +7821,7 @@ allowed and denied connects, sends and incoming datagrams over TAP and
 the no-uplink case. Keep
 `test_sandbox::test_network_policy_blocks_disallowed_peer` on virtio.
 
-#### One `eth0` through close and restart (N1)
+#### One `eth0` through close and restart (T1)
 
 **The device.** Today `NetInner` holds `Stack<VirtioNet>`. The wrapper
 owns a `virtio_net::VirtioNetDevice`. Use `Stack<EthDevice>` in
@@ -8116,7 +8116,7 @@ worker clears Bus Master, disables IRQs, joins `vfio-irq/0`, issues FLR
 and checks the restored BARs. Failure still quarantines the function and
 keeps the block. Link down alone never proves the function is free.
 
-#### Harness and exits (N2)
+#### Harness and exits (T2)
 
 **Placement.** The lead measured `addr=0x10` failing with
 `VF addr overflows` and `addr=0x3` working on 2026-12-16. QEMU needs
@@ -8222,14 +8222,14 @@ after last TAP close and before halt. Require `state=open`, `block=held`,
   baseline. Send `SIGTERM`. Require the post-close sample, a fresh
   completion record and zero exit. Check `_idle` again.
 
-**Order.** After X3b, N0 and N1 can run together, at most two heavy jobs
-at once. N2 follows N1 and N0's published release. Record the Linux
+**Order.** After X3b, T0 and T1 can run together, at most two heavy jobs
+at once. T2 follows T1 and T0's published release. Record the Linux
 control first. Add the automated exits to `tests/features/net.toml`
-(N1) and `lkl.toml` (N0 and N2) with the implementing changes.
+(T1) and `lkl.toml` (T0 and T2) with the implementing changes.
 
-N1 updates `docs/MAP.md`, `docs/USING.md` and section 15 for TAP,
+T1 updates `docs/MAP.md`, `docs/USING.md` and section 15 for TAP,
 late `lumen.net=` configuration, `net_model="none"`, the filtered
-`lumen.ktest=` boot and the access and restart scenarios. N2 updates
+`lumen.ktest=` boot and the access and restart scenarios. T2 updates
 the same three places for the validated NVMe and igb models, the
 fifth LKL program `lkl-net`, its invocation, the slot-3
 `lumen.passthrough=` choice, `net_model="igb"` and the two network
