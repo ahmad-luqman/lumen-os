@@ -22,9 +22,10 @@ FILES = {
     "bundle": "bundle.sh",
     "relink": "relink.sh",
     "kunit": "kunit.c",
+    "net": "net.c",
     "lock_script": "lock.py",
 }
-BINS = ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit")
+BINS = ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net")
 RELEASES = "https://github.com/ahmad-luqman/lumen-os/releases/download"
 
 

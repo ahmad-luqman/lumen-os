@@ -630,7 +630,8 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 **PCI passthrough (#733).** Use only with trusted devices and drivers. There
 is no IOMMU to confine DMA. Check the address and IDs in `lspci` before
 booting with, for example, `lumen.passthrough=0000:00:10.0@1b36:0010`.
-Only QEMU NVMe is validated. The slot and IDs identify a model at a location.
+The validated models are QEMU NVMe and QEMU igb (Intel 82576).
+The slot and IDs identify a model at a location.
 **Another controller of the same model in that slot also matches.** Naming
 the wrong slot can pass through the root disk and bypass `lumen.writable=`.
 Keep the root disk on virtio-blk, as the harness does.
@@ -803,7 +804,7 @@ audit log's `agent` field is unique only within a boot.
 ## Linux Kernel Library (X1, #732)
 
 LKL runs Linux 6.18 as an ordinary x86-64 program on Lumen. The optional
-Alpine image keeps its four static programs under `/opt/lkl/`. The boot,
+Alpine image keeps its five static programs under `/opt/lkl/`. The boot,
 disk and PCI DMA tests need no passthrough device.
 
 Install the regular build prerequisites and dependencies, including `uv`.
@@ -849,6 +850,37 @@ the ID check and hands the root disk to the driver. Passthrough gives
 the driver direct control of the device, bypassing Lumen's
 `lumen.writable=<serial>` guard. Keep the root on virtio-blk and use a
 disposable NVMe disk.
+
+### Networking through igb (#746)
+
+The serial-shell example above boots without an igb device. To boot the
+igb guest, use the `lkl_disk` and `boot` fixtures as shown in
+[`test_igb_passthrough_network`](../tests/scenarios/test_lkl.py).
+The `boot` fixture builds a custom ISO with the passthrough key.
+
+Use a private LKL image on virtio-blk with 1 GiB RAM and virtio-rng.
+The harness setting `net_model="igb"` puts the only NIC at slot 3 on
+restricted user networking. Its key is `lumen.passthrough=0000:00:03.0@8086:10c9`.
+Keep the native profile and passthrough NVMe off. The NVMe scenario
+uses a separate guest with its controller at slot 0x10.
+
+In that igb guest, run the fifth program from a Linux shell.
+
+```sh
+/opt/lkl/lkl-net --selftest
+/opt/lkl/lkl-net -n noiommu0@0000:00:03.0 &
+pid=$!
+cat /proc/lumen/net
+```
+
+Wait for the matching NIC and TAP MACs and an active DHCP lease on
+Lumen's `eth0`. LKL handles the driver and leaves its own interface
+unaddressed. Run `kill -TERM "$pid"` and `wait "$pid"` for an orderly
+stop. Check for `lkl-net: joined=2 halted=1` and a zero exit status.
+
+Run `uv run --frozen pytest tests/scenarios/test_lkl.py::test_igb_passthrough_network`
+to include the offline HTTP fixture. The test checks the downloaded file's
+SHA-256, both MSI-X queue interrupts and the device release after SIGTERM.
 
 ### Rebuilding LKL
 

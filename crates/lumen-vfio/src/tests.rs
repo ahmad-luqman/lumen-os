@@ -475,6 +475,54 @@ fn identity_header_and_overlapping_bar_policy() {
 }
 
 #[test]
+// Measured QEMU 82576 layout from section 7.
+fn igb_requires_the_validated_class_and_layout() {
+    let key = Selection::parse(0, "0000:00:03.0@8086:10c9").unwrap();
+    let d = DeviceInfo {
+        addr: key.addr,
+        vendor: 0x8086,
+        device: 0x10c9,
+        class: 2,
+        subclass: 0,
+        prog_if: 0,
+        revision: 1,
+        subsystem: (0, 0),
+        bars: [
+            Some(Bar::Memory { phys: 0x20000, size: 0x20000, is_64: false, prefetchable: false }),
+            Some(Bar::Memory { phys: 0x40000, size: 0x20000, is_64: false, prefetchable: false }),
+            Some(Bar::Io { port: 0x8000, size: 32 }),
+            Some(Bar::Memory { phys: 0x60000, size: 0x4000, is_64: true, prefetchable: true }),
+            None,
+            None,
+        ],
+        caps: lumen_pci::CapList::EMPTY,
+        irq_pin: 0,
+        buses: None,
+    };
+    assert_eq!(key.check(&d), Ok(()));
+    assert_eq!(key.check(&DeviceInfo { subclass: 1, ..d }), Err("unvalidated class or layout"));
+    assert_eq!(key.check(&DeviceInfo { class: 4, ..d }), Err("unvalidated class or layout"));
+    assert_eq!(key.check(&DeviceInfo { prog_if: 1, ..d }), Err("unvalidated class or layout"));
+    let e1000e = DeviceInfo { device: 0x10d3, ..d };
+    assert_eq!(key.check(&e1000e), Err("BDF or ID mismatch"));
+    let other = Selection::parse(0, "0000:00:03.0@8086:10d3").unwrap();
+    assert_eq!(other.check(&e1000e), Err("unvalidated model"));
+    assert_eq!(check_bars(&d, &[d], core::iter::empty()), Ok(()));
+    let cap = msix::Capability {
+        offset: 0x70,
+        control: 9,
+        table: msix::Location { bir: 3, offset: 0 },
+        pba: msix::Location { bir: 3, offset: 0x2000 },
+    };
+    let check = |bits, idle, cap| check_capabilities(0, bits, Ok(idle), cap, &d.bars);
+    assert_eq!(check(1 << 28, true, cap), Ok(cap));
+    assert_eq!(check(0, true, cap), Err(Refused("no FLR")));
+    assert_eq!(check(1 << 28, false, cap), Err(Refused("active VFs")));
+    let overlap = msix::Capability { pba: cap.table, ..cap };
+    assert_eq!(check(1 << 28, true, overlap), Err(Refused("invalid MSI-X pages")));
+}
+
+#[test]
 fn bar_snapshot_must_match_enumeration() {
     let mut bars = [None; 6];
     bars[0] = Some(Bar::Memory { phys: 0x1_00010000, size: 0x8000, is_64: true, prefetchable: false });

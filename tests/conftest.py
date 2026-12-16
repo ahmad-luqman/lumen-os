@@ -199,7 +199,7 @@ def boot(artifacts: Path, request: pytest.FixtureRequest) -> Iterator[Callable[.
     virtio devices (`Devices(rng=True)`, `Devices.every()`), `cpu` sets the
     CPU model (`cpu="max"`), `com1_irq` puts COM1 on another ISA IRQ
     (`com1_irq=3`), `memory` sets the guest's RAM (e.g. `memory="384M"`).
-    None selects 1 GiB with a passthrough NVMe and 256 MiB otherwise."""
+    None selects 1 GiB for NVMe or igb passthrough and 256 MiB otherwise."""
     machines: list[Machine] = []
 
     def _boot(

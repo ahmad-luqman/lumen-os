@@ -244,9 +244,9 @@ def test_every_turns_every_device_on():
         # blk_image: the alternative to blk_mib, which is on; blk_readonly:
         # read-only option on blk; rng_rate and rng_no_msix: changes to rng;
         # restrict/services: networking policy and fixture-specific forwards.
-        # *_model choose models; nvme_writable chooses NVMe write access;
-        # they do not turn devices on. passthrough_nvme/passthrough_key take
-        # a device away from native probing (#733), so every() leaves them off.
+        # every() keeps the default models and NVMe write policy. Selecting
+        # igb implies networking and reserves the NIC for passthrough. Neither
+        # passthrough device belongs in the all-virtio boot.
         if f.name in (
             "blk_image",
             "blk_model",

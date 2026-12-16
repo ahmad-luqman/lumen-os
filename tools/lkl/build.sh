@@ -44,6 +44,7 @@ done < "$tools/config.fragment"
 cp ../../.config /src/release/source/kernel.config
 cp liblkl.a tests/{boot,disk,disk-vfio-pci,tests-common}-in.o /src/release/relink/
 x86_64-linux-gnu-gcc -Iinclude -O2 -c "$tools/kunit.c" -o /src/release/relink/kunit-in.o
+x86_64-linux-gnu-gcc -Iinclude -O2 -c "$tools/net.c" -o /src/release/relink/net-in.o
 cd /src/release/relink
 bash "$tools/relink.sh"
 

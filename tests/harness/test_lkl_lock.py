@@ -22,7 +22,7 @@ TOOLS = REPO_ROOT / "tools"
 SPEC = importlib.util.spec_from_file_location("lkl_lock", TOOLS / "lkl/lock.py")
 lock = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lock)
-BINS = ["lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit"]
+BINS = ["lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net"]
 
 
 def digest(data: bytes) -> str:
@@ -41,6 +41,7 @@ def test_lkl_make_targets_use_project_python():
 
 def test_lkl_lock_fields():
     inputs, asset = lock.load()
+    assert list(lock.BINS) == sorted(BINS)
     assert inputs["commit"] == "642b93a78e92460fa95bb9fab0c9ed9565f3173d"
     assert re.fullmatch("[0-9a-f]{64}", inputs["source_sha256"])
     assert inputs["config"] == "defconfig"
@@ -59,6 +60,7 @@ def test_lkl_lock_fields():
         "bundle": "bundle.sh",
         "relink": "relink.sh",
         "kunit": "kunit.c",
+        "net": "net.c",
         "lock_script": "lock.py",
     }.items():
         assert inputs[key + "_sha256"] == digest((TOOLS / "lkl" / file).read_bytes())
@@ -455,17 +457,27 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
             assert read("source/tools/lkl/" + name) == (tools / "lkl" / name).read_bytes()
         patch = read("source/tools/lkl/0001-vfio-pci-no-IOMMU-path.patch")
         changes = patch.split(b"diff --git ")[1:]
+        assert b"+++ b/drivers/net/ethernet/intel/igb/igb_main.c" in patch
+        assert b"lkl_vfio_irqs" in patch and b"lkl_vfio_stop_error" in patch
+        assert b"lkl-net" in read("NOTICE")
+        assert digest(read("source/tools/lkl/net.c")) == pin["inputs"]["net_sha256"]
         assert b"+++ b/tools/lkl/Targets" in patch
         assert b"+LDLIBS_tests/disk-vfio-pci-y += -lmd" in patch
         for change in changes:
             assert change.split()[0][2:] in read("NOTICE")
-            assert re.search(rb"^\+(?:/\*|#) Modified for Lumen, 2026-12-15", change, re.MULTILINE)
+            date = b"2026-12-16" if change.startswith(b"a/drivers/net/") else b"2026-12-15"
+            assert re.search(rb"^\+(?:/\*|#) Modified for Lumen, " + date, change, re.MULTILINE)
+            assert date in read("NOTICE")
         assert read("relink/liblkl.a") == b"archive"
         assert read("relink/tests-common-in.o") == b"common"
         link = read("relink/relink.sh")
         assert b"x86_64-linux-gnu-gcc -static" in link
         assert b"tests-common-in.o liblkl.a" in link and b"-lrt -lpthread" in link
         assert b"-lmd" in link
+        assert re.search(rb"^for test in .*\bnet\b.*; do$", link, re.MULTILINE)
+        assert b'"$tools/net.c" -o /src/release/relink/net-in.o' in read(
+            "source/tools/lkl/build.sh"
+        )
         for name in BINS:
             assert read("bin/" + name) == name.encode()
             assert read("relink/" + name[4:] + "-in.o") == name.encode()
@@ -711,6 +723,9 @@ def test_image_requires_current_release_and_executables(tmp_path, monkeypatch, r
         with pytest.raises(AssertionError, match=name):
             prepare(tmp_path)
         modes[name] = "100644"
+        with pytest.raises(AssertionError, match=name):
+            prepare(tmp_path)
+        modes[name] = "120777"
         with pytest.raises(AssertionError, match=name):
             prepare(tmp_path)
         modes[name] = "100755"

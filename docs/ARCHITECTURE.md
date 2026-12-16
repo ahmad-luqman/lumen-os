@@ -7067,7 +7067,7 @@ for machine A's checklist.
   `[inputs]`, so recording the asset hash leaves the tag unchanged.
 
 **The patch,** `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0; the
-repo marks it so; offered upstream). Its nine files cover the following areas.
+repo marks it so; offered upstream). Its eleven files cover the following areas.
 - `tools/lkl/lib/vfio_pci.c` and `posix-host.c` manage the VFIO mappings and
   RAM reservation. Removal unregisters every BAR and unmaps each mapped
   region before closing the device.
@@ -7078,6 +7078,8 @@ repo marks it so; offered upstream). Its nine files cover the following areas.
   implement PCI DMA and test its bounds and failure paths.
 - `tools/lkl/tests/disk-vfio-pci.c` exercises the NVMe device. `tools/lkl/Targets`
   builds the test only with VFIO support and links libmd upstream.
+- `drivers/net/ethernet/intel/igb/igb.h` and `igb_main.c` record the MSI-X
+  request and the first interrupt on each queue vector.
 
 **Behaviour**
 - **Setup before boot.** A new `lkl_vfio_noiommu_setup(group, bdf, mem)`
@@ -7130,19 +7132,14 @@ repo marks it so; offered upstream). Its nine files cover the following areas.
   in its header, as GPL-2.0 §2(a) asks, and the patch carries the GPL-2.0
   text alongside it in `tools/lkl/`.
 
-The patch targets nine files. Boot validation, the host operations contract
-and upstream linking brought the first review revision to about 450 lines
-added and 60 removed. BAR teardown, binary handshake output and failure
-diagnostics bring the scope to about 550 added and 80 removed.
-
 **The build.**
 - **Where it runs.** `lkl.yml` runs on pushes to `main` that change
   `tools/lkl/**` or `tools/lkl.lock`, and on manual dispatch. PRs that
   change those paths, the rootfs script, the LKL scenarios or the workflow
   trigger a read-only run. If the tag is unpublished, the workflow builds
   the archive in the pinned builder and runs both guest scenarios.
-- **What it builds:** `lkl-boot`, `lkl-disk`, `lkl-disk-vfio-pci` and
-  `lkl-kunit`.
+- **What it builds.** The five binaries are `lkl-boot`, `lkl-disk`,
+  `lkl-disk-vfio-pci`, `lkl-kunit` and `lkl-net`.
 - **What it publishes.** The workflow publishes the binaries and source
   bundle under the tag from `tools/lkl/lock.py tag`. Only the `publish` job
   receives `contents: write`. It runs on `main` after both guest scenarios
@@ -22370,13 +22367,24 @@ Still planned:
 ## 15. Testing architecture (built)
 
 M12 #719: harness `Devices` and `QemuOptions` expose `blk_model` (virtio/nvme),
-`net_model` (virtio/e1000e/none), and `input_model` (virtio/usb).
+`net_model` (virtio/e1000e/none/igb), and `input_model` (virtio/usb).
 T1 (#745) uses `net_model="none"` to emit `-nic none` even under the native
 profile. It excludes user networking, forwards and services.
-`LUMEN_HW_PROFILE=native` selects all three native models without changing
-which devices a test requests. Default arguments retain their existing order.
+`LUMEN_HW_PROFILE=native` selects NVMe, e1000e and USB for requested
+devices, preserves `none` and rejects `igb`.
+Default arguments retain their existing order.
 The profile plumbing is host-tested; native-driver scenario coverage belongs
 to the subsequent driver lanes.
+
+T2a (#746) adds QEMU igb alongside NVMe in `lumen_vfio::VALIDATED`.
+`net_model="igb"` requests one NIC on restricted user networking at slot 3.
+The boot fixture adds `lumen.passthrough=0000:00:03.0@8086:10c9`.
+Both passthrough models default to 1 GiB RAM. The igb guest excludes an
+NVMe root and simultaneous NVMe passthrough. `test_igb_passthrough_args`
+checks the QEMU arguments. In `tests/scenarios/test_lkl.py`,
+`test_igb_passthrough_network` runs the fifth program's `lkl-net --selftest`
+and `/opt/lkl/lkl-net -n noiommu0@0000:00:03.0`. It checks Lumen's DHCP
+lease, an HTTP file digest, RX and TX MSI-X delivery and orderly release.
 
 | Layer | Tool | Where |
 |---|---|---|

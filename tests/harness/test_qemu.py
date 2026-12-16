@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Self
 
@@ -1265,3 +1266,81 @@ def test_passthrough_image_and_slot(tmp_path, monkeypatch):
     assert m.passthrough_image.stat().st_size == 64 << 20
     with m.passthrough_image.open("rb") as disk:
         assert hashlib.file_digest(disk, "sha256").hexdigest() == qemu.PASSTHROUGH_SHA256
+
+
+def test_igb_model_replacement(monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    plain = Devices(net=True)
+    igb = replace(plain, net_model="igb")
+    assert igb.passthrough_cmdline(None) == "lumen.passthrough=0000:00:03.0@8086:10c9"
+    restored = replace(igb, net_model="virtio")
+    assert restored == plain
+    assert restored.passthrough_cmdline(None) is None
+    assert replace(Devices(passthrough_igb=True), net_model="none") == Devices(net_model="none")
+
+    no_nic = replace(opts(net_model="igb"), net_model="none")
+    assert qemu_args(no_nic) == qemu_args(opts(net_model="none"))
+    assert "-netdev" not in qemu_args(replace(opts(net_model="igb"), net_model="virtio"))
+    with pytest.raises(ValueError, match="net_model=none"):
+        replace(opts(net_model="igb", net_forwards={}), net_model="none")
+
+
+def test_igb_options_memory(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    assert dash_m(qemu_args(opts(net_model="igb"))) == ["1024M"]
+    plain = opts()
+    assert dash_m(qemu_args(plain)) == ["256M"]
+    igb = replace(plain, net_model="igb")
+    assert dash_m(qemu_args(igb)) == ["1024M"]
+    assert qemu_args(replace(igb, net_model="virtio")) == qemu_args(plain)
+    machine = Machine(Path("x.iso"), tmp_path, devices=Devices(net_model="igb"))
+    restored = replace(machine.options(Path("v.fd")), net_model="none")
+    assert dash_m(qemu_args(restored)) == ["256M"]
+    assert "-netdev" not in qemu_args(restored)
+    explicit = replace(opts(memory="256M", net_forwards={22: 10022}), net_model="igb")
+    args = qemu_args(explicit)
+    assert dash_m(args) == ["256M"]
+    assert "hostfwd=tcp:127.0.0.1:10022-:22" in args[args.index("-netdev") + 1]
+    for size in ("256M", "768M"):
+        assert dash_m(qemu_args(opts(net_model="igb", memory=size))) == [size]
+        m = Machine(Path("x.iso"), tmp_path, devices=Devices(net_model="igb"), memory=size)
+        assert dash_m(qemu_args(m.options(Path("v.fd")))) == [size]
+
+
+def test_igb_passthrough_args(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    assert Devices(net_model="igb").wants_net
+    assert Devices(passthrough_igb=True) == Devices(net_model="igb")
+    wrong = Devices(net_model="igb", passthrough_key="wrong-id")
+    assert wrong.passthrough_cmdline(None) == "lumen.passthrough=0000:00:03.0@8086:10c8"
+    with pytest.raises(ValueError, match="passthrough_igb conflicts with net_model"):
+        Devices(net_model="none", passthrough_igb=True)
+    services = ((80, Path("/tmp/http.sock")),)
+    d = Devices(blk_image=tmp_path / "root", rng=True, net_model="igb", services=services)
+    assert d.passthrough_cmdline(None) == "lumen.passthrough=0000:00:03.0@8086:10c9"
+    options = Machine(Path("x.iso"), tmp_path, devices=d).options(Path("v.fd"))
+    args = qemu_args(options)
+    assert dash_m(args) == ["1024M"]
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "-device"] == [
+        "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "igb,id=lumen-nic,bus=pcie.0,addr=0x3,netdev=lumen-net,romfile=",
+        "virtio-rng-pci,id=lumen-rng",
+        "virtio-blk-pci,id=lumen-blk,drive=lumen-disk",
+    ]
+    assert "-nic" not in args and args.count("-netdev") == 1
+    backend = args[args.index("-netdev") + 1]
+    assert backend.startswith(
+        "user,id=lumen-net,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:80-cmd:"
+    )
+    assert "--relay /tmp/http.sock" in backend and backend.count("guestfwd=") == 1
+    assert qemu.device_args(opts(net_model="igb", net_services=services))[1] == backend
+    for bad in ({"blk_model": "nvme"}, {"passthrough_nvme": True}, {"restrict": False}):
+        with pytest.raises(ValueError, match="igb"):
+            Devices(net_model="igb", **bad)
+    with pytest.raises(ValueError, match="igb"):
+        opts(net_model="igb", passthrough_image=Path("other"))
+    monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
+    with pytest.raises(ValueError, match="NVMe root"):
+        Devices(net_model="igb")
+    with pytest.raises(ValueError, match="NVMe root"):
+        qemu.device_args(options)

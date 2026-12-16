@@ -42,7 +42,7 @@ import threading
 import time
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import IO, Any, Literal, NamedTuple, Self
 
@@ -198,12 +198,21 @@ def timeout_scale() -> float:
     return scale
 
 
-# Default guest RAM (-m) for boots without a passthrough NVMe.
+# Default guest RAM (-m) for boots without passthrough.
 DEFAULT_MEMORY_MIB = 256
 DEFAULT_MEMORY = f"{DEFAULT_MEMORY_MIB}M"
 PASSTHROUGH_SLOT = 0x10
+IGB_SLOT = 0x3  # Slot 0x10 overflows igb's VF addresses.
+IGB_BDF = f"0000:00:{IGB_SLOT:02x}.0"
 PASSTHROUGH_BDF = f"0000:00:{PASSTHROUGH_SLOT:02x}.0"
 PASSTHROUGH_SHA256 = "d5f547370bc4cb4781bc9126df3ba8a0d1528b07f9474b10344d6e3d2451de16"
+
+
+def _guest_memory(memory: str | None, net_model: str, passthrough_nvme: bool) -> str:
+    # Both passthrough devices reserve a 128 MiB DMA block by default.
+    if memory is not None:
+        return memory
+    return "1024M" if net_model == "igb" or passthrough_nvme else DEFAULT_MEMORY
 
 
 def sets_memory(arg: str) -> bool:
@@ -215,11 +224,18 @@ def sets_memory(arg: str) -> bool:
 def _validate_device_models(blk_model: str, net_model: str, input_model: str) -> None:
     for name, model, valid in (
         ("blk_model", blk_model, ("virtio", "nvme")),
-        ("net_model", net_model, ("virtio", "e1000e", "none")),
+        ("net_model", net_model, ("virtio", "e1000e", "none", "igb")),
         ("input_model", input_model, ("virtio", "usb")),
     ):
         if model not in valid:
             raise ValueError(f"invalid {name}: {model!r}")
+
+
+def _validate_igb(blk_model: str, passthrough_nvme: bool, restrict: bool) -> None:
+    if blk_model == "nvme" or os.environ.get("LUMEN_HW_PROFILE") == "native":
+        raise ValueError("igb passthrough is unsafe with an NVMe root")
+    if passthrough_nvme or not restrict:
+        raise ValueError("igb requires restricted networking and no passthrough NVMe")
 
 
 @dataclass
@@ -228,7 +244,7 @@ class QemuOptions:
     vars_file: Path
     headless: bool = True
     accel: str = field(default_factory=default_accel)
-    memory: str = DEFAULT_MEMORY
+    memory: str | None = None
     serial: str = "stdio"
     # COM1 on this ISA IRQ instead of its own 4 (QEMU's `isa-serial` with
     # `irq=`; with `serial="stdio"` only): the interrupt never reaches the
@@ -284,8 +300,8 @@ class QemuOptions:
     extra: list[str] = field(default_factory=list)
     # False disables isolation for the user backend (when net_forwards is set).
     net_restrict: bool = True
-    # Guest TCP port -> Unix socket via a fresh helper; requires net_forwards
-    # (an empty mapping enables networking without any host forwards).
+    # Guest TCP port -> Unix socket via a fresh helper. Set net_forwards
+    # (possibly empty) unless igb already enables networking.
     net_services: tuple[tuple[int, Path], ...] = ()
 
     blk_model: str = "virtio"
@@ -294,11 +310,13 @@ class QemuOptions:
 
     def __post_init__(self) -> None:
         _validate_device_models(self.blk_model, self.net_model, self.input_model)
+        if self.net_model == "igb":
+            _validate_igb(self.blk_model, self.passthrough_image is not None, self.net_restrict)
         if self.net_model == "none" and (
             self.net_forwards is not None or self.net_services or not self.net_restrict
         ):
             raise ValueError("net_model=none conflicts with user networking")
-        if self.net_services and self.net_forwards is None:
+        if self.net_services and self.net_forwards is None and self.net_model != "igb":
             raise ValueError("net_services requires net_forwards (use {} for no host forwards)")
         if self.sound_wav and self.host_audio:
             raise ValueError("sound_wav and host_audio: one virtio-sound device, recorded or heard")
@@ -407,6 +425,15 @@ def device_args(o: QemuOptions) -> list[str]:
     blk = "nvme" if profile == "native" else o.blk_model
     net = "e1000e" if profile == "native" else o.net_model
     inputs = "usb" if profile == "native" else o.input_model
+    # Reserve slot 3 before the auto-addressed RNG and disk.
+    if o.net_model == "igb":
+        _validate_igb(blk, o.passthrough_image is not None, o.net_restrict)
+        args += [
+            "-netdev",
+            _user_netdev(o),
+            "-device",
+            f"igb,id={ids['net']},bus=pcie.0,addr={IGB_SLOT:#x},netdev=lumen-net,romfile=",
+        ]
     if inputs == "usb" and (o.virtio_tablet or o.virtio_keyboard):
         args += ["-device", "qemu-xhci,id=lumen-xhci"]
     if o.virtio_tablet:
@@ -468,7 +495,7 @@ def device_args(o: QemuOptions) -> list[str]:
         ]  # fmt: skip
     if o.net_model == "none":
         args += ["-nic", "none"]
-    elif o.net_forwards is not None:
+    elif net != "igb" and o.net_forwards is not None:
         # `romfile=` (empty): no iPXE option ROM is loaded; nothing here boots
         # from the network.
         args += [
@@ -545,22 +572,31 @@ class Devices:
     # "omit" leaves the key absent even with a native disk.
     nvme_writable: tuple[str, ...] | Literal["omit"] | None = None
     passthrough_nvme: bool = False
+    # Constructor alias only. dataclasses.replace copies the selected model.
+    passthrough_igb: InitVar[bool] = False
     passthrough_key: Literal["match", "omit", "wrong-id", "wrong-bdf"] = "match"
     blk_model: str = "virtio"
     net_model: str = "virtio"
     input_model: str = "virtio"
 
     def passthrough_cmdline(self, cmdline: str | None) -> str | None:
-        """Select only the secondary disk. Keep the memory option independent."""
+        """Select only the passthrough device. Keep the memory option independent."""
         words = (cmdline or "").split()
         if any(w.startswith("lumen.passthrough=") for w in words):
             raise ValueError("set Devices.passthrough_key instead of lumen.passthrough=")
-        if not self.passthrough_nvme or self.passthrough_key == "omit":
+        if self.passthrough_key == "omit":
             return cmdline
-        bdf = PASSTHROUGH_BDF
+        if self.net_model == "igb":
+            slot = IGB_SLOT
+            model = "8086:10c8" if self.passthrough_key == "wrong-id" else "8086:10c9"
+        elif self.passthrough_nvme:
+            slot = PASSTHROUGH_SLOT
+            model = "1b36:0011" if self.passthrough_key == "wrong-id" else "1b36:0010"
+        else:
+            return cmdline
         if self.passthrough_key == "wrong-bdf":
-            bdf = f"0000:00:{PASSTHROUGH_SLOT ^ 1:02x}.0"
-        model = "1b36:0011" if self.passthrough_key == "wrong-id" else "1b36:0010"
+            slot ^= 1
+        bdf = f"0000:00:{slot:02x}.0"
         return " ".join([*words, f"lumen.passthrough={bdf}@{model}"])
 
     def writable_cmdline(self, cmdline: str | None) -> str | None:
@@ -585,7 +621,13 @@ class Devices:
             )
         return " ".join([*words, "lumen.writable=" + ",".join(serials)])
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, passthrough_igb: bool) -> None:
+        if passthrough_igb:
+            if self.net_model not in ("virtio", "igb"):
+                raise ValueError("passthrough_igb conflicts with net_model")
+            object.__setattr__(self, "net_model", "igb")
+        if self.net_model == "igb":
+            _validate_igb(self.blk_model, self.passthrough_nvme, self.restrict)
         if self.passthrough_nvme and (
             self.blk_model == "nvme" or os.environ.get("LUMEN_HW_PROFILE") == "native"
         ):
@@ -661,7 +703,7 @@ class Devices:
 
     @property
     def wants_net(self) -> bool:
-        return self.net or bool(self.forward) or bool(self.services)
+        return self.net_model == "igb" or self.net or bool(self.forward) or bool(self.services)
 
     @classmethod
     def every(cls) -> Devices:
@@ -736,15 +778,14 @@ def _serial_args(o: QemuOptions) -> list[str]:
 
 
 def qemu_args(o: QemuOptions) -> list[str]:
-    # The guest's RAM is `o.memory`, QEMU's one `-m`: a second one in
-    # `extra` would win silently.
+    # Keep model defaults out of the stored options so replace() can change models.
     if any(sets_memory(a) for a in o.extra):
         raise ValueError("the guest's RAM goes in `memory`, not `-m` in extra args")
     args = [
         qemu_binary(),
         "-machine", "q35",
         "-accel", o.accel,
-        "-m", o.memory,
+        "-m", _guest_memory(o.memory, o.net_model, o.passthrough_image is not None),
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code()}",
         "-drive", f"if=pflash,format=raw,file={o.vars_file}",
         "-cdrom", str(o.iso),
@@ -835,10 +876,6 @@ class Machine:
         self.trace_interrupts = trace_interrupts
         # Appended to the command line, e.g. ["-smp", "2"].
         self.extra_args = list(extra_args)
-        # Only an omitted size selects the passthrough default. QEMU gets
-        # exactly one -m (qemu_args rejects memory options in extra_args).
-        if memory is None:
-            memory = "1024M" if devices.passthrough_nvme else DEFAULT_MEMORY
         self.memory = memory
         # False: no serial port at all (`-serial none`: q35 then has no COM1),
         # so nothing from the guest arrives for expect() (QEMU's own messages
@@ -1080,7 +1117,7 @@ class Machine:
             blk_readonly=d.blk_readonly,
             passthrough_image=self.passthrough_image if d.passthrough_nvme else None,
             snapstore_image=self.snapstore_image if d.snapstore is not None else None,
-            net_forwards=dict(self.forwards) if d.wants_net else None,
+            net_forwards=dict(self.forwards) if d.net or d.forward or d.services else None,
             share_dir=self.share_dir if d.share else None,
             extra=self.extra_args,
             net_restrict=d.restrict,

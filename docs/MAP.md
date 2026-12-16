@@ -3268,7 +3268,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   decision, PCI KUnit cases and the NVMe test options in the LKL tree.
   `config.fragment` selects the no-MMU kernel and `kunit.c` runs its PCI suite.
 - `tools/lkl/build.sh`, `relink.sh` and `bundle.sh` build, statically link
-  and package the four programs, sources, notices and relink kit.
+  and package the five programs, sources, notices and relink kit.
   `.github/workflows/lkl.yml` runs the scenarios on the artifact and
   publishes new input tags on main. `Makefile` exposes `deps-lkl`,
   `lkl-build` and `rootfs-lkl`. `tools/rootfs-lkl.sh` builds the Alpine image.
@@ -3278,7 +3278,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - For #732, `tools/alpine-image-lib.sh` shares minirootfs preparation with
   `tools/rootfs-lkl.sh`. `tools/lkl/lock.py` refreshes input hashes and writes
   the verified tag and digest to `/opt/lkl/RELEASE`. Both scenarios check
-  that marker and all four executables before boot. The scenario shards in
+  that marker and all executables before boot. The scenario shards in
   `.github/workflows/ci.yml` build locally only for an unpublished release.
 - The #732 release job sets `LUMEN_LKL_REQUIRED=1` for both guest scenarios.
   `tests/scenarios/test_lkl.py` fails on missing or stale inputs in that job
@@ -3290,6 +3290,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `test_lkl_network_config` checks the network and PCI settings in a fixture
   and in the pinned archive's `source/kernel.config` when present. The LKL
   release job requires the archive.
+- For #746 (T2a), `crates/lumen-vfio/src/lib.rs` lists QEMU NVMe and igb
+  in `VALIDATED`. In `tools/harness/lumen_harness/qemu.py`, `net_model="igb"`
+  selects slot 3 and `lumen.passthrough=0000:00:03.0@8086:10c9` on restricted
+  user networking. `tests/harness/test_qemu.py::test_igb_passthrough_args`
+  checks placement, services and exclusions. `test_igb_model_replacement`
+  checks that only the selected model controls NIC passthrough.
+  `test_igb_options_memory` checks the 1 GiB default and explicit overrides.
+- The fifth program, `tools/lkl/net.c` (`lkl-net -n noiommu0@0000:00:03.0`),
+  moves frames between LKL's packet socket and Lumen's TAP. Its `--selftest`
+  scripts startup, forwarding and shutdown. The pinned patch reports VFIO
+  live bindings, interrupt thread and teardown failures, and the first
+  igb interrupt on each queue.
+  `tests/scenarios/test_lkl.py::test_igb_passthrough_network` checks Lumen's
+  lease, a host file digest, RX and TX interrupts and orderly release.
 
 ### VFIO no-IOMMU descriptions and interrupts (#735, X3b)
 

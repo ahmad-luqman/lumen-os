@@ -1,11 +1,11 @@
 #!/bin/bash
-# Pack the four static programs together with their sources and relink kit.
+# Pack the static programs together with their sources and relink kit.
 set -euo pipefail
 tools=$(cd "$(dirname "$0")" && pwd)
 out=$2
 root=$1
 mkdir -p "$root/source/tools/lkl"
-cp "$tools"/{build.sh,bundle.sh,relink.sh,config.fragment,lock.py,kunit.c,0001-*.patch,GPL-2.0} "$root/source/tools/lkl/"
+cp "$tools"/{build.sh,bundle.sh,relink.sh,config.fragment,lock.py,kunit.c,net.c,0001-*.patch,GPL-2.0} "$root/source/tools/lkl/"
 cp "$tools/relink.sh" "$root/relink/"
 cp "$tools/GPL-2.0" "$root/"
 # Keep the asset digest out of its own archive.
@@ -22,7 +22,7 @@ from pathlib import Path
 root, out = map(Path, sys.argv[1:])
 src = root / "source"
 inputs = tomllib.loads((src / "tools/lkl.lock").read_text())["inputs"]
-for test in ("boot", "disk", "disk-vfio-pci", "kunit"):
+for test in ("boot", "disk", "disk-vfio-pci", "kunit", "net"):
     for name in (f"bin/lkl-{test}", f"relink/{test}-in.o"):
         if not (root / name).stat().st_size:
             sys.exit(f"empty {name}")
@@ -68,6 +68,8 @@ changed = re.findall(r"^\+\+\+ b/(.+)$", patch.read_text(), re.M)
 (root / "NOTICE").write_text(
     "LKL and Linux are distributed under GPL-2.0. See COPYING and GPL-2.0.\n"
     "Modified for Lumen, 2026-12-15, for no-IOMMU VFIO, DMA checks and tests\n"
+    "Modified for Lumen, 2026-12-16, for VFIO teardown and igb MSI-X reporting.\n"
+    "lkl-net is distributed under GPL-2.0-only. See source/tools/lkl/net.c.\n"
     + "\n".join(changed) + "\n"
     "The programs statically link glibc under LGPL-2.1. See LGPL-2.1 and source/glibc.\n"
     "The NVMe check uses libmd. See source/libmd/copyright.\n"

@@ -23,7 +23,7 @@ make deps-gui-apps   # pinned Alpine GUI apps packages (tools/alpine-gui-apps.lo
 make rootfs-gui-apps # deterministic Alpine GUI apps image (build/alpine-gui-apps.ext4: foot, DejaVu, gtk3-demo)
 make deps-lkl        # fetch and verify the pinned LKL release
 make lkl-build       # rebuild the LKL archive in the pinned Linux amd64 Docker image
-make rootfs-lkl      # stage the verified release for both LKL scenarios in build/alpine-lkl.ext4
+make rootfs-lkl      # stage the verified release for the LKL scenarios in build/alpine-lkl.ext4
 make deps-zig        # pinned zig C cross-compiler for host-built Linux test binaries (sha256-checked)
 make libc-test       # fetch musl libc-test (pinned commit) and build it with zig into build/libc-test/
 make gvisor-tests    # fetch pinned gVisor/gtest/Abseil and cross-build static syscall tests with zig
@@ -210,7 +210,7 @@ you are changing first, and update it in the same PR. In short:
   dependency scripts, the Linux test programs (`tools/linux-m7/`,
   `tools/linux-m8/`).
 - `tools/linux-ld/`: the VFIO guest probe for the LKL scenarios.
-- `tools/lkl/`: LKL release checks, VFIO patch, build and source bundle
+- `tools/lkl/`: LKL release checks, VFIO patch, the `lkl-net` frame pump (`net.c`), build and source bundle
   scripts, pinned by `tools/lkl.lock`.
 - `tests/`: QEMU scenarios (`scenarios/`), harness self-tests (`harness/`),
   the feature map (`features/*.toml`), libc-test's expected failures
