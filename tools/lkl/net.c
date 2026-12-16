@@ -104,7 +104,8 @@ struct script {
 	char trace[32];
 	int step, checks, joined, handshakes, up_checks, success, vfio_error;
 	int writable_polls, live_error, startup_error, carrier_reads, socket_error;
-	const char *operation, *startup_step;
+	const char *operation;
+	FILE *errors;
 	char report[512];
 	struct stream stream[2];
 	atomic_bool mismatch;
@@ -117,8 +118,9 @@ static int scripted_ethtool(struct script *, void *);
 
 static int failure(struct pump *p, const char *op, int err)
 {
-	if (!p->test)
-		fprintf(stderr, "lkl-net: FAIL %s (%d)\n", op, err);
+	FILE *out = p->test ? p->test->errors : stderr;
+	if (out)
+		fprintf(out, "lkl-net: FAIL %s (%d)\n", op, err);
 	p->failed = true;
 	return -1;
 }
@@ -626,7 +628,9 @@ static int read_irqs(struct pump *p, const char **step)
 			return err;
 	}
 	if (count != QUEUES || type != LKL_PCI_IRQ_MSIX) {
-		int err = lkl_vfio_msix_error(step);
+		int err = lkl_vfio_msix_error(NULL);
+		if (err && step)
+			*step = NULL; /* Cleanup reports the saved setup error. */
 		return err ? -err : -ENODEV;
 	}
 	for (int i = 0; i < QUEUES; i++) {
@@ -779,8 +783,6 @@ static int startup(struct pump *p)
 	STEP("addresses after up", no_addresses(p));
 	if (p->test && p->test->scenario == VFIO_FAIL)
 		STEP("test binding", lkl_vfio_test_bind(p->test->inject));
-	if (p->test && p->test->scenario == MSIX_ALLOC_FAIL)
-		STEP("test allocation", lkl_vfio_test_bind(16));
 	if (p->test && p->test->scenario == CARRIER_FAIL)
 		STEP("test binding", lkl_vfio_test_bind(4));
 	STEP("MSI-X", read_irqs(p, &step));
@@ -800,10 +802,8 @@ static int startup(struct pump *p)
 	STEP("handshake", handshake(p));
 	STEP("TAP up", wait_tap(p));
 #undef STEP
-	if (p->test) {
+	if (p->test)
 		p->test->startup_error = err;
-		p->test->startup_step = step;
-	}
 	if (!step)
 		return -1;
 	return err ? failure(p, step, err) : 0;
@@ -1064,7 +1064,10 @@ static int run_pump(struct pump *p, const char *bdf, bool noiommu)
 		goto cleanup;
 	}
 
-	p->stop_fd[TAP] = host(eventfd(0, EFD_NONBLOCK));
+	if (t && t->scenario == MSIX_ALLOC_FAIL && lkl_vfio_test_bind(16))
+		t->mismatch = true;
+	p->stop_fd[TAP] = t && t->scenario == MSIX_ALLOC_FAIL && t->inject ?
+			  -EMFILE : host(eventfd(0, EFD_NONBLOCK));
 	p->stop_fd[PACKET] = t ? host(eventfd(0, EFD_NONBLOCK)) :
 			     lkl_sys_eventfd2(0, LKL_O_NONBLOCK);
 	if (p->stop_fd[TAP] < 0 || p->stop_fd[PACKET] < 0) {
@@ -1108,6 +1111,12 @@ cleanup:
 		if (!lkl_is_running())
 			lkl_vfio_release_ram();
 		lkl_cleanup();
+	}
+	/* Startup can fail before read_irqs sees the fallback. */
+	if (!joined) {
+		err = lkl_vfio_msix_error(&operation);
+		if (err)
+			failure(p, operation, -err);
 	}
 	err = lkl_vfio_stop_error(&operation);
 	if (err) {
@@ -1338,7 +1347,13 @@ static int check_run(enum scenario scenario, int inject)
 {
 	struct script t = { .scenario = scenario, .inject = inject };
 	struct pump p = { .test = &t, .nic.index = 2 };
+	if (scenario == MSIX_ALLOC_FAIL) {
+		t.errors = fmemopen(t.report, sizeof(t.report), "w");
+		CHECK(t.errors);
+	}
 	int result = run_pump(&p, "0000:00:03.0", true);
+	if (t.errors)
+		CHECK(!fclose(t.errors));
 	bool ok = scenario == FRAMES || scenario == BUSY || scenario == DISCARD ||
 		  scenario == INTERRUPTED;
 	CHECK((result == 0) == ok && t.success == ok);
@@ -1350,9 +1365,12 @@ static int check_run(enum scenario scenario, int inject)
 		CHECK(t.startup_error == -EINVAL);
 		CHECK(t.vfio_error == EINVAL && !strcmp(t.operation, "MSI poll"));
 	}
-	if (scenario == MSIX_ALLOC_FAIL)
-		CHECK(!t.vfio_error && t.startup_error == -ENOMEM &&
-		      t.startup_step && !strcmp(t.startup_step, "MSI-X poll allocation"));
+	if (scenario == MSIX_ALLOC_FAIL) {
+		CHECK(!t.vfio_error && t.startup_error == (inject ? 0 : -ENOMEM));
+		CHECK(!strcmp(t.report, inject ?
+			"lkl-net: FAIL stop fd (-24)\nlkl-net: FAIL MSI-X poll allocation (-12)\n" :
+			"lkl-net: FAIL MSI-X poll allocation (-12)\n"));
+	}
 	if (scenario == REBOUND_IRQ)
 		CHECK(t.checks == 2 && t.startup_error == -ENODEV);
 	if (scenario < FRAMES || scenario == CARRIER_FAIL || scenario == MSIX_ALLOC_FAIL) {
@@ -1471,7 +1489,7 @@ static int selftest(void)
 		int cases = s == STILL_ACTIVE ? COUNT(aggregation) :
 			    s == VFIO_FAIL ? 9 :
 			    (s >= SHORT_WRITE && s <= WRITE_FAIL) || s == INTERRUPTED ||
-			    s == STOP_FAIL || s == CARRIER_FAIL ? 2 : 1;
+			    s == STOP_FAIL || s == MSIX_ALLOC_FAIL || s == CARRIER_FAIL ? 2 : 1;
 		for (int i = s == VFIO_FAIL; i < cases; i++)
 			if (check_run(s, i))
 				return 1;
