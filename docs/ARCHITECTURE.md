@@ -6501,7 +6501,7 @@ for example `lumen.passthrough=0000:00:05.0@1b36:0010`.
     datasheet or QEMU's source);
   - which classes it may be.
 - **The first entry** is QEMU's NVMe (`1b36:0010`). Phase 4 adds QEMU's
-  `e1000e`, and phase 5 adds machine A's Wi-Fi, each in its own PR with its
+  `igb`, and phase 5 adds machine A's Wi-Fi, each in its own PR with its
   evidence.
 - **What else is refused** (one `WARN` each, after which the function is
   probed natively as if unnamed):
@@ -7306,13 +7306,466 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
   and `Release`, and X3a's mappings.
 
 **Not covered here:**
-- **Phase 4 (networking):** Lumen's `/dev/net/tun` (TAP), with LKL bridging
-  `e1000e` to a TAP-backed interface. This needs its own design PR, and adds
-  `e1000e` to `VALIDATED`.
+- **[Phase 4 (networking)](#networking-through-the-driver-container-phase-4-729)**
+  adds QEMU's `igb` to `VALIDATED` and pumps frames between it and Lumen's
+  `/dev/net/tun` (TAP).
 - **Phase 5 (Wi-Fi on machine A):** a checklist report, never "verified".
 - **Phase 6 (VT-d).**
 - INTx, I/O BARs, functions without FLR, several devices in one container,
   hotplug, ERR/REQ interrupts, revoking mappings.
+
+### Networking through the driver container (phase 4, #729)
+
+**Goal (planned).** A Linux program on Lumen fetches a file over a NIC
+whose only driver is in another process. Lumen owns the IP address,
+the DHCP lease, the routes and the sockets. Linux inside `lkl-net` owns the
+driver. `test_igb_passthrough_network` checks the path in both directions.
+
+```
+  BusyBox wget              lkl-net (one Lumen process)
+       │                    ┌─────────────────────────────────────────┐
+  Lumen TCP/IP              │ two host threads     LKL                │
+       │                    │                      packet socket      │
+  eth0 (TAP) ◀─────────────▶│ /dev/net/tun ◀─────▶ AF_PACKET ◀──▶ igb │
+                            └──────────────────────────────────────┬──┘
+                                                        Lumen VFIO │
+                                                  user-net ◀──▶ QEMU 82576
+```
+
+There is one Ethernet identity on the wire. A Wi-Fi station normally
+can't forward a second source MAC through an access point. A Linux bridge
+would need four-address mode at both ends. The pump gives the TAP the
+NIC's address and copies whole frames unchanged. No bridge, NAT or second
+DHCP client runs in the container.
+
+#### Which function goes through VFIO
+
+**Measured by the lead on 2026-12-16 for #729.** These are local
+observations, separate from the exits below.
+
+- On Linux 6.12 `lts`, QEMU's `e1000e` (`8086:10d3`) reports
+  `reset_method=pm`. PCIe Device Capabilities at `0xe4` reads
+  `0x00008020`. Bit 28 is clear. Section 7 requires FLR for reuse.
+- QEMU's `igb` (82576, `8086:10c9`, class `02/00/00`) reports
+  `reset_method=flr pm`. It has PCIe, MSI and MSI-X. Leave the SR-IOV
+  extended capability alone. No VFs are enabled.
+  - BAR0 and BAR1 are 128 KiB MMIO each. BAR1 is flash.
+  - BAR2 is 32 bytes of I/O ports. As above, its VFIO region has size
+    zero. The driver must work through MMIO alone.
+  - BAR3 is 16 KiB, 64-bit and prefetchable. It holds only the ten-entry
+    MSI-X table at offset 0 and the PBA at `0x2000`, on separate pages.
+- With just the following local addition to `lumen_vfio::VALIDATED`,
+  Lumen `f37c83ea` claimed `noiommu-0 0000:00:03.0`. The report showed
+  `state=free`, `table=0x0 pba=0x2000`, vectors 144 through 151,
+  `claims=1`, `flrs=1` and `mapped=1 restored=1`. The VM had too little
+  RAM for the DMA block. This measured claim and reset only.
+
+```rust
+Model {
+    id: (0x8086, 0x10c9), classes: &[[2, 0, 0]],
+    reliable_flr: true, dedicated_msix_pages: true,
+}
+```
+
+N2 adds that entry. Keep the BDF and ID match, class, FLR, inactive VF,
+page and overlap checks. Neither Intel NIC has a native Lumen driver.
+M12 chose USB CDC-ECM instead. `cargo:lumen-vfio` adds
+`igb_requires_the_validated_class_and_layout` with the measured BARs,
+wrong class, missing FLR, active VF and overlapping page cases.
+
+**Ten entries, eight vectors.** Keep `VECTORS = 8`. `ConfigFilter::dword`
+shows Table Size 7 and `abi::irq_count` reports 8. The shadow covers both
+whole pages. `irq::enable_msix` takes the **real** size. It masks all ten
+under Function Mask, programs the requested range and unmasks only bound
+entries. Entries 8 and 9 stay masked. `passthrough` counts all ten.
+See `all_entries_masked_before_programming_and_bad_readback_disables` and
+`ktest:lumen_kernel::pci::msix::passthrough_counts_unmasked_entries_beyond_the_guest_limit`.
+
+**Expected at the LKL pin** (`642b93a7`, Linux 6.18). In
+`drivers/net/ethernet/intel/igb/igb_main.c`, `igb_init_queue_configuration`
+limits RSS by online CPUs. LKL is uniprocessor and no VFs are enabled, so
+there is one RX and one TX queue. `igb_set_flag_queue_pairs` pairs
+queues on the 82576 only when `rss_queues > max_rss_queues / 2` (1 > 4
+is false), so `igb_set_interrupt_capability` requests exactly **three**
+MSI-X vectors with `pci_enable_msix_range(.., 3, 3)`: one RX, one TX and
+one for other causes (link changes). The lead read this in the pinned
+source; the Linux control below records the request actually made. Count driver requests separately from the
+eventfds bound by the VFIO backend.
+
+An exact request above eight can't fit the advertised table. The driver
+can fall back to single-vector MSI. A VFIO `SET_IRQS` crossing eight, or
+growing an active index, gets `-EINVAL`. Never truncate a binding or route
+INTx. Fail startup if no usable interrupt remains. The N2 scenario requires
+MSI-X and delivery on a queue vector, so an MSI fallback can't pass it.
+
+#### Building and running the pump
+
+**N0.** Keep LKL `642b93a7`, no MMU and the X1 patch.
+`tools/lkl/config.fragment` already sets `CONFIG_PCI=y` and
+`CONFIG_PCI_MSI=y` alongside NVMe, ext4 and KUnit. Add `CONFIG_IGB=y`
+and `CONFIG_PACKET=y`. Require `CONFIG_NET`, `CONFIG_NETDEVICES`,
+`CONFIG_ETHERNET` and `CONFIG_NET_VENDOR_INTEL` built in too.
+Check the merged `.config` in `build.sh` even for defaults. LKL needs
+neither a bridge nor its own tun driver.
+
+The fragment is a release input. Run `tools/lkl/lock.py refresh` through
+the project Python, rebuild with `make lkl-build` and record the new archive
+sha256 in `tools/lkl.lock` in the same change. Only `[inputs]` sets the
+tag. `harness:test_lkl_lock::*` checks the input hashes, tag, asset, sources,
+relink kit and staging. Keep `test_lkl_boot_and_disk` and
+`test_lkl_pci_kunit` required. Wait for `lkl.yml` to publish on main and
+check `make deps-lkl` against that pin before N2.
+
+**N2.** Add `tools/lkl/net.c` beside `kunit.c`. Build `net-in.o` against
+the generated headers and statically link `lkl-net` with the same
+`liblkl.a` and pthreads. Adding a fifth program changes inputs again.
+Include it in `lock.py`'s `FILES` and sorted `BINS`, `build.sh`,
+`relink.sh`, the source bundle, notices and relink checks. Repeat the pin
+and publication steps for this archive. `tools/rootfs-lkl.sh` stages it
+through `lock.py stage` as `/opt/lkl/lkl-net`. Extend
+`test_corresponding_source_and_relink_bundle` and
+`test_image_requires_current_release_and_executables` to check the new
+source, object, executable and `RELEASE` identity.
+
+**Startup** (`test_igb_passthrough_network`).
+
+1. Run `/opt/lkl/lkl-net -n noiommu0@0000:00:03.0`. As in the disk
+   program, call `lkl_vfio_noiommu_setup` for group 0 and 128 MiB **before**
+   `lkl_start_kernel`. Boot with `mem=128M lkl_pci=vfio-noiommu0@0000:00:03.0`.
+   The existing backend maps the block and BARs and binds the eventfds.
+2. Find the interface registered by `igb` inside LKL. Read its ifindex
+   and MAC. Disable IPv6 (set the interface's `disable_ipv6` to 1 if
+   IPv6 is built). Leave IPv4 unconfigured, turn off IP autoconfiguration
+   and run no DHCP client there. Set `IFF_UP` only then. Check that
+   there are no addresses, including link-local ones. LKL must neither
+   originate IP traffic nor answer for Lumen. Disable receive aggregation
+   so one received packet still fits one Ethernet frame.
+3. With **LKL syscalls**, open a nonblocking `AF_PACKET/SOCK_RAW` socket.
+   Bind `sockaddr_ll` to that index and `htons(ETH_P_ALL)`. Use protocol zero
+   until bind to avoid queuing frames from other interfaces. Wait for
+   carrier. With **host syscalls**, open `/dev/net/tun` with
+   `O_RDWR | O_NONBLOCK`, request an unnamed TAP, clear offloads and set
+   its MAC to the NIC's. Read it back. Start forwarding only after it
+   matches. Print the TAP name, ifindex and both MACs as the handshake.
+   Never mix an LKL descriptor with a host descriptor in `poll`.
+4. One host thread reads TAP and sends each frame through the bound LKL
+   socket. The other uses LKL `recvfrom` and writes to TAP. Discard
+   `PACKET_OUTGOING` copies to prevent reflection. Reserve EAPOL in both
+   directions. Reject short headers and truncated or oversized packets
+   before forwarding (use `MSG_TRUNC` to learn the wire length). Count
+   these discards separately. No FCS, PI or virtio header crosses the fd.
+5. Retry `EINTR`. On `EAGAIN`, poll the blocked end and retry the same
+   frame. Never send a short write's suffix as a new frame. On a fatal
+   error or orderly stop (`SIGTERM`), wake both waits with a stop fd in
+   each kernel. Join both threads, close TAP and the packet socket, halt LKL and
+   release VFIO. Fail the run on setup or forwarding errors. `SIGKILL`
+   exercises kernel cleanup with none of those userspace steps.
+
+**Linux control, N2's first acceptance step.** Before the Lumen run, run
+the same static binary on Alpine `lts` in QEMU with `intel-iommu`, the
+82576 bound to `vfio-pci` and a real Linux `/dev/net/tun`. Use X1's
+type1 path (`lkl_pci=vfio<bdf>`, no Lumen DMA ioctl). Bring the returned
+TAP name up on Alpine after setting the MAC. Run DHCP and the hash fetch
+below on Alpine through that TAP. Record the binary digest, kernel, BDF,
+queue and IRQ counts, both MACs, address-free LKL interface, lease and
+hash on #729. Run `tun-probe`'s frame tests on a separate Linux TAP too.
+Record the short read and the 13, 14, 1514 and 1515-byte write results.
+This is a one-off control like phase 1, outside CI.
+
+#### Lumen's `/dev/net/tun` (N1)
+
+**What bounds the ABI.** The lead checked
+`tools/lkl/lib/virtio_net_tap.c` at `642b93a7` on 2026-12-16. Without
+offloads it opens `O_RDWR | O_NONBLOCK`, does `TUNSETIFF` with
+`IFF_TAP | IFF_NO_PI`, then `TUNSETOFFLOAD(0)`, `readv`, `writev` and
+`poll`. Only offloads need `IFF_VNET_HDR` and `TUNSETVNETHDRSZ`.
+That backend would give **LKL** a virtual NIC. Here the host half of
+`lkl-net` uses the fd directly to give **Lumen** a NIC.
+
+**Ioctls.** Use the x86-64 numbers from Linux **v6.12**
+`include/uapi/linux/if_tun.h` and `drivers/net/tun.c`,
+`__tun_chr_ioctl`. Reuse `linux::ifreq` (40 bytes, 16-byte name, union
+at 16, `include/uapi/linux/if.h`). The size encoded in the three tun
+requests is four bytes even where the argument points to an `ifreq`.
+
+| Request | Argument and result in Lumen | Linux v6.12 reference |
+|---|---|---|
+| `TUNSETIFF` (`0x400454ca`) | `ifreq *`. Only `IFF_TAP` (`0x0002`) plus `IFF_NO_PI` (`0x1000`), exactly `0x1002`. Empty name or `eth0`. Return `eth0` in the name. Any other name or flags, including `IFF_TUN`, `IFF_VNET_HDR` or `IFF_MULTI_QUEUE`, give `-EINVAL`. | `if_tun.h` request 202 and flags, `tun.c` `tun_set_iff` |
+| `TUNSETOFFLOAD` (`0x400454d0`) | Value, zero only. Nonzero gives `-EINVAL`. | `if_tun.h` request 208, `tun.c` `set_offload` |
+| `TUNGETIFF` (`0x800454d2`) | Fill `ifreq` with `eth0` and `0x1002`. | `if_tun.h` request 210, `tun.c` `tun_get_iff` |
+| `SIOCGIFHWADDR` (`0x8927`), `SIOCSIFHWADDR` (`0x8924`) | On the **tun fd**, get or set `ifr_hwaddr` (`ARPHRD_ETHER`, six bytes). Reject a wrong family, zero or multicast MAC with `-EINVAL`. Socket ioctls stay read-only. | `include/uapi/linux/sockios.h`, `tun.c` `__tun_chr_ioctl` |
+
+Open creates an unattached description. Until `TUNSETIFF` succeeds,
+data transfers and the other device requests above give `-EBADFD`.
+Unknown device ioctls give `-ENOTTY`. Bad user pointers give `-EFAULT`.
+Reserve the slot, copy out the name, then commit. Undo the reservation
+on failure. `cargo:lumen-net`'s `tun_ioctl_numbers_and_ifreq` pins
+the table and refusals.
+
+**One call, one frame.** Linux **v6.12** `drivers/net/tun.c` is the
+reference for both scalar and vectored calls. Dispatch before the VFS's
+per-buffer loop. Sum the iovecs with overflow checks. No call crosses
+a frame boundary.
+
+- **Read** takes a frame sent by Lumen. A zero-length read returns 0
+  without dequeueing. A short buffer gets the prefix, the tail is
+  discarded (also for `readv`), and the call returns the frame's **full
+  length**, not the bytes copied: `tun_put_user` returns `total`
+  (`skb->len` plus headers) after a partial `skb_copy_datagram_iter`
+  (`tun_chr_read_iter`, `tun_do_read`, `tun_put_user`; read by the lead
+  at the LKL pin, Linux 6.18). With `IFF_NO_PI` there is no strip flag
+  to return. Pop into kernel scratch space under the lock, then scatter
+  outside it. Count a lost frame if copyout faults.
+- **Write** injects a frame into Lumen. Less than `ETH_HLEN` (14,
+  `include/uapi/linux/if_ether.h`) gives `-EINVAL`. Linux
+  `tun_chr_write_iter` / `tun_get_user` returns the whole input length
+  on success. The TAP header check imposes no 1500-byte IP MTU cutoff
+  on injection. In particular a 1515-byte write can succeed. Never
+  inject a truncated prefix. **Lumen limit.** Above `ETH_FRAME_MAX`
+  (1514), consume the input in bounded chunks, count one RX drop and
+  return the full count. Linux can deliver the larger frame. A copy
+  fault publishes no frame.
+
+**Queues and wakeups.** Put the pure decoder and fixed FIFOs in
+`crates/lumen-net` (`no_std`). It already owns `ETH_FRAME_MAX`, the
+`NetDevice` adapter and a fixed ring in `device.rs`. The kernel keeps
+user copies, authority and waits in `vfs/tun.rs`. Preallocate 16 slots
+of 1514 bytes each way before taking `NetStack::inner`. This is one
+bounded device allocation like virtio's buffers. No allocation, wait,
+user copy or poll notification under `inner`.
+
+- The worker's `transmit` fills the fd's read FIFO. `tx_ready` is
+  false when full or down. Reading frees a slot and kicks the worker.
+  `reclaim` has no DMA completions. Use the existing blocked Ethernet
+  deadline rule, since the adapter also needs a TX slot to receive.
+- A write gathers one frame, then enqueues it in the device's RX FIFO
+  and kicks the worker. `receive` copies out the oldest frame.
+  When the FIFO fills, stop accepting writes. Count full refusals
+  separately from actual drops. Charge every frame discarded on a MAC
+  change or teardown to `rx_drops` or `tx_drops`.
+- Empty reads and full writes wait interruptibly, or give `-EAGAIN`
+  with `O_NONBLOCK`. `poll` and `epoll` subscribe to a `KernelPollHead`
+  before checking for a queued frame (`POLLIN`) or a free RX slot
+  (`POLLOUT`). Wake after unlocking on arrivals, freed slots and
+  shutdown. Recheck on wake. A detached waiter sees `POLLERR | POLLHUP`.
+  Compare Linux `tun_chr_poll` and `tun_do_read`. Lumen uses its fixed
+  RX capacity in place of Linux socket write space.
+
+`cargo:lumen-net` adds `tun_one_frame_per_call` and
+`tun_ring_wrap_full_and_flush` for split headers, truncation, 13/14 and
+1514/1515 bytes, FIFO order, backpressure and exact drop counts.
+`ktest:lumen_kernel::vfs::tun::tun_io_and_poll` drives the syscall paths,
+copy faults, nonblocking errors, poll and edge-triggered epoll through
+empty, full and ready again. Use a test stack without a native device
+and park its worker to fill a ring deterministically.
+
+#### Who can attach
+
+The fd can read and inject the system's Ethernet traffic. Give it the VFIO
+caller rule with `CAP_NET_ADMIN` (12) in place of `CAP_SYS_RAWIO` (17).
+Linux **v6.12** `drivers/net/tun.c`, `tun_set_iff`, checks
+`CAP_NET_ADMIN` in the owning user namespace for creation. Lumen requires
+all of the following on open, every ioctl (including `FIONBIO`), read,
+write and their vectored forms, including after a wait.
+
+- Effective uid 0 and `Creds::capable(CAP_NET_ADMIN)` in the initial user
+  namespace. VFIO still checks RAWIO independently. The pump needs both.
+- Initial network namespace and unsandboxed, even with an inherited fd.
+  Refuse with `-EPERM`. No readiness is granted to a disallowed caller
+  (`POLLERR`). Close always works. There are no tun mappings.
+- The boot devfs node is root-owned and immutable, mode `0600`. Ordinary
+  DAC can return `-EACCES` first. Omit it from sandbox devfs.
+
+Reject `SCM_RIGHTS` in `sendmsg` with `-EPERM` even before attachment.
+`dup` and `fork` share one open description. As for VFIO,
+`process::finish_exec` closes every copy in the execing table regardless
+of `FD_CLOEXEC`. Linux normally preserves a tun fd across exec. Here a
+replacement image must neither inherit packet access nor keep the system
+link up by accident.
+
+**Principle 2.** Attaching changes the boot stack's `eth0` exactly where
+virtio-net attaches. It grants no process network access. Private
+`NetNs` stacks keep only their own `lo`. With no uplink, external peers
+give `-ENETUNREACH`. With one, `NetNs::check_peer` and `allows` still
+apply `NetPolicy` to connects, sends and received datagrams. A forbidden
+send gives `-EACCES`, a forbidden datagram is discarded. The trusted
+no-IOMMU exception above still applies to the driver process.
+
+`scenario:test_net::test_tun_access_control` uses a static `tun-probe`
+on the ordinary test image with RNG and no NIC, following
+`tools/linux-ld/vfio-probe.c`. Exercise frame I/O as root first.
+Check plain non-root (`EACCES`), non-root retaining DAC override and
+NET_ADMIN (`EPERM`), root dropping NET_ADMIN before open and after open
+(`EPERM` even on an inherited fd), child user and net namespaces, sandbox
+listing and lookup (`ENOENT`), rights refusal and exec after `dup`,
+`F_SETFD(0)` and `FIONCLEX` (`EBADF`). Check a competing attach gives
+`EBUSY` until the last duplicate closes. `tun_uplink_keeps_peer_policy`
+in `ktest:lumen_kernel::net::stack` exercises both allowed and denied
+peers over a test TAP and the no-uplink case. Keep
+`test_sandbox::test_network_policy_blocks_disallowed_peer` on virtio.
+
+#### One `eth0` through close and restart (N1)
+
+**The device.** Today `NetInner` holds `Stack<VirtioNet>`. The wrapper
+owns a `virtio_net::VirtioNetDevice`. Use `Stack<EthDevice>` in
+`net/stack.rs` and the `inet.rs` closures. The enum
+`EthDevice { Virtio(VirtioNet), Tap(TapDevice) }` delegates `info`,
+`tx_ready`, `receive`, `transmit` and `reclaim`. The generic transmit
+callback rules out a trait object. Keep the IRQ doorbell, completion
+sampling and ARP selftest on the virtio arm. The same `net` worker polls
+both kinds. Keep `test_net::test_virtio_net_frames` and
+`test_net::test_dhcp_dns_and_loopback` as regressions.
+
+**Attach.** Serialize `TUNSETIFF` with device selection under
+`NetStack::inner`. An existing native device (even link down), a pending
+attach or a live TAP gives `-EBUSY`. Never replace virtio. With the
+stack absent or `lumen.net=off`, give `-ENETDOWN`. Keep the parsed
+`NetConfig` when no NIC was probed. A later TAP uses DHCP by default
+or the requested static address, gateway and DNS. Adjust the no-device
+log to say the configuration is waiting for a device.
+
+- First attach uses `attach_eth_config` and `Stack::attach_eth`. This
+  consumes the reserved socket and trace storage once. Give the TAP a
+  locally administered unicast MAC and raise carrier. A MAC change
+  flushes both FIFOs, replaces the smoltcp interface's MAC and neighbor
+  state and restarts address configuration. Thus even a DHCP discover
+  queued before `SIOCSIFHWADDR` cannot leave with the temporary MAC.
+- The attaching **open description** owns the link. The stack holds
+  queue state and an attachment generation, never a reference that keeps
+  the description alive. On final close, including exit by `SIGKILL`,
+  invalidate that generation, lower carrier, drain and count both FIFOs
+  and wake waiters. A stale operation can't touch a replacement's queue.
+  Leave the down TAP slot in place. Reattach reuses it and the socket
+  set. Never call the one-shot `attach_eth` twice.
+
+**Address and sockets.** Add a link-down path to `lumen_net::Stack`.
+Withdraw the address and default route, forget neighbors, clear
+`pending_lease`, `dhcp_retry_at` and the recorded DNS and server, and
+stop DHCP. Apply `Lease::Deconfigured` to `EthState` and log
+`eth0 dhcp deconfigured` once if leased. Keep socket IDs, bindings,
+listeners, queued socket data and the loopback stack. New external
+connects get `-ENETUNREACH` while unconfigured.
+
+This needs special handling. `configure_eth(None, None)` on address loss
+today calls `retain_rx` and retires live TCP connections. Polling them
+without their local address also resets them in smoltcp. For a TAP
+disconnect, save the old CIDR for comparison only and suspend Ethernet
+data polling. Keep loopback, socket deadlines and orphan cleanup running.
+On up, reinstall static configuration or start a fresh DHCP discover
+with a new RNG seed. While acquiring, poll just the DHCP socket in a
+reserved one-slot set. Keep its slot charged against `NET_SOCKETS`.
+Ignore its initial empty deconfiguration. Return it to the Ethernet set
+on lease acquisition. Install the address and route without retiring
+connections if the CIDR matches the saved one. This lets surviving
+transports resume. A changed address takes the existing `retain_rx` path
+before resuming, preserving unread bytes and reporting reset. Socket
+survival doesn't guarantee the peer kept a TCP connection open.
+
+**What is visible.** Before first attach a lookup of `eth0` gives
+`-ENODEV`. After it, `list_interfaces` shows index 2, Ethernet, MTU 1500
+and the current MAC. `SIOCGIFFLAGS` gives `0x1043` while attached and
+`0x1003` after close (only `IFF_RUNNING` clears). Until configured,
+`AF_INET` `SIOCGIFADDR` and `SIOCGIFNETMASK` give `-EADDRNOTAVAIL` and
+`SIOCGIFCONF` omits `eth0`. With a lease they show its address and mask.
+`ip link` and `ip addr` need rtnetlink, which Lumen lacks. Use those
+ioctls and the `net` shell command. Also expose the same TAP snapshot in
+`/proc/lumen/net` for the boot namespace while the serial shell is busy.
+Show the generation, MAC, link, address, router, lease, RX and TX frames,
+queue depths, full refusals and drops since boot, including while down.
+Snapshot under `inner`, format after unlocking.
+
+**Tests.** In `ktest:lumen_kernel::net::stack`, use a fresh test stack
+for `tun_attach_detach_and_reuse` (last close, flags, ioctls, counters,
+empty replacement and stale generation), `tun_exclusive_attach` (second
+attach, native ownership and off) and `tun_queue_drops` (oversize and
+flush in both directions). In `cargo:lumen-net`,
+`tap_link_cycle_preserves_sockets` drives DHCP with made-up packets and
+time. Check the new discover's MAC, stale reply rejection, same-address
+TCP data, changed-address reset, listener and UDP reuse, static restart
+and loopback progress while down.
+
+**PCI release is independent.** Closing only the TAP cannot reset PCI.
+After the last VFIO device descriptor and mapping go away, X3b's release
+worker clears Bus Master, disables IRQs, joins `vfio-irq/0`, issues FLR
+and checks the restored BARs. Failure still quarantines the function and
+keeps the block. Link down alone never proves the function is free.
+
+#### Harness and exits (N2)
+
+**Placement.** The lead measured `addr=0x10` failing with
+`VF addr overflows` and `addr=0x3` working on 2026-12-16. QEMU needs
+room for the possible VF function numbers even with VFs off. Reserve
+slot 3 on `pcie.0` before emitting auto-addressed RNG and block devices.
+This uses the measured BDF without another PCI bus. Leave NVMe's
+`PASSTHROUGH_SLOT` at `0x10`.
+
+- Add `net_model="igb"` to `Devices` and `QemuOptions` as the passthrough
+  NIC choice. Make it imply `wants_net`. Use
+  `Devices(blk_image=lkl_disk, rng=True, net_model="igb", services=net.services)`.
+  Services already imply `wants_net`, even with `net=False`. Emit exactly one NIC,
+  `igb,id=lumen-nic,bus=pcie.0,addr=0x3,netdev=lumen-net,romfile=`,
+  on the existing `_user_netdev`. No virtio-net. Reject the native
+  profile override, an NVMe root or simultaneous `passthrough_nvme`.
+- Have `passthrough_cmdline` generate
+  `lumen.passthrough=0000:00:03.0@8086:10c9` for a match. Use 1 GiB
+  by default as for the NVMe passthrough VM, enough for the 128 MiB
+  block under the quarter-of-RAM rule. Parameterize `_sample` and
+  `_idle` by BDF. `harness:test_qemu::test_igb_passthrough_args`
+  checks placement, exclusions, single NIC, memory, services and key.
+
+**Both scenarios** use a private `lkl_disk`, `boot_with_virtio_rng` and
+`NetFixture(apk_repository=False)` as the offline HTTP server. As in
+`test_alpine::test_apk_and_curl_https_local`, put a multi-frame binary
+payload under `net.web` and compute its sha256 on the host. Use a distinct
+file and digest per pass. TCP `guestfwd` reaches the fixture's Unix socket
+at `10.0.2.100:80` with `restrict=on,ipv6=off`. No DNS or external route
+is needed. Confirm effects in order. Only the harness watchdog bounds a
+hang. No sleeps, timing ceilings or throughput checks.
+
+- **`scenario:test_lkl::test_igb_passthrough_network`** checks QMP and
+  `lspci` for a distinct virtio-blk root, one NIC at the expected BDF
+  bound to `passthrough (noiommu-0)` and no native NIC. Check the free
+  block and boot FLR. Stage a BusyBox script with `debugfs` as in
+  `_nvme_script`. Run the pump in the background and wait for its
+  matching-MAC handshake and a live TAP lease in `/proc/lumen/net`.
+  Require Lumen's `eth0 dhcp 10.0.2.15/24 router none dns none` log.
+  Run BusyBox `wget` **on Lumen** against `http://10.0.2.100/payload.bin`.
+  Require exit 0, the host's GET record and an exact `sha256sum` match.
+  Check RX and TX progress and sample `/proc/lumen/passthrough` while
+  open. Require the block held, Bus Master and MSI-X on, mapped BARs,
+  `0 < unmasked == bound <= 8` and an increase in `delivered` on a
+  queue vector since startup. Entry 0 alone only proves delivery of
+  other causes. Compare the queue layout with the Linux control.
+  Send `SIGTERM`, require zero exit and check `_idle`.
+- **`scenario:test_lkl::test_igb_passthrough_network_kill_and_reuse`**
+  first gets the lease and completes a hash fetch. Send `kill -9` to
+  the pump PID and check `wait` reports 137. Require link down, empty
+  queues, no address or lease and the deconfiguration log. Wait for
+  `state=free` **and** `block=free`. Check `passthrough` for one more
+  release and FLR, restored BARs, the same vectors, Bus Master and MSI-X
+  off and zero unmasked entries. Check `threads` for no IRQ worker.
+  Only then restart in the same boot. Require a new generation and a
+  lease after the down event. Match fresh output, since
+  `wait_restricted_dhcp_lease` can find the first lease in history.
+  Fetch the second file, check its own GET and digest, then stop and
+  check release again.
+
+**Order.** After X3b, N0 and N1 can run together, at most two heavy jobs
+at once. N2 follows N1 and N0's published release. Record the Linux
+control first. Add the automated exits to `tests/features/net.toml`
+(N1) and `lkl.toml` (N0 and N2) with the implementing changes.
+
+**Phase 5.** Give the TAP the `iwlwifi` station's MAC and keep the same
+pump. Firmware and `wpa_supplicant` over nl80211 inside the container
+belong to phase 5. Reserve `ETH_P_PAE` (`0x888e`) now. A packet socket
+gets a copy. Discard that copy and refuse to forward EAPOL from TAP so
+LKL's supplicant receives and answers the originals. N2's
+`lkl-net --selftest` feeds the pump an outgoing copy, EAPOL both ways
+and an ordinary frame. Only the ordinary frame passes. Run it in
+`test_igb_passthrough_network`.
+
+**Not covered here.** Offloads or a vnet header, TUN (L3), multi-queue,
+several TAPs, bridging, IPv6 on Lumen's `eth0` and VT-d.
 
 ## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647, B3 built in #649; M11 designed in #651)
 
