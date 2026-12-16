@@ -242,13 +242,16 @@ def check_network_config(path, expected):
     pytest.fail("missing source/kernel.config")
 
 
-def check_fragment_and_release(tmp_path, build_dir):
+def check_fragment_and_release(tmp_path, build_dir, fragment):
     # build.sh checks every configuration setting in the fragment against the merged .config.
     fixture = tmp_path / "lkl.tar.gz"
     with tarfile.open(fixture, "w:gz") as archive:
-        put(archive, "source/kernel.config", (TOOLS / "lkl/config.fragment").read_bytes())
+        put(archive, "source/kernel.config", fragment)
     check_network_config(fixture, digest(fixture.read_bytes()))
+    check_release(build_dir)
 
+
+def check_release(build_dir):
     inputs, expected = lock.load()
     path = build_dir / "lkl" / lock.tag(inputs) / "lkl.tar.gz"
     required = (
@@ -273,7 +276,7 @@ EXPECTED_NETWORK_CONFIG = [
 
 def test_lkl_network_config(tmp_path):
     assert NETWORK_CONFIG == set(EXPECTED_NETWORK_CONFIG)
-    check_fragment_and_release(tmp_path, BUILD_DIR)
+    check_fragment_and_release(tmp_path, BUILD_DIR, (TOOLS / "lkl/config.fragment").read_bytes())
 
 
 @pytest.fixture
@@ -283,11 +286,36 @@ def network_build_dir(tmp_path, monkeypatch):
     return tmp_path / "build"
 
 
-def test_lkl_network_config_checks_merged_release(tmp_path, network_build_dir, monkeypatch):
+def test_lkl_network_config_rejects_incomplete_fragment(tmp_path, network_build_dir):
+    fragment = (TOOLS / "lkl/config.fragment").read_bytes().replace(b"CONFIG_PACKET=y\n", b"")
+    with pytest.raises(AssertionError, match="CONFIG_PACKET=y"):
+        check_fragment_and_release(tmp_path, network_build_dir, fragment)
+
+
+def test_lkl_network_config_rejects_wrong_release_sha(tmp_path, network_build_dir):
     inputs, _ = lock.load()
     path = network_build_dir / "lkl" / lock.tag(inputs) / "lkl.tar.gz"
     path.parent.mkdir(parents=True)
-    fragment = (TOOLS / "lkl/config.fragment").read_bytes()
+    config = "\n".join(EXPECTED_NETWORK_CONFIG).encode()
+    with tarfile.open(path, "w:gz") as archive:
+        put(archive, "source/kernel.config", config)
+    with pytest.raises(AssertionError, match="sha256 mismatch"):
+        check_fragment_and_release(tmp_path, network_build_dir, config)
+
+
+REQUIRED_RELEASE_FLAGS = [("LUMEN_LKL_REQUIRED", "1"), ("GITHUB_WORKFLOW", "LKL")]
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"), [pytest.param(None, None, id="optional"), *REQUIRED_RELEASE_FLAGS]
+)
+def test_lkl_network_config_checks_merged_release(network_build_dir, monkeypatch, flag, value):
+    if flag is not None:
+        monkeypatch.setenv(flag, value)
+    inputs, _ = lock.load()
+    path = network_build_dir / "lkl" / lock.tag(inputs) / "lkl.tar.gz"
+    path.parent.mkdir(parents=True)
+    fragment = "\n".join(EXPECTED_NETWORK_CONFIG).encode()
     merged = fragment.replace(b"CONFIG_IGB=y", b"CONFIG_IGB=m")
     with tarfile.open(path, "w:gz") as archive:
         put(archive, "source/tools/lkl/config.fragment", fragment)
@@ -295,20 +323,18 @@ def test_lkl_network_config_checks_merged_release(tmp_path, network_build_dir, m
     expected = digest(path.read_bytes())
     monkeypatch.setattr(lock, "load", lambda: (inputs, expected))
     with pytest.raises(AssertionError, match="CONFIG_IGB=y"):
-        check_fragment_and_release(tmp_path, network_build_dir)
+        check_release(network_build_dir)
 
 
-@pytest.mark.parametrize(
-    ("flag", "value"), [("LUMEN_LKL_REQUIRED", "1"), ("GITHUB_WORKFLOW", "LKL")]
-)
-def test_lkl_network_config_requires_release(tmp_path, network_build_dir, monkeypatch, flag, value):
+@pytest.mark.parametrize(("flag", "value"), REQUIRED_RELEASE_FLAGS)
+def test_lkl_network_config_requires_release(network_build_dir, monkeypatch, flag, value):
     monkeypatch.setenv(flag, value)
     with pytest.raises(FileNotFoundError, match=r"lkl\.tar\.gz"):
-        check_fragment_and_release(tmp_path, network_build_dir)
+        check_release(network_build_dir)
 
 
-def test_lkl_network_config_skips_missing_optional_release(tmp_path, network_build_dir):
-    check_fragment_and_release(tmp_path, network_build_dir)
+def test_lkl_network_config_skips_missing_optional_release(network_build_dir):
+    check_release(network_build_dir)
 
 
 @pytest.mark.parametrize("setting", EXPECTED_NETWORK_CONFIG)
