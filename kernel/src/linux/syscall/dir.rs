@@ -636,7 +636,7 @@ crate::ktest!(
             dev_names.sort_unstable();
             kassert_eq!(
                 dev_names,
-                [".", "..", "console", "null", "ptmx", "pts", "random", "shm", "tty", "urandom", "zero"]
+                [".", "..", "console", "net", "null", "ptmx", "pts", "random", "shm", "tty", "urandom", "zero"]
             );
             kassert_eq!(ktest_type_of(&devs, "."), Some(general::DT_DIR));
             kassert_eq!(ktest_type_of(&devs, ".."), Some(general::DT_DIR));
@@ -646,6 +646,10 @@ crate::ktest!(
                 kassert_eq!(ktest_type_of(&devs, node), Some(general::DT_CHR));
             }
 
+            kassert_eq!(ktest_type_of(&devs, "net"), Some(general::DT_DIR));
+            let net = ktest_open(3, b"/dev/net", KTEST_DIR_FLAGS)?;
+            kassert_eq!(ktest_type_of(&ktest_list(net, 64)?, "tun"), Some(general::DT_CHR));
+            kassert_eq!(super::fd::sys_close(net), 0);
             // ext4: a fresh volume (not mounted), its root opened directly.
             let efs = crate::vfs::ktest_ext4(252)?;
             let root = efs.root_inode();

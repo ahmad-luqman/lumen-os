@@ -101,6 +101,7 @@ pub(super) fn listen(socket: &InetSocket, backlog: i32) -> Result<(), u32> {
     let wanted = socket.buffer_sizes();
     prepared(
         socket,
+        super::inet::Route::Local,
         |s, id| {
             if s.remote_endpoint(id).is_some() {
                 return Err(NetError::Inval);
@@ -109,7 +110,7 @@ pub(super) fn listen(socket: &InetSocket, backlog: i32) -> Result<(), u32> {
             Ok((s.preps_needed(id, PrepFor::Listen(backlog)), sizes))
         },
         |&sizes| prepare_tcp(budget, sizes),
-        |s, id, _, &sizes, preps| s.listen(id, backlog, sizes, preps, now()),
+        |s, id, _, &sizes, preps, _| s.listen(id, backlog, sizes, preps, now()),
     )
     .map_err(net_errno)
 }
@@ -464,6 +465,7 @@ fn start_connect(socket: &InetSocket, remote: IpEndpoint) -> Result<(), NetError
     let sizes = socket.buffer_sizes();
     prepared(
         socket,
+        super::inet::Route::Connect(remote),
         |s, id| {
             if s.listener_sizes(id).is_some() {
                 return Err(NetError::IsConn);
@@ -471,7 +473,7 @@ fn start_connect(socket: &InetSocket, remote: IpEndpoint) -> Result<(), NetError
             Ok((s.preps_needed(id, PrepFor::Connect(remote)), ()))
         },
         |()| prepare_tcp(budget, sizes),
-        |s, id, needed, (), preps| {
+        |s, id, needed, (), preps, _| {
             let prep = (needed > 0).then(|| preps.next().map(ConnectPrep::Tcp)).flatten();
             s.connect(id, remote, prep, now())
         },

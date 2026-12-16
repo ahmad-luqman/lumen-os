@@ -16,6 +16,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/features/net.toml`).
 - `crates/lumen-net` (#459 PR 2, M9): Linux TCP/UDP semantics over the
   pinned smoltcp, with separate loopback and Ethernet interfaces/socket sets.
+  #745 T1 adds `tun.rs` for the x86-64 TAP ABI, frame limits, fixed FIFOs
+  and counters. `lease.rs` validates static and DHCP addresses.
+  `stack/link.rs` owns Ethernet suspension, address generations, DHCP
+  isolation, validation before egress and installed lease expiry.
+  `stack/outgoing.rs` owns queued UDP, including empty datagrams, policy
+  rechecks, staging and retirement. `memory.rs` reserves the queue storage
+  and `port.rs` checks address changes against existing bindings.
   M11 S3 (#657): `namespace.rs` owns `NetPolicy`, `IpPrefix`, `Peer`,
   protocol/port matching, mapped IPv4 normalization and fixed `StackChoice`;
   `tests/namespaces.rs` checks isolated stacks and unbound-state migration.
@@ -1239,10 +1246,19 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   IRQ kicks and shell diagnostics to the stack; `rng::can_retry_seed`
   reports whether an existing entropy source can still answer;
   `virtio::Doorbell::note_missed_info` counts polling recovery without a
-  warning for an IRQ still in flight) and
+  warning for an IRQ still in flight).
+  #745 T1 adds `net/stack/tap.rs` for `EthDevice`, late attachment, link
+  transitions and the snapshot shared by `net` and `/proc/lumen/net`.
+  `vfs/devfs.rs` publishes `/dev/net/tun`. `vfs/tun.rs` owns authority,
+  frame I/O, waits and ioctls. `linux/process.rs` reserves thread scratch,
+  wakes waiters on authority changes and detaches at last descriptor close.
+  `linux/epoll.rs` preserves caller-specific denial edges and terminal
+  events across watch removal. `net/namespace.rs` samples boot locality
+  and `net/inet.rs` commits migrations under the generation check.
+  `tests/scenarios/test_net.py` boots the filtered TAP ktests without
+  a PCI NIC and runs the static `tools/linux-ld/tun-probe.c` access and
+  restart checks on the ordinary image.
   `net/stack.rs` (#474, #475: `NetStack::inner`, boot-reserved weak socket table,
-  fixed SocketSets (499,712 bytes each on x86-64) and shared buffer budget;
-  `net/stack.rs` (#474: `NetStack::inner`, boot-reserved weak socket table,
   fixed SocketSets (499,712 bytes each on x86-64) and a reference to
   `net::socket_budget()`, initialized by `net::init` before stack startup
   and shared with AF_UNIX (#478), with use/limit visible even if inet fails;
@@ -1252,8 +1268,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   deferred initialization only while an entropy source can still answer;
   startup reserves the vectors and spawns before device handoff/publication,
   attaches `eth0` from `net/config.rs` (`dhcp`, static, or unattached for `off`,
-  warning once if a static config has no NIC and logging INFO if explicit `dhcp`
-  has none), the sole `net` polling thread applies lease outcomes from
+  retaining DHCP or static configuration and logging that it is waiting for
+  a device if no NIC is present). The sole `net` polling thread applies lease outcomes from
   `Round::lease` (`Option<Result<Lease, NetError>>`) under the lock and logs
   them (plus warn-once DHCP configuration failures) after, post-lock readiness
   notifications, deadline-preserving idle polling, generation-checked

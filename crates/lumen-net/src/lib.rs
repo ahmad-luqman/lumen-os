@@ -10,11 +10,13 @@ extern crate alloc;
 extern crate std;
 
 pub mod device;
+pub mod lease;
 mod memory;
 pub mod namespace;
 mod packet;
 mod port;
 mod stack;
+pub mod tun;
 
 pub use device::{ETH_FRAME_MAX, Loopback, NetDevice, NetInfo, TxError};
 pub use memory::{

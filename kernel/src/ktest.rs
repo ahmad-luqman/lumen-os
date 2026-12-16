@@ -115,6 +115,11 @@ fn registered() -> &'static [KTest] {
 /// `lumen.ktest=` selects none.
 #[cfg(feature = "ktest")]
 fn selected(name: &str, only: Option<&str>) -> bool {
+    if only.is_none()
+        && (name.starts_with("lumen_kernel::vfs::tun::") || name.starts_with("lumen_kernel::net::stack::tun_"))
+    {
+        return false;
+    }
     only.is_none_or(|prefixes| prefixes.split(',').any(|p| !p.is_empty() && name.starts_with(p)))
 }
 

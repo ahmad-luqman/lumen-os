@@ -2905,7 +2905,7 @@ M11_PROGRAMS = {
     "m11_mem": "tools/linux-m11/m11_mem.c",
 }
 # M12's vDSO probe (#718), in LINUX_TEST_BINS like the M11 programs.
-M12_PROGRAMS = {"m12_vdso": "tools/linux-m12/vdso_probe.c"}
+M12_PROGRAMS = {"m12_vdso": "tools/linux-m12/vdso_probe.c", "tun-probe": "tools/linux-ld/tun-probe.c"}
 
 
 @pytest.mark.parametrize(

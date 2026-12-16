@@ -120,7 +120,7 @@ const PID_DIR_ENTRIES: &[PidDirEntry] = &[
 ];
 
 /// Fixed mount-scoped singleton kinds in [`ProcfsShared::fixed`] index order.
-const FIXED_KINDS: [ProcKind; 18] = [
+const FIXED_KINDS: [ProcKind; 19] = [
     ProcKind::Root,
     ProcKind::Sys,
     ProcKind::SysNet,
@@ -139,6 +139,7 @@ const FIXED_KINDS: [ProcKind; 18] = [
     ProcKind::SelfLink,
     ProcKind::Lumen,
     ProcKind::Passthrough,
+    ProcKind::LumenNet,
 ];
 
 /// Index of a fixed singleton kind in [`FIXED_KINDS`], matched exhaustively.
@@ -162,6 +163,7 @@ const fn fixed_index(kind: ProcKind) -> Option<usize> {
         ProcKind::SelfLink => Some(15),
         ProcKind::Lumen => Some(16),
         ProcKind::Passthrough => Some(17),
+        ProcKind::LumenNet => Some(18),
         ProcKind::NetNs(_)
         | ProcKind::InitMntNs
         | ProcKind::MntNs(_)
@@ -753,6 +755,7 @@ impl ProcfsInode {
             | ProcKind::Filesystems
             | ProcKind::Lumen
             | ProcKind::Passthrough
+            | ProcKind::LumenNet
             | ProcKind::Version
             | ProcKind::SelfLink
             | ProcKind::NetNs(_)
@@ -798,6 +801,14 @@ impl ProcfsInode {
             ProcKind::Mounts => (|_, _, ns| format_mount_view(ns.ok_or(VfsError::NoEnt)?, false), Snapshot),
             ProcKind::Filesystems => (|_, _, _| try_bytes(lumen_vfs::procfs::FILESYSTEMS_TEXT.as_bytes()), Snapshot),
             ProcKind::Version => (|_, _, _| format_version(), Snapshot),
+            ProcKind::LumenNet => (
+                |_, _, _| {
+                    let mut text = FallibleText::default();
+                    let _ = crate::net::stack::tap::report(&mut text);
+                    Ok(text.finish()?.into_bytes())
+                },
+                Snapshot,
+            ),
             ProcKind::Passthrough => (
                 |_, _, _| {
                     let mut text = FallibleText::default();
@@ -1800,8 +1811,14 @@ crate::ktest!(
         let lumen = root.lookup(b"lumen").map_err(|_| "lookup lumen")?;
         assert_listing(
             &*lumen,
-            &[(17, InodeType::Dir, "."), (1, InodeType::Dir, ".."), (18, InodeType::File, "passthrough")],
+            &[
+                (17, InodeType::Dir, "."),
+                (1, InodeType::Dir, ".."),
+                (18, InodeType::File, "passthrough"),
+                (19, InodeType::File, "net"),
+            ],
         )?;
+        kassert_eq!(lumen.lookup(b"net").map_err(|_| "lookup net")?.ino(), 19);
         let status = lumen.lookup(b"passthrough").map_err(|_| "lookup passthrough")?;
         kassert_eq!(status.read_at(0, &mut [0; 1]), Ok(0));
         kassert_eq!(status.write_at(0, b"1"), Err(VfsError::RoFs));

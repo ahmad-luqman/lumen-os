@@ -260,7 +260,12 @@ fn fcntl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
         // creation flags are ignored, as on Linux, and so are `O_ASYNC`,
         // `O_DIRECT` and `O_NOATIME`, which Linux would change and Lumen
         // doesn't track.
-        general::F_SETFL => file.set_status_flags(argi as u32).map(|()| 0).map_err(vfs),
+        general::F_SETFL => {
+            if file.tun().is_some() {
+                crate::vfs::tun::check()?;
+            }
+            file.set_status_flags(argi as u32).map(|()| 0).map_err(vfs)
+        }
         general::F_GETLK => getlk(&file, at::reg(arg)),
         general::F_SETLK => setlk(&file, at::reg(arg), false),
         general::F_SETLKW => setlk(&file, at::reg(arg), true),

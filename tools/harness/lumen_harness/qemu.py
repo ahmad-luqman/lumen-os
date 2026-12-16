@@ -288,6 +288,8 @@ class QemuOptions:
             ("net_model", "e1000e"),
             ("input_model", "usb"),
         ):
+            if name == "net_model" and self.net_model == "none":
+                continue
             if getattr(self, name) not in ("virtio", native):
                 raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
         if self.net_services and self.net_forwards is None:
@@ -458,7 +460,9 @@ def device_args(o: QemuOptions) -> list[str]:
             "-drive", f"if=none,id=lumen-snapstore-disk,format=raw,file={_opt(o.snapstore_image)}",
             "-device", (f"nvme,serial=lumen-nvme1,id={ids['snapstore']},drive=lumen-snapstore-disk" if blk == "nvme" else f"virtio-blk-pci,id={ids['snapstore']},drive=lumen-snapstore-disk"),
         ]  # fmt: skip
-    if o.net_forwards is not None:
+    if o.net_model == "none":
+        args += ["-nic", "none"]
+    elif o.net_forwards is not None:
         # `romfile=` (empty): no iPXE option ROM is loaded; nothing here boots
         # from the network.
         args += [
@@ -596,6 +600,8 @@ class Devices:
             ("net_model", "e1000e"),
             ("input_model", "usb"),
         ):
+            if name == "net_model" and self.net_model == "none":
+                continue
             if getattr(self, name) not in ("virtio", native):
                 raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
         if self.blk_mib is not None and self.blk_image is not None:

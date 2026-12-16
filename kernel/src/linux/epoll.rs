@@ -146,6 +146,10 @@ impl EpWatchers {
 
 /// Payload stored per registered interest in `EpollSet<Key, Interest>`.
 struct Interest {
+    // A shared watch must never turn one caller's lost authority into a
+    // global edge, or consume another caller's queued packet.
+    denied: Vec<(Weak<crate::linux::process::Process>, u64)>,
+    disarmed: bool,
     /// Metadata-only reference to the watched description (not counted in
     /// `end_refs`, so an interest never keeps a description open).
     target: FileRef,
@@ -167,6 +171,7 @@ enum Subscription {
 
 /// State protected by [`Epoll::mtx`] (level 00b).
 struct EpState {
+    waiting: Vec<Arc<SpinLock<Option<u64>>>>,
     set: EpollSet<Key, Interest>,
     /// Reusable handle scratch buffer for `ReadyQueue::begin_scan`.
     scan_buf: Vec<Handle>,
@@ -191,6 +196,7 @@ struct EpState {
 impl EpState {
     fn new() -> Self {
         Self {
+            waiting: Vec::new(),
             set: EpollSet::new(),
             scan_buf: Vec::new(),
             polled_buf: Vec::new(),
@@ -250,6 +256,58 @@ pub struct Epoll {
     source_seq: AtomicU64,
     /// A failed peek reservation requests a timed retry from outer pollers.
     peek_retry: AtomicBool,
+}
+
+struct AuthorityWake(Arc<Epoll>);
+impl PollWaker for AuthorityWake {
+    fn wake(&self, _: PollMask, _: &mut PollDefer) {
+        self.0.wake_waiters();
+    }
+}
+
+struct Waiting<'a> {
+    ep: &'a Epoll,
+    terminal: Arc<SpinLock<Option<u64>>>,
+}
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.ep.mtx.lock().waiting.retain(|w| !Arc::ptr_eq(w, &self.terminal));
+    }
+}
+
+impl EpState {
+    // None peeks. A successful copy is the only operation which consumes
+    // the caller's denial edge.
+    fn denied(&mut self, out: Option<u64>) -> Result<bool, u32> {
+        let mut caller = None;
+        for &h in &self.handles {
+            let entry = self.set.get(h).unwrap();
+            if entry.payload.disarmed || entry.payload.target.tun().is_none() {
+                continue;
+            }
+            let (p, allowed) = caller
+                .get_or_insert_with(|| (crate::linux::process::current_process(), crate::vfs::tun::check().is_ok()));
+            let edge = entry.events & (EPOLLET | lumen_epoll::EPOLLONESHOT) != 0;
+            let data = entry.data;
+            let interest = self.set.payload_mut(h).unwrap();
+            let weak = Arc::downgrade(p);
+            let restored = p.tun_restored.load(Ordering::Acquire);
+            interest
+                .denied
+                .retain(|(w, epoch)| w.strong_count() != 0 && (!w.ptr_eq(&weak) || (!*allowed && *epoch == restored)));
+            if *allowed || (edge && interest.denied.iter().any(|(w, _)| w.ptr_eq(&weak))) {
+                continue;
+            }
+            if let Some(addr) = out {
+                copy_to_user(addr, &encode_event(u32::from(PollMask::ERR.bits()), data)).map_err(|_| errno::EFAULT)?;
+                if edge {
+                    interest.denied.push((weak, restored));
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 impl Epoll {
@@ -344,6 +402,10 @@ impl Epoll {
             return Err(errno::EINVAL);
         }
 
+        let _adding = target_io.tun().map(|t| t.adding.lock());
+        if target_io.tun().is_some_and(|t| t.closed()) {
+            return Err(errno::EBADFD);
+        }
         let watcher_slot = EpWatchers::reserve(self);
         let key: Key = (target_io.id(), fd);
         let mode = target_io.access_mode();
@@ -370,6 +432,8 @@ impl Epoll {
                 // Reserve live-handle storage before committing the interest.
                 state.prepare_add()?;
                 let placeholder = Interest {
+                    denied: Vec::new(),
+                    disarmed: false,
                     target: target_io.file_ref(),
                     subscription: Subscription::Linking,
                     last_polled: 0,
@@ -403,6 +467,7 @@ impl Epoll {
 
             let waker: Arc<dyn PollWaker> = Arc::new(EpWaker { ep: Arc::clone(self), handle });
             let (initial_mask, guard) = pollable.poll(mode, Some(&waker));
+            let initial_mask = target_io.tun().map_or(initial_mask, |t| t.readiness());
             let recheck_changed = guard.is_none() || ConsoleStep::for_file(target_io).is_some();
             if let Some(interest) = state.set.payload_mut(handle) {
                 interest.subscription = match guard {
@@ -431,8 +496,11 @@ impl Epoll {
             let mut state = self.mtx.lock();
             let modified = state.set.modify(key, events, data).map_err(lumen_epoll::Errno::to_errno)?;
             self.rq.lock().apply(modified);
-            let mask = poll_target(target_io, target_io.access_mode());
+            let mask =
+                target_io.tun().map_or_else(|| poll_target(target_io, target_io.access_mode()), |t| t.readiness());
             if let Some(interest) = state.set.payload_mut(modified.handle()) {
+                interest.disarmed = false;
+                interest.denied.clear();
                 interest.last_polled = u32::from(mask.bits()) & modified.watch_mask();
             }
             self.rq.lock().wake(modified.handle(), u32::from(mask.bits()))
@@ -473,7 +541,7 @@ impl Epoll {
     /// Caller has already validated `1 <= maxevents <= EP_MAX_EVENTS` and
     /// `user_range_valid(events_ptr, maxevents * 12)`. Never restarts on a
     /// signal (`-EINTR`).
-    pub(crate) fn wait(&self, events_ptr: u64, maxevents: usize, timeout: WaitTimeout) -> Result<u64, u32> {
+    pub(crate) fn wait(self: &Arc<Self>, events_ptr: u64, maxevents: usize, timeout: WaitTimeout) -> Result<u64, u32> {
         let deadline = match timeout {
             WaitTimeout::Zero | WaitTimeout::Forever => None,
             WaitTimeout::Deadline(dl) => Some(dl),
@@ -482,6 +550,14 @@ impl Epoll {
             matches!(timeout, WaitTimeout::Zero) || deadline.is_some_and(|dl| crate::time::now_ns() >= dl);
 
         let mut last_wait = LastWait::None;
+        let waiting = (!timed_out).then(|| {
+            let terminal = Arc::new(SpinLock::new(None));
+            self.mtx.lock().waiting.push(terminal.clone());
+            Waiting { ep: self, terminal }
+        });
+        let _authority = waiting.as_ref().map(|_| {
+            crate::linux::process::current_process().tun_authority.subscribe(Arc::new(AuthorityWake(self.clone())))
+        });
         let mut last_seen = 0;
         loop {
             // Snapshot `wake_seq` BEFORE inspecting `rq.events_available()` so
@@ -490,7 +566,18 @@ impl Epoll {
 
             // Timer-polled sources are real readiness transitions. Defer
             // subscriber notification until after mtx is released.
-            let notify = self.poll_guardless_locked(&mut self.mtx.lock());
+            if let Some(data) = waiting.as_ref().and_then(|w| *w.terminal.lock()) {
+                copy_to_user(events_ptr, &encode_event(u32::from(crate::vfs::tun::END.bits()), data))
+                    .map_err(|_| errno::EFAULT)?;
+                return Ok(1);
+            }
+            let notify = {
+                let mut state = self.mtx.lock();
+                if state.denied(Some(events_ptr))? {
+                    return Ok(1);
+                }
+                self.poll_guardless_locked(&mut state)
+            };
             self.deliver(notify);
             let step = self.recheck_step();
 
@@ -539,6 +626,9 @@ impl Epoll {
         }
         let (res, wake_waiters) = {
             let mut state = self.mtx.lock();
+            if state.denied(Some(events_ptr))? {
+                return Ok(1);
+            }
             let set_len = state.set.len();
             state.prepare_scan(maxevents)?;
             self.peek_retry.store(false, Ordering::Release);
@@ -557,8 +647,10 @@ impl Epoll {
             // Stop once `maxevents` ready interests are found; `finish_scan`
             // restores the unpolled suffix to the front of `ready`.
             let mut ready_found = 0usize;
+            let mut preserved = false;
             for &h in scan.handles() {
-                let (bits, watch) = poll_and_record(set, h);
+                let (bits, watch) = self.sample(set, h);
+                preserved |= watch == 0;
                 polled_buf.push(bits);
                 if (bits & watch) != 0 {
                     ready_found += 1;
@@ -581,6 +673,9 @@ impl Epoll {
                     break;
                 }
                 copied += 1;
+                if set.get(ev.handle).is_some_and(|e| e.events & lumen_epoll::EPOLLONESHOT != 0) {
+                    set.payload_mut(ev.handle).unwrap().disarmed = true;
+                }
                 // Linux v6.12 fs/eventpoll.c:1336-1351 queues each matching
                 // source wake, including a refill after userspace drains it.
                 // A guardless source cannot notify that refill: rearm after
@@ -598,7 +693,9 @@ impl Epoll {
                 let out = if copied > 0 { Ok(copied) } else { Err(errno::EFAULT) };
                 (out, done.wake_waiters || wake_after_unreport)
             } else {
-                (Ok(done.reported), done.wake_waiters)
+                // Requeueing an authorized holder's edge alone must not
+                // wake this denied waiter into a busy loop.
+                (Ok(done.reported), done.wake_waiters && (!preserved || done.reported != 0))
             }
         };
 
@@ -641,12 +738,26 @@ impl Epoll {
         notify
     }
 
+    fn sample(&self, set: &mut EpollSet<Key, Interest>, h: Handle) -> (u32, u32) {
+        if set.get(h).is_some_and(|e| e.payload.target.tun().is_some()) && crate::vfs::tun::check().is_err() {
+            // A wake during a scan preserves this handle for an authorized
+            // waiter, even for EPOLLET. Never report the device bits here.
+            let _ = self.rq.lock().wake(h, u32::from(PollMask::ERR.bits()));
+            (0, 0)
+        } else {
+            poll_and_record(set, h)
+        }
+    }
+
     /// Non-consuming readiness probe (Linux v6.12 fs/eventpoll.c:944-979,
     /// __ep_eventpoll_poll). Allocation failure preserves the ready list and
     /// requests a timed retry, including from poll/select and outer epolls.
     fn peek_ready(&self) -> bool {
         let (ready, wake_waiters, notify) = {
             let mut state = self.mtx.lock();
+            if state.denied(None).unwrap_or(false) {
+                return true;
+            }
             let notify = self.poll_guardless_locked(&mut state);
             if state.prepare_scan(0).is_err() {
                 self.peek_retry.store(true, Ordering::Release);
@@ -657,15 +768,17 @@ impl Epoll {
             self.peek_retry.store(false, Ordering::Release);
             let EpState { set, scan_buf, polled_buf, .. } = &mut *state;
             let scan = self.rq.lock().begin_scan(scan_buf.as_mut_slice());
+            let mut preserved = false;
             for &h in scan.handles() {
-                let (bits, watch) = poll_and_record(set, h);
+                let (bits, watch) = self.sample(set, h);
+                preserved |= watch == 0;
                 polled_buf.push(bits);
                 if bits & watch != 0 {
                     break;
                 }
             }
             let done = self.rq.lock().finish_peek(scan, polled_buf);
-            (done.ready, done.wake_waiters, notify)
+            (done.ready, done.wake_waiters && (!preserved || done.ready), notify)
         };
         self.deliver(notify);
         // A scan itself wakes ONLY wq. The notify above is from a source
@@ -720,6 +833,16 @@ impl Epoll {
         {
             let mut loops_guard = released_ep_id.map(|_| EPOLL_LOOPS.lock());
             let mut state = self.mtx.lock();
+            for &h in &state.handles {
+                let e = state.set.get(h).unwrap();
+                if e.payload.target.id() == file_id && e.payload.target.tun().is_some() && !e.payload.disarmed {
+                    for latch in &state.waiting {
+                        latch.lock().get_or_insert(e.data);
+                    }
+                    self.wake_waiters();
+                    break;
+                }
+            }
             let EpState { set, handles, .. } = &mut *state;
             for (_key, handle, interest) in set.remove_range((file_id, i32::MIN)..=(file_id, i32::MAX)) {
                 handles.retain(|&h| h != handle);

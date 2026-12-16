@@ -42,6 +42,7 @@ const INO_INOTIFY_MAX_USER_WATCHES: u64 = 15;
 const INO_FILESYSTEMS: u64 = 16;
 const INO_LUMEN: u64 = 17;
 const INO_PASSTHROUGH: u64 = 18;
+const INO_LUMEN_NET: u64 = 19;
 /// Initial network namespace inode number (`net:[4026531840]`, Linux v6.12's
 /// `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`).
 /// Only the boot network namespace uses this identity; mount and user boot
@@ -173,7 +174,12 @@ const _: () = {
     // The fixed nodes are below every per-process one, and the largest
     // per-process one is below `DETACHED_INO_BIT`.
     assert!(INO_INOTIFY_MAX_USER_WATCHES < INO_FILESYSTEMS);
-    assert!(INO_FILESYSTEMS < INO_LUMEN && INO_LUMEN < INO_PASSTHROUGH && INO_PASSTHROUGH < INO_INIT_NET_NS);
+    assert!(
+        INO_FILESYSTEMS < INO_LUMEN
+            && INO_LUMEN < INO_PASSTHROUGH
+            && INO_PASSTHROUGH < INO_LUMEN_NET
+            && INO_LUMEN_NET < INO_INIT_NET_NS
+    );
     assert!(INO_INIT_NET_NS < pid_ino(0, 0));
     assert!(pid_ino(u32::MAX, 0xffff) < DETACHED_INO_BIT);
 };
@@ -269,6 +275,7 @@ pub enum ProcKind {
     Filesystems,
     Lumen,
     Passthrough,
+    LumenNet,
     /// `/proc/version`.
     Version,
     /// `/proc/self`, a symlink to the caller's `<pid>`.
@@ -320,7 +327,7 @@ impl ProcKind {
     /// Parent and children of the fixed directories below the proc root.
     pub const fn sys_children(self) -> (Self, &'static [(&'static [u8], Self)]) {
         match self {
-            Self::Lumen => (Self::Root, &[(b"passthrough", Self::Passthrough)]),
+            Self::Lumen => (Self::Root, &[(b"passthrough", Self::Passthrough), (b"net", Self::LumenNet)]),
             Self::Sys => (Self::Root, &[(b"fs", Self::SysFs), (b"net", Self::SysNet)]),
             Self::SysNet => (Self::Sys, &[(b"ipv4", Self::SysIpv4)]),
             Self::SysIpv4 => (Self::SysNet, &[(b"ip_local_port_range", Self::LocalPortRange)]),
@@ -356,6 +363,7 @@ impl ProcKind {
             Self::Filesystems => INO_FILESYSTEMS,
             Self::Lumen => INO_LUMEN,
             Self::Passthrough => INO_PASSTHROUGH,
+            Self::LumenNet => INO_LUMEN_NET,
             Self::Version => INO_VERSION,
             Self::SelfLink => INO_SELF,
             Self::NetNs(id) => {
@@ -425,6 +433,7 @@ impl ProcKind {
             | Self::Mounts
             | Self::Filesystems
             | Self::Passthrough
+            | Self::LumenNet
             | Self::Version
             | Self::NetNs(_)
             | Self::InitMntNs
@@ -468,6 +477,7 @@ impl ProcKind {
             | Self::Mounts
             | Self::Filesystems
             | Self::Passthrough
+            | Self::LumenNet
             | Self::Version => true,
             Self::SelfLink
             | Self::NetNs(_)
@@ -592,6 +602,7 @@ impl ProcKind {
             | Self::Mounts
             | Self::Filesystems
             | Self::Passthrough
+            | Self::LumenNet
             | Self::Version
             | Self::SelfLink
             | Self::NetNs(_)
@@ -953,6 +964,7 @@ mod tests {
             (ProcKind::Filesystems, InodeType::File, 0o444),
             (ProcKind::Lumen, InodeType::Dir, 0o555),
             (ProcKind::Passthrough, InodeType::File, 0o444),
+            (ProcKind::LumenNet, InodeType::File, 0o444),
             (ProcKind::Version, InodeType::File, 0o444),
             (ProcKind::SelfLink, InodeType::Symlink, 0o777),
             (ProcKind::NetNs(0), InodeType::File, 0o444),

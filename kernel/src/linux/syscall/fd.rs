@@ -322,6 +322,10 @@ fn read_to_user(anon: &AnonObj, user_buf: u64, count: u64, nonblock: bool) -> Re
 
 fn read(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     let file = fd.file()?;
+    if let Some(tun) = file.tun() {
+        file.require_readable().map_err(vfs)?;
+        return tun.transfer(buf.addr(), count, false, false, file.is_nonblock());
+    }
     let _pos = file.lock_pos();
     file.require_readable().map_err(vfs)?;
     if let Some(pipe) = file.pipe() {
@@ -379,6 +383,10 @@ pub(super) fn sys_write(fd: Fd, buf: UserPtr, count: u64) -> u64 {
 
 fn write(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     let file = fd.file()?;
+    if let Some(tun) = file.tun() {
+        file.require_writable().map_err(vfs)?;
+        return tun.transfer(buf.addr(), count, false, true, file.is_nonblock());
+    }
     let _pos = file.lock_pos();
     file.require_writable().map_err(vfs)?;
     if let Some(pipe) = file.pipe() {
@@ -445,6 +453,12 @@ pub(super) fn sys_ioctl(fd: Fd, req: u32, arg: u64) -> u64 {
 fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
+    if let Some(tun) = file.tun() {
+        crate::vfs::tun::check()?;
+        if !matches!(cmd, ioctl::FIOCLEX | ioctl::FIONCLEX | ioctl::FIONBIO) {
+            return tun.ioctl(cmd, arg);
+        }
+    }
     if let Some(vfio) = file.vfio() {
         if !matches!(cmd, ioctl::FIOCLEX | ioctl::FIONCLEX | ioctl::FIONBIO) {
             return vfio.ioctl(cmd, arg);
@@ -550,6 +564,10 @@ pub(super) fn sys_readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> u64 {
 
 fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     let file = fd.file()?;
+    if let Some(tun) = file.tun() {
+        file.require_readable().map_err(vfs)?;
+        return tun.transfer(iov.addr(), iovcnt, true, false, file.is_nonblock());
+    }
     let _pos = file.lock_pos();
     file.require_readable().map_err(vfs)?;
     // Like Linux v6.12 vfs_readv's FMODE_CAN_READ check, reject epoll and nsfs
@@ -718,6 +736,10 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
 
 /// Write through the retained description, including current-position updates.
 pub(super) fn writev_file(file: &process::IoFile, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
+    if let Some(tun) = file.tun() {
+        file.require_writable().map_err(vfs)?;
+        return tun.transfer(iov.addr(), iovcnt, true, true, file.is_nonblock());
+    }
     let _pos = file.lock_pos();
     file.require_writable().map_err(vfs)?;
     // Linux v6.12 `fs/read_write.c` `vfs_writev` checks `FMODE_CAN_WRITE`

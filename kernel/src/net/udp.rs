@@ -10,8 +10,8 @@ use super::inet::{
     peer_name as inet_peer, prepared, prepared_datagram, recv_datagram, send_datagram, shutdown as inet_shutdown,
 };
 use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockOps};
+use super::stack::EthDevice;
 use super::stack::{NetStack, now};
-use super::virtio_net::VirtioNet;
 use crate::linux::errno;
 use alloc::sync::Arc;
 use lumen_net::{BindReq, ConnectPrep, IpAddress, IpEndpoint, NetOpt, OptQuery, PrepFor, SockId, Stack};
@@ -34,7 +34,7 @@ enum Route {
 /// Whether a plain `AF_INET` sockaddr on an `AF_INET6` socket must be rejected
 /// with `-EAFNOSUPPORT` under `IPV6_V6ONLY` (Linux v6.12
 /// `net/ipv6/datagram.c:154-156`, `__ip6_datagram_connect`).
-fn v6only_rejects(s: &Stack<VirtioNet>, id: SockId, route: Route) -> bool {
+fn v6only_rejects(s: &Stack<EthDevice>, id: SockId, route: Route) -> bool {
     route == Route::PlainV4 && s.get_opt(id, OptQuery::V6Only) == Ok(NetOpt::V6Only(true))
 }
 
@@ -57,8 +57,9 @@ pub(super) fn bind(socket: &InetSocket, addr: &SockAddr) -> Result<(), u32> {
     drop(opts);
     prepared_datagram(
         socket,
+        super::inet::Route::Local,
         |s, id| s.preps_needed(id, PrepFor::Bind(&req)),
-        |s, id, p| socket.bind_commit(s, id, req, p),
+        |s, id, p, _| socket.bind_commit(s, id, req, p),
     )
     .map_err(net_errno)
 }
@@ -74,10 +75,14 @@ pub(super) fn accept(_socket: &InetSocket, _nonblock: bool) -> Result<(Arc<dyn S
 pub(super) fn connect(socket: &InetSocket, addr: &SockAddr, _nonblock: bool) -> Result<(), u32> {
     let _send = socket.send_lock.lock();
     let (ep, route) = udp_peer_endpoint(socket.family(), addr)?;
+    if socket.query(|s, id| v6only_rejects(s, id, route)) {
+        return Err(errno::EAFNOSUPPORT);
+    }
     let sizes = socket.buffer_sizes();
     let budget = NetStack::get().budget();
     prepared(
         socket,
+        super::inet::Route::Connect(ep),
         |s, id| {
             if v6only_rejects(s, id, route) {
                 return Ok((0, ()));
@@ -85,7 +90,7 @@ pub(super) fn connect(socket: &InetSocket, addr: &SockAddr, _nonblock: bool) -> 
             Ok((s.preps_needed(id, PrepFor::Connect(ep)), ()))
         },
         |()| lumen_net::prepare_udp(budget, sizes),
-        |s, id, _, (), iter| {
+        |s, id, _, (), iter, _| {
             // Linux v6.12 net/ipv6/datagram.c:154-156 (__ip6_datagram_connect):
             // a plain AF_INET sockaddr on an IPV6_V6ONLY socket returns -EAFNOSUPPORT
             // (while an IPv4-mapped AF_INET6 address returns -ENETUNREACH at 188-189

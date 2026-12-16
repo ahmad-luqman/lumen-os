@@ -1,5 +1,8 @@
 //! Serialized network stack and its sole polling thread (M9 B3, #474).
 
+pub(crate) mod tap;
+#[cfg(feature = "ktest")]
+pub(super) mod tun_tests;
 use super::config::{self, EthState, NetConfig};
 use super::inet::InetSocket;
 use super::virtio_net::{self, VirtioNet};
@@ -16,6 +19,7 @@ use lumen_net::BufSizes;
 use lumen_net::{
     Budget, EthConfig, IfaceId, Instant, Loopback, NET_ENTRIES, NET_SOCKETS, NetError, SockId, Stack, prepare_tcp,
 };
+pub(crate) use tap::EthDevice;
 
 const BATCH: usize = 32;
 
@@ -72,9 +76,13 @@ pub struct NetStack {
 }
 
 struct NetInner {
-    stack: Stack<VirtioNet>,
+    stack: Stack<EthDevice>,
     entries: Box<[Option<Entry>]>,
     eth: EthState,
+    config: NetConfig,
+    pending: Option<u64>,
+    tap_owner: Option<u64>,
+    generation: u64,
 }
 
 struct Entry {
@@ -155,7 +163,15 @@ impl NetStack {
         let mut entries = reserved(NET_ENTRIES)?;
         entries.resize_with(NET_ENTRIES, || None);
         Ok(Self {
-            inner: SleepMutex::new(NetInner { stack, entries: entries.into_boxed_slice(), eth: EthState::NoDevice }),
+            inner: SleepMutex::new(NetInner {
+                stack,
+                entries: entries.into_boxed_slice(),
+                eth: EthState::NoDevice,
+                config: NetConfig::Off,
+                pending: None,
+                tap_owner: None,
+                generation: 0,
+            }),
             kicked: AtomicBool::new(true),
             wake: WaitQueue::new(),
             budget,
@@ -201,7 +217,7 @@ impl NetStack {
     /// and [`Self::flush_abortive_close`] for TCP linger-zero close (ARCHITECTURE section 7). After mutations,
     /// call kick; socket operations use InetSocket::with to also notify inline.
     /// Never drop an InetSocket or call InetSocket::from_id_in/accepted inside this closure.
-    pub(super) fn with<R>(&self, f: impl FnOnce(&mut Stack<VirtioNet>) -> R) -> R {
+    pub(super) fn with<R>(&self, f: impl FnOnce(&mut Stack<EthDevice>) -> R) -> R {
         f(&mut self.lock().stack)
     }
     /// Shared TCP/UDP automatic port range exposed by procfs.
@@ -438,13 +454,14 @@ impl NetStack {
         }
     }
     fn poll_once(&self, notifications: &mut Notifications, shortfalls: &mut Shortfalls) -> PollResult {
-        let (more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome) = {
+        let (more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome, tap_wake) = {
             let mut inner = self.lock();
             // Sample immediately before looking at the device, including
             // IRQs that arrived while acquisition of inner was blocked.
             let before_poll = virtio_net::BELL.rings();
-            let before = inner.stack.device_mut().map(|device| device.completions());
-            if let Some(device) = inner.stack.device_mut() {
+            let before = inner.stack.device_mut().and_then(EthDevice::virtio).map(|device| device.completions());
+            let progress = inner.stack.device().and_then(EthDevice::progress);
+            if let Some(device) = inner.stack.device_mut().and_then(EthDevice::virtio) {
                 device.selftest_step();
             }
             let now_ns = crate::time::now_ns();
@@ -462,7 +479,8 @@ impl NetStack {
                 inner.stack.poll_at(time),
                 inner.stack.poll_at_while_eth_blocked(time),
             );
-            let answered = inner.stack.device_mut().map(|device| device.completions()) != before;
+            let answered =
+                inner.stack.device_mut().and_then(EthDevice::virtio).map(|device| device.completions()) != before;
             let NetInner { stack, entries, .. } = &mut *inner;
             for id in stack.changed() {
                 if let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade()) {
@@ -482,8 +500,16 @@ impl NetStack {
             // A ring during the round is an answered interrupt, not a
             // missed one. Keep before_poll as seen so it prompts a recheck.
             let after_poll = virtio_net::BELL.rings();
-            (round.more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome)
+            (round.more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome, inner.tap_wake(progress))
         };
+        if let Some((head, read, write)) = tap_wake {
+            if read {
+                head.notify(crate::vfs::tun::READ);
+            }
+            if write {
+                head.notify(crate::vfs::tun::WRITE);
+            }
+        }
         match lease_outcome {
             Some(Ok(change)) => config::log_lease_change(change),
             Some(Err(error)) => config::log_dhcp_config_error(error),
@@ -655,6 +681,7 @@ fn start((lo_seed, eth_seed): (u64, u64)) {
     // leaving DEVICE untouched. Only the successfully spawned owner takes
     // the device and publishes the stack; init waits for that publication.
     if let Err(error) = sched::spawn("net", move || {
+        net.lock().config = eth_config;
         let (eth_state, no_device) = match eth_config {
             NetConfig::Off => {
                 let mut inner = net.lock();
@@ -667,9 +694,14 @@ fn start((lo_seed, eth_seed): (u64, u64)) {
                     // sets, one IPv4 address fits (iface-max-addr-count-2), and an
                     // optional default route fits (iface-max-route-count-2).
                     let mut inner = net.lock();
-                    let state =
-                        attach_eth_config(&mut inner.stack, VirtioNet::new(device), eth_config, now(), eth_seed)
-                            .expect("attach Ethernet");
+                    let state = attach_eth_config(
+                        &mut inner.stack,
+                        EthDevice::Virtio(VirtioNet::new(device)),
+                        eth_config,
+                        now(),
+                        eth_seed,
+                    )
+                    .expect("attach Ethernet");
                     inner.eth = state;
                     (state, None)
                 }
@@ -699,10 +731,11 @@ fn start((lo_seed, eth_seed): (u64, u64)) {
 /// take console locks, so they happen after the snapshot's guard is gone.
 pub(super) fn command(net: &NetStack, ctx: &mut crate::shell::Ctx<'_>) {
     let mut ports = Vec::with_capacity(NET_ENTRIES);
-    let (device, sockets, entries, lo_addrs, eth_addrs, eth_router, eth_state) = {
+    let (device, tap, sockets, entries, lo_addrs, eth_addrs, eth_router, eth_state) = {
         let mut inner = net.lock();
         let entries = inner.entries.iter().filter(|entry| entry.is_some()).count();
         let eth_state = inner.eth;
+        let tap = tap::Snapshot::get(&inner);
         let stack = &mut inner.stack;
         for port in stack.time_wait_ports() {
             debug_assert!(ports.len() < ports.capacity());
@@ -712,7 +745,8 @@ pub(super) fn command(net: &NetStack, ctx: &mut crate::shell::Ctx<'_>) {
         let eth_addrs = eth_addrs(stack);
         let eth_router = stack.eth_default_router();
         (
-            stack.device_mut().map(|d| d.snapshot()),
+            stack.device_mut().and_then(EthDevice::virtio).map(|d| d.snapshot()),
+            tap,
             stack.socket_count(),
             entries,
             lo_addrs,
@@ -724,7 +758,7 @@ pub(super) fn command(net: &NetStack, ctx: &mut crate::shell::Ctx<'_>) {
     if let Some(snapshot) = device {
         virtio_net::print_snapshot(ctx, snapshot);
     } else if eth_state != EthState::Off {
-        let _ = writeln!(ctx.out, "net: no device");
+        let _ = writeln!(ctx.out, "net: {tap}");
     }
     let _ = write!(ctx.out, "net: lo");
     if lo_addrs.iter().all(Option::is_none) {
@@ -1042,7 +1076,7 @@ pub(super) struct DeviceTestGuard(Guard<'static>);
 #[cfg(feature = "ktest")]
 impl DeviceTestGuard {
     pub fn as_mut(&mut self) -> Option<&mut virtio_net::VirtioNetDevice> {
-        self.0.stack.device_mut().map(|device| &mut device.device)
+        self.0.stack.device_mut().and_then(EthDevice::virtio).map(|device| &mut device.device)
     }
 }
 #[cfg(feature = "ktest")]
@@ -1050,7 +1084,7 @@ pub(super) fn device_test_guard() -> Option<DeviceTestGuard> {
     NetStack::try_get().map(|net| DeviceTestGuard(net.lock()))
 }
 #[cfg(feature = "ktest")]
-pub(super) struct PausedWorker;
+pub(crate) struct PausedWorker;
 #[cfg(feature = "ktest")]
 impl PausedWorker {
     /// Parks the `net` polling thread outside `NetStack::inner` and suppresses
@@ -2377,5 +2411,31 @@ crate::ktest!(
             }
             Ok(())
         })?
+    }
+);
+
+crate::ktest!(
+    fn tun_attach_detach_and_reuse() {
+        tun_tests::cycle()
+    }
+);
+crate::ktest!(
+    fn tun_exclusive_attach() {
+        tun_tests::exclusive()
+    }
+);
+crate::ktest!(
+    fn tun_queue_drops() {
+        tun_tests::drops()
+    }
+);
+crate::ktest!(
+    fn tun_uplink_keeps_peer_policy() {
+        tun_tests::policy()
+    }
+);
+crate::ktest!(
+    fn tun_peer_generation() {
+        tun_tests::generation()
     }
 );

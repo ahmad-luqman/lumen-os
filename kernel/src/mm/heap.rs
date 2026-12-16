@@ -869,3 +869,9 @@ crate::ktest!(
         Ok(())
     }
 );
+
+/// Remaining per-thread allowance after a measured operation.
+#[cfg(feature = "ktest")]
+pub(crate) fn allocation_allowance() -> usize {
+    REFUSE_AFTER.load(Ordering::Relaxed)
+}

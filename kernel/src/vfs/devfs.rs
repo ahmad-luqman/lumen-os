@@ -42,6 +42,7 @@ enum DevKind {
     Console,
     Ptmx,
     MountDir,
+    Tun,
     Vfio(Option<usize>),
 }
 
@@ -61,6 +62,7 @@ impl DevKind {
             Self::Tty => DevId::makedev(5, 0),
             Self::Console => DevId::makedev(5, 1),
             Self::Ptmx => DevId::makedev(5, 2),
+            Self::Tun => DevId::makedev(10, 200),
             Self::Vfio(None) => DevId::makedev(10, 196),
             Self::Vfio(Some(i)) => DevId::makedev(241, i as u32),
         }
@@ -70,7 +72,7 @@ impl DevKind {
         match self {
             Self::Root | Self::MountDir => 0o755,
             Self::Console => 0o620,
-            Self::Vfio(_) => 0o600,
+            Self::Tun | Self::Vfio(_) => 0o600,
             Self::Full | Self::Null | Self::Zero | Self::Random | Self::Urandom | Self::Tty | Self::Ptmx => 0o666,
         }
     }
@@ -177,6 +179,23 @@ impl Devfs {
                 });
                 entries.push(("vfio", dir));
             }
+            if selected.is_none()
+                && !process::try_current_thread().is_some_and(|t| t.process().sandboxed.load(Ordering::Acquire))
+            {
+                let dir = Arc::new_cyclic(|weak| DevfsInode {
+                    lock_id: next_lock_id(),
+                    dev,
+                    ino: 18,
+                    kind: DevKind::MountDir,
+                    meta: SleepMutex::new(DevfsMeta::new(DevKind::MountDir, now)),
+                    self_weak: weak.clone(),
+                    parent: root_weak.clone(),
+                    open_count: AtomicU32::new(0),
+                    nodes: alloc::vec![("tun", make(weak, 19, DevKind::Tun))],
+                    locks: SleepMutex::new(AdvisoryLocks::new()),
+                });
+                entries.push(("net", dir));
+            }
             entries.sort_by_key(|(name, _)| *name);
             DevfsInode {
                 lock_id: next_lock_id(),
@@ -258,13 +277,16 @@ impl DevfsInode {
     /// The writable mount permits metadata changes to ordinary character
     /// devices. Directories and the root-only VFIO nodes stay fixed.
     fn changeable_meta(&self) -> Result<SleepMutexGuard<'_, DevfsMeta>, VfsError> {
-        if self.kind.is_dir() || matches!(self.kind, DevKind::Vfio(_)) {
+        if self.kind.is_dir() || matches!(self.kind, DevKind::Tun | DevKind::Vfio(_)) {
             return Err(VfsError::RoFs);
         }
         Ok(self.meta.lock())
     }
 }
 
+pub(crate) fn tun_node(inode: &dyn VfsInode) -> bool {
+    inode.as_any().and_then(|a| a.downcast_ref::<DevfsInode>()).is_some_and(|i| matches!(i.kind, DevKind::Tun))
+}
 pub(crate) fn vfio_node(inode: &dyn VfsInode) -> Option<Option<usize>> {
     match inode.as_any()?.downcast_ref::<DevfsInode>()?.kind {
         DevKind::Vfio(index) => Some(index),
@@ -423,7 +445,7 @@ impl VfsInode for DevfsInode {
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         match self.kind {
             DevKind::Root | DevKind::MountDir => Err(VfsError::IsDir),
-            DevKind::Vfio(_) => Err(VfsError::Inval),
+            DevKind::Tun | DevKind::Vfio(_) => Err(VfsError::Inval),
             DevKind::Ptmx => Err(VfsError::Io),
             DevKind::Null => Ok(0),
             DevKind::Full | DevKind::Zero => {
@@ -453,7 +475,7 @@ impl VfsInode for DevfsInode {
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         match self.kind {
             DevKind::Root | DevKind::MountDir => Err(VfsError::IsDir),
-            DevKind::Vfio(_) => Err(VfsError::Inval),
+            DevKind::Tun | DevKind::Vfio(_) => Err(VfsError::Inval),
             DevKind::Ptmx => Err(VfsError::Io),
             DevKind::Null | DevKind::Zero | DevKind::Random | DevKind::Urandom => Ok(buf.len()),
             DevKind::Full => Err(VfsError::NoSpc),

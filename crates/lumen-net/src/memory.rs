@@ -78,6 +78,7 @@ pub struct TcpPrep {
 }
 /// Prepared UDP packet storage and its budget reservation.
 pub struct UdpPrep {
+    pub(crate) outgoing: Vec<crate::stack::outgoing::Outgoing>,
     pub(crate) socket: udp::Socket<'static>,
     pub(crate) charge: Charge,
 }
@@ -124,6 +125,7 @@ pub fn prepare_udp(budget: &'static Budget, sizes: BufSizes) -> Result<UdpPrep, 
         .ok_or(NetError::NoBufs)?;
     let charge = budget.try_charge(bytes)?;
     Ok(UdpPrep {
+        outgoing: crate::stack::outgoing::Outgoing::prepare(budget, sizes.tx)?,
         socket: udp::Socket::new(
             udp::PacketBuffer::new(filled(32, || udp::PacketMetadata::EMPTY)?, filled(sizes.rx, || 0)?),
             udp::PacketBuffer::new(filled(32, || udp::PacketMetadata::EMPTY)?, filled(sizes.tx, || 0)?),

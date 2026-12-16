@@ -74,8 +74,9 @@ impl IcmpState {
         drop(opts);
         prepared_datagram(
             socket,
+            super::inet::Route::Local,
             |s, id| s.preps_needed(id, PrepFor::Bind(&req)),
-            |s, id, p| socket.bind_commit(s, id, req, p),
+            |s, id, p, _| socket.bind_commit(s, id, req, p),
         )
         .map_err(net_errno)
     }
@@ -98,9 +99,10 @@ impl IcmpState {
         let budget = NetStack::get().budget();
         super::inet::prepared(
             socket,
+            super::inet::Route::Connect(ep),
             |s, id| Ok((s.preps_needed(id, PrepFor::Connect(ep)), ())),
             |()| lumen_net::prepare_icmp(budget),
-            |s, id, needed, (), iter| {
+            |s, id, needed, (), iter, _| {
                 let prep = (needed > 0).then(|| iter.next().map(ConnectPrep::Icmp)).flatten();
                 s.connect(id, ep, prep, now())
             },

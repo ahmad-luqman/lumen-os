@@ -45,6 +45,8 @@ pub trait NetDevice: Send {
     fn receive(&mut self, buf: &mut [u8; ETH_FRAME_MAX]) -> Option<usize>;
     /// Writes one frame into a free slot; never waits for completion.
     fn transmit<R>(&mut self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, TxError>;
+    /// Discard frames still held in a software transmit queue on address loss.
+    fn discard_tx(&mut self) {}
     /// Reclaims completed transmissions and returns their count.
     fn reclaim(&mut self) -> usize;
 }

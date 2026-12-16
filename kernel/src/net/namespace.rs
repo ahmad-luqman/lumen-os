@@ -127,20 +127,22 @@ impl NetNs {
         policy.allows(peer, proto, local)
     }
 
-    pub fn check_peer(&self, peer: IpEndpoint, proto: Protocol) -> Result<(), u32> {
+    /// Return the grant and address generation sampled together for a
+    /// private uplink. A local route does not need a grant.
+    pub fn check_peer(&self, peer: IpEndpoint, proto: Protocol) -> Result<Option<(u64, Arc<NetPolicy>)>, NetError> {
         if self.is_initial()
             || loopback(peer.addr)
             || lumen_net::canonical(peer.addr).is_unspecified()
             || peer.port == 0
         {
-            return Ok(());
+            return Ok(None);
         }
         let Some(policy) = self.policy() else {
-            return Err(crate::linux::errno::ENETUNREACH);
+            return Err(NetError::NetUnreach);
         };
-        let local = NetStack::get().with(|s| s.local(peer.addr));
+        let (local, generation) = NetStack::get().with(|s| (s.local(peer.addr), s.address_generation()));
         if policy.allows(peer, proto, local) {
-            return Ok(());
+            return Ok(Some((generation, policy)));
         }
         if self.sandbox != 0
             && let Some(suppressed) = self.warnings.admit(crate::time::now_ns())
@@ -158,7 +160,7 @@ impl NetNs {
             // IpEndpoint's Display brackets IPv6, preserving an unambiguous port.
             log::warn!(target: "sandbox", "sandbox {}: denied connect from pid {pid} ({comm}) to {peer}/{protocol} (suppressed {suppressed})", self.sandbox);
         }
-        Err(crate::linux::errno::EACCES)
+        Err(NetError::Acces)
     }
 }
 
@@ -179,11 +181,11 @@ crate::ktest!(
         let initial: NetPolicy = "10.0.2.0/24:1-65535".parse().map_err(|_| "policy")?;
         let ns = NetNs::new(0, Some(Arc::new(initial.clone()))).map_err(|_| "namespace")?;
         let peer = IpEndpoint::new(lumen_net::IpAddress::v4(10, 0, 2, 15), 8080);
-        kassert_eq!(ns.check_peer(peer, Protocol::Tcp), Err(crate::linux::errno::EACCES));
+        kassert_eq!(ns.check_peer(peer, Protocol::Tcp), Err(NetError::Acces));
         kassert_eq!(ns.widen(Arc::new("10.0.2.15:8080".parse().unwrap())), Err(NetError::Acces));
         kassert_eq!(*ns.policy().ok_or("policy")?, initial);
         ns.widen(Arc::new("10.0.2.0/24:1-65535,10.0.2.15:8080".parse().unwrap())).map_err(|_| "widen")?;
-        kassert_eq!(ns.check_peer(peer, Protocol::Tcp), Ok(()));
+        kassert_eq!(ns.check_peer(peer, Protocol::Tcp).unwrap().unwrap().1, ns.policy().unwrap());
         kassert!(!ns.is_initial());
         Ok(())
     }
