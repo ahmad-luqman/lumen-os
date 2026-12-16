@@ -3294,11 +3294,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   in `VALIDATED`. In `tools/harness/lumen_harness/qemu.py`, `net_model="igb"`
   selects slot 3 and `lumen.passthrough=0000:00:03.0@8086:10c9` on restricted
   user networking. `tests/harness/test_qemu.py::test_igb_passthrough_args`
-  checks placement, services and exclusions.
+  checks placement, services and exclusions. `test_igb_model_replacement`
+  checks that only the selected model controls NIC passthrough.
+  `test_igb_options_memory` checks the 1 GiB default and explicit overrides.
 - The fifth program, `tools/lkl/net.c` (`lkl-net -n noiommu0@0000:00:03.0`),
   moves frames between LKL's packet socket and Lumen's TAP. Its `--selftest`
   scripts startup, forwarding and shutdown. The pinned patch reports VFIO
-  bindings, teardown failures and the first igb interrupt on each queue.
+  live bindings, interrupt thread and teardown failures, and the first
+  igb interrupt on each queue.
   `tests/scenarios/test_lkl.py::test_igb_passthrough_network` checks Lumen's
   lease, a host file digest, RX and TX interrupts and orderly release.
 

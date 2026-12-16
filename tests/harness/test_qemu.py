@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Self
 
@@ -1267,10 +1268,34 @@ def test_passthrough_image_and_slot(tmp_path, monkeypatch):
         assert hashlib.file_digest(disk, "sha256").hexdigest() == qemu.PASSTHROUGH_SHA256
 
 
+def test_igb_model_replacement(monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    plain = Devices(net=True)
+    igb = replace(plain, net_model="igb")
+    assert igb.passthrough_cmdline(None) == "lumen.passthrough=0000:00:03.0@8086:10c9"
+    restored = replace(igb, net_model="virtio")
+    assert restored == plain
+    assert restored.passthrough_cmdline(None) is None
+    assert replace(Devices(passthrough_igb=True), net_model="none") == Devices(net_model="none")
+
+
+def test_igb_options_memory(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    assert dash_m(qemu_args(opts(net_model="igb"))) == ["1024M"]
+    for size in ("256M", "768M"):
+        assert dash_m(qemu_args(opts(net_model="igb", memory=size))) == [size]
+        m = Machine(Path("x.iso"), tmp_path, devices=Devices(net_model="igb"), memory=size)
+        assert dash_m(qemu_args(m.options(Path("v.fd")))) == [size]
+
+
 def test_igb_passthrough_args(tmp_path, monkeypatch):
     monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
     assert Devices(net_model="igb").wants_net
     assert Devices(passthrough_igb=True) == Devices(net_model="igb")
+    wrong = Devices(net_model="igb", passthrough_key="wrong-id")
+    assert wrong.passthrough_cmdline(None) == "lumen.passthrough=0000:00:03.0@8086:10c8"
+    with pytest.raises(ValueError, match="passthrough_igb conflicts with net_model"):
+        Devices(net_model="none", passthrough_igb=True)
     services = ((80, Path("/tmp/http.sock")),)
     d = Devices(blk_image=tmp_path / "root", rng=True, net_model="igb", services=services)
     assert d.passthrough_cmdline(None) == "lumen.passthrough=0000:00:03.0@8086:10c9"

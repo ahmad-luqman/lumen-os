@@ -853,9 +853,14 @@ disposable NVMe disk.
 
 ### Networking through igb (#746)
 
+The serial-shell example above boots without an igb device. To boot the
+igb guest, use the `lkl_disk` and `boot` fixtures as shown in
+[`test_igb_passthrough_network`](../tests/scenarios/test_lkl.py).
+The `boot` fixture builds a custom ISO with the passthrough key.
+
 Use a private LKL image on virtio-blk with 1 GiB RAM and virtio-rng.
 The harness setting `net_model="igb"` puts the only NIC at slot 3 on
-restricted user networking and adds `lumen.passthrough=0000:00:03.0@8086:10c9`.
+restricted user networking. Its key is `lumen.passthrough=0000:00:03.0@8086:10c9`.
 Keep the native profile and passthrough NVMe off. The NVMe scenario
 uses a separate guest with its controller at slot 0x10.
 

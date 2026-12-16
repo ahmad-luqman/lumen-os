@@ -397,15 +397,43 @@ index fdc6bac4a..6aad708c2 100644
 +LDLIBS_tests/disk-vfio-pci-y += -lmd
  endif
 diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
-index 3e4b0ed39..7d10ea382 100644
+index 3e4b0ed39..c35b51c8c 100644
 --- a/tools/lkl/lib/posix-host.c
 +++ b/tools/lkl/lib/posix-host.c
 @@ -1,2 +1,4 @@
  // SPDX-License-Identifier: GPL-2.0-only
 +/* Modified for Lumen, 2026-12-15: no-IOMMU PCI and DMA checks. */
-+/* Modified for Lumen, 2026-12-16: preserve the pthread join error. */
++/* Modified for Lumen, 2026-12-16: preserve semaphore and thread errors. */
  #define _GNU_SOURCE
-@@ -242,6 +244,7 @@ static int thread_join(lkl_thread_t tid)
+@@ -92,4 +94,7 @@ static struct lkl_sem *sem_alloc(int count)
+ 	if (sem_init(&sem->sem, SHARE_SEM, count) < 0) {
+-		lkl_printf("sem_init: %s\n", strerror(errno));
++		int err = errno;
++
++		lkl_printf("sem_init: %s\n", strerror(err));
+ 		free(sem);
++		errno = err;
+ 		return NULL;
+@@ -216,2 +221,3 @@ static lkl_thread_t thread_create(void (*fn)(void *), void *arg)
+ 	struct lkl_thread_wrapper_arg *wrapper_arg;
++	int err;
+ 
+@@ -223,7 +229,10 @@ static lkl_thread_t thread_create(void (*fn)(void *), void *arg)
+ 
+-	if (WARN_PTHREAD(pthread_create(&thread, NULL, lkl_thread_wrapper,
+-					wrapper_arg)))
++	err = WARN_PTHREAD(pthread_create(&thread, NULL, lkl_thread_wrapper,
++					  wrapper_arg));
++	if (err) {
++		free(wrapper_arg);
++		errno = err;
+ 		return 0;
+-	else
+-		return (lkl_thread_t) thread;
++	}
++	return (lkl_thread_t)thread;
+ }
+@@ -242,6 +251,7 @@ static int thread_join(lkl_thread_t tid)
  {
 -	if (WARN_PTHREAD(pthread_join((pthread_t)tid, NULL)))
 -		return -1;
@@ -417,7 +445,7 @@ index 3e4b0ed39..7d10ea382 100644
 +		errno = err;
 +	return err ? -1 : 0;
  }
-@@ -453,2 +456,8 @@ static void panic(void)
+@@ -453,2 +463,8 @@ static void panic(void)
  
 +#ifdef LKL_HOST_CONFIG_VFIO_PCI
 +extern unsigned long lkl_vfio_ram_size(void);
@@ -426,7 +454,7 @@ index 3e4b0ed39..7d10ea382 100644
 +#endif
 +
  static void *page_alloc(lkl_ulong_t size)
-@@ -457,2 +466,7 @@ static void *page_alloc(lkl_ulong_t size)
+@@ -457,2 +473,7 @@ static void *page_alloc(lkl_ulong_t size)
  
 +#ifdef LKL_HOST_CONFIG_VFIO_PCI
 +	if (lkl_vfio_ram_size())
@@ -434,7 +462,7 @@ index 3e4b0ed39..7d10ea382 100644
 +#endif
 +
  	addr = mmap(NULL, size, PROT_READ | PROT_WRITE,
-@@ -468,2 +482,8 @@ static void page_free(void *addr, lkl_ulong_t size)
+@@ -468,2 +489,8 @@ static void page_free(void *addr, lkl_ulong_t size)
  {
 +#ifdef LKL_HOST_CONFIG_VFIO_PCI
 +	if (addr && addr == lkl_vfio_ram(size)) {
@@ -443,12 +471,12 @@ index 3e4b0ed39..7d10ea382 100644
 +	}
 +#endif
  	munmap((void *)addr, size);
-@@ -628,2 +648,3 @@ struct lkl_host_operations lkl_host_ops = {
+@@ -628,2 +655,3 @@ struct lkl_host_operations lkl_host_ops = {
  #ifdef LKL_HOST_CONFIG_VFIO_PCI
 +	.bootmem_size = lkl_vfio_ram_size,
  	.pci_ops = &vfio_pci_ops,
 diff --git a/tools/lkl/lib/vfio_pci.c b/tools/lkl/lib/vfio_pci.c
-index 49deabd40..cc213ff4b 100644
+index 49deabd40..16cba81d1 100644
 --- a/tools/lkl/lib/vfio_pci.c
 +++ b/tools/lkl/lib/vfio_pci.c
 @@ -1,2 +1,6 @@
@@ -458,7 +486,7 @@ index 49deabd40..cc213ff4b 100644
 +#include <sched.h>
 +#include <stdatomic.h>
  #include <stdlib.h>
-@@ -21,2 +25,122 @@
+@@ -21,2 +25,131 @@
  
 +struct lumen_vfio_dma_info { uint64_t phys, size; };
 +#define LUMEN_VFIO_DMA_INFO _IOR('L', 0x01, struct lumen_vfio_dma_info)
@@ -466,21 +494,30 @@ index 49deabd40..cc213ff4b 100644
 +/* One PCI function per LKL boot. Preserve errors past device removal,
 + * free_mem and lkl_cleanup, including failures on a rollback path.
 + */
++static pthread_mutex_t error_lock = PTHREAD_MUTEX_INITIALIZER;
 +static int stop_error;
 +static const char *stop_operation;
 +
 +static void save_error(const char *op, int err)
 +{
++	pthread_mutex_lock(&error_lock);
 +	if (!stop_error) {
 +		stop_operation = op;
 +		stop_error = err ? err : EIO;
 +	}
++	pthread_mutex_unlock(&error_lock);
 +}
 +
 +int lkl_vfio_stop_error(const char **operation)
 +{
-+	*operation = stop_operation;
-+	return stop_error;
++	int err;
++
++	pthread_mutex_lock(&error_lock);
++	if (operation)
++		*operation = stop_operation;
++	err = stop_error;
++	pthread_mutex_unlock(&error_lock);
++	return err;
 +}
 +
 +static void *mapped_ram;
@@ -581,23 +618,24 @@ index 49deabd40..cc213ff4b 100644
 +}
 +
  struct vfio_pci_msi_vector {
-@@ -27,2 +151,4 @@ struct vfio_pci_msi_vector {
+@@ -27,2 +160,4 @@ struct vfio_pci_msi_vector {
  struct lkl_pci_dev {
 +	struct vfio_pci_resource *resources;
 +	int group_fd, container_fd;
  	struct lkl_sem *thread_init_sem;
-@@ -32,3 +158,3 @@ struct lkl_pci_dev {
+@@ -32,3 +167,3 @@ struct lkl_pci_dev {
  	int int_thread_running;
 -	int intx_quit;
 +	atomic_int intx_quit, intx_done;
  	int fd;
-@@ -37,3 +163,4 @@ struct lkl_pci_dev {
+@@ -37,3 +172,5 @@ struct lkl_pci_dev {
  	int msi_thread_running;
 -	int msi_quit;
++	int (*msi_poll)(struct pollfd *, nfds_t, int);
 +	atomic_int msi_quit, msi_done;
 +	int msi_bound;
  	int msi_type;
-@@ -46,2 +173,38 @@ struct lkl_pci_dev {
+@@ -46,2 +183,39 @@ struct lkl_pci_dev {
  
 +/* Only publish a successful SET_IRQS with a running interrupt thread.
 + * Indices are the MSI descriptor indices, including holes (IRQ zero).
@@ -620,7 +658,8 @@ index 49deabd40..cc213ff4b 100644
 +	pthread_mutex_lock(&irq_lock);
 +	dev = bound_dev;
 +	*type = 0;
-+	if (dev) {
++	/* A joinable thread may already have exited, even before publish. */
++	if (dev && !dev->msi_done) {
 +		count = dev->msi_nvec;
 +		if (count > capacity) {
 +			count = -ENOSPC;
@@ -636,12 +675,12 @@ index 49deabd40..cc213ff4b 100644
 +}
 +
  /**
-@@ -51,3 +214,3 @@ struct lkl_pci_dev {
+@@ -51,3 +225,3 @@ struct lkl_pci_dev {
   *
 - * @name - PCI device name (as %x:%x:%x.%x format)
 + * @name - vfio<BDF> for type1 or vfio-noiommu<group>@<BDF> after setup
   * @kernel_ram - the start address of kernel memory needed to be mapped for DMA.
-@@ -83,2 +246,17 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -83,2 +257,17 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  
 +	if (mapped_ram || !strncmp(name, "vfio-noiommu", 12)) {
 +		step = "match no-IOMMU setup";
@@ -659,29 +698,35 @@ index 49deabd40..cc213ff4b 100644
 +	}
 +
  	container_fd = open("/dev/vfio/vfio", O_RDWR);
-@@ -159,2 +337,3 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -159,2 +348,3 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  		 funcn);
 +get_device:
  	step = "get device fd";
-@@ -180,2 +359,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -180,2 +370,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  
 +	/* The no-IOMMU group and container belong to the RAM reservation. */
 +	dev->group_fd = container_fd >= 0 ? group_fd : -1;
 +	dev->container_fd = container_fd;
  	return dev;
-@@ -187,3 +369,5 @@ error:
+@@ -187,3 +380,5 @@ error:
  		close(container_fd);
 -	if (group_fd >= 0)
 +	if (dev->fd >= 0)
 +		close(dev->fd);
 +	if (group_fd >= 0 && group_fd != group_fd_saved)
  		close(group_fd);
-@@ -216,3 +400,3 @@ static int vfio_pci_disable_irq_index(struct lkl_pci_dev *dev,
+@@ -216,3 +411,3 @@ static int vfio_pci_disable_irq_index(struct lkl_pci_dev *dev,
  
 -static void vfio_int_thread(void *_dev)
 +static void vfio_int_loop(void *_dev)
  {
-@@ -297,2 +481,23 @@ handling_error:
+@@ -289,4 +484,4 @@ static void vfio_int_thread(void *_dev)
+ init_error:
++	dev->thread_init_status = -errno;
+ 	lkl_printf("lkl_vfio_pci: failed to setup INTx for a device\n");
+-	dev->thread_init_status = -1;
+ 	lkl_host_ops.sem_up(dev->thread_init_sem);
+@@ -297,2 +492,23 @@ handling_error:
  
 +static void vfio_int_thread(void *arg)
 +{
@@ -705,12 +750,12 @@ index 49deabd40..cc213ff4b 100644
 +}
 +
  static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
-@@ -302,3 +507,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -302,3 +518,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  	if (dev->device_info.num_irqs <= VFIO_PCI_INTX_IRQ_INDEX)
 -		return 0;
 +		return 1;
  
-@@ -306,9 +511,10 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -306,9 +522,10 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  
 -	if (ioctl(dev->fd, VFIO_DEVICE_GET_IRQ_INFO, &irq) || irq.count != 1)
 -		/*
@@ -728,11 +773,25 @@ index 49deabd40..cc213ff4b 100644
 +	if (!irq.count)
 +		return 1;
  
-@@ -320,2 +526,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -316,3 +533,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+ 	if (!dev->thread_init_sem)
+-		return -1;
++		return errno ? -errno : -ENOMEM;
+ 
+@@ -320,2 +537,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  	dev->intx_quit = 0;
 +	dev->intx_done = 0;
  
-@@ -333,5 +540,6 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -324,4 +542,7 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+ 	if (!dev->int_thread) {
++		int err = errno;
++
+ 		lkl_host_ops.sem_free(dev->thread_init_sem);
+-		return -1;
++		dev->thread_init_sem = NULL;
++		return err ? -err : -EAGAIN;
+ 	}
+@@ -333,5 +554,6 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  
 +	dev->int_thread_running = 1;
  	if (dev->thread_init_status < 0) {
@@ -741,11 +800,15 @@ index 49deabd40..cc213ff4b 100644
 +		if (join_intx(dev))
 +			return -1;
  		if (dev->irq_fd >= 0) {
-@@ -343,3 +551,2 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -340,6 +562,5 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+ 		}
+-		return -1;
++		return dev->thread_init_status;
+ 	}
  
 -	dev->int_thread_running = 1;
  	return 0;
-@@ -351,5 +558,4 @@ static void vfio_pci_stop_intx(struct lkl_pci_dev *dev)
+@@ -351,5 +572,4 @@ static void vfio_pci_stop_intx(struct lkl_pci_dev *dev)
  		dev->intx_quit = 1;
 -		lkl_host_ops.thread_join(dev->int_thread);
 -		dev->int_thread = 0;
@@ -753,7 +816,7 @@ index 49deabd40..cc213ff4b 100644
 +		if (join_intx(dev))
 +			return;
  	}
-@@ -357,4 +563,6 @@ static void vfio_pci_stop_intx(struct lkl_pci_dev *dev)
+@@ -357,4 +577,6 @@ static void vfio_pci_stop_intx(struct lkl_pci_dev *dev)
  	if (dev->irq_fd >= 0) {
 -		vfio_pci_disable_irq_index(dev, VFIO_PCI_INTX_IRQ_INDEX);
 -		close(dev->irq_fd);
@@ -762,7 +825,7 @@ index 49deabd40..cc213ff4b 100644
 +		if (close(dev->irq_fd))
 +			save_error("close INTx eventfd", errno);
  		dev->irq_fd = -1;
-@@ -367,4 +575,9 @@ static int vfio_pci_irq_init(struct lkl_pci_dev *dev, int irq)
+@@ -367,4 +589,9 @@ static int vfio_pci_irq_init(struct lkl_pci_dev *dev, int irq)
  {
 +	int ret;
 +
@@ -773,38 +836,64 @@ index 49deabd40..cc213ff4b 100644
 +		dev->irq = 0;
 +	return ret;
  }
-@@ -394,5 +607,3 @@ static void vfio_msi_thread(void *_dev)
+@@ -394,5 +621,3 @@ static void vfio_msi_thread(void *_dev)
  		lkl_host_ops.sem_up(dev->thread_init_sem);
 -		free(pfds);
 -		free(vectors);
 -		return;
 +		goto done;
  	}
-@@ -434,4 +645,6 @@ static void vfio_msi_thread(void *_dev)
+@@ -412,6 +637,10 @@ static void vfio_msi_thread(void *_dev)
+ 	while (!dev->msi_quit) {
+-		int rc = poll(pfds, active, 100);
++		int rc = dev->msi_poll(pfds, active, 100);
+ 
+-		if (rc < 0)
++		if (rc < 0) {
++			if (errno == EINTR)
++				continue;
++			save_error("MSI poll", errno);
+ 			break;
++		}
+ 		if (!rc)
+@@ -434,4 +663,6 @@ static void vfio_msi_thread(void *_dev)
  
 +done:
  	free(pfds);
  	free(vectors);
 +	dev->msi_done = 1;
  }
-@@ -446,4 +659,4 @@ static void vfio_pci_free_msi_vectors(struct lkl_pci_dev *dev)
+@@ -446,4 +677,4 @@ static void vfio_pci_free_msi_vectors(struct lkl_pci_dev *dev)
  	for (i = 0; i < dev->msi_nvec; i++) {
 -		if (dev->msi_vectors[i].fd >= 0)
 -			close(dev->msi_vectors[i].fd);
 +		if (dev->msi_vectors[i].fd >= 0 && close(dev->msi_vectors[i].fd))
 +			save_error("close MSI eventfd", errno);
  	}
-@@ -456,4 +669,8 @@ static void vfio_pci_free_msi_vectors(struct lkl_pci_dev *dev)
+@@ -456,4 +687,21 @@ static void vfio_pci_free_msi_vectors(struct lkl_pci_dev *dev)
  
 -static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
-+static void stop_msi(struct lkl_pci_dev *dev, int restart_intx,
++static void restart_intx(struct lkl_pci_dev *dev,
++			 int (*start)(struct lkl_pci_dev *))
+ {
++	int ret;
++
++	if (!start || dev->irq <= 0 || lkl_vfio_stop_error(NULL))
++		return;
++	ret = start(dev);
++	if (ret)
++		save_error("INTx restart", ret < 0 ? -ret : ENODEV);
++}
++
++static void stop_msi(struct lkl_pci_dev *dev,
++		     int (*start)(struct lkl_pci_dev *),
 +		     int (*join)(lkl_thread_t),
 +		     int (*disable)(struct lkl_pci_dev *, unsigned int))
- {
++{
 +	unsigned int index;
 +
  	if (!dev->msi_vectors)
-@@ -461,10 +678,29 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
+@@ -461,10 +709,29 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
  
 +	publish_irqs(NULL);
  	if (dev->msi_thread_running) {
@@ -838,112 +927,165 @@ index 49deabd40..cc213ff4b 100644
 +	if (dev->msi_thread_running)
 +		return;
  	vfio_pci_free_msi_vectors(dev);
-@@ -472,3 +708,3 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
+@@ -472,4 +739,9 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
  
 -	if (restart_intx && dev->irq > 0)
-+	if (restart_intx && !stop_error && dev->irq > 0)
- 		vfio_pci_start_intx(dev);
-@@ -476,2 +712,61 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
- 
-+static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
-+{
-+	stop_msi(dev, restart_intx, lkl_host_ops.thread_join,
-+		 vfio_pci_disable_irq_index);
+-		vfio_pci_start_intx(dev);
++	restart_intx(dev, start);
 +}
 +
-+/* Exercise the same stop and retry path without a live device or thread. */
++static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
++{
++	stop_msi(dev, restart_intx ? vfio_pci_start_intx : NULL,
++		 lkl_host_ops.thread_join, vfio_pci_disable_irq_index);
+ }
+@@ -485,2 +757,3 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
+ 
++	dev->msi_done = 0;
+ 	dev->msi_thread = lkl_host_ops.thread_create(vfio_msi_thread,
+@@ -497,9 +770,84 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
+ 
+-	if (dev->thread_init_status < 0) {
+-		lkl_host_ops.thread_join(dev->msi_thread);
+-		dev->msi_thread = 0;
++	/* Failed initialization also leaves a joinable thread. */
++	dev->msi_thread_running = 1;
++	return dev->thread_init_status;
++}
++
++/* --selftest uses real eventfds and, for poll failures, a real MSI
++ * thread held in poll until the pump has forwarded frames. Fault bits
++ * select join (1), disable (2), poll (4) and INTx restart (8).
++ */
++static struct lkl_pci_dev test_dev;
 +static int test_joins, test_disables, test_errors;
++static atomic_int fail_poll;
++
++static int test_poll(struct pollfd *fds, nfds_t n, int timeout)
++{
++	while (!fail_poll)
++		sched_yield();
++	errno = EINVAL;
++	return -1;
++}
++
++static int test_restart(struct lkl_pci_dev *dev)
++{
++	return -EAGAIN;
++}
 +
 +static int test_join(lkl_thread_t tid)
 +{
 +	errno = EDEADLK;
-+	return ++test_joins == 1 && (test_errors & 1) ? -1 : 0;
++	if (++test_joins == 1 && (test_errors & 1))
+ 		return -1;
+-	}
++	if (tid && lkl_host_ops.thread_join(tid))
++		_Exit(1); /* Do not reuse the fixture after a real join failure. */
++	return 0;
 +}
-+
+ 
+-	dev->msi_thread_running = 1;
 +static int test_disable(struct lkl_pci_dev *dev, unsigned int index)
 +{
 +	errno = EIO;
 +	return ++test_disables == 1 && (test_errors & 2) ? -1 : 0;
 +}
 +
-+int lkl_vfio_test_stop(int errors)
++int lkl_vfio_test_bind(int errors)
 +{
-+	struct lkl_pci_dev dev = {
-+		.msi_type = LKL_PCI_IRQ_MSIX, .msi_nvec = 1, .msi_bound = 1,
-+		.msi_thread_running = 1, .msi_done = 1,
-+	};
-+	int type, irq;
++	struct lkl_pci_dev *dev = &test_dev;
++	int i;
 +
-+	if (bound_dev)
++	if (bound_dev || dev->msi_vectors)
 +		return -EBUSY;
 +	stop_error = test_joins = test_disables = 0;
 +	stop_operation = NULL;
 +	test_errors = errors;
-+	dev.msi_vectors = calloc(1, sizeof(*dev.msi_vectors));
-+	if (!dev.msi_vectors)
++	fail_poll = 0;
++	*dev = (struct lkl_pci_dev) {
++		.msi_type = LKL_PCI_IRQ_MSIX, .msi_bound = 1,
++		.msi_poll = test_poll, .irq = 9,
++	};
++	dev->msi_vectors = calloc(3, sizeof(*dev->msi_vectors));
++	if (!dev->msi_vectors)
 +		return -ENOMEM;
-+	dev.msi_vectors[0].fd = eventfd(0, EFD_CLOEXEC);
-+	if (dev.msi_vectors[0].fd < 0) {
-+		free(dev.msi_vectors);
-+		return -errno;
++	for (i = 0; i < 3; i++) {
++		dev->msi_vectors[i].fd = eventfd(0, EFD_CLOEXEC);
++		if (dev->msi_vectors[i].fd < 0) {
++			int err = errno;
++
++			vfio_pci_free_msi_vectors(dev);
++			return -err;
++		}
++		dev->msi_vectors[i].irq = 10 + i;
++		dev->msi_nvec++;
 +	}
-+	dev.msi_vectors[0].irq = 12;
-+	publish_irqs(&dev);
-+	if (lkl_vfio_irqs(&type, &irq, 1) != 1 ||
-+	    type != LKL_PCI_IRQ_MSIX || irq != 12) {
-+		publish_irqs(NULL);
-+		vfio_pci_free_msi_vectors(&dev);
-+		return -EINVAL;
++	if (errors & 4) {
++		if (vfio_pci_start_msi_thread(dev)) {
++			if (dev->msi_thread && lkl_host_ops.thread_join(dev->msi_thread))
++				_Exit(1);
++			vfio_pci_free_msi_vectors(dev);
++			return -EIO;
++		}
++	} else {
++		dev->msi_thread_running = 1; /* Simulated join, no host thread. */
 +	}
-+	stop_msi(&dev, 0, test_join, test_disable);
-+	if (lkl_vfio_irqs(&type, &irq, 1) || type ||
-+	    !!dev.msi_vectors != !!(errors & 1))
-+		return -EINVAL;
-+	stop_msi(&dev, 0, test_join, test_disable);
-+	return !dev.msi_vectors && test_joins == 1 + !!(errors & 1) &&
-+		test_disables == 1 + !!(errors & 2) ? 0 : -EINVAL;
++	publish_irqs(dev);
+ 	return 0;
+@@ -507,2 +855,29 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
+ 
++void lkl_vfio_test_fail_poll(void)
++{
++	fail_poll = 1;
++	while (!test_dev.msi_done)
++		sched_yield();
 +}
 +
- static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
-@@ -485,2 +780,3 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
- 
-+	dev->msi_done = 0;
- 	dev->msi_thread = lkl_host_ops.thread_create(vfio_msi_thread,
-@@ -497,10 +793,5 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
- 
--	if (dev->thread_init_status < 0) {
--		lkl_host_ops.thread_join(dev->msi_thread);
--		dev->msi_thread = 0;
--		return -1;
--	}
--
-+	/* Failed initialization also leaves a joinable thread. */
- 	dev->msi_thread_running = 1;
--	return 0;
-+	return dev->thread_init_status;
- }
-@@ -520,3 +811,3 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
++int lkl_vfio_test_stop(void)
++{
++	struct lkl_pci_dev *dev = &test_dev;
++	int type, irq, bad;
++
++	if (!dev->msi_vectors)
++		return -EINVAL;
++	/* Release the poll even if the pump failed before forwarding. */
++	if (test_errors & 4)
++		lkl_vfio_test_fail_poll();
++	else
++		dev->msi_done = 1;
++	stop_msi(dev, test_errors & 8 ? test_restart : NULL, test_join, test_disable);
++	bad = lkl_vfio_irqs(&type, &irq, 1) || type ||
++	      !!dev->msi_vectors != !!(test_errors & 1);
++	stop_msi(dev, NULL, test_join, test_disable);
++	return !bad && !dev->msi_vectors && test_joins == 1 + !!(test_errors & 1) &&
++		test_disables == 1 + !!(test_errors & 2) ? 0 : -EINVAL;
++}
++
+ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -520,3 +895,3 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  		return -1;
 -	if (nvec <= 0 || dev->msi_vectors)
-+	if (stop_error || nvec <= 0 || dev->msi_vectors)
++	if (lkl_vfio_stop_error(NULL) || nvec <= 0 || dev->msi_vectors)
  		return -1;
-@@ -536,2 +827,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -536,2 +911,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  	dev->msi_nvec = nvec;
 +	for (i = 0; i < nvec; i++)
 +		dev->msi_vectors[i].fd = -1;
  
-@@ -539,3 +832,2 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -539,3 +916,2 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  		dev->msi_vectors[i].irq = irqs[i];
 -		dev->msi_vectors[i].fd = -1;
  		fds[i] = -1;
-@@ -557,2 +849,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -557,2 +933,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  	vfio_pci_stop_intx(dev);
-+	if (stop_error)
++	if (lkl_vfio_stop_error(NULL))
 +		goto out_free;
  
-@@ -570,6 +864,10 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -570,6 +948,11 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  	dev->msi_type = type;
 +	dev->msi_bound = 1;
++	dev->msi_poll = poll;
  
 -	if (vfio_pci_start_msi_thread(dev))
 -		goto out_disable_msi;
@@ -954,12 +1096,16 @@ index 49deabd40..cc213ff4b 100644
  
 +	publish_irqs(dev);
  	ret = 0;
-@@ -577,4 +875,2 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -577,7 +960,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  
 -out_disable_msi:
 -	vfio_pci_disable_irq_index(dev, index);
  out_restart_intx:
-@@ -598,10 +894,2 @@ static void vfio_pci_msi_teardown(struct lkl_pci_dev *dev, int type)
+-	if (dev->irq > 0)
+-		vfio_pci_start_intx(dev);
++	restart_intx(dev, vfio_pci_start_intx);
+ out_free:
+@@ -598,10 +978,2 @@ static void vfio_pci_msi_teardown(struct lkl_pci_dev *dev, int type)
  
 -static void vfio_pci_remove(struct lkl_pci_dev *dev)
 -{
@@ -970,18 +1116,18 @@ index 49deabd40..cc213ff4b 100644
 -}
 -
  static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
-@@ -609,3 +897,4 @@ static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
+@@ -609,3 +981,4 @@ static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
  {
 -	return (unsigned long long)vaddr - dev->dma_map.vaddr;
 +	return lkl_dma_range(dev->dma_map.vaddr, dev->dma_map.iova,
 +			     dev->dma_map.size, (uintptr_t)vaddr, size);
  }
-@@ -618,2 +907,4 @@ static void vfio_unmap_page(struct lkl_pci_dev *dev,
+@@ -618,2 +991,4 @@ static void vfio_unmap_page(struct lkl_pci_dev *dev,
  struct vfio_pci_resource {
 +	struct vfio_pci_resource *next;
 +	void *iomem;
  	struct lkl_pci_dev *dev;
-@@ -624,2 +915,30 @@ struct vfio_pci_resource {
+@@ -624,2 +999,30 @@ struct vfio_pci_resource {
  
 +static void vfio_pci_remove(struct lkl_pci_dev *dev)
 +{
@@ -1012,7 +1158,7 @@ index 49deabd40..cc213ff4b 100644
 +}
 +
  static int vfio_pci_read(struct lkl_pci_dev *dev, int where, int size,
-@@ -758,4 +1077,6 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
+@@ -758,4 +1161,6 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
  	 */
 -	if (mmio_addr == MAP_FAILED)
 +	if (mmio_addr == MAP_FAILED) {
@@ -1020,7 +1166,7 @@ index 49deabd40..cc213ff4b 100644
  		mmio_addr = NULL;
 +	}
  
-@@ -771,4 +1092,8 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
+@@ -771,4 +1176,8 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
  		free(resource);
 +		return NULL;
  	}

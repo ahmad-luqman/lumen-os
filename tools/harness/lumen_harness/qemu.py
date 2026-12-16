@@ -42,7 +42,7 @@ import threading
 import time
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import IO, Any, Literal, NamedTuple, Self
 
@@ -208,6 +208,13 @@ PASSTHROUGH_BDF = f"0000:00:{PASSTHROUGH_SLOT:02x}.0"
 PASSTHROUGH_SHA256 = "d5f547370bc4cb4781bc9126df3ba8a0d1528b07f9474b10344d6e3d2451de16"
 
 
+def _guest_memory(memory: str | None, net_model: str, passthrough_nvme: bool) -> str:
+    # Both passthrough devices reserve a 128 MiB DMA block by default.
+    if memory is not None:
+        return memory
+    return "1024M" if net_model == "igb" or passthrough_nvme else DEFAULT_MEMORY
+
+
 def sets_memory(arg: str) -> bool:
     """Is `arg` QEMU's `-m` option, in any of the spellings QEMU takes
     (`-m`, `--m`, fused with `=`)?"""
@@ -237,7 +244,7 @@ class QemuOptions:
     vars_file: Path
     headless: bool = True
     accel: str = field(default_factory=default_accel)
-    memory: str = DEFAULT_MEMORY
+    memory: str | None = None
     serial: str = "stdio"
     # COM1 on this ISA IRQ instead of its own 4 (QEMU's `isa-serial` with
     # `irq=`; with `serial="stdio"` only): the interrupt never reaches the
@@ -303,6 +310,7 @@ class QemuOptions:
 
     def __post_init__(self) -> None:
         _validate_device_models(self.blk_model, self.net_model, self.input_model)
+        self.memory = _guest_memory(self.memory, self.net_model, self.passthrough_image is not None)
         if self.net_model == "igb":
             if self.net_forwards is None:
                 self.net_forwards = {}
@@ -567,7 +575,8 @@ class Devices:
     # "omit" leaves the key absent even with a native disk.
     nvme_writable: tuple[str, ...] | Literal["omit"] | None = None
     passthrough_nvme: bool = False
-    passthrough_igb: bool = False
+    # Constructor alias only. dataclasses.replace copies the selected model.
+    passthrough_igb: InitVar[bool] = False
     passthrough_key: Literal["match", "omit", "wrong-id", "wrong-bdf"] = "match"
     blk_model: str = "virtio"
     net_model: str = "virtio"
@@ -580,7 +589,7 @@ class Devices:
             raise ValueError("set Devices.passthrough_key instead of lumen.passthrough=")
         if self.passthrough_key == "omit":
             return cmdline
-        if self.passthrough_igb:
+        if self.net_model == "igb":
             slot = IGB_SLOT
             model = "8086:10c8" if self.passthrough_key == "wrong-id" else "8086:10c9"
         elif self.passthrough_nvme:
@@ -615,15 +624,13 @@ class Devices:
             )
         return " ".join([*words, "lumen.writable=" + ",".join(serials)])
 
-    def __post_init__(self) -> None:
-        # Both spellings select a single slot-3 NIC on the shared user backend.
-        if self.passthrough_igb:
+    def __post_init__(self, passthrough_igb: bool) -> None:
+        if passthrough_igb:
             if self.net_model not in ("virtio", "igb"):
                 raise ValueError("passthrough_igb conflicts with net_model")
             object.__setattr__(self, "net_model", "igb")
         if self.net_model == "igb":
             _validate_igb(self.blk_model, self.passthrough_nvme, self.restrict)
-            object.__setattr__(self, "passthrough_igb", True)
         if self.passthrough_nvme and (
             self.blk_model == "nvme" or os.environ.get("LUMEN_HW_PROFILE") == "native"
         ):
@@ -699,7 +706,7 @@ class Devices:
 
     @property
     def wants_net(self) -> bool:
-        return self.passthrough_igb or self.net or bool(self.forward) or bool(self.services)
+        return self.net_model == "igb" or self.net or bool(self.forward) or bool(self.services)
 
     @classmethod
     def every(cls) -> Devices:
@@ -873,14 +880,7 @@ class Machine:
         self.trace_interrupts = trace_interrupts
         # Appended to the command line, e.g. ["-smp", "2"].
         self.extra_args = list(extra_args)
-        # Only an omitted size selects the passthrough default. QEMU gets
-        # exactly one -m (qemu_args rejects memory options in extra_args).
-        if memory is None:
-            # The NIC uses the same 128 MiB DMA reservation.
-            memory = (
-                "1024M" if devices.passthrough_nvme or devices.passthrough_igb else DEFAULT_MEMORY
-            )
-        self.memory = memory
+        self.memory = _guest_memory(memory, devices.net_model, devices.passthrough_nvme)
         # False: no serial port at all (`-serial none`: q35 then has no COM1),
         # so nothing from the guest arrives for expect() (QEMU's own messages
         # still do); drive it with the keyboard and read the screen through

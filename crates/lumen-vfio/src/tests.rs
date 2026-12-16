@@ -502,7 +502,11 @@ fn igb_requires_the_validated_class_and_layout() {
     assert_eq!(key.check(&d), Ok(()));
     assert_eq!(key.check(&DeviceInfo { subclass: 1, ..d }), Err("unvalidated class or layout"));
     assert_eq!(key.check(&DeviceInfo { class: 4, ..d }), Err("unvalidated class or layout"));
-    assert_eq!(key.check(&DeviceInfo { device: 0x10d3, ..d }), Err("BDF or ID mismatch"));
+    assert_eq!(key.check(&DeviceInfo { prog_if: 1, ..d }), Err("unvalidated class or layout"));
+    let e1000e = DeviceInfo { device: 0x10d3, ..d };
+    assert_eq!(key.check(&e1000e), Err("BDF or ID mismatch"));
+    let other = Selection::parse(0, "0000:00:03.0@8086:10d3").unwrap();
+    assert_eq!(other.check(&e1000e), Err("unvalidated model"));
     assert_eq!(check_bars(&d, &[d], core::iter::empty()), Ok(()));
     let cap = msix::Capability {
         offset: 0x70,
