@@ -876,11 +876,20 @@ cat /proc/lumen/net
 Wait for the matching NIC and TAP MACs and an active DHCP lease on
 Lumen's `eth0`. LKL handles the driver and leaves its own interface
 unaddressed. Run `kill -TERM "$pid"` and `wait "$pid"` for an orderly
-stop. Check for `lkl-net: joined=2 halted=1` and a zero exit status.
+stop. The `lkl-net: post-close` line samples `/proc/lumen/passthrough`
+after closing TAP and before halting LKL. Expect `state=open`, `block=held`,
+`bus_master=1`, `msix=1` and `bound=3` at that point. Check for
+`lkl-net: joined=2 halted=1` and a zero exit status.
 
-Run `uv run --frozen pytest tests/scenarios/test_lkl.py::test_igb_passthrough_network`
-to include the offline HTTP fixture. The test checks the downloaded file's
-SHA-256, both MSI-X queue interrupts and the device release after SIGTERM.
+Run both offline HTTP scenarios with
+`uv run --frozen pytest tests/scenarios/test_lkl.py -k test_igb_passthrough_network`.
+`test_igb_passthrough_network` checks the download's SHA-256, RX and TX
+MSI-X interrupts and orderly release. In
+`test_igb_passthrough_network_kill_and_reuse`, SIGKILL interrupts traffic.
+Before restarting, check for link down and no lease in `/proc/lumen/net`,
+`state=free` and `block=free` in `passthrough`, and no `vfio-irq/0` in
+`threads`. The second launch must acquire a lease, deliver fresh interrupts
+on both queues and fetch a different file with its own SHA-256.
 
 ### Rebuilding LKL
 

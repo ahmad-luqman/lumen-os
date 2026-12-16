@@ -90,7 +90,7 @@ enum scenario {
 	REAL, INIT_FAIL, SETUP_FAIL, START_FAIL, IPV6_FAIL, EARLY_ADDRESS, LATE_ADDRESS,
 	MSI_FALLBACK, MISSING_IRQ, REBOUND_IRQ, SET_FAIL, GET_FAIL, MISSING_NAME, STILL_ACTIVE, FRAMES,
 	SHORT_WRITE, READ_FAIL, WRITE_FAIL, BUSY, DISCARD, INTERRUPTED, HALT_FAIL, STOP_FAIL,
-	CHANGED_IRQ, VFIO_FAIL, MSIX_ALLOC_FAIL, CARRIER_FAIL
+	CHANGED_IRQ, SAMPLE_FAIL, VFIO_FAIL, MSIX_ALLOC_FAIL, CARRIER_FAIL
 };
 
 struct stream {
@@ -107,6 +107,7 @@ struct script {
 	const char *operation;
 	FILE *errors;
 	char report[512];
+	char sample[128];
 	struct stream stream[2];
 	atomic_bool mismatch;
 };
@@ -616,7 +617,8 @@ static int read_irqs(struct pump *p, const char **step)
 		irq[1] = 11;
 		irq[2] = p->test->scenario == MISSING_IRQ ? 0 : 12;
 		if ((p->test->scenario == REBOUND_IRQ && p->test->checks == 2) ||
-		    (p->test->scenario == CHANGED_IRQ && p->test->joined == 2))
+		    (p->test->scenario == CHANGED_IRQ && p->test->joined == 2 &&
+		     (!p->test->inject || p->fd[TAP] < 0)))
 			irq[2] = 99;
 	} else {
 		count = lkl_vfio_irqs(&type, irq, QUEUES);
@@ -964,6 +966,7 @@ static void cleanup_fds(struct pump *p)
 				  lkl_sys_close(p->fd[end]);
 			if (err)
 				failure(p, "close data fd", err);
+			p->fd[end] = -1;
 		}
 		int fd = p->stop_fd[end];
 		if (fd < 0)
@@ -979,6 +982,60 @@ static void cleanup_fds(struct pump *p)
 		if (err)
 			failure(p, "close stop fd", err);
 	}
+}
+
+/* Host procfs has one line per claimed function. Prefix each one so the
+ * shell's live sample and the pump's post-close sample stay distinct.
+ */
+static int print_passthrough(FILE *in, FILE *out)
+{
+	char line[1024];
+	int err = 0;
+
+	if (!in) {
+		if (errno != ENOENT)
+			return -errno;
+		if (fputs("lkl-net: post-close /proc/lumen/passthrough missing\n", out) == EOF)
+			return -EIO;
+	} else {
+		bool any = false;
+		while (fgets(line, sizeof(line), in)) {
+			if (!strchr(line, '\n') || fprintf(out, "lkl-net: post-close %s", line) < 0) {
+				err = -EIO;
+				break;
+			}
+			any = true;
+		}
+		if (!any || ferror(in))
+			err = -EIO;
+		if (fclose(in) && !err)
+			err = -errno;
+	}
+	if (err)
+		return err;
+	return fflush(out) || ferror(out) ? -EIO : 0;
+}
+
+static int post_close(struct pump *p)
+{
+	struct script *t = p->test;
+	if (!t)
+		return print_passthrough(fopen("/proc/lumen/passthrough", "r"), stdout);
+
+	char sample[] = "noiommu-0 0000:00:03.0 state=open\n";
+	FILE *out = fmemopen(t->sample, sizeof(t->sample), "w");
+	if (!out)
+		return -errno;
+	if (p->fd[TAP] >= 0 || t->joined != 2)
+		t->mismatch = true;
+	t->trace[t->step++] = 'P';
+	FILE *in = NULL;
+	if (t->scenario == BUSY)
+		errno = ENOENT;
+	else
+		in = fmemopen(sample, strlen(sample) - (t->scenario == SAMPLE_FAIL), "r");
+	int err = print_passthrough(in, out);
+	return fclose(out) ? -EIO : err;
 }
 
 static void report(struct pump *p)
@@ -1096,6 +1153,16 @@ static int run_pump(struct pump *p, const char *bdf, bool noiommu)
 	}
 halt:
 	cleanup_fds(p);
+	if (joined == 2 && !p->failed) {
+		/* A count alone cannot detect a changed binding after TAP close. */
+		err = read_irqs(p, NULL);
+		if (t)
+			t->live_error = err;
+		if (err)
+			failure(p, "post-close MSI-X", err);
+		else if ((err = post_close(p)))
+			failure(p, "post-close passthrough", err);
+	}
 	if (t && (t->scenario == VFIO_FAIL || t->scenario == CARRIER_FAIL) && lkl_vfio_test_stop())
 		t->mismatch = true;
 	err = t ? record(t, 'H', HALT_FAIL) : lkl_sys_halt();
@@ -1358,8 +1425,16 @@ static int check_run(enum scenario scenario, int inject)
 		  scenario == INTERRUPTED;
 	CHECK((result == 0) == ok && t.success == ok);
 	CHECK(!t.mismatch);
+	bool sampled = ok || scenario == HALT_FAIL || scenario == SAMPLE_FAIL ||
+		       (scenario == VFIO_FAIL && !(inject & 4));
 	CHECK(!strcmp(t.trace, scenario == INIT_FAIL ? "I" : scenario == SETUP_FAIL ? "IVC" :
-		      scenario == START_FAIL ? "IVSC" : "IVSHC"));
+		      scenario == START_FAIL ? "IVSC" : sampled ? "IVSPHC" : "IVSHC"));
+	if (scenario == BUSY)
+		CHECK(!strcmp(t.sample, "lkl-net: post-close /proc/lumen/passthrough missing\n"));
+	if (scenario == FRAMES)
+		CHECK(!strcmp(t.sample, "lkl-net: post-close noiommu-0 0000:00:03.0 state=open\n"));
+	if (scenario == SAMPLE_FAIL)
+		CHECK(!t.sample[0]);
 	if (scenario == CARRIER_FAIL) {
 		CHECK(t.carrier_reads == 1 && t.checks == 1 + inject);
 		CHECK(t.startup_error == -EINVAL);
@@ -1489,7 +1564,8 @@ static int selftest(void)
 		int cases = s == STILL_ACTIVE ? COUNT(aggregation) :
 			    s == VFIO_FAIL ? 9 :
 			    (s >= SHORT_WRITE && s <= WRITE_FAIL) || s == INTERRUPTED ||
-			    s == STOP_FAIL || s == MSIX_ALLOC_FAIL || s == CARRIER_FAIL ? 2 : 1;
+			    s == STOP_FAIL || s == MSIX_ALLOC_FAIL || s == CARRIER_FAIL ||
+			    s == CHANGED_IRQ ? 2 : 1;
 		for (int i = s == VFIO_FAIL; i < cases; i++)
 			if (check_run(s, i))
 				return 1;

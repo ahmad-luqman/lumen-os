@@ -185,7 +185,50 @@ fn nested_retry_after_inner_poll() -> TestResult {
     })
 }
 
+fn nested_retry_preserves_consumed_edge() -> TestResult {
+    run(|fd| {
+        kassert_eq!(attach(fd), 0);
+        queue(fd, 42, 64);
+        let inner = watch(fd, READ);
+        let a = watch(inner, PollMask::IN);
+        let b = watch(inner, PollMask::IN);
+        kassert_eq!(wait(a, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
+
+        // Grow the scan buffers without another readiness notification.
+        let idle = call(__NR_eventfd2, 0, 0, 0);
+        let mut extra = [idle; 4];
+        for slot in &mut extra[1..] {
+            *slot = call(__NR_dup, idle, 0, 0);
+        }
+        for target in extra {
+            ctl(inner, 1, target, lumen_epoll::EPOLLIN, 98);
+        }
+        let held = file(inner);
+        let ep = held.epoll().unwrap();
+        // B misses delivery. Its shared retry makes A recheck the same
+        // still-readable inner, even though A already consumed its edge.
+        for outer in [b, a] {
+            ep.fail_next_scan_reserve();
+            kassert_eq!(wait(outer, 0), 0);
+            kassert!(ep.recheck_step().is_some());
+        }
+        kassert_eq!(poll(inner, 0), 1);
+        kassert!(ep.recheck_step().is_none());
+        kassert_eq!([wait(b, 0), wait(a, 0)], [1, 0]);
+        kassert_eq!(wait(b, 0), 0);
+        for target in extra {
+            close(target);
+        }
+        close(b);
+        close(a);
+        close(inner);
+        Ok(())
+    })
+}
+
 pub(super) fn io_and_poll() -> TestResult {
+    nested_retry_preserves_consumed_edge()?;
     nested_retry_after_inner_poll()?;
     positional_io()?;
     direction_wakes()?;

@@ -125,12 +125,15 @@ def _passthrough_guest(boot, disk: Path, *, small=False) -> Machine:
     return m
 
 
-def _igb_script(tmp_path: Path, disk: Path, digest: str) -> None:
+def _igb_script(tmp_path: Path, disk: Path) -> None:
     # Capture printk from kernel start. An IRQ can precede the handshake.
     script = tmp_path / "igb.sh"
     script.write_text(
         f"""set -eu
-log=/tmp/igb.log
+file=$1
+digest=$2
+mode=$3
+log=/tmp/$file.log
 : >"$log"
 /opt/lkl/lkl-net -n noiommu0@{IGB_BDF} >"$log" 2>&1 &
 pid=$!
@@ -138,27 +141,47 @@ trap 'kill -TERM "$pid" 2>/dev/null || :; cat "$log"' EXIT
 while ! grep -q '^lkl-net: tap=' "$log"; do kill -0 "$pid"; done
 while ! grep -q 'link=up .*mode=dhcp .*lease=active' /proc/lumen/net; do kill -0 "$pid"; done
 cat /proc/lumen/net
-/bin/busybox wget -q -O /tmp/payload.bin http://10.0.2.100/payload.bin
-echo "{digest}  /tmp/payload.bin" | /bin/busybox sha256sum -c -
-/bin/busybox sha256sum /tmp/payload.bin
+/bin/busybox wget -q -O "/tmp/$file" "http://10.0.2.100/$file"
+echo "$digest  /tmp/$file" | /bin/busybox sha256sum -c -
+/bin/busybox sha256sum "/tmp/$file"
 for queue in rx tx; do
     while ! grep -q "igb_msix_ring .*-$queue-0 count=1" "$log"; do kill -0 "$pid"; done
 done
 cat /proc/lumen/passthrough
 cat /proc/lumen/net
-kill -TERM "$pid"
+if test "$mode" = kill; then
+    # Confirm data from a further transfer before killing the pump.
+    /bin/busybox wget -q -O /tmp/traffic.bin http://10.0.2.100/traffic.bin &
+    traffic=$!
+    while ! test -s /tmp/traffic.bin; do kill -0 "$traffic"; kill -0 "$pid"; done
+    kill -9 "$pid"
+    kill -9 "$traffic" 2>/dev/null || :
+    wait "$traffic" 2>/dev/null || :
+else
+    kill -TERM "$pid"
+fi
 status=0
 wait "$pid" || status=$?
 trap - EXIT
 cat "$log"
 echo pump_exit=$status
-exit "$status"
+if test "$mode" = kill; then
+    test "$status" = 137
+else
+    exit "$status"
+fi
 """
     )
     debugfs(disk, f'write "{script}" /opt/lkl/igb.sh', write=True)
 
 
-def _igb_live(output: str, before: dict[str, str], baseline: str) -> None:
+def _tap_counter(sample: str, field: str) -> int:
+    match = re.search(rf"\b{field}=(\d+)\b", sample)
+    assert match, sample
+    return int(match[1])
+
+
+def _igb_live(output: str, before: dict[str, str], baseline: str) -> dict[str, str]:
     mac = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
     [handshake] = re.findall(
         rf"^lkl-net: tap=eth0 nic=(\w+) index=([1-9]\d*) mac=({mac}) tap_mac=({mac}) "
@@ -168,13 +191,15 @@ def _igb_live(output: str, before: dict[str, str], baseline: str) -> None:
     )
     name, _, nic_mac, tap_mac, *irqs = handshake
     assert nic_mac == tap_mac and len(set(irqs)) == 3 and min(map(int, irqs)) > 0
-    assert "igb_msix_request vectors=3 rx=1 tx=1" in output
+    assert re.search(r"igb_msix_request vectors=3 rx=1 tx=1$", output, re.MULTILINE), output
     deliveries = re.findall(r"igb_msix_ring irq=(\d+) queue=(\S+) count=1\b", output)
     assert sorted(deliveries) == sorted([(irqs[1], f"{name}-rx-0"), (irqs[2], f"{name}-tx-0")])
     live = _sample(output, IGB_BDF)
     assert live["state"] == "open" and live["block"] == "held", live
     assert live["bus_master"] == live["msix"] == live["mapped"] == "1", live
     assert live["unmasked"] == live["bound"] == "3", live
+    for field in ("vectors", "releases", "flrs"):
+        assert live[field] == before[field], live
     old = list(map(int, before["delivered"].split(",")))
     new = list(map(int, live["delivered"].split(",")))
     assert len(old) == len(new) == 8 and all(new[i] > old[i] for i in (1, 2)), (before, live)
@@ -183,68 +208,133 @@ def _igb_live(output: str, before: dict[str, str], baseline: str) -> None:
     for sample in (lease, after):
         assert sample.startswith("tap attached=1 ") and f"link=up mac={nic_mac} " in sample
         assert "mode=dhcp address=10.0.2.15/24 router none dns none lease=active" in sample
+    generation = _tap_counter(lease, "generation")
+    assert generation == _tap_counter(after, "generation") > _tap_counter(baseline, "generation")
     for field in ("rx", "tx"):
-        initial = int(re.search(rf"\b{field}=(\d+)", baseline)[1])
-        assert int(re.search(rf"\b{field}=(\d+)", after)[1]) > initial, after
+        assert _tap_counter(after, field) > _tap_counter(baseline, field), after
+    return live
+
+
+def _igb_guest(boot, tmp_path: Path, lkl_disk: Path, net) -> Machine:
+    from lumen_harness.qemu import DEVICE_IDS
+    from test_pci import assert_lists_what_qemu_has, lspci_rows, pci_address, qdev_addresses
+
+    _igb_script(tmp_path, lkl_disk)
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        devices=Devices(blk_image=lkl_disk, rng=True, net_model="igb", services=net.services),
+    )
+    m.expect(PROMPT, 60)
+    addresses = qdev_addresses(m)
+    root, nic = addresses[DEVICE_IDS["blk"]], addresses[DEVICE_IDS["net"]]
+    assert root != nic == IGB_BDF
+    rows = lspci_rows(m)
+    functions = assert_lists_what_qemu_has(m, rows)
+    assert [pci_address(d) for d in functions if d["class_info"]["class"] >> 8 == 2] == [nic]
+    assert rows[root][4] == "virtio-blk: bound"
+    assert [addr for addr, row in rows.items() if row[2] == "ethernet controller"] == [nic]
+    assert rows[nic][:2] == (0x8086, 0x10C9)
+    assert rows[nic][4] == "passthrough (noiommu-0)"
+    return m
+
+
+def _igb_start_state(m: Machine) -> tuple[dict[str, str], str]:
+    before = _sample(run(m, "passthrough"), IGB_BDF)
+    assert before["state"] == before["block"] == "free", before
+    assert before["claims"] == before["flrs"] == before["restored"] == "1"
+    assert before["mib"] == "128" and before["releases"] == "0"
+    assert before["bus_master"] == before["msix"] == before["unmasked"] == "0"
+    baseline = run(m, "linux /bin/cat /proc/lumen/net")
+    assert (
+        "tap attached=0 generation=0 address_generation=0 link=down mac=none mode=dhcp "
+        "address=none router none dns none lease=none server=none rx=0 tx=0 rx_depth=0 "
+        "tx_depth=0 rx_full=0 tx_full=0 rx_drops=0 tx_drops=0 bad_leases=0 socket_drops=0"
+    ) in baseline, baseline
+    return before, baseline
+
+
+def _igb_orderly_stop(output: str, live: dict[str, str]) -> None:
+    prefix = "lkl-net: post-close "
+    records = [line for line in output.splitlines() if line.startswith(prefix)]
+    assert len(records) == 1, output
+    closed = _sample(records[0].removeprefix(prefix), IGB_BDF)
+    # The pump also reads back the three exact index/IRQ pairs on both
+    # sides of close. The host report gives the binding count and vectors.
+    fields = ("state", "block", "bus_master", "msix", "bound", "unmasked", "vectors", "mapped")
+    for field in (*fields, "releases", "flrs"):
+        assert closed[field] == live[field], (live, closed)
+    assert output.index(records[0]) < output.index("reboot: Restarting system"), output
+    drops = re.findall(
+        r"^lkl-net: drops from=(\w+) short=\d+ oversize=\d+ vlan=\d+ eapol=\d+ "
+        r"outgoing=\d+ truncated=\d+ control=\d+ missing_aux=\d+ bad_aux=\d+$",
+        output,
+        re.MULTILINE,
+    )
+    assert drops == ["tap", "igb"], output
+    assert output.count("lkl-net: joined=2 halted=1") == 1
+    assert output.splitlines()[-3:-1] == ["lkl-net: joined=2 halted=1", "pump_exit=0"], output
+
+
+def _igb_pass(
+    m: Machine, net, name: str, before: dict[str, str], baseline: str, *, kill: bool = False
+) -> dict[str, str]:
+    from lumen_harness.qemu import RESTRICTED_DHCP_LEASE_LINE
+
+    payload = hashlib.shake_256(name.encode()).digest(65537)
+    digest = hashlib.sha256(payload).hexdigest()
+    (net.web / name).write_bytes(payload)
+    if kill:
+        with (net.web / "traffic.bin").open("wb") as traffic:
+            traffic.truncate(8 << 20)
+
+    # A repeated IRQ number or lease is normal. Only this process's log and
+    # serial output since this launch can demonstrate fresh delivery.
+    start = len(m.output)
+    mode = "kill" if kill else "stop"
+    output = run(m, f"linux /bin/sh /opt/lkl/igb.sh {name} {digest} {mode}", timeout=300)
+    assert "linux: /bin/sh exit=0 " in output and "lkl-net: FAIL" not in output, output
+    serial = m.output[start:]
+    assert RESTRICTED_DHCP_LEASE_LINE in serial, serial
+    assert f"{digest}  /tmp/{name}" in output.splitlines(), output
+    records = net.services_log.read_text()
+    for path in (name, "traffic.bin") if kill else (name,):
+        get = rf'service=http .*"GET /{re.escape(path)} HTTP/1\.[01]" 200 '
+        assert re.search(get, records), records
+    live = _igb_live(output, before, baseline)
+    if kill:
+        assert output.splitlines()[-2] == "pump_exit=137", output
+        assert "lkl-net: joined=" not in output and "lkl-net: post-close" not in output, output
+        deconfigured = "INFO  net: eth0 dhcp deconfigured\n"
+        assert deconfigured in serial.split(RESTRICTED_DHCP_LEASE_LINE, 1)[1], serial
+    else:
+        _igb_orderly_stop(output, live)
+    return _idle(m, before, IGB_BDF)
 
 
 def test_igb_passthrough_network(boot, tmp_path, artifacts, lkl_disk):
     """Lumen gets the lease and fetches the host file through a VFIO-backed igb."""
     from lumen_harness.netfix import NetFixture
-    from lumen_harness.qemu import DEVICE_IDS, RESTRICTED_DHCP_LEASE_LINE
-    from test_pci import assert_lists_what_qemu_has, lspci_rows, pci_address, qdev_addresses
 
     with NetFixture(apk_repository=False, artifacts=artifacts) as net:
-        payload = hashlib.shake_256(b"igb-orderly").digest(65537)
-        digest = hashlib.sha256(payload).hexdigest()
-        (net.web / "payload.bin").write_bytes(payload)
-        _igb_script(tmp_path, lkl_disk, digest)
-        m = boot_with_virtio_rng(
-            boot,
-            "qemutest",
-            devices=Devices(blk_image=lkl_disk, rng=True, net_model="igb", services=net.services),
-        )
-        m.expect(PROMPT, 60)
-        addresses = qdev_addresses(m)
-        root, nic = addresses[DEVICE_IDS["blk"]], addresses[DEVICE_IDS["net"]]
-        assert root != nic == IGB_BDF
-        rows = lspci_rows(m)
-        functions = assert_lists_what_qemu_has(m, rows)
-        assert [pci_address(d) for d in functions if d["class_info"]["class"] >> 8 == 2] == [nic]
-        assert rows[root][4] == "virtio-blk: bound"
-        assert [addr for addr, row in rows.items() if row[2] == "ethernet controller"] == [nic]
-        assert rows[nic][:2] == (0x8086, 0x10C9)
-        assert rows[nic][4] == "passthrough (noiommu-0)"
+        m = _igb_guest(boot, tmp_path, lkl_disk, net)
         assert "lkl-net: selftest passed" in _run(m, "net", " --selftest")
-        before = _sample(run(m, "passthrough"), nic)
-        assert before["state"] == before["block"] == "free", before
-        assert before["claims"] == before["flrs"] == before["restored"] == "1"
-        assert before["mib"] == "128" and before["releases"] == "0"
-        assert before["bus_master"] == before["msix"] == before["unmasked"] == "0"
-        baseline = run(m, "linux /bin/cat /proc/lumen/net")
-        assert (
-            "tap attached=0 generation=0 address_generation=0 link=down mac=none mode=dhcp "
-            "address=none router none dns none lease=none server=none rx=0 tx=0 rx_depth=0 "
-            "tx_depth=0 rx_full=0 tx_full=0 rx_drops=0 tx_drops=0 bad_leases=0 socket_drops=0"
-        ) in baseline, baseline
-        start = len(m.output)
-        output = run(m, "linux /bin/sh /opt/lkl/igb.sh", timeout=300)
-        assert "linux: /bin/sh exit=0 " in output and "lkl-net: FAIL" not in output, output
-        assert RESTRICTED_DHCP_LEASE_LINE in m.output[start:]
-        assert f"{digest}  /tmp/payload.bin" in output.splitlines(), output
-        records = net.services_log.read_text()
-        assert re.search(r'service=http .*"GET /payload\.bin HTTP/1\.[01]" 200 ', records), records
-        _igb_live(output, before, baseline)
-        drops = re.findall(
-            r"^lkl-net: drops from=(\w+) short=\d+ oversize=\d+ vlan=\d+ eapol=\d+ "
-            r"outgoing=\d+ truncated=\d+ control=\d+ missing_aux=\d+ bad_aux=\d+$",
-            output,
-            re.MULTILINE,
-        )
-        assert drops == ["tap", "igb"], output
-        assert output.count("lkl-net: joined=2 halted=1") == 1
-        assert output.splitlines()[-3:-1] == ["lkl-net: joined=2 halted=1", "pump_exit=0"], output
-        _idle(m, before, nic)
+        _igb_pass(m, net, "payload.bin", *_igb_start_state(m))
+
+
+def test_igb_passthrough_network_kill_and_reuse(boot, tmp_path, artifacts, lkl_disk):
+    """Kill a busy pump, wait for release, then prove fresh DHCP, RX and TX in the same boot."""
+    from lumen_harness.netfix import NetFixture
+
+    with NetFixture(apk_repository=False, artifacts=artifacts) as net:
+        m = _igb_guest(boot, tmp_path, lkl_disk, net)
+        after = _igb_pass(m, net, "first.bin", *_igb_start_state(m), kill=True)
+        down = run(m, "linux /bin/cat /proc/lumen/net")
+        assert "tap attached=0 " in down and "link=down " in down, down
+        assert "mode=dhcp address=none router none dns none lease=none server=none " in down, down
+        assert "rx_depth=0 tx_depth=0 " in down, down
+        assert _tap_counter(down, "generation") > 0, down
+        _igb_pass(m, net, "second.bin", after, down)
 
 
 def _sample(output: str, bdf: str = PASSTHROUGH_BDF) -> dict[str, str]:
