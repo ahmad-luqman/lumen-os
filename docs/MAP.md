@@ -3260,6 +3260,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/scenarios/test_lkl.py` fails on missing or stale inputs in that job
   and skips them for optional runs. `tests/harness/test_lkl_lock.py` exercises
   both modes, the fetch CLI and source archive checks offline.
+- For #744 (T0), `tools/lkl/config.fragment` selects built-in Ethernet,
+  Intel igb and packet sockets with their prerequisites. `build.sh` checks
+  each setting in the merged `.config`. In `tests/harness/test_lkl_lock.py`,
+  `test_lkl_network_config` checks the network and PCI settings in a fixture
+  and in the pinned archive's `source/kernel.config` when present. The LKL
+  release job requires the archive.
 
 ### VFIO no-IOMMU descriptions and interrupts (#735, X3b)
 

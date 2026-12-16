@@ -12,3 +12,19 @@ tests = ["scenario:test_lkl::test_lkl_boot_and_disk"]
 name = "LKL PCI DMA bounds and mapping errors under KUnit (#732)"
 milestone = "M12"
 tests = ["scenario:test_lkl::test_lkl_pci_kunit"]
+
+[[feature]]
+name = "LKL built-in Ethernet, igb and packet sockets (#744)"
+milestone = "M12"
+tests = [
+    "harness:test_lkl_lock::test_lkl_network_config",
+    "harness:test_lkl_lock::test_lkl_network_config_rejects_incomplete_fragment",
+    "harness:test_lkl_lock::test_lkl_network_config_rejects_wrong_release_sha",
+    "harness:test_lkl_lock::test_lkl_network_config_checks_merged_release[*]",
+    "harness:test_lkl_lock::test_lkl_network_config_requires_release[*]",
+    "harness:test_lkl_lock::test_lkl_network_config_skips_missing_optional_release",
+    "harness:test_lkl_lock::test_lkl_network_config_requires_builtin[*]",
+    "harness:test_lkl_lock::test_lkl_network_config_requires_verified_archive",
+    "scenario:test_lkl::test_lkl_boot_and_disk",
+    "scenario:test_lkl::test_lkl_pci_kunit",
+]

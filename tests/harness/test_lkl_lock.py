@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from lumen_harness import REPO_ROOT
+from lumen_harness import BUILD_DIR, REPO_ROOT
 from test_ci_config import ci_step
 
 TOOLS = REPO_ROOT / "tools"
@@ -203,6 +203,170 @@ def put(archive, name, body):
     info = tarfile.TarInfo(name)
     info.size = len(body)
     archive.addfile(info, io.BytesIO(body))
+
+
+NETWORK_CONFIG = {
+    "CONFIG_NET=y",
+    "CONFIG_NETDEVICES=y",
+    "CONFIG_ETHERNET=y",
+    "CONFIG_NET_VENDOR_INTEL=y",
+    "CONFIG_IGB=y",
+    "CONFIG_PACKET=y",
+    "CONFIG_PCI=y",
+    "CONFIG_PCI_MSI=y",
+    "CONFIG_LKL_PCI_KUNIT_TEST=y",
+}
+
+
+def check_network_config(path, expected):
+    with path.open("rb") as data:
+        assert hashlib.file_digest(data, "sha256").hexdigest() == expected, "LKL sha256 mismatch"
+        data.seek(0)
+        with tarfile.open(fileobj=data, mode="r|gz") as archive:
+            for member in archive:
+                if member.name == "source/kernel.config":
+                    assert member.isfile(), member.name
+                    with archive.extractfile(member) as config:
+                        lines = config.read().decode().splitlines()
+                    for setting in NETWORK_CONFIG:
+                        key = setting.removesuffix("=y")
+                        assignments = [
+                            line
+                            for line in lines
+                            if line.startswith(f"{key}=") or line == f"# {key} is not set"
+                        ]
+                        assert assignments == [setting], (
+                            f"{member.name} requires exactly one {setting}"
+                        )
+                    return
+    pytest.fail("missing source/kernel.config")
+
+
+def check_fragment_and_release(tmp_path, build_dir, fragment):
+    # build.sh checks every configuration setting in the fragment against the merged .config.
+    fixture = tmp_path / "lkl.tar.gz"
+    with tarfile.open(fixture, "w:gz") as archive:
+        put(archive, "source/kernel.config", fragment)
+    check_network_config(fixture, digest(fixture.read_bytes()))
+    check_release(build_dir)
+
+
+def check_release(build_dir):
+    inputs, expected = lock.load()
+    path = build_dir / "lkl" / lock.tag(inputs) / "lkl.tar.gz"
+    required = (
+        os.environ.get("GITHUB_WORKFLOW") == "LKL" or os.environ.get("LUMEN_LKL_REQUIRED") == "1"
+    )
+    if required or path.is_file():
+        check_network_config(path, expected)
+
+
+EXPECTED_NETWORK_CONFIG = [
+    "CONFIG_NET=y",
+    "CONFIG_NETDEVICES=y",
+    "CONFIG_ETHERNET=y",
+    "CONFIG_NET_VENDOR_INTEL=y",
+    "CONFIG_IGB=y",
+    "CONFIG_PACKET=y",
+    "CONFIG_PCI=y",
+    "CONFIG_PCI_MSI=y",
+    "CONFIG_LKL_PCI_KUNIT_TEST=y",
+]
+
+
+def test_lkl_network_config(tmp_path):
+    assert NETWORK_CONFIG == set(EXPECTED_NETWORK_CONFIG)
+    check_fragment_and_release(tmp_path, BUILD_DIR, (TOOLS / "lkl/config.fragment").read_bytes())
+
+
+@pytest.fixture
+def network_build_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMEN_LKL_REQUIRED", raising=False)
+    monkeypatch.delenv("GITHUB_WORKFLOW", raising=False)
+    return tmp_path / "build"
+
+
+def test_lkl_network_config_rejects_incomplete_fragment(tmp_path, network_build_dir):
+    fragment = (TOOLS / "lkl/config.fragment").read_bytes().replace(b"CONFIG_PACKET=y\n", b"")
+    with pytest.raises(AssertionError, match="CONFIG_PACKET=y"):
+        check_fragment_and_release(tmp_path, network_build_dir, fragment)
+
+
+def test_lkl_network_config_rejects_wrong_release_sha(tmp_path, network_build_dir):
+    inputs, _ = lock.load()
+    path = network_build_dir / "lkl" / lock.tag(inputs) / "lkl.tar.gz"
+    path.parent.mkdir(parents=True)
+    config = "\n".join(EXPECTED_NETWORK_CONFIG).encode()
+    with tarfile.open(path, "w:gz") as archive:
+        put(archive, "source/kernel.config", config)
+    with pytest.raises(AssertionError, match="sha256 mismatch"):
+        check_fragment_and_release(tmp_path, network_build_dir, config)
+
+
+REQUIRED_RELEASE_FLAGS = [("LUMEN_LKL_REQUIRED", "1"), ("GITHUB_WORKFLOW", "LKL")]
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"), [pytest.param(None, None, id="optional"), *REQUIRED_RELEASE_FLAGS]
+)
+def test_lkl_network_config_checks_merged_release(network_build_dir, monkeypatch, flag, value):
+    if flag is not None:
+        monkeypatch.setenv(flag, value)
+    inputs, _ = lock.load()
+    path = network_build_dir / "lkl" / lock.tag(inputs) / "lkl.tar.gz"
+    path.parent.mkdir(parents=True)
+    fragment = "\n".join(EXPECTED_NETWORK_CONFIG).encode()
+    merged = fragment.replace(b"CONFIG_IGB=y", b"CONFIG_IGB=m")
+    with tarfile.open(path, "w:gz") as archive:
+        put(archive, "source/tools/lkl/config.fragment", fragment)
+        put(archive, "source/kernel.config", merged)
+    expected = digest(path.read_bytes())
+    monkeypatch.setattr(lock, "load", lambda: (inputs, expected))
+    with pytest.raises(AssertionError, match="CONFIG_IGB=y"):
+        check_release(network_build_dir)
+
+
+@pytest.mark.parametrize(("flag", "value"), REQUIRED_RELEASE_FLAGS)
+def test_lkl_network_config_requires_release(network_build_dir, monkeypatch, flag, value):
+    monkeypatch.setenv(flag, value)
+    with pytest.raises(FileNotFoundError, match=r"lkl\.tar\.gz"):
+        check_release(network_build_dir)
+
+
+def test_lkl_network_config_skips_missing_optional_release(network_build_dir):
+    check_release(network_build_dir)
+
+
+@pytest.mark.parametrize("setting", EXPECTED_NETWORK_CONFIG)
+def test_lkl_network_config_requires_builtin(tmp_path, setting):
+    path = tmp_path / "lkl.tar.gz"
+    key = setting.removesuffix("=y")
+    disabled = f"# {key} is not set"
+    for replacement in (
+        "",
+        disabled,
+        f"{key}=m",
+        f"{setting}\n{disabled}",
+        f"{setting}\n{key}=m",
+        f"{setting}\n{setting}",
+    ):
+        lines = [replacement if line == setting else line for line in EXPECTED_NETWORK_CONFIG]
+        with tarfile.open(path, "w:gz") as archive:
+            put(archive, "source/kernel.config", "\n".join(lines).encode())
+        with pytest.raises(AssertionError, match=setting):
+            check_network_config(path, digest(path.read_bytes()))
+
+
+def test_lkl_network_config_requires_verified_archive(tmp_path):
+    path = tmp_path / "lkl.tar.gz"
+    with tarfile.open(path, "w:gz") as archive:
+        put(
+            archive, "source/tools/lkl/config.fragment", "\n".join(EXPECTED_NETWORK_CONFIG).encode()
+        )
+    with pytest.raises(AssertionError, match="sha256 mismatch"):
+        check_network_config(path, digest(b"wrong"))
+    with pytest.raises(pytest.fail.Exception, match="missing source/kernel.config"):
+        check_network_config(path, digest(path.read_bytes()))
 
 
 @pytest.fixture
