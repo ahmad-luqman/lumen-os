@@ -369,8 +369,12 @@ impl<D: NetDevice> Stack<D> {
             }
             allow = self.poll_dhcp(now, len, round);
         }
-        if allow && !self.dhcp_only {
-            self.poll_iface_egress(1, now);
+        if !self.dhcp_only {
+            // A rejected renewal schedules another round. Defer orphan
+            // cleanup with egress so expired TCP sockets can send their RST.
+            if allow {
+                self.poll_iface_egress(1, now);
+            }
         } else {
             if allow {
                 self.eth.as_mut().unwrap().poll_client_set(

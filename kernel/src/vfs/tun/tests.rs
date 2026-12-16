@@ -162,7 +162,31 @@ fn positional_io() -> TestResult {
     })
 }
 
+fn nested_retry_after_inner_poll() -> TestResult {
+    run(|fd| {
+        kassert_eq!(attach(fd), 0);
+        queue(fd, 42, 64);
+        let inner = watch(fd, READ);
+        let outer = watch(inner, PollMask::IN);
+        let held = file(inner);
+        let ep = held.epoll().unwrap();
+        ep.fail_next_scan_reserve();
+        kassert_eq!(wait(outer, 0), 0);
+        kassert!(ep.recheck_step().is_some());
+        kassert_eq!(poll(inner, 0), 1);
+        kassert!(ep.recheck_step().is_none());
+        kassert_eq!(wait(outer, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
+        kassert_eq!(wait(outer, 0), 0);
+        kassert_eq!(poll(inner, 0), 1);
+        close(outer);
+        close(inner);
+        Ok(())
+    })
+}
+
 pub(super) fn io_and_poll() -> TestResult {
+    nested_retry_after_inner_poll()?;
     positional_io()?;
     direction_wakes()?;
     run(|fd| {
@@ -398,6 +422,7 @@ pub(super) fn waiters(last: bool) -> TestResult {
         duplicate_terminal(false)?;
         duplicate_terminal(true)?;
     } else {
+        sandboxed_epoll_ctl_order()?;
         sandbox_only()?;
     }
     enum Change {
@@ -518,6 +543,23 @@ fn pair() -> [(u32, u64); 2] {
     let mut events = [event(), crate::linux::epoll::decode_event(&bytes(EVENT + 12))];
     events.sort_unstable_by_key(|e| e.1);
     events
+}
+
+fn sandboxed_epoll_ctl_order() -> TestResult {
+    run(|fd| {
+        kassert_eq!(attach(fd), 0);
+        kassert_eq!(call(__NR_pipe, BUF, 0, 0), 0);
+        let pipe = u32::from_ne_bytes(bytes(BUF)) as u64;
+        let writer = u32::from_ne_bytes(bytes(BUF + 4)) as u64;
+        put(EVENT, &crate::linux::epoll::encode_event(lumen_epoll::EPOLLIN, 97));
+        process::current_process().set_sandboxed();
+        let results = [lumen_epoll::EPOLL_CTL_ADD, lumen_epoll::EPOLL_CTL_MOD]
+            .map(|op| syscall(__NR_epoll_ctl, [pipe, op.into(), fd, EVENT, 0, 0]));
+        close(pipe);
+        close(writer);
+        kassert_eq!(results, [neg(errno::EPERM); 2]);
+        Ok(())
+    })
 }
 
 fn sandbox_only() -> TestResult {

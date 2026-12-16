@@ -268,6 +268,31 @@ fn tap_link_cycle_preserves_sockets() {
     }
 }
 #[test]
+fn tap_rejected_renewal_preserves_fin_wait2_reset() {
+    let (mut s, mut peer) = dhcp();
+    let x = acquire(&mut s, &mut peer, 0, GOOD);
+    let mut t = 4;
+    let (mut other, c, child) = connected(&mut s, peer, &mut t);
+    s.set_opt(c, NetOpt::Linger2(3), at(t)).unwrap();
+    s.shutdown(c, Shut::Wr, at(t)).unwrap();
+    wire_steps(&mut s, &mut other, &mut t, 20);
+    assert_eq!(s.tcp_info(c).unwrap().state, TcpiState::FinWait2);
+    assert_eq!(other.tcp_info(child).unwrap().state, TcpiState::CloseWait);
+    s.close(c, false, at(t));
+
+    t += 3000;
+    reply(other.device_mut().unwrap(), x, 5, Ack { router: Some(ip(GOOD.host)), ..GOOD });
+    let round = s.poll_round(at(t));
+    assert_eq!(s.bad_leases(), 1);
+    assert_eq!(s.lease_expiry(), Some(at(60002)));
+    assert!(round.more);
+    empty(other.device_mut().unwrap());
+    t += 1;
+    wire_steps(&mut s, &mut other, &mut t, 1);
+    assert_eq!(other.take_error(child), Some(NetError::Pipe));
+    assert_eq!(s.socket_count(), 0);
+}
+#[test]
 fn tap_bad_renewal_expiry() {
     for mode in 0..4 {
         let (mut s, mut peer) = dhcp();
