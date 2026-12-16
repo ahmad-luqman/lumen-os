@@ -33,6 +33,7 @@
 extern int lkl_vfio_noiommu_setup(unsigned int group, const char *bdf, size_t mem);
 extern void lkl_vfio_release_ram(void);
 extern int lkl_vfio_irqs(int *type, int *irqs, int capacity);
+extern int lkl_vfio_msix_error(const char **operation);
 extern int lkl_vfio_stop_error(const char **operation);
 extern int lkl_vfio_test_bind(int errors);
 extern void lkl_vfio_test_fail_poll(void);
@@ -87,12 +88,13 @@ struct pump {
 
 enum scenario {
 	REAL, INIT_FAIL, SETUP_FAIL, START_FAIL, IPV6_FAIL, EARLY_ADDRESS, LATE_ADDRESS,
-	MSI_FALLBACK, MISSING_IRQ, SET_FAIL, GET_FAIL, MISSING_NAME, STILL_ACTIVE, FRAMES,
-	SHORT_WRITE, READ_FAIL, WRITE_FAIL, BUSY, DISCARD, INTERRUPTED, HALT_FAIL, STOP_FAIL, VFIO_FAIL
+	MSI_FALLBACK, MISSING_IRQ, REBOUND_IRQ, SET_FAIL, GET_FAIL, MISSING_NAME, STILL_ACTIVE, FRAMES,
+	SHORT_WRITE, READ_FAIL, WRITE_FAIL, BUSY, DISCARD, INTERRUPTED, HALT_FAIL, STOP_FAIL,
+	CHANGED_IRQ, VFIO_FAIL, MSIX_ALLOC_FAIL, CARRIER_FAIL
 };
 
 struct stream {
-	int reads, writes, outputs, polls;
+	int reads, writes, outputs, polls, lkl_polls;
 	atomic_bool ready;
 };
 
@@ -101,15 +103,16 @@ struct script {
 	int inject;
 	char trace[32];
 	int step, checks, joined, handshakes, up_checks, success, vfio_error;
-	int writable_polls, live_error;
-	const char *operation;
+	int writable_polls, live_error, startup_error, carrier_reads, socket_error;
+	const char *operation, *startup_step;
+	char report[512];
 	struct stream stream[2];
 	atomic_bool mismatch;
 };
 
 static sigset_t signals;
 static int scripted_io(struct worker *, enum end, bool, struct frame *, int, int);
-static void scripted_poll(struct worker *, enum end, const struct pollfd *);
+static void scripted_poll(struct worker *, enum end, int, short, int, short);
 static int scripted_ethtool(struct script *, void *);
 
 static int failure(struct pump *p, const char *op, int err)
@@ -126,6 +129,32 @@ static int host(int result)
 	return result < 0 ? -errno : result;
 }
 
+enum { TEST_NETLINK_FD = -2 };
+
+/* The carrier wait has no data fd. Release the MSI thread while the
+ * link is still down, before the watchdog can report it up.
+ */
+static lkl_long_t scripted_lkl_poll(struct lkl_pollfd *fds, int count, int timeout)
+{
+	if (count != 2 || timeout <= 0)
+		return -EINVAL;
+	if (fds[0].fd == -1) {
+		lkl_vfio_test_fail_poll();
+		return 0;
+	}
+	if (fds[0].fd == TEST_NETLINK_FD) {
+		fds[0].revents = POLLERR;
+		return 1;
+	}
+	struct pollfd host_fds[] = {
+		{fds[0].fd, fds[0].events, 0}, {fds[1].fd, fds[1].events, 0}
+	};
+	int n = host(poll(host_fds, count, timeout));
+	fds[0].revents = host_fds[0].revents;
+	fds[1].revents = host_fds[1].revents;
+	return n;
+}
+
 static int wait_fd(struct pump *p, enum end end, int fd, short events, int timeout,
 		   struct worker *worker)
 {
@@ -140,16 +169,26 @@ static int wait_fd(struct pump *p, enum end end, int fd, short events, int timeo
 
 		if (p->stop)
 			return -ECANCELED;
-		if (end == TAP || p->test) {
+		if (end == TAP) {
 			struct pollfd fds[] = { {fd, events, 0}, {stop, POLLIN, 0} };
 			if (p->test && worker)
-				scripted_poll(worker, end, fds);
+				scripted_poll(worker, end, fds[0].fd, fds[0].events,
+					      fds[1].fd, fds[1].events);
 			n = host(poll(fds, 2, interval));
 			ready = fds[0].revents;
 			stopped = fds[1].revents;
 		} else {
 			struct lkl_pollfd fds[] = { {fd, events, 0}, {stop, LKL_POLLIN, 0} };
-			n = lkl_sys_poll(fds, 2, interval);
+			lkl_long_t (*poll_fn)(struct lkl_pollfd *, int, int) =
+				p->test ? scripted_lkl_poll : lkl_sys_poll;
+			if (p->test && worker) {
+				p->test->stream[worker->input].lkl_polls++;
+				scripted_poll(worker, end, fds[0].fd, fds[0].events,
+					      fds[1].fd, fds[1].events);
+			}
+			n = poll_fn(fds, 2, interval);
+			if (p->test && n == -EINVAL)
+				p->test->mismatch = true;
 			ready = fds[0].revents;
 			stopped = fds[1].revents;
 		}
@@ -161,6 +200,18 @@ static int wait_fd(struct pump *p, enum end end, int fd, short events, int timeo
 			continue;
 		if (n <= 0)
 			return n;
+		if (end == PACKET && (ready & POLLERR)) {
+			int error = 0, len = sizeof(error);
+			if (p->test)
+				error = p->test->socket_error;
+			else {
+				int err = lkl_sys_getsockopt(fd, SOL_SOCKET, SO_ERROR,
+							     (char *)&error, &len);
+				if (err)
+					return err;
+			}
+			return len == sizeof(error) && error > 0 ? -error : -EIO;
+		}
 		if (!(ready & events))
 			return -EIO;
 		if (p->test && !worker && end == TAP && fd == p->fd[TAP] && events == POLLOUT)
@@ -543,21 +594,41 @@ static int configure(struct pump *p, int fd)
 	return lkl_sys_ioctl(fd, LKL_SIOCSIFFLAGS, (lkl_ulong_t)&ifr);
 }
 
-static int read_irqs(struct pump *p)
+static int startup_backend_error(const char **step)
+{
+	int err = lkl_vfio_stop_error(NULL);
+	if (err)
+		*step = NULL; /* Cleanup reports the saved operation and errno once. */
+	return -err;
+}
+
+static int read_irqs(struct pump *p, const char **step)
 {
 	int count, type, irq[QUEUES];
 
-	if (p->test && p->test->scenario != VFIO_FAIL) {
+	if (p->test && p->test->scenario != VFIO_FAIL && p->test->scenario != CARRIER_FAIL) {
 		count = QUEUES;
-		type = p->test->scenario == MSI_FALLBACK ? LKL_PCI_IRQ_MSI : LKL_PCI_IRQ_MSIX;
+		type = p->test->scenario == MSI_FALLBACK || p->test->scenario == MSIX_ALLOC_FAIL ?
+		       LKL_PCI_IRQ_MSI : LKL_PCI_IRQ_MSIX;
 		irq[0] = 10;
 		irq[1] = 11;
 		irq[2] = p->test->scenario == MISSING_IRQ ? 0 : 12;
+		if ((p->test->scenario == REBOUND_IRQ && p->test->checks == 2) ||
+		    (p->test->scenario == CHANGED_IRQ && p->test->joined == 2))
+			irq[2] = 99;
 	} else {
 		count = lkl_vfio_irqs(&type, irq, QUEUES);
 	}
-	if (count != QUEUES || type != LKL_PCI_IRQ_MSIX)
-		return -ENODEV;
+	/* The thread saves a poll failure before marking itself done. */
+	if (step) {
+		int err = startup_backend_error(step);
+		if (err)
+			return err;
+	}
+	if (count != QUEUES || type != LKL_PCI_IRQ_MSIX) {
+		int err = lkl_vfio_msix_error(step);
+		return err ? -err : -ENODEV;
+	}
 	for (int i = 0; i < QUEUES; i++) {
 		if (irq[i] <= 0 || (p->nic.irq[i] && irq[i] != p->nic.irq[i]))
 			return -ENODEV;
@@ -587,12 +658,22 @@ static int bind_packet(struct pump *p)
 	return lkl_sys_bind(fd, (struct lkl_sockaddr *)&addr, sizeof(addr));
 }
 
-static int carrier(struct pump *p)
+static int carrier(struct pump *p, const char **step)
 {
 	char path[96], value[32];
 	snprintf(path, sizeof(path), "/sysfs/class/net/%s/operstate", p->nic.name);
 	for (;;) {
-		int err = read_value(path, value, sizeof(value));
+		int err = startup_backend_error(step);
+		if (err)
+			return err;
+		if (p->test) {
+			struct script *t = p->test;
+			bool down = t->scenario == CARRIER_FAIL && !t->inject && !t->carrier_reads;
+			t->carrier_reads++;
+			strcpy(value, down ? "down" : "up");
+		} else {
+			err = read_value(path, value, sizeof(value));
+		}
 		if (err || !strcmp(value, "up"))
 			return err;
 		err = wait_fd(p, PACKET, -1, 0, 100, NULL);
@@ -698,21 +779,33 @@ static int startup(struct pump *p)
 	STEP("addresses after up", no_addresses(p));
 	if (p->test && p->test->scenario == VFIO_FAIL)
 		STEP("test binding", lkl_vfio_test_bind(p->test->inject));
-	STEP("MSI-X", read_irqs(p));
-	if (!p->test) {
+	if (p->test && p->test->scenario == MSIX_ALLOC_FAIL)
+		STEP("test allocation", lkl_vfio_test_bind(16));
+	if (p->test && p->test->scenario == CARRIER_FAIL)
+		STEP("test binding", lkl_vfio_test_bind(4));
+	STEP("MSI-X", read_irqs(p, &step));
+	if (!p->test)
 		STEP("packet", bind_packet(p));
-		STEP("carrier", carrier(p));
-	}
+	STEP("carrier", carrier(p, &step));
 	STEP("addresses after carrier", no_addresses(p));
 	STEP("aggregation readback", features(p, fd, true));
 	if (!p->test) {
 		int closed = lkl_sys_close(fd);
 		STEP("control close", closed);
 		STEP("TAP", open_tap(p));
+	} else if (!err && p->test->scenario == CARRIER_FAIL && p->test->inject) {
+		lkl_vfio_test_fail_poll();
 	}
+	STEP("live MSI-X", read_irqs(p, &step));
 	STEP("handshake", handshake(p));
 	STEP("TAP up", wait_tap(p));
 #undef STEP
+	if (p->test) {
+		p->test->startup_error = err;
+		p->test->startup_step = step;
+	}
+	if (!step)
+		return -1;
 	return err ? failure(p, step, err) : 0;
 }
 
@@ -890,15 +983,22 @@ static void cleanup_fds(struct pump *p)
 
 static void report(struct pump *p)
 {
-	if (p->test) {
-		p->test->success++;
+	FILE *out = p->test ? fmemopen(p->test->report, sizeof(p->test->report), "w") : stdout;
+	if (!out) {
+		failure(p, "drop report", -errno);
 		return;
 	}
 	for (int i = TAP; i <= PACKET; i++) {
-		printf("lkl-net: drops from=%s", i == TAP ? "tap" : "igb");
+		fprintf(out, "lkl-net: drops from=%s", i == TAP ? "tap" : "igb");
 		for (int j = 0; j < REASONS; j++)
-			printf(" %s=%llu", reasons[j], (unsigned long long)p->workers[i].drops[j]);
-		putchar('\n');
+			fprintf(out, " %s=%llu", reasons[j], (unsigned long long)p->workers[i].drops[j]);
+		fputc('\n', out);
+	}
+	if (p->test) {
+		if (fclose(out))
+			p->test->mismatch = true;
+		p->test->success++;
+		return;
 	}
 	if (ferror(stdout) || puts("lkl-net: joined=2 halted=1") == EOF || fflush(stdout))
 		failure(p, "stdout", -EIO);
@@ -911,6 +1011,25 @@ static int record(struct script *t, char step, enum scenario fails)
 {
 	t->trace[t->step++] = step;
 	return t->scenario == fails ? -EIO : 0;
+}
+
+static int raise_memlock(void)
+{
+	struct rlimit limit;
+	rlim_t needed = RAM_MIB << 20;
+
+	if (getrlimit(RLIMIT_MEMLOCK, &limit))
+		return -errno;
+	/* Type1 pins guest RAM. CAP_IPC_LOCK can still permit the mapping
+	 * when the hard limit is smaller than RAM.
+	 */
+	if (needed > limit.rlim_max)
+		needed = limit.rlim_max;
+	if (limit.rlim_cur < needed) {
+		limit.rlim_cur = needed;
+		return host(setrlimit(RLIMIT_MEMLOCK, &limit));
+	}
+	return 0;
 }
 
 static int run_pump(struct pump *p, const char *bdf, bool noiommu)
@@ -931,9 +1050,11 @@ static int run_pump(struct pump *p, const char *bdf, bool noiommu)
 			goto cleanup;
 		}
 	} else {
-		struct rlimit limit = { RLIM_INFINITY, RLIM_INFINITY };
-		/* VFIO type1 pins guest RAM. A sufficient existing limit also works. */
-		setrlimit(RLIMIT_MEMLOCK, &limit);
+		err = raise_memlock();
+		if (err) {
+			failure(p, "RLIMIT_MEMLOCK", err);
+			goto cleanup;
+		}
 	}
 	err = t ? record(t, 'S', START_FAIL) :
 	      lkl_start_kernel("mem=%dM ip=off lkl_pci=vfio%s%s", RAM_MIB,
@@ -964,7 +1085,7 @@ static int run_pump(struct pump *p, const char *bdf, bool noiommu)
 	 * three indices and IRQs still match before closing either endpoint.
 	 */
 	if (joined == 2 && !p->failed) {
-		err = read_irqs(p);
+		err = read_irqs(p, NULL);
 		if (t)
 			t->live_error = err;
 		if (err)
@@ -972,7 +1093,7 @@ static int run_pump(struct pump *p, const char *bdf, bool noiommu)
 	}
 halt:
 	cleanup_fds(p);
-	if (t && t->scenario == VFIO_FAIL && lkl_vfio_test_stop())
+	if (t && (t->scenario == VFIO_FAIL || t->scenario == CARRIER_FAIL) && lkl_vfio_test_stop())
 		t->mismatch = true;
 	err = t ? record(t, 'H', HALT_FAIL) : lkl_sys_halt();
 	if (err)
@@ -1047,7 +1168,8 @@ static int scripted_ethtool(struct script *t, void *cmd)
 
 enum sample {
 	MINIMUM, RUNT, LARGE, PAE, DOT1Q, DOT1AD, Q_PAE, AD_PAE, MAXIMUM,
-	STRIPPED, CUT, CUT_CONTROL, ABSENT, MALFORMED, WRONG_LENGTH, WRONG_SNAPLEN, ECHO, SAMPLES
+	STRIPPED, CUT, CUT_CONTROL, ABSENT, MALFORMED, WRONG_LEVEL, WRONG_TYPE,
+	WRONG_CONTROL_LENGTH, WRONG_LENGTH, WRONG_SNAPLEN, ECHO, SAMPLES
 };
 
 static void ordinary(uint8_t *data, enum end input, int n)
@@ -1094,6 +1216,9 @@ static int sample_frame(struct frame *f, enum end input, enum sample sample)
 	case CUT_CONTROL: f->msg.msg_flags = MSG_CTRUNC; break;
 	case ABSENT: f->msg.msg_controllen = 0; break;
 	case MALFORMED: c->cmsg_len--; break;
+	case WRONG_LEVEL: c->cmsg_level = SOL_SOCKET; break;
+	case WRONG_TYPE: c->cmsg_type = 0; break;
+	case WRONG_CONTROL_LENGTH: f->msg.msg_controllen--; break;
 	case WRONG_LENGTH: aux.tp_len++; break;
 	case WRONG_SNAPLEN: aux.tp_snaplen--; break;
 	case ECHO: f->from.sll_pkttype = PACKET_OUTGOING; break;
@@ -1113,7 +1238,8 @@ static void boundary(struct worker *w)
 		request_stop(w->pump, SIGINT);
 }
 
-static void scripted_poll(struct worker *w, enum end end, const struct pollfd *fds)
+static void scripted_poll(struct worker *w, enum end end, int fd, short events,
+			  int stop_fd, short stop_events)
 {
 	struct pump *p = w->pump;
 	struct script *t = p->test;
@@ -1121,9 +1247,8 @@ static void scripted_poll(struct worker *w, enum end end, const struct pollfd *f
 	bool output = t->scenario == FRAMES && s->polls == 1;
 	enum end expected = output ? 1 - w->input : w->input;
 
-	if (end != expected || fds[0].fd != p->fd[expected] ||
-	    fds[0].events != (output ? POLLOUT : POLLIN) ||
-	    fds[1].fd != p->stop_fd[expected] || fds[1].events != POLLIN)
+	if (end != expected || fd != p->fd[expected] || events != (output ? POLLOUT : POLLIN) ||
+	    stop_fd != p->stop_fd[expected] || stop_events != POLLIN)
 		t->mismatch = true;
 	s->polls++;
 	if (t->scenario == STOP_FAIL)
@@ -1220,23 +1345,42 @@ static int check_run(enum scenario scenario, int inject)
 	CHECK(!t.mismatch);
 	CHECK(!strcmp(t.trace, scenario == INIT_FAIL ? "I" : scenario == SETUP_FAIL ? "IVC" :
 		      scenario == START_FAIL ? "IVSC" : "IVSHC"));
-	if (scenario < FRAMES) {
+	if (scenario == CARRIER_FAIL) {
+		CHECK(t.carrier_reads == 1 && t.checks == 1 + inject);
+		CHECK(t.startup_error == -EINVAL);
+		CHECK(t.vfio_error == EINVAL && !strcmp(t.operation, "MSI poll"));
+	}
+	if (scenario == MSIX_ALLOC_FAIL)
+		CHECK(!t.vfio_error && t.startup_error == -ENOMEM &&
+		      t.startup_step && !strcmp(t.startup_step, "MSI-X poll allocation"));
+	if (scenario == REBOUND_IRQ)
+		CHECK(t.checks == 2 && t.startup_error == -ENODEV);
+	if (scenario < FRAMES || scenario == CARRIER_FAIL || scenario == MSIX_ALLOC_FAIL) {
 		CHECK(!t.handshakes && !t.joined);
 		return 0;
 	}
 	CHECK(t.handshakes == 1 && t.checks == 2 && t.up_checks == 2 && t.joined == 2);
+	if (scenario == CHANGED_IRQ)
+		CHECK(t.live_error == -ENODEV);
+	if (scenario == FRAMES)
+		CHECK(!strcmp(t.report,
+			"lkl-net: drops from=tap short=1 oversize=1 vlan=4 eapol=1 outgoing=0 "
+			"truncated=0 control=0 missing_aux=0 bad_aux=0\n"
+			"lkl-net: drops from=igb short=1 oversize=1 vlan=5 eapol=1 outgoing=1 "
+			"truncated=1 control=1 missing_aux=1 bad_aux=6\n"));
 	for (int i = TAP; i <= PACKET; i++) {
 		struct stream *s = &t.stream[i];
 		uint64_t *drops = p.workers[i].drops;
 		if (scenario == FRAMES) {
 			const uint64_t expected[2][REASONS] = {
 				[TAP] = {1, 1, 4, 1, 0, 0, 0, 0, 0},
-				[PACKET] = {1, 1, 5, 1, 1, 1, 1, 1, 3},
+				[PACKET] = {1, 1, 5, 1, 1, 1, 1, 1, 6},
 			};
 			CHECK(s->polls == 2 && s->outputs == 2 && s->writes == 4);
 			CHECK(!memcmp(drops, expected[i], sizeof(expected[i])));
 		} else if (scenario == STOP_FAIL) {
 			CHECK(s->ready && s->polls && s->reads == 1 && !s->writes);
+			CHECK(s->lkl_polls == (i == PACKET ? s->polls : 0));
 		} else if (scenario == SHORT_WRITE || scenario == READ_FAIL || scenario == WRITE_FAIL) {
 			CHECK(s->reads == 1 && s->writes == (i == inject && scenario != READ_FAIL));
 			CHECK((s->polls > 0) == (i != inject));
@@ -1282,11 +1426,38 @@ static int check_dump_errors(void)
 	reply.hdr.nlmsg_flags = NLM_F_MULTI;
 	reply.error.error = -ENOMEM;
 	int done = address_reply(&reply.hdr, reply.hdr.nlmsg_len, 2);
+	reply.error.error = 0;
+	reply.hdr.nlmsg_flags |= NLM_F_DUMP_INTR;
+	int interrupted = address_reply(&reply.hdr, reply.hdr.nlmsg_len, 2);
+	reply.hdr.nlmsg_flags = NLM_F_MULTI;
 	reply.error.error = 1;
-	if (error != -ENOBUFS || truncated != -EIO || done != -ENOMEM ||
+	if (error != -ENOBUFS || truncated != -EIO || done != -ENOMEM || interrupted != -EIO ||
 	    address_reply(&reply.hdr, reply.hdr.nlmsg_len, 2) != -EIO) {
-		fprintf(stderr, "lkl-net: address dump error=%d truncated=%d done=%d\n",
-			error, truncated, done);
+		fprintf(stderr, "lkl-net: address dump error=%d truncated=%d done=%d interrupted=%d\n",
+			error, truncated, done, interrupted);
+		return 1;
+	}
+	struct script t = { .socket_error = ENOBUFS };
+	struct pump p = { .test = &t };
+	int pending = wait_fd(&p, PACKET, TEST_NETLINK_FD, POLLIN, -1, NULL);
+	if (pending != -ENOBUFS || t.mismatch) {
+		fprintf(stderr, "lkl-net: pending netlink error=%d\n", pending);
+		return 1;
+	}
+	return 0;
+}
+
+static int check_memlock(void)
+{
+	struct rlimit limit, raised;
+	if (getrlimit(RLIMIT_MEMLOCK, &limit))
+		return 1;
+	limit.rlim_cur = 0;
+	rlim_t expected = limit.rlim_max < (RAM_MIB << 20) ? limit.rlim_max : RAM_MIB << 20;
+	if (setrlimit(RLIMIT_MEMLOCK, &limit) || raise_memlock() ||
+	    getrlimit(RLIMIT_MEMLOCK, &raised) || raised.rlim_max != limit.rlim_max ||
+	    raised.rlim_cur != expected) {
+		fprintf(stderr, "lkl-net: memlock adjustment failed\n");
 		return 1;
 	}
 	return 0;
@@ -1294,13 +1465,13 @@ static int check_dump_errors(void)
 
 static int selftest(void)
 {
-	if (check_dump_errors())
+	if (check_dump_errors() || check_memlock())
 		return 1;
-	for (enum scenario s = INIT_FAIL; s <= VFIO_FAIL; s++) {
+	for (enum scenario s = INIT_FAIL; s <= CARRIER_FAIL; s++) {
 		int cases = s == STILL_ACTIVE ? COUNT(aggregation) :
 			    s == VFIO_FAIL ? 9 :
 			    (s >= SHORT_WRITE && s <= WRITE_FAIL) || s == INTERRUPTED ||
-			    s == STOP_FAIL ? 2 : 1;
+			    s == STOP_FAIL || s == CARRIER_FAIL ? 2 : 1;
 		for (int i = s == VFIO_FAIL; i < cases; i++)
 			if (check_run(s, i))
 				return 1;

@@ -235,6 +235,13 @@ def test_igb_passthrough_network(boot, tmp_path, artifacts, lkl_disk):
         records = net.services_log.read_text()
         assert re.search(r'service=http .*"GET /payload\.bin HTTP/1\.[01]" 200 ', records), records
         _igb_live(output, before, baseline)
+        drops = re.findall(
+            r"^lkl-net: drops from=(\w+) short=\d+ oversize=\d+ vlan=\d+ eapol=\d+ "
+            r"outgoing=\d+ truncated=\d+ control=\d+ missing_aux=\d+ bad_aux=\d+$",
+            output,
+            re.MULTILINE,
+        )
+        assert drops == ["tap", "igb"], output
         assert output.count("lkl-net: joined=2 halted=1") == 1
         assert output.splitlines()[-3:-1] == ["lkl-net: joined=2 halted=1", "pump_exit=0"], output
         _idle(m, before, nic)

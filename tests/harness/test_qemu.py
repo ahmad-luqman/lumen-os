@@ -1278,10 +1278,29 @@ def test_igb_model_replacement(monkeypatch):
     assert restored.passthrough_cmdline(None) is None
     assert replace(Devices(passthrough_igb=True), net_model="none") == Devices(net_model="none")
 
+    no_nic = replace(opts(net_model="igb"), net_model="none")
+    assert qemu_args(no_nic) == qemu_args(opts(net_model="none"))
+    assert "-netdev" not in qemu_args(replace(opts(net_model="igb"), net_model="virtio"))
+    with pytest.raises(ValueError, match="net_model=none"):
+        replace(opts(net_model="igb", net_forwards={}), net_model="none")
+
 
 def test_igb_options_memory(tmp_path, monkeypatch):
     monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
     assert dash_m(qemu_args(opts(net_model="igb"))) == ["1024M"]
+    plain = opts()
+    assert dash_m(qemu_args(plain)) == ["256M"]
+    igb = replace(plain, net_model="igb")
+    assert dash_m(qemu_args(igb)) == ["1024M"]
+    assert qemu_args(replace(igb, net_model="virtio")) == qemu_args(plain)
+    machine = Machine(Path("x.iso"), tmp_path, devices=Devices(net_model="igb"))
+    restored = replace(machine.options(Path("v.fd")), net_model="none")
+    assert dash_m(qemu_args(restored)) == ["256M"]
+    assert "-netdev" not in qemu_args(restored)
+    explicit = replace(opts(memory="256M", net_forwards={22: 10022}), net_model="igb")
+    args = qemu_args(explicit)
+    assert dash_m(args) == ["256M"]
+    assert "hostfwd=tcp:127.0.0.1:10022-:22" in args[args.index("-netdev") + 1]
     for size in ("256M", "768M"):
         assert dash_m(qemu_args(opts(net_model="igb", memory=size))) == [size]
         m = Machine(Path("x.iso"), tmp_path, devices=Devices(net_model="igb"), memory=size)

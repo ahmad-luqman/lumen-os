@@ -300,8 +300,8 @@ class QemuOptions:
     extra: list[str] = field(default_factory=list)
     # False disables isolation for the user backend (when net_forwards is set).
     net_restrict: bool = True
-    # Guest TCP port -> Unix socket via a fresh helper; requires net_forwards
-    # (an empty mapping enables networking without any host forwards).
+    # Guest TCP port -> Unix socket via a fresh helper. Set net_forwards
+    # (possibly empty) unless igb already enables networking.
     net_services: tuple[tuple[int, Path], ...] = ()
 
     blk_model: str = "virtio"
@@ -310,16 +310,13 @@ class QemuOptions:
 
     def __post_init__(self) -> None:
         _validate_device_models(self.blk_model, self.net_model, self.input_model)
-        self.memory = _guest_memory(self.memory, self.net_model, self.passthrough_image is not None)
         if self.net_model == "igb":
-            if self.net_forwards is None:
-                self.net_forwards = {}
             _validate_igb(self.blk_model, self.passthrough_image is not None, self.net_restrict)
         if self.net_model == "none" and (
             self.net_forwards is not None or self.net_services or not self.net_restrict
         ):
             raise ValueError("net_model=none conflicts with user networking")
-        if self.net_services and self.net_forwards is None:
+        if self.net_services and self.net_forwards is None and self.net_model != "igb":
             raise ValueError("net_services requires net_forwards (use {} for no host forwards)")
         if self.sound_wav and self.host_audio:
             raise ValueError("sound_wav and host_audio: one virtio-sound device, recorded or heard")
@@ -781,15 +778,14 @@ def _serial_args(o: QemuOptions) -> list[str]:
 
 
 def qemu_args(o: QemuOptions) -> list[str]:
-    # The guest's RAM is `o.memory`, QEMU's one `-m`: a second one in
-    # `extra` would win silently.
+    # Keep model defaults out of the stored options so replace() can change models.
     if any(sets_memory(a) for a in o.extra):
         raise ValueError("the guest's RAM goes in `memory`, not `-m` in extra args")
     args = [
         qemu_binary(),
         "-machine", "q35",
         "-accel", o.accel,
-        "-m", o.memory,
+        "-m", _guest_memory(o.memory, o.net_model, o.passthrough_image is not None),
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code()}",
         "-drive", f"if=pflash,format=raw,file={o.vars_file}",
         "-cdrom", str(o.iso),
@@ -880,7 +876,7 @@ class Machine:
         self.trace_interrupts = trace_interrupts
         # Appended to the command line, e.g. ["-smp", "2"].
         self.extra_args = list(extra_args)
-        self.memory = _guest_memory(memory, devices.net_model, devices.passthrough_nvme)
+        self.memory = memory
         # False: no serial port at all (`-serial none`: q35 then has no COM1),
         # so nothing from the guest arrives for expect() (QEMU's own messages
         # still do); drive it with the keyboard and read the screen through
@@ -1121,7 +1117,7 @@ class Machine:
             blk_readonly=d.blk_readonly,
             passthrough_image=self.passthrough_image if d.passthrough_nvme else None,
             snapstore_image=self.snapstore_image if d.snapstore is not None else None,
-            net_forwards=dict(self.forwards) if d.wants_net else None,
+            net_forwards=dict(self.forwards) if d.net or d.forward or d.services else None,
             share_dir=self.share_dir if d.share else None,
             extra=self.extra_args,
             net_restrict=d.restrict,
