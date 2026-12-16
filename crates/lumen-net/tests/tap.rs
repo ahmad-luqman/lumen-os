@@ -293,6 +293,55 @@ fn tap_rejected_renewal_preserves_fin_wait2_reset() {
     assert_eq!(s.socket_count(), 0);
 }
 #[test]
+fn tap_pause_clears_fin_wait2_reap_deferral() {
+    let (mut s, mut peer) = dhcp();
+    let old = acquire(&mut s, &mut peer, 0, GOOD);
+    let mut t = 4;
+    let (mut other, c, child) = connected(&mut s, peer, &mut t);
+    s.set_opt(c, NetOpt::Linger2(3), at(t)).unwrap();
+    s.shutdown(c, Shut::Wr, at(t)).unwrap();
+    wire_steps(&mut s, &mut other, &mut t, 20);
+    assert_eq!(s.tcp_info(c).unwrap().state, TcpiState::FinWait2);
+    assert_eq!(other.tcp_info(child).unwrap().state, TcpiState::CloseWait);
+    s.close(c, false, at(t));
+
+    t += 3000 - 10;
+    let peer = other.device_mut().unwrap();
+    let bad = Ack { router: Some(ip(GOOD.host)), ..GOOD };
+    reply(peer, old, 5, bad);
+    assert!(s.poll_round(at(t)).more);
+    assert_eq!(s.bad_leases(), 1);
+    s.pause_eth(at(t));
+    s.resume_eth(EthConfig::Dhcp, at(t), 888).unwrap();
+
+    // Predict the fresh DISCOVER without polling s before the orphan expires.
+    let (mut probe, mut wire) = dhcp();
+    probe.pause_eth(at(t));
+    probe.resume_eth(EthConfig::Dhcp, at(t), 888).unwrap();
+    t += 10;
+    let _ = probe.poll_round(at(t));
+    let new = outgoing(&mut wire, 1);
+    assert_ne!(new, old);
+    reply(peer, new, 2, GOOD);
+    reply(peer, new, 5, GOOD);
+    reply(peer, new, 5, bad);
+    assert!(s.poll_round(at(t)).more);
+    assert_eq!(outgoing(peer, 1), new);
+    assert_eq!(s.lease_expiry(), Some(at(t + 60000)));
+    assert_eq!(s.bad_leases(), 2);
+
+    // Resume cleared the neighbor cache. Let the peer resolve us before RST egress.
+    other.pause_eth(at(t));
+    other.resume_eth(fixed(10), at(t), 19).unwrap();
+    let u = bind_udp(&mut other, budget(), None, 5555, false);
+    other.send(u, b"arp", Some(ep(GOOD.host)), Preps::None, at(t)).unwrap();
+    let _ = other.poll_round(at(t));
+    t += 1;
+    wire_steps(&mut s, &mut other, &mut t, 1);
+    assert_eq!(other.take_error(child), Some(NetError::Pipe));
+    assert_eq!(s.socket_count(), 0);
+}
+#[test]
 fn tap_repeated_rejected_renewals_reap_fin_wait2() {
     let (mut s, mut peer) = dhcp();
     let x = acquire(&mut s, &mut peer, 0, GOOD);

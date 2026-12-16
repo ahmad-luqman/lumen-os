@@ -59,6 +59,7 @@ impl<D: NetDevice> Stack<D> {
         }
         self.now = now;
         self.paused = true;
+        self.reap_deferred = false;
         self.expiry = None;
         self.clear_candidate();
         self.gateway = None;
