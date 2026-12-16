@@ -327,6 +327,7 @@ impl<D: NetDevice> Stack<D> {
 
     pub(super) fn poll_ethernet(&mut self, now: Instant, round: &mut Round) {
         let Some(state) = self.interfaces[1].as_mut() else { return };
+        let reap_deferred = core::mem::take(&mut self.reap_deferred);
         state.iface.poll_maintenance(now);
         if self.paused {
             self.reap_orphans(1, now);
@@ -370,10 +371,14 @@ impl<D: NetDevice> Stack<D> {
             allow = self.poll_dhcp(now, len, round);
         }
         if !self.dhcp_only {
-            // A rejected renewal schedules another round. Defer orphan
-            // cleanup with egress so expired TCP sockets can send their RST.
             if allow {
                 self.poll_iface_egress(1, now);
+            } else if reap_deferred {
+                self.reap_orphans(1, now);
+            } else {
+                // Give expired TCP sockets one more round to send their RST.
+                // Repeated rejected renewals must not stall cleanup indefinitely.
+                self.reap_deferred = true;
             }
         } else {
             if allow {

@@ -293,6 +293,33 @@ fn tap_rejected_renewal_preserves_fin_wait2_reset() {
     assert_eq!(s.socket_count(), 0);
 }
 #[test]
+fn tap_repeated_rejected_renewals_reap_fin_wait2() {
+    let (mut s, mut peer) = dhcp();
+    let x = acquire(&mut s, &mut peer, 0, GOOD);
+    let mut t = 4;
+    let (mut other, c, _) = connected(&mut s, peer, &mut t);
+    s.set_opt(c, NetOpt::Linger2(3), at(t)).unwrap();
+    s.shutdown(c, Shut::Wr, at(t)).unwrap();
+    wire_steps(&mut s, &mut other, &mut t, 20);
+    assert_eq!(s.tcp_info(c).unwrap().state, TcpiState::FinWait2);
+    s.close(c, false, at(t));
+
+    t += 3000;
+    let peer = other.device_mut().unwrap();
+    for rejected in 1..=2 {
+        // Recovery keeps the transaction ID until a DISCOVER can leave.
+        reply(peer, x, 2, GOOD);
+        reply(peer, x, 5, GOOD);
+        reply(peer, x, 5, Ack { router: Some(ip(GOOD.host)), ..GOOD });
+        assert!(s.poll_round(at(t)).more);
+        assert_eq!(s.lease_expiry(), Some(at(t + 60000)));
+        assert_eq!(s.bad_leases(), rejected);
+        empty(peer);
+        t += 1;
+    }
+    assert_eq!(s.socket_count(), 0);
+}
+#[test]
 fn tap_bad_renewal_expiry() {
     for mode in 0..4 {
         let (mut s, mut peer) = dhcp();
