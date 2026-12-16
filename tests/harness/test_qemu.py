@@ -1265,3 +1265,38 @@ def test_passthrough_image_and_slot(tmp_path, monkeypatch):
     assert m.passthrough_image.stat().st_size == 64 << 20
     with m.passthrough_image.open("rb") as disk:
         assert hashlib.file_digest(disk, "sha256").hexdigest() == qemu.PASSTHROUGH_SHA256
+
+
+def test_igb_passthrough_args(tmp_path, monkeypatch):
+    monkeypatch.delenv("LUMEN_HW_PROFILE", raising=False)
+    assert Devices(net_model="igb").wants_net
+    assert Devices(passthrough_igb=True) == Devices(net_model="igb")
+    services = ((80, Path("/tmp/http.sock")),)
+    d = Devices(blk_image=tmp_path / "root", rng=True, net_model="igb", services=services)
+    assert d.passthrough_cmdline(None) == "lumen.passthrough=0000:00:03.0@8086:10c9"
+    options = Machine(Path("x.iso"), tmp_path, devices=d).options(Path("v.fd"))
+    args = qemu_args(options)
+    assert dash_m(args) == ["1024M"]
+    assert [args[i + 1] for i, arg in enumerate(args) if arg == "-device"] == [
+        "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "igb,id=lumen-nic,bus=pcie.0,addr=0x3,netdev=lumen-net,romfile=",
+        "virtio-rng-pci,id=lumen-rng",
+        "virtio-blk-pci,id=lumen-blk,drive=lumen-disk",
+    ]
+    assert "-nic" not in args and args.count("-netdev") == 1
+    backend = args[args.index("-netdev") + 1]
+    assert backend.startswith(
+        "user,id=lumen-net,restrict=on,ipv6=off,guestfwd=tcp:10.0.2.100:80-cmd:"
+    )
+    assert "--relay /tmp/http.sock" in backend and backend.count("guestfwd=") == 1
+    assert qemu.device_args(opts(net_model="igb", net_services=services))[1] == backend
+    for bad in ({"blk_model": "nvme"}, {"passthrough_nvme": True}, {"restrict": False}):
+        with pytest.raises(ValueError, match="igb"):
+            Devices(net_model="igb", **bad)
+    with pytest.raises(ValueError, match="igb"):
+        opts(net_model="igb", passthrough_image=Path("other"))
+    monkeypatch.setenv("LUMEN_HW_PROFILE", "native")
+    with pytest.raises(ValueError, match="NVMe root"):
+        Devices(net_model="igb")
+    with pytest.raises(ValueError, match="NVMe root"):
+        qemu.device_args(options)

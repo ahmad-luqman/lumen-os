@@ -148,8 +148,9 @@ def qdev_addresses(m: Machine) -> dict[str, str]:
 
 def assert_lists_what_qemu_has(m: Machine, rows: dict) -> list[dict]:
     """`lspci`'s rows are exactly the functions QEMU has, with their ids;
-    returns QEMU's."""
-    qemu_devices = pci_devices(m)
+    returns QEMU's. QEMU's igb lists its eight disabled SR-IOV VFs with id
+    ffff:ffff: config space reads all-ones there, so no OS enumerates them."""
+    qemu_devices = [d for d in pci_devices(m) if d["id"]["vendor"] != 0xFFFF]
     assert {a: r[:2] for a, r in rows.items()} == {
         pci_address(d): (d["id"]["vendor"], d["id"]["device"]) for d in qemu_devices
     }

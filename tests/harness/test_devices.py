@@ -259,6 +259,7 @@ def test_every_turns_every_device_on():
             "services",
             "nvme_writable",
             "passthrough_nvme",
+            "passthrough_igb",
             "passthrough_key",
         ):
             continue

@@ -19,9 +19,12 @@ pub struct Model {
     pub dedicated_msix_pages: bool,
 }
 
-/// QEMU NVMe. The actual offsets, BAR numbers and extents still need checking.
-pub const VALIDATED: &[Model] =
-    &[Model { id: NVME, classes: &[[1, 8, 2]], reliable_flr: true, dedicated_msix_pages: true }];
+/// The actual offsets, BAR numbers and extents still need checking.
+pub const VALIDATED: &[Model] = &[
+    Model { id: NVME, classes: &[[1, 8, 2]], reliable_flr: true, dedicated_msix_pages: true },
+    // QEMU 82576 uses BAR0 MMIO and dedicated table/PBA pages in BAR3.
+    Model { id: (0x8086, 0x10c9), classes: &[[2, 0, 0]], reliable_flr: true, dedicated_msix_pages: true },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
