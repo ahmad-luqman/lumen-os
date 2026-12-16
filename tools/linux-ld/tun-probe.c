@@ -186,12 +186,24 @@ static void deny(int how) {
     FAILS(open(PATH,O_RDWR),how==4 ? EACCES : EPERM);
 }
 
-static void inherited(int fd,int ep,int edge,int flags) {
+static void inherited(int fd,int ep,int edge,int flags,int notify) {
     struct pollfd p={fd,POLLIN|POLLOUT,0};
     CHECK(poll(&p,1,0)==1 && p.revents==POLLERR);
-    struct epoll_event e;
-    CHECK(epoll_wait(ep,&e,1,0)==1 && e.events==EPOLLERR && e.data.u64==42);
+    int other=epoll_create1(0);
+    CHECK(other>=0);
+    struct epoll_event e={.events=EPOLLOUT,.data.u64=99};
+    FAILS(epoll_ctl(other,EPOLL_CTL_ADD,fd,&e),EPERM);
+    FAILS(epoll_ctl(ep,EPOLL_CTL_MOD,fd,&e),EPERM);
+    CHECK(!close(other));
+    if (notify>=0) {
+        CHECK(!epoll_wait(ep,&e,1,0));
+        CHECK(write(notify,"x",1)==1 && !close(notify));
+    }
+    CHECK(epoll_wait(ep,&e,1,-1)==1 && e.events==EPOLLIN && e.data.u64==42);
     CHECK(epoll_wait(ep,&e,1,0)==!edge);
+    CHECK(poll(&p,1,0)==1 && p.revents==POLLERR);
+    struct timespec zero={0};
+    CHECK(ppoll(&p,1,&zero,NULL)==1 && p.revents==POLLERR);
     char b[64]={0};
     struct iovec vec={b,sizeof(b)};
     FAILS(read(fd,b,sizeof(b)),EPERM);
@@ -216,30 +228,43 @@ static void access_tests(void) {
     rights(fd);
     int flags=fcntl(fd,F_GETFL);
     CHECK(flags&O_NONBLOCK);
-    for (int edge=0;edge<=1;edge++) {
-        for (int ready=0;ready<=1;ready++) {
-            int ep=epoll_create1(0);
-            struct epoll_event e={.events=EPOLLIN|(edge ? EPOLLET : 0),.data.u64=42};
-            CHECK(ep>=0 && !epoll_ctl(ep,EPOLL_CTL_ADD,fd,&e));
-            if (ready) request(fd);
-            for (int how=0;how<5;how++) {
+    for (int how=0;how<5;how++) {
+        for (int edge=0;edge<=1;edge++) {
+            for (int ready=0;ready<=1;ready++) {
+                int ep=epoll_create1(0);
+                struct epoll_event e={.events=EPOLLIN|(edge ? EPOLLET : 0),.data.u64=42};
+                CHECK(ep>=0 && !epoll_ctl(ep,EPOLL_CTL_ADD,fd,&e));
+                int sync[2]={-1,-1};
+                if (ready) request(fd);
+                else if (how<2) CHECK(!pipe(sync));
                 int pid=fork();
                 CHECK(pid>=0);
                 if (!pid) {
+                    if (sync[0]>=0) CHECK(!close(sync[0]));
                     deny(how);
-                    if (how<2) inherited(fd,ep,edge,flags);
+                    if (how<2) inherited(fd,ep,edge,flags,sync[1]);
                     _exit(0);
+                }
+                if (sync[0]>=0) {
+                    char c;
+                    CHECK(!close(sync[1]) && read(sync[0],&c,1)==1 && !close(sync[0]));
+                    request(fd);
                 }
                 reap(pid);
                 CHECK(fcntl(fd,F_GETFL)==flags);
+                // Shared ET delivery consumes the edge. The frame stays queued.
+                int pending=how<2 ? !edge : ready;
+                CHECK(epoll_wait(ep,&e,1,0)==pending);
+                if (pending) CHECK(e.events==EPOLLIN && e.data.u64==42);
+                if (ready || how<2) response(fd);
+                CHECK(!epoll_wait(ep,&e,1,0));
+                if (how<2) {
+                    request(fd);
+                    CHECK(epoll_wait(ep,&e,1,0)==1 && e.events==EPOLLIN && e.data.u64==42);
+                    response(fd);
+                }
+                CHECK(!close(ep));
             }
-            CHECK(epoll_wait(ep,&e,1,0)==ready);
-            if (ready) {
-                CHECK(e.events==EPOLLIN && e.data.u64==42);
-                response(fd);
-            }
-            CHECK(!epoll_wait(ep,&e,1,0));
-            CHECK(!close(ep));
         }
     }
     CHECK(dup2(fd,40)==40 && !fcntl(40,F_SETFD,0) && !ioctl(40,FIONCLEX));

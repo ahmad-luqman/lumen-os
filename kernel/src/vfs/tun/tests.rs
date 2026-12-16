@@ -399,13 +399,15 @@ pub(super) fn waiters(last: bool) -> TestResult {
         duplicate_terminal(true)?;
     } else {
         sandbox_only()?;
-        denial_fairness()?;
-        partial_denial_copy()?;
-        denied_rearm_and_nesting()?;
-        nested_shared_delivery()?;
-        nested_oneshot()?;
     }
-    for change_ns in [true, false] {
+    enum Change {
+        Close,
+        Namespace,
+        Cap,
+        Sandbox,
+    }
+    let changes: &[Change] = if last { &[Change::Close] } else { &[Change::Namespace, Change::Cap, Change::Sandbox] };
+    for change in changes {
         process::in_test_process(move |_| {
             let _pause = stack::PausedWorker::new();
             let fd = open(false);
@@ -414,79 +416,91 @@ pub(super) fn waiters(last: bool) -> TestResult {
             full(fd);
             let ep = watch(fd, READ);
             let poller = process::spawn_test_thread(move |_| poll(fd, u64::MAX))?;
-            let waiter = process::spawn_test_thread(move |_| wait(ep, u64::MAX))?;
+            let waiter = if last { Some(process::spawn_test_thread(move |_| wait(ep, u64::MAX))?) } else { None };
             let reader = process::spawn_test_thread(move |_| call(__NR_read, fd, BUF, 64))?;
             let writer = process::spawn_test_thread(move |_| call(__NR_write, fd, BUF, 64))?;
             wait_for(|| {
                 reader.blocked()
                     && writer.blocked()
                     && poller.blocked()
-                    && waiter.blocked()
+                    && waiter.as_ref().is_none_or(|w| w.blocked())
                     && held.tun().unwrap().head.subscriber_count() == 4
             });
             let p = process::current_process();
-            if last {
-                let old = file(fd);
-                let epoll = file(ep).epoll().unwrap().clone();
-                let adding = held.tun().unwrap().adding.lock();
-                let racing =
-                    process::spawn_test_thread(move |_| epoll.ctl_add(&old, old.pollable().unwrap(), 999, 1, 11))?;
-                wait_for(|| racing.blocked());
-                drop(adding);
-                close(fd);
-                kassert!(matches!(racing.join()?, Ok(()) | Err(errno::EBADFD)));
-                let new = open(true);
-                kassert_eq!(new, fd);
-                kassert_eq!(attach(fd), 0);
-                kassert_eq!(q(fd, |q| q.depths()), (0, 0));
-                kassert_eq!(tap::queues(held.tun().unwrap(), |_| ()), Err(errno::EBADFD));
-            } else if change_ns {
-                p.install_net_namespace(crate::net::namespace::NetNs::new(0, None).map_err(|_| "private net")?);
-            } else {
-                p.update_creds(|c| {
-                    let caps = c.caps();
-                    c.capset(caps.effective & !(1 << lumen_cred::CAP_NET_ADMIN), caps.permitted, caps.inheritable)
-                        .map(|c| (c, ()))
-                        .map_err(|_| errno::EPERM)
-                })
-                .map_err(|_| "capset")?;
+            match change {
+                Change::Close => {
+                    let old = file(fd);
+                    let epoll = file(ep).epoll().unwrap().clone();
+                    let adding = held.tun().unwrap().adding.lock();
+                    let racing =
+                        process::spawn_test_thread(move |_| epoll.ctl_add(&old, old.pollable().unwrap(), 999, 1, 11))?;
+                    wait_for(|| racing.blocked());
+                    drop(adding);
+                    close(fd);
+                    kassert!(matches!(racing.join()?, Ok(()) | Err(errno::EBADFD)));
+                    let new = open(true);
+                    kassert_eq!(new, fd);
+                    kassert_eq!(attach(fd), 0);
+                    kassert_eq!(q(fd, |q| q.depths()), (0, 0));
+                    kassert_eq!(tap::queues(held.tun().unwrap(), |_| ()), Err(errno::EBADFD));
+                    kassert_eq!(
+                        file(ep).epoll().unwrap().ctl_add(&held, held.pollable().unwrap(), 999, 1, 11),
+                        Err(errno::EBADFD)
+                    );
+                }
+                Change::Namespace => {
+                    p.install_net_namespace(crate::net::namespace::NetNs::new(0, None).map_err(|_| "private net")?)
+                }
+                Change::Sandbox => {
+                    kassert!(allowed(&p));
+                    // The production setter must wake the parked I/O and poll waiters.
+                    p.set_sandboxed();
+                }
+                Change::Cap => p
+                    .update_creds(|c| {
+                        let caps = c.caps();
+                        c.capset(caps.effective & !(1 << lumen_cred::CAP_NET_ADMIN), caps.permitted, caps.inheritable)
+                            .map(|c| (c, ()))
+                            .map_err(|_| errno::EPERM)
+                    })
+                    .map_err(|_| "capset")?,
             }
-            wait_for(|| reader.finished() && writer.finished() && poller.finished() && waiter.finished());
+            wait_for(|| {
+                reader.finished()
+                    && writer.finished()
+                    && poller.finished()
+                    && waiter.as_ref().is_none_or(|w| w.finished())
+            });
             let error = neg(if last { errno::EBADFD } else { errno::EPERM });
             kassert_eq!(reader.join()?, error);
             kassert_eq!(writer.join()?, error);
             kassert_eq!(poller.join()?, 1);
-            kassert_eq!(waiter.join()?, 1);
             let expected = if last { PollMask::ERR | PollMask::HUP } else { PollMask::ERR };
             kassert_eq!(u16::from_ne_bytes(bytes(POLL + 6)), expected.bits());
-            kassert_eq!(event(), (u32::from(expected.bits()), 97));
-            if last {
+            if let Some(waiter) = waiter {
+                kassert_eq!(waiter.join()?, 1);
+                kassert_eq!(event(), (u32::from(expected.bits()), 97));
                 kassert_eq!(held.tun().unwrap().head.subscriber_count(), 0);
                 queue(fd, 1, 64);
                 kassert_eq!(wait(ep, 0), 0);
-            }
-            if !last && change_ns {
-                let denied = p.net_namespace();
+            } else {
+                let other = call(__NR_epoll_create1, 0, 0, 0);
+                put(EVENT, &crate::linux::epoll::encode_event(lumen_epoll::EPOLLOUT, 99));
+                kassert_eq!(syscall(__NR_epoll_ctl, [other, 1, fd, EVENT, 0, 0]), neg(errno::EPERM));
+                kassert_eq!(syscall(__NR_epoll_ctl, [ep, 3, fd, EVENT, 0, 0]), neg(errno::EPERM));
+                close(other);
                 kassert_eq!(wait(ep, 0), 0);
-                p.install_net_namespace(crate::net::namespace::NetNs::initial());
                 queue(fd, 1, 64);
-                p.install_net_namespace(denied);
                 kassert_eq!(wait(ep, 0), 1);
-                kassert_eq!(event(), (u32::from(PollMask::ERR.bits()), 97));
-                let t = process::spawn_test_thread(move |_| wait(ep, u64::MAX))?;
-                wait_for(|| t.blocked());
-                p.install_net_namespace(crate::net::namespace::NetNs::initial());
-                wait_for(|| t.finished());
-                kassert_eq!(t.join()?, 1);
                 kassert_eq!(event(), (u32::from(READ.bits()), 97));
+                kassert_eq!(wait(ep, 0), 0);
+                kassert_eq!(call(__NR_read, fd, BUF, 64), neg(errno::EPERM));
+                kassert_eq!(q(fd, |q| q.depths()), (SLOTS, 1));
             }
             close(ep);
             close(fd);
             Ok(())
         })??;
-        if last {
-            break;
-        }
     }
     Ok(())
 }
@@ -530,181 +544,20 @@ fn sandbox_only() -> TestResult {
         }
         kassert_eq!(call(__NR_fcntl, fd, F_SETFL.into(), 0), neg(errno::EPERM));
         kassert_eq!(mask(fd), PollMask::ERR);
-        kassert_eq!(wait(ep, 0), 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 97));
-        p.sandboxed.store(false, Ordering::Release);
-        kassert_eq!(call(__NR_fcntl, fd, F_GETFL.into(), 0), flags);
-        kassert_eq!(q(fd, |q| (q.depths(), q.counters)), before);
-        // Delivery must use the already-authorized readiness path. A second
-        // File::poll here could turn a concurrent revocation into a shared ERR.
+        // Epoll samples the device directly even for a sandboxed waiter.
         let held = file(fd);
         let checks = &held.tun().unwrap().poll_checks;
         let count = checks.load(Ordering::Relaxed);
         kassert_eq!(wait(ep, 0), 1);
         kassert_eq!(checks.load(Ordering::Relaxed), count);
         kassert_eq!(event(), (u32::from((READ | WRITE).bits()), 97));
+        p.sandboxed.store(false, Ordering::Release);
+        kassert_eq!(call(__NR_fcntl, fd, F_GETFL.into(), 0), flags);
+        kassert_eq!(q(fd, |q| (q.depths(), q.counters)), before);
         kassert_eq!(wait(ep, 0), 0);
         kassert_eq!(call(__NR_read, fd, BUF, 64), 64);
         kassert_eq!(bytes::<64>(BUF), [33; 64]);
         close(ep);
-        Ok(())
-    })
-}
-
-fn partial_denial_copy() -> TestResult {
-    run(|fd| {
-        kassert_eq!(attach(fd), 0);
-        let dup = call(__NR_dup, fd, 0, 0);
-        let ep = call(__NR_epoll_create1, 0, 0, 0);
-        ctl(ep, 1, fd, lumen_epoll::EPOLLIN, 1);
-        ctl(ep, 1, dup, lumen_epoll::EPOLLIN, 2);
-        let p = process::current_process();
-        p.sandboxed.store(true, Ordering::Release);
-        // Only the first packed event fits before the unmapped page.
-        kassert_eq!(syscall(__NR_epoll_wait, [ep, BAD - 12, 2, 0, 0, 0]), 1);
-        kassert_eq!(u64::from_ne_bytes(bytes(BAD - 8)), 1);
-        kassert_eq!(wait(ep, 0), 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 2));
-        p.sandboxed.store(false, Ordering::Release);
-        close(ep);
-        close(dup);
-        Ok(())
-    })
-}
-
-fn denial_fairness() -> TestResult {
-    run(|fd| {
-        kassert_eq!(attach(fd), 0);
-        let ep = call(__NR_epoll_create1, 0, 0, 0);
-        kassert_eq!(call(__NR_pipe2, BUF, 0, 0), 0);
-        let r = u32::from_ne_bytes(bytes(BUF)) as u64;
-        let w = u32::from_ne_bytes(bytes(BUF + 4)) as u64;
-        kassert_eq!(call(__NR_write, w, BUF, 1), 1);
-        ctl(ep, 1, fd, lumen_epoll::EPOLLIN, 1);
-        ctl(ep, 1, r, lumen_epoll::EPOLLIN, 2);
-        let p = process::current_process();
-        p.sandboxed.store(true, Ordering::Release);
-        kassert_eq!(wait_two(ep, 0), 2);
-        kassert_eq!(pair(), [(lumen_epoll::EPOLLERR, 1), (lumen_epoll::EPOLLIN, 2)]);
-        kassert_eq!(wait(ep, 0), 1);
-        let first = event();
-        kassert_eq!(wait(ep, 0), 1);
-        kassert!(first != event());
-        p.sandboxed.store(false, Ordering::Release);
-        for f in [r, w, ep] {
-            close(f);
-        }
-        Ok(())
-    })
-}
-
-fn denied_rearm_and_nesting() -> TestResult {
-    run(|fd| {
-        kassert_eq!(attach(fd), 0);
-        let inner = watch(fd, READ);
-        let outer = watch(inner, PollMask::IN);
-        let waiter = process::spawn_test_thread(move |_| wait(outer, u64::MAX))?;
-        kassert!(waiter.settle());
-        let p = process::current_process();
-        p.install_net_namespace(crate::net::namespace::NetNs::new(0, None).map_err(|_| "namespace")?);
-        kassert_eq!(waiter.join()?, 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
-        kassert_eq!(wait(outer, 0), 0);
-        // Leave the inner denial pending. A different, authorized process
-        // rearming the outer watch sees an idle device.
-        let waiter = process::spawn_test_thread(move |_| wait(outer, u64::MAX))?;
-        kassert!(waiter.settle());
-        let target = file(inner);
-        let ep = file(outer).epoll().unwrap().clone();
-        process::in_test_process(move |_| {
-            kassert!(allowed(&process::current_process()));
-            ep.ctl_mod(&target, inner as i32, lumen_epoll::EPOLLIN | lumen_epoll::EPOLLET, 96).map_err(|_| "outer MOD")
-        })??;
-        kassert_eq!(waiter.join()?, 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 96));
-        kassert_eq!(wait(outer, 0), 0);
-        ctl(outer, 3, inner, lumen_epoll::EPOLLIN | lumen_epoll::EPOLLET, 97);
-        kassert_eq!(wait(outer, 0), 1);
-        kassert_eq!(wait(inner, 0), 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 97));
-        let waiter = process::spawn_test_thread(move |_| wait(inner, u64::MAX))?;
-        kassert!(waiter.settle());
-        ctl(inner, 3, fd, lumen_epoll::EPOLLET | lumen_epoll::EPOLLIN, 98);
-        kassert_eq!(waiter.join()?, 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 98));
-        ctl(inner, 3, fd, lumen_epoll::EPOLLET | lumen_epoll::EPOLLIN, 99);
-        kassert_eq!(wait(outer, 0), 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
-        kassert_eq!(wait(inner, 0), 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLERR, 99));
-        queue(fd, 7, 64);
-        kassert_eq!(wait(outer, 0), 0);
-        p.install_net_namespace(crate::net::namespace::NetNs::initial());
-        kassert_eq!(wait(outer, 0), 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
-        kassert_eq!(wait(inner, 0), 1);
-        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 99));
-        close(outer);
-        close(inner);
-        Ok(())
-    })
-}
-
-fn nested_shared_delivery() -> TestResult {
-    use lumen_epoll::{EPOLLET, EPOLLIN};
-    for max in [2, 1] {
-        run(move |fd| {
-            kassert_eq!(attach(fd), 0);
-            let inner = watch(fd, READ);
-            let outer = watch(inner, PollMask::IN);
-            kassert_eq!(call(__NR_pipe2, BUF, 0, 0), 0);
-            let r = u32::from_ne_bytes(bytes(BUF)) as u64;
-            let w = u32::from_ne_bytes(bytes(BUF + 4)) as u64;
-            ctl(inner, 1, r, EPOLLIN | EPOLLET, 2);
-            kassert_eq!(call(__NR_write, w, BUF, 1), 1);
-            let p = process::current_process();
-            p.sandboxed.store(true, Ordering::Release);
-            kassert_eq!(syscall(__NR_epoll_wait, [outer, EVENT, max, 0, 0, 0]), 1);
-            kassert_eq!(event(), (EPOLLIN, 97));
-            kassert_eq!(wait_two(outer, 0), 0);
-            p.sandboxed.store(false, Ordering::Release);
-            for f in [outer, inner, r, w] {
-                close(f);
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-fn nested_oneshot() -> TestResult {
-    use lumen_epoll::{EPOLLIN, EPOLLONESHOT};
-    run(|fd| {
-        kassert_eq!(attach(fd), 0);
-        let inner = watch(fd, READ);
-        let outer = call(__NR_epoll_create1, 0, 0, 0);
-        ctl(outer, 1, inner, EPOLLIN | EPOLLONESHOT, 3);
-        kassert_eq!(call(__NR_pipe2, BUF, 0, 0), 0);
-        let r = u32::from_ne_bytes(bytes(BUF)) as u64;
-        let w = u32::from_ne_bytes(bytes(BUF + 4)) as u64;
-        ctl(inner, 1, r, EPOLLIN, 2);
-        let p = process::current_process();
-        p.sandboxed.store(true, Ordering::Release);
-        kassert_eq!(wait(outer, 0), 1);
-        kassert_eq!(event(), (EPOLLIN, 3));
-        kassert_eq!(call(__NR_write, w, BUF, 1), 1);
-        kassert_eq!(wait(outer, 0), 0);
-        kassert_eq!(poll(outer, 0), 0);
-        ctl(inner, 3, fd, EPOLLIN, 4);
-        kassert_eq!(wait(outer, 0), 0);
-        ctl(outer, 3, inner, EPOLLIN | EPOLLONESHOT, 5);
-        kassert_eq!(wait_two(outer, 0), 1);
-        kassert_eq!(event(), (EPOLLIN, 5));
-        kassert_eq!(wait(outer, 0), 0);
-        p.sandboxed.store(false, Ordering::Release);
-        for f in [outer, inner, r, w] {
-            close(f);
-        }
         Ok(())
     })
 }
@@ -714,18 +567,24 @@ fn duplicate_terminal(denied: bool) -> TestResult {
         kassert_eq!(attach(fd), 0);
         let dup = call(__NR_dup, fd, 0, 0);
         let ep = watch(fd, READ);
+        // A consumed one-shot must not take either terminal slot.
+        let once = call(__NR_dup, fd, 0, 0);
+        ctl(ep, 1, once, lumen_epoll::EPOLLONESHOT | lumen_epoll::EPOLLOUT, 96);
+        kassert_eq!(wait(ep, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLOUT, 96));
+        close(once);
         ctl(ep, 1, dup, lumen_epoll::EPOLLET | lumen_epoll::EPOLLIN, 98);
         let p = process::current_process();
         if denied {
             p.sandboxed.store(true, Ordering::Release);
-            kassert_eq!(wait_two(ep, 0), 2);
+            kassert_eq!(wait_two(ep, 0), 0);
         }
         let waiter = process::spawn_test_thread(move |_| wait_two(ep, u64::MAX))?;
         kassert!(waiter.settle());
         close(fd);
         close(dup);
         kassert_eq!(waiter.join()?, 2);
-        let mask = if denied { lumen_epoll::EPOLLERR } else { lumen_epoll::EPOLLERR | lumen_epoll::EPOLLHUP };
+        let mask = lumen_epoll::EPOLLERR | lumen_epoll::EPOLLHUP;
         kassert_eq!(pair(), [(mask, 97), (mask, 98)]);
         p.sandboxed.store(false, Ordering::Release);
         kassert_eq!(wait_two(ep, 0), 0);

@@ -372,7 +372,7 @@ fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(
     use lumen_vfs::mount::{MNT_DETACH, MS_NODEV, MS_NOEXEC, MS_NOSUID, MountPolicy};
     use lumen_vfs::namespace::resolve::follow_mounts;
     let process = process::current_process();
-    process.sandboxed.store(true, core::sync::atomic::Ordering::Release);
+    process.set_sandboxed();
     let (ns, fs) = process.prepare_mount_namespace()?;
     process.install_mount_namespace(ns.clone(), fs);
     let (outer, _) = process::current_fs_paths();

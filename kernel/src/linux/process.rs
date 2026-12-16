@@ -928,7 +928,6 @@ pub struct Process {
     /// 10c leaf. Retired references always leave the guard before dropping.
     fs_context: SpinLock<ProcessFs>,
     pub(crate) tun_authority: crate::vfs::KernelPollHead,
-    pub(crate) tun_restored: AtomicU64,
     net_ns: SpinLock<Arc<crate::net::namespace::NetNs>>,
     /// Its signal dispositions, and each thread's mask.
     signal: SpinLock<SignalState>,
@@ -1159,7 +1158,6 @@ impl Process {
             files_access: FilesAccess::new(),
             fs_context: SpinLock::new(ProcessFs { fs, mnt_ns }),
             tun_authority: crate::vfs::KernelPollHead::new(),
-            tun_restored: AtomicU64::new(0),
             net_ns: SpinLock::new(crate::net::namespace::NetNs::initial()),
             signal: SpinLock::new(signal),
             rlimit_as_soft,
@@ -1219,10 +1217,13 @@ impl Process {
         self.notify_tun_authority();
     }
     fn notify_tun_authority(&self) {
-        if crate::vfs::tun::allowed(self) {
-            self.tun_restored.fetch_add(1, Ordering::Release);
-        }
         self.tun_authority.notify(lumen_vfs::PollMask::ERR);
+    }
+    /// Mark the process sandboxed and wake TAP waiters to recheck their
+    /// authority, as a credential or namespace change does (#749).
+    pub fn set_sandboxed(&self) {
+        self.sandboxed.store(true, Ordering::Release);
+        self.notify_tun_authority();
     }
 
     /// Per-process exact Linux trace counters (M11, X).

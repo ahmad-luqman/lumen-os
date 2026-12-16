@@ -307,14 +307,32 @@ impl<D: NetDevice> Stack<D> {
         true
     }
 
+    // Expired datagrams must not leave on the first poll after a pause.
+    // Aborted TCP sockets still need the egress pass to send their RST.
+    fn expire_eth_datagrams(&mut self, now: Instant) {
+        for pos in (0..self.retired_icmp.len()).rev() {
+            let o = &self.retired_icmp[pos];
+            if o.iface == 1 && now >= o.deadline {
+                let o = self.retired_icmp.swap_remove(pos);
+                self.expire_icmp(o.handle);
+            }
+        }
+        for pos in (0..self.retired_udp.len()).rev() {
+            let o = &self.retired_udp[pos];
+            if o.iface == 1 && matches!(o.socket, RetiredUdpSocket::Polling { deadline, .. } if now >= deadline) {
+                self.detach_or_drop_polling_udp(pos);
+            }
+        }
+    }
+
     pub(super) fn poll_ethernet(&mut self, now: Instant, round: &mut Round) {
         let Some(state) = self.interfaces[1].as_mut() else { return };
         state.iface.poll_maintenance(now);
-        // Expiry wins even if this is the first poll since disconnect.
-        self.reap_orphans(1, now);
         if self.paused {
+            self.reap_orphans(1, now);
             return;
         }
+        self.expire_eth_datagrams(now);
         // reset() retains smoltcp's transaction ID until DISCOVER dispatch.
         // Never pass queued replies to that client, even on a seed collision.
         if self.eth.as_ref().unwrap().restarting_dhcp {
@@ -332,6 +350,7 @@ impl<D: NetDevice> Stack<D> {
                 self.reset_dhcp();
             }
             if self.eth.as_ref().unwrap().restarting_dhcp {
+                self.reap_orphans(1, now);
                 return;
             }
         }
@@ -352,12 +371,15 @@ impl<D: NetDevice> Stack<D> {
         }
         if allow && !self.dhcp_only {
             self.poll_iface_egress(1, now);
-        } else if allow {
-            self.eth.as_mut().unwrap().poll_client_set(
-                now,
-                &mut self.interfaces[1].as_mut().unwrap().iface,
-                &mut self.discovery,
-            );
+        } else {
+            if allow {
+                self.eth.as_mut().unwrap().poll_client_set(
+                    now,
+                    &mut self.interfaces[1].as_mut().unwrap().iface,
+                    &mut self.discovery,
+                );
+            }
+            self.reap_orphans(1, now);
         }
     }
 }

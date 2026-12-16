@@ -136,6 +136,29 @@ fn CloseWithLingerOptionInFinWait2() {
 }
 
 #[test]
+fn ethernet_fin_wait2_linger2_expiry_resets_peer() {
+    let (mut a, mut b, _, _) = wire_stacks();
+    let budget = budget();
+    let l = listener(&mut b, budget, None, false, false, 1234, 0);
+    let c = connect(&mut a, budget, IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 1234), 0);
+    let mut now = 0;
+    wire_steps(&mut a, &mut b, &mut now, 20);
+    let peer = b.accept(l).unwrap().0;
+    a.set_opt(c, NetOpt::Linger2(3), at(now)).unwrap();
+    a.shutdown(c, Shut::Wr, at(now)).unwrap();
+    wire_steps(&mut a, &mut b, &mut now, 20);
+    assert_eq!(a.tcp_info(c).unwrap().state, TcpiState::FinWait2);
+    assert_eq!(b.tcp_info(peer).unwrap().state, TcpiState::CloseWait);
+    a.close(c, false, at(now));
+    now += 2999;
+    wire_steps(&mut a, &mut b, &mut now, 1);
+    assert_eq!(b.take_error(peer), None);
+    wire_steps(&mut a, &mut b, &mut now, 1);
+    assert_eq!(b.take_error(peer), Some(NetError::Pipe));
+    assert_eq!(a.socket_count(), 0);
+}
+
+#[test]
 fn linger2_deadline_starts_at_orphan_fin_wait2_and_is_inherited() {
     for close_before_ack in [false, true] {
         let (mut s, _, _, c, peer, mut now) = pair(false);
