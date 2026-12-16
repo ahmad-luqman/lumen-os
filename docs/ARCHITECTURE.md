@@ -7676,7 +7676,8 @@ user copy or poll notification under `inner`.
 
 | State or change | poll | epoll |
 |---|---|---|
-| Before attach or caller denied | `POLLERR` | `EPOLLERR` |
+| Before attach | `POLLERR` | `EPOLLERR` |
+| Caller denied | `POLLERR` | `EPOLL_CTL_ADD` and `MOD` give `-EPERM`; an existing watch reports device readiness |
 | Frame queued for read | `POLLIN \| POLLRDNORM` | `EPOLLIN \| EPOLLRDNORM` |
 | Attached with RX space | `POLLOUT \| POLLWRNORM` | `EPOLLOUT \| EPOLLWRNORM` |
 | Detached during wait | `POLLERR \| POLLHUP` | `EPOLLERR \| EPOLLHUP` |
@@ -7738,10 +7739,11 @@ stack. Close every descriptor between cases.
   empty or a writer parked on full. Supply a frame or free a slot,
   then check completion and exact bytes. Repeat each with a signal
   without restart and require `-EINTR` with no transfer.
-- `tun_authority_wakes_waiters` confirms `read`, `poll` and `epoll_wait`
-  parked on an empty TAP. Change the process's network namespace from
-  another thread. Require `-EPERM`, `POLLERR` and `EPOLLERR` without
-  device activity. Repeat after dropping NET_ADMIN instead.
+- `tun_authority_wakes_waiters` confirms `read` and `poll` parked on an
+  empty TAP. Change the process's network namespace from another thread.
+  Require `-EPERM` and `POLLERR` without device activity, and `-EPERM`
+  from `EPOLL_CTL_ADD` and `MOD` afterwards. Repeat after dropping
+  NET_ADMIN instead, and with only the sandbox flag set.
 - `tun_last_close_wakes_waiters` parks readers, writers, `poll` and
   `epoll_wait` on the old description. Confirm each wait before another
   thread closes the last descriptor. Check every terminal result below,
@@ -7760,22 +7762,26 @@ the shared `O_NONBLOCK` bit (`linux/syscall/fd.rs` and `lock.rs`).
 - Effective uid 0 and `Creds::capable(CAP_NET_ADMIN)` in the initial user
   namespace. VFIO still checks RAWIO independently. The pump needs both.
 - Initial network namespace and unsandboxed, even with an inherited fd.
-  Refuse with `-EPERM`. No readiness is granted to a disallowed caller
-  (`POLLERR` or `EPOLLERR` only). Close always works. There are no mappings.
+  Refuse with `-EPERM`. `poll` and `ppoll` give a disallowed caller
+  `POLLERR` only. `EPOLL_CTL_ADD` and `MOD` on a TAP check the caller and
+  give `-EPERM`. A watch that already exists keeps reporting the device's
+  readiness to every waiter on that epoll, but the read or write that
+  follows still gives `-EPERM`. Close always works. There are no mappings.
 - The boot devfs node is root-owned and immutable, mode `0600`. Ordinary
   DAC can return `-EACCES` first. As for VFIO, `chmod`, `chown` and
   time setters on the node give `-EROFS`. Omit it from sandbox devfs.
 
 Subscribe waiters to changes in the caller's authority and network
 namespace before checking either. After `process.rs:update_creds_with`
-or `install_net_namespace` publishes a change, wake affected I/O, poll
-and epoll waits to recheck, even with idle queues. In
-`linux/epoll.rs` check every armed TAP interest on entry, before sleep
-and at delivery, including peeks. Include guarded and `EPOLLET` watches
-even with an empty ready list. `poll_guardless_locked` alone skips them.
-Report denial to that caller only. Track the denial edge per caller and
-watch until authority returns or the watch is rearmed. Preserve an
-authorized holder's pending data edges.
+or `install_net_namespace` publishes a change, wake affected I/O and poll
+waits to recheck, even with idle queues. Epoll keeps no per-caller
+denial state (#748): an epoll instance's watches are shared by every
+holder, and per-caller denial edges across nesting, `EPOLLET` and
+`EPOLLONESHOT` did not converge in review (three rounds of new P1s).
+Readiness tells a holder only that a frame is queued, which a process
+already holding the descriptor may learn; every path that moves data or
+changes the device stays refused. A TAP watch's terminal event is still
+kept per watch (see last close).
 
 Reject `SCM_RIGHTS` in `sendmsg` with `-EPERM` even before attachment.
 `dup` and `fork` share one open description. As for VFIO,
@@ -7804,9 +7810,10 @@ Use static configuration for the idle case so DHCP cannot queue data.
 As authorized root drain TAP, add an idle `EPOLLIN` watch and fork.
 In one child drop NET_ADMIN. In another require successful
 `unshare(CLONE_NEWNET)` with uid 0 and capabilities unchanged.
-In each child require only `POLLERR` and `EPOLLERR` on the inherited
-TAP and watch before any frame arrives. Repeat with `EPOLLET` and
-with data and space available. In both children require `-EPERM` from
+In each child require `POLLERR` from `poll` on the inherited TAP and
+`-EPERM` from `EPOLL_CTL_ADD` and `MOD`. The inherited watch reports
+`EPOLLIN` once a frame arrives, and the child's `read` then gives
+`-EPERM`. In both children require `-EPERM` from
 `read`, `write`, `readv`, `writev`, `TUNGETIFF`,
 `FIONBIO` and `F_SETFL` setting or clearing `O_NONBLOCK`. Check the
 parent's flags, queues and watch are unchanged.
