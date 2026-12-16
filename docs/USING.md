@@ -447,8 +447,9 @@ linux /usr/bin/python3 -c "print(2 ** 100)"
 linux /bin/busybox ash -i          # then: cc, make, git, vim, sqlite3, ...
 ```
 
-`make run` has no network card. Without a native NIC, the boot stack
-waits for a device. A trusted process can supply Ethernet frames through
+`make run` keeps QEMU's default NIC. Lumen has no native driver for
+that card, so the boot stack waits for a device. Only the harness setting
+`net_model="none"` suppresses the default NIC with `-nic none`. A trusted process can supply Ethernet frames through
 `/dev/net/tun` (#745). Open it read/write and use `TUNSETIFF` with
 `IFF_TAP | IFF_NO_PI` and an empty name or `eth0`. Each read or write
 transfers one Ethernet frame of up to 1514 bytes. A short read discards

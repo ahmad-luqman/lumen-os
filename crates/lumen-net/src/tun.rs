@@ -9,6 +9,7 @@ pub const SIOCGIFHWADDR: u32 = 0x8927;
 pub const SIOCSIFHWADDR: u32 = 0x8924;
 pub const FLAGS: u16 = 0x1002;
 pub const SLOTS: usize = 16;
+pub const IOVEC_SIZE: usize = size_of::<[u64; 2]>();
 pub const MAX_WRITE: usize = 65536;
 
 pub fn valid_request(req: &[u8; 40]) -> bool {
@@ -66,7 +67,7 @@ pub fn classify(len: usize) -> Result<Write, NetError> {
 /// The iovec array is a private copy. Skip empty spans, including null ones.
 pub fn spans(bytes: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
     bytes
-        .as_chunks::<16>()
+        .as_chunks::<IOVEC_SIZE>()
         .0
         .iter()
         .map(|pair| {

@@ -254,15 +254,30 @@ static void access_tests(void) {
     CHECK(!close(40) && !attach(other) && !close(other));
 }
 
+static int check_listing(DIR *dir) {
+    for (;;) {
+        errno=0;
+        struct dirent *d=readdir(dir);
+        if (!d) return errno;
+        CHECK(strcmp(d->d_name,"net"));
+    }
+}
+
 int main(int argc,char **argv) {
     CHECK(argc==2);
     if (!strcmp(argv[1],"exec")) { FAILS(fcntl(40,F_GETFD),EBADF); return 0; }
     if (!strcmp(argv[1],"sandbox")) {
         DIR *dir=opendir("/dev");
         CHECK(dir);
-        struct dirent *d;
-        while ((d=readdir(dir))) CHECK(strcmp(d->d_name,"net"));
+        CHECK(!check_listing(dir));
         CHECK(!closedir(dir));
+        // A failed first read must not pass as an empty directory.
+        dir=opendir("/dev");
+        CHECK(dir);
+        int devnull=open("/dev/null",O_RDONLY);
+        CHECK(devnull>=0 && dup2(devnull,dirfd(dir))==dirfd(dir));
+        CHECK(check_listing(dir)==ENOTDIR);
+        CHECK(!closedir(dir) && !close(devnull));
         FAILS(open(PATH,O_RDWR),ENOENT);
     } else if (!strcmp(argv[1],"access")) access_tests();
     else if (!strcmp(argv[1],"restart")) restart();

@@ -20,8 +20,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   limits, fixed FIFOs and counters. `lease.rs` validates static and DHCP addresses.
   `stack/link.rs` owns Ethernet suspension, address generations, DHCP
   isolation, validation before egress and installed lease expiry.
-  `stack/outgoing.rs` owns queued UDP, including empty datagrams, policy
-  and broadcast rechecks, staging and retirement. `memory.rs` reserves the queue storage
+  `stack/outgoing.rs` owns the Ethernet UDP queues, including empty datagrams,
+  policy and broadcast rechecks, staging and retirement. `stack.rs` records
+  the arrival address for queued UDP and reaps expired transports before
+  Ethernet dispatch. `memory.rs` reserves the queue storage
   and `port.rs` checks address changes against existing bindings.
   M11 S3 (#657): `namespace.rs` owns `NetPolicy`, `IpPrefix`, `Peer`,
   protocol/port matching, mapped IPv4 normalization and fixed `StackChoice`;
@@ -1255,8 +1257,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `vfs/devfs.rs` publishes `/dev/net/tun`. `vfs/tun.rs` owns authority,
   frame I/O, waits and ioctls. `linux/process.rs` reserves thread scratch,
   wakes waiters on authority changes and detaches at last descriptor close.
-  `linux/epoll.rs` preserves caller-specific denial edges and terminal
-  events across watch removal. `net/namespace.rs` samples boot locality
+  `linux/epoll.rs` tracks caller-specific denial edges and one-shot delivery
+  through nested watches, retries failed peeks and latches terminal events
+  across watch removal. `net/namespace.rs` samples boot locality
   and `net/inet.rs` commits migrations under the generation check.
   `tests/scenarios/test_net.py` boots the filtered TAP ktests without
   a PCI NIC and runs the static `tools/linux-ld/tun-probe.c` access and

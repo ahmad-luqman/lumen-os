@@ -154,6 +154,10 @@ struct Interest {
     // global edge, or consume another caller's queued packet.
     denied: Vec<(Weak<crate::linux::process::Process>, u64, u64)>,
     tap_arm: u64,
+    // Present during a denied scan, including when shared readiness
+    // supplies the event for this same handle.
+    local_arm: Option<u64>,
+    local_selected: bool,
     disarmed: bool,
     /// Metadata-only reference to the watched description (not counted in
     /// `end_refs`, so an interest never keeps a description open).
@@ -314,7 +318,7 @@ impl EpState {
     fn denial(&self, h: Handle, caller: &Denied) -> Option<(Event, u64)> {
         let entry = self.set.get(h)?;
         let interest = &entry.payload;
-        if interest.disarmed {
+        if interest.disarmed || interest.oneshot_consumed(caller, entry.events) {
             return None;
         }
         let (events, arm) = if interest.target.tun().is_some() {
@@ -346,18 +350,20 @@ impl EpState {
         let Some(caller) = caller else { return Ok(()) };
         for i in 0..self.handles.len() {
             let h = self.handles[(self.local_start + i) % self.handles.len()];
-            let Some((event, arm)) = self.denial(h, caller) else { continue };
+            let denial = self.denial(h, caller);
+            let interest = self.set.payload_mut(h).unwrap();
+            interest.local_arm = denial.map(|(_, arm)| arm);
+            interest.local_selected = denial.is_some() && self.local.len() < max;
+            let Some((event, _)) = denial else { continue };
             if self.set.get(h).unwrap().events & (EPOLLET | lumen_epoll::EPOLLONESHOT) != 0 {
                 let interest = self.set.payload_mut(h).unwrap();
-                interest.tap_arm = arm;
                 let seen = &mut interest.denied;
                 seen.retain(|(w, _, _)| w.strong_count() != 0 && !w.ptr_eq(&caller.process));
                 seen.try_reserve(1).map_err(|_| errno::ENOMEM)?;
             }
-            self.local.try_reserve(1).map_err(|_| errno::ENOMEM)?;
-            self.local.push(event);
-            if self.local.len() == max {
-                break;
+            if self.local.len() < max {
+                self.local.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+                self.local.push(event);
             }
         }
         Ok(())
@@ -487,6 +493,8 @@ impl Epoll {
                 state.prepare_add()?;
                 let placeholder = Interest {
                     denied: Vec::new(),
+                    local_arm: None,
+                    local_selected: false,
                     tap_arm: target_io.tun().map_or(0, |_| NEXT_TAP_ARM.fetch_add(1, Ordering::Relaxed)),
                     disarmed: false,
                     target: target_io.file_ref(),
@@ -523,8 +531,10 @@ impl Epoll {
             let waker: Arc<dyn PollWaker> = Arc::new(EpWaker { ep: Arc::clone(self), handle });
             let (initial_mask, guard) = pollable.poll(mode, Some(&waker));
             let initial_mask = target_io.tun().map_or(initial_mask, |t| t.readiness());
-            let recheck_changed =
-                target_io.tun().is_some() || guard.is_none() || ConsoleStep::for_file(target_io).is_some();
+            let recheck_changed = target_io.tun().is_some()
+                || target_ep_id.is_some()
+                || guard.is_none()
+                || ConsoleStep::for_file(target_io).is_some();
             if let Some(interest) = state.set.payload_mut(handle) {
                 interest.subscription = match guard {
                     Some(guard) => Subscription::Guard { _guard: guard },
@@ -565,8 +575,9 @@ impl Epoll {
             self.rq.lock().wake(modified.handle(), u32::from(mask.bits()))
         };
 
-        // A rearm creates a fresh denial edge even on an idle TAP.
-        self.deliver(if target_io.tun().is_some() { Wake::Queued } else { wake });
+        // The modifier can be authorized while another waiter sees a
+        // fresh denial through this watch, including through an inner set.
+        self.deliver(if target_io.tun().is_some() || target_io.epoll().is_some() { Wake::Queued } else { wake });
         Ok(())
     }
 
@@ -633,9 +644,9 @@ impl Epoll {
                 self.poll_guardless_locked(&mut state, None)
             };
             self.deliver(notify);
-            let step = self.recheck_step();
-
             let reported = self.send_events(events_ptr, maxevents, waiting.as_ref())?;
+            // A nested peek can arm a retry during delivery.
+            let step = self.recheck_step();
             if reported > 0 {
                 ConsoleStep::note_ready(step, last_wait, || self.source_seq.load(Ordering::SeqCst) != last_seen);
                 return Ok(reported as u64);
@@ -699,7 +710,7 @@ impl Epoll {
             self.peek_retry.store(false, Ordering::Release);
             // Alternate priority when one batch can't fit both lists. Rotate
             // caller-local watches too, so maxevents=1 makes progress on both.
-            let shared_max = if state.local_first { maxevents - state.local.len() } else { maxevents };
+            let mut shared_max = if state.local_first { maxevents - state.local.len() } else { maxevents };
             let EpState { set, scan_buf, polled_buf, events_buf, local, local_first, local_start, handles, .. } =
                 &mut *state;
 
@@ -711,28 +722,51 @@ impl Epoll {
             // restores the unpolled suffix to the front of `ready`.
             let mut ready_found = 0usize;
             let mut preserved = false;
+            let mut retry = false;
             for &h in scan.handles() {
-                if ready_found == shared_max {
-                    break;
+                // A shared event matching a reserved local slot consumes
+                // that slot, even when maxevents is one.
+                let reserved = *local_first && !local.is_empty() && set.get(h).unwrap().payload.local_selected;
+                if ready_found == shared_max && !reserved {
+                    if shared_max == maxevents {
+                        break;
+                    }
+                    let _ = self.rq.lock().wake(h, u32::from(PollMask::ERR.bits()));
+                    polled_buf.push(0);
+                    continue;
                 }
-                let (bits, watch) = self.sample(set, h, caller);
-                preserved |= watch == 0;
-                polled_buf.push(bits);
-                if (bits & watch) != 0 {
-                    ready_found += 1;
+                match self.sample(set, h, caller) {
+                    Ok(bits) => {
+                        polled_buf.push(bits);
+                        if bits != 0 {
+                            ready_found += 1;
+                            if reserved {
+                                shared_max += 1;
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        polled_buf.push(0);
+                        preserved |= reason == Skipped::Masked;
+                        retry |= reason == Skipped::Retry;
+                    }
                 }
             }
 
             // Phase 3: apply polled masks under `rq` (zero allocations because
             // `events_buf` was pre-reserved to `maxevents.min(set_len)`).
-            let done = self.rq.lock().finish_scan(set, scan, polled_buf, shared_max, events_buf);
+            let done = self.rq.lock().finish_scan(set, scan, polled_buf, maxevents, events_buf);
             if !local.is_empty() {
                 *local_first = !*local_first;
+                // Mark the shared prefix once. Local handles are already unique.
+                for ev in events_buf.iter() {
+                    set.payload_mut(ev.handle).unwrap().local_selected = false;
+                }
                 for &ev in local.iter() {
                     if events_buf.len() == maxevents {
                         break;
                     }
-                    if !events_buf.iter().any(|e| e.handle == ev.handle) {
+                    if set.get(ev.handle).unwrap().payload.local_selected {
                         events_buf.push(ev);
                     }
                 }
@@ -747,13 +781,14 @@ impl Epoll {
                     break;
                 }
                 copied += 1;
+                if let Some(caller) = caller
+                    && set.get(ev.handle).unwrap().events & (EPOLLET | lumen_epoll::EPOLLONESHOT) != 0
+                    && let Some(interest) = set.payload_mut(ev.handle)
+                    && let Some(arm) = interest.local_arm
+                {
+                    interest.denied.push((caller.process.clone(), caller.restored, arm));
+                }
                 if copied > done.reported {
-                    let caller = caller.unwrap();
-                    if set.get(ev.handle).unwrap().events & (EPOLLET | lumen_epoll::EPOLLONESHOT) != 0 {
-                        let interest = set.payload_mut(ev.handle).unwrap();
-                        interest.denied.push((caller.process.clone(), caller.restored, interest.tap_arm));
-                    }
-                    *local_start = handles.iter().position(|&h| h == ev.handle).unwrap() + 1;
                     continue;
                 }
                 if set.get(ev.handle).is_some_and(|e| e.events & lumen_epoll::EPOLLONESHOT != 0) {
@@ -771,6 +806,11 @@ impl Epoll {
                 }
             }
 
+            if copied > done.reported {
+                let last = events_buf[copied - 1].handle;
+                *local_start = handles.iter().position(|&h| h == last).unwrap() + 1;
+            }
+
             if copied < events_buf.len() {
                 let wake_after_unreport = self
                     .rq
@@ -781,7 +821,7 @@ impl Epoll {
             } else {
                 // Requeueing an authorized holder's edge alone must not
                 // wake this denied waiter into a busy loop.
-                (Ok(copied), done.wake_waiters && (!preserved || copied != 0))
+                (Ok(copied), done.wake_waiters && (retry || !preserved || copied != 0))
             }
         };
 
@@ -808,7 +848,7 @@ impl Epoll {
             {
                 continue;
             }
-            let Some(mask) = entry.payload.shared_mask(caller) else { continue };
+            let Ok(mask) = entry.payload.shared_mask(caller, entry.events) else { continue };
             let bits = u32::from(mask.bits()) & entry.watch_mask();
             let edge = entry.events & EPOLLET != 0;
             let previous = entry.payload.last_polled;
@@ -825,19 +865,16 @@ impl Epoll {
         notify
     }
 
-    fn sample(&self, set: &mut EpollSet<Key, Interest>, h: Handle, caller: Option<&Denied>) -> (u32, u32) {
+    fn sample(&self, set: &mut EpollSet<Key, Interest>, h: Handle, caller: Option<&Denied>) -> Result<u32, Skipped> {
         let entry = set.get(h).expect("scan holds mtx");
-        let Some(mask) = entry.payload.shared_mask(caller) else {
-            // Preserve a shared edge at every level of nested epoll while
-            // the underlying TAP is masked for this caller.
+        let mask = entry.payload.shared_mask(caller, entry.events).inspect_err(|_| {
+            // Neither caller masking nor transient allocation failure may
+            // consume the shared event. Only the latter needs a retry wake.
             let _ = self.rq.lock().wake(h, u32::from(PollMask::ERR.bits()));
-            return (0, 0);
-        };
-        let bits = u32::from(mask.bits());
-        let watch = entry.watch_mask();
-        // A zero after a ready timer probe rearms guardless ET.
-        set.payload_mut(h).unwrap().last_polled = bits & watch;
-        (bits, watch)
+        })?;
+        let bits = u32::from(mask.bits()) & entry.watch_mask();
+        set.payload_mut(h).unwrap().last_polled = bits;
+        Ok(bits)
     }
 
     /// Non-consuming readiness probe (Linux v6.12 fs/eventpoll.c:944-979,
@@ -847,34 +884,38 @@ impl Epoll {
         self.peek_for(Denied::current().as_ref(), true).unwrap_or(false)
     }
 
-    fn peek_for(&self, caller: Option<&Denied>, include_local: bool) -> Option<bool> {
+    fn peek_for(&self, caller: Option<&Denied>, include_local: bool) -> Result<bool, Skipped> {
         let (ready, wake_waiters, notify) = {
             let mut state = self.mtx.lock();
             if include_local && caller.is_some_and(|c| state.latest_denial(c).is_some()) {
-                return Some(true);
+                return Ok(true);
             }
             let notify = self.poll_guardless_locked(&mut state, caller);
             if state.prepare_scan(0).is_err() {
                 self.peek_retry.store(true, Ordering::Release);
                 drop(state);
                 self.deliver(notify);
-                return None;
+                return Err(Skipped::Retry);
             }
             self.peek_retry.store(false, Ordering::Release);
             let EpState { set, scan_buf, polled_buf, .. } = &mut *state;
             let scan = self.rq.lock().begin_scan(scan_buf.as_mut_slice());
-            let mut preserved = false;
+            let mut skipped = None;
             for &h in scan.handles() {
-                let (bits, watch) = self.sample(set, h, caller);
-                preserved |= watch == 0;
+                let bits = self.sample(set, h, caller).unwrap_or_else(|reason| {
+                    if skipped != Some(Skipped::Retry) {
+                        skipped = Some(reason);
+                    }
+                    0
+                });
                 polled_buf.push(bits);
-                if bits & watch != 0 {
+                if bits != 0 {
                     break;
                 }
             }
             let done = self.rq.lock().finish_peek(scan, polled_buf);
-            let visible = !preserved || done.ready;
-            (visible.then_some(done.ready), done.wake_waiters && visible, notify)
+            let result = if done.ready { Ok(true) } else { skipped.map_or(Ok(false), Err) };
+            (result, done.wake_waiters && result != Err(Skipped::Masked), notify)
         };
         self.deliver(notify);
         // A scan itself wakes ONLY wq. The notify above is from a source
@@ -923,27 +964,29 @@ impl Epoll {
 
     /// Remove every interest referencing the closing description `file_id`
     /// from this watching epoll instance.
-    fn remove_released_file(&self, file_id: u64, released_ep_id: Option<u64>) {
+    fn remove_released_file(&self, file_id: u64, released_ep_id: Option<u64>, released_tap: bool) {
         let mut removed_handles = Vec::new();
         let mut removed_interests = Vec::new();
         {
             let mut loops_guard = released_ep_id.map(|_| EPOLL_LOOPS.lock());
             let mut state = self.mtx.lock();
             let EpState { set, handles, waiting, .. } = &mut *state;
-            let mut terminal = false;
-            for &h in handles.iter() {
-                let e = set.get(h).unwrap();
-                if e.payload.target.id() == file_id && e.payload.target.tun().is_some() && !e.payload.disarmed {
-                    for slot in waiting.iter_mut() {
-                        if slot.terminal.len() < slot.maxevents {
-                            slot.terminal.push(e.data);
-                            terminal = true;
+            if released_tap && !waiting.is_empty() {
+                let mut terminal = false;
+                for &h in handles.iter() {
+                    let e = set.get(h).unwrap();
+                    if e.payload.target.id() == file_id && !e.payload.disarmed {
+                        for slot in waiting.iter_mut() {
+                            if slot.terminal.len() < slot.maxevents {
+                                slot.terminal.push(e.data);
+                                terminal = true;
+                            }
                         }
                     }
                 }
-            }
-            if terminal {
-                self.wake_waiters();
+                if terminal {
+                    self.wake_waiters();
+                }
             }
             for (_key, handle, interest) in set.remove_range((file_id, i32::MIN)..=(file_id, i32::MAX)) {
                 handles.retain(|&h| h != handle);
@@ -1021,11 +1064,12 @@ pub(crate) fn release_file(file: &KernelFile) {
     });
 
     let file_id = file.id();
+    let released_tap = file.tun().is_some();
     for watcher in watchers {
         let Some(ep) = watcher.ep.upgrade() else {
             continue;
         };
-        ep.remove_released_file(file_id, released_ep_id);
+        ep.remove_released_file(file_id, released_ep_id, released_tap);
     }
 }
 
@@ -1036,18 +1080,30 @@ fn poll_target(target: &KernelFile, mode: AccessMode) -> PollMask {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Skipped {
+    Masked,
+    Retry,
+}
+
 impl Interest {
-    /// None means the shared edge must survive this caller's scan.
-    fn shared_mask(&self, caller: Option<&Denied>) -> Option<PollMask> {
+    fn oneshot_consumed(&self, caller: &Denied, events: u32) -> bool {
+        events & lumen_epoll::EPOLLONESHOT != 0
+            && self.denied.iter().any(|(p, epoch, _)| p.ptr_eq(&caller.process) && *epoch == caller.restored)
+    }
+    fn shared_mask(&self, caller: Option<&Denied>, events: u32) -> Result<PollMask, Skipped> {
+        if caller.is_some_and(|c| self.oneshot_consumed(c, events)) {
+            return Err(Skipped::Masked);
+        }
         if let Some(tap) = self.target.tun() {
-            return caller.is_none().then(|| tap.readiness());
+            return caller.is_none().then(|| tap.readiness()).ok_or(Skipped::Masked);
         }
         if let Some(inner) = self.target.epoll() {
             return inner
                 .peek_for(caller, false)
                 .map(|ready| if ready { PollMask::IN | PollMask::RDNORM } else { PollMask::EMPTY });
         }
-        Some(poll_target(&self.target, self.mode))
+        Ok(poll_target(&self.target, self.mode))
     }
 }
 
@@ -1984,6 +2040,23 @@ crate::ktest!(
             kassert!(ep.recheck_step().is_none());
             kassert_eq!(call(general::__NR_epoll_ctl, [epfd, EPOLL_CTL_ADD as u64, fd, base, 0, 0]), 0);
             kassert!(ep.recheck_step().is_none());
+            // An inner failure during outer delivery must request a retry
+            // even without an external wake or an existing timer.
+            let outer_fd = call(general::__NR_epoll_create1, [0; 6]);
+            kassert_eq!(call(general::__NR_epoll_ctl, [outer_fd, EPOLL_CTL_ADD as u64, epfd, base, 0, 0]), 0);
+            let outer_file = process::current_io_file(outer_fd as i32).ok_or("outer")?;
+            let outer = outer_file.epoll().ok_or("outer epoll")?;
+            kassert!(outer.recheck_step().is_none());
+            let before = outer.wake_seq.load(Ordering::SeqCst);
+            ep.mtx.lock().fail_scan_reserve = true;
+            kassert_eq!(outer.send_events(base + 64, 1, None), Ok(0));
+            kassert!(outer.wake_seq.load(Ordering::SeqCst) != before);
+            kassert!(outer.recheck_step().is_some());
+            kassert_eq!(outer.wait(base + 64, 1, WaitTimeout::Forever), Ok(1));
+            kassert!(outer.recheck_step().is_none());
+            kassert_eq!(outer.wait(base + 64, 1, WaitTimeout::Zero), Ok(0));
+            drop(outer_file);
+            kassert_eq!(call(general::__NR_close, [outer_fd, 0, 0, 0, 0, 0]), 0);
             ep.mtx.lock().fail_scan_reserve = true;
             kassert!(!ep.peek_ready());
             kassert!(ep.peek_retry.load(Ordering::Acquire));

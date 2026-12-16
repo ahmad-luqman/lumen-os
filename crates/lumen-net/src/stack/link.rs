@@ -2,12 +2,29 @@
 use super::*;
 use smoltcp::wire::{DhcpPacket, DhcpRepr, Ipv4Packet, UdpPacket};
 
-fn duration(packet: DhcpPacket<&[u8]>, frame: &[u8]) -> Option<Duration> {
+fn validated_duration(packet: DhcpPacket<&[u8]>, frame: &[u8]) -> Option<Duration> {
     let ip = Ipv4Packet::new_checked(frame.get(14..)?).ok()?;
     let len = UdpPacket::new_checked(ip.payload()).ok()?.payload().len();
     let ack = DhcpPacket::new_checked(packet.into_inner().get(..len)?).ok()?;
+    // parse_ack filters non-unicast DNS addresses and DhcpRepr caps
+    // the list. Validate all of option 6 on the bounded wire packet first.
+    for option in ack.options().filter(|o| o.kind == 6) {
+        let (addresses, tail) = option.data.as_chunks::<4>();
+        if !tail.is_empty() || addresses.iter().any(|a| !lease::is_usable_dns(Ipv4Address::from(*a))) {
+            return None;
+        }
+    }
     let repr = DhcpRepr::parse(&ack).ok()?;
     Some(Duration::from_secs(repr.lease_duration.unwrap_or(120) as u64))
+}
+
+pub(super) fn validate_config(config: EthConfig) -> Result<(), NetError> {
+    if let EthConfig::Static { addr, router } = config
+        && !lease::valid_route(addr, router)
+    {
+        return Err(NetError::Inval);
+    }
+    Ok(())
 }
 
 impl<D: NetDevice> Stack<D> {
@@ -35,7 +52,11 @@ impl<D: NetDevice> Stack<D> {
     }
 
     /// Suspend the device without invalidating bindings or established connections.
+    /// Before attachment or while already suspended this is a no-op.
     pub fn pause_eth(&mut self, now: Instant) {
+        if self.eth.is_none() || self.paused {
+            return;
+        }
         self.now = now;
         self.paused = true;
         self.expiry = None;
@@ -66,7 +87,8 @@ impl<D: NetDevice> Stack<D> {
 
     /// Recreate interface-local state (including neighbors and RNG), preserving the socket set.
     pub fn resume_eth(&mut self, config: EthConfig, now: Instant, seed: u64) -> Result<(), NetError> {
-        if matches!(config, EthConfig::Dhcp) != self.dhcp.is_some() {
+        validate_config(config)?;
+        if !self.paused || matches!(config, EthConfig::Dhcp) != self.dhcp.is_some() {
             return Err(NetError::Inval);
         }
         let adapter = self.eth.as_mut().ok_or(NetError::NetUnreach)?;
@@ -118,6 +140,9 @@ impl<D: NetDevice> Stack<D> {
 
     /// Apply a route and address atomically. Prefix changes preserve TCP tuples.
     pub fn configure_eth(&mut self, addr: Option<Ipv4Cidr>, router: Option<Ipv4Address>) -> Result<(), NetError> {
+        if self.paused || !addr.map_or(router.is_none(), |a| lease::valid_route(a, router)) {
+            return Err(NetError::Inval);
+        }
         let s = self.interfaces[1].as_mut().ok_or(NetError::NetUnreach)?;
         let changed = s.iface.ip_addrs().first().copied() != addr.map(IpCidr::Ipv4);
         if let Some(router) = router {
@@ -168,6 +193,19 @@ impl<D: NetDevice> Stack<D> {
         Ok(())
     }
 
+    // Expiry can also occur on a configured interface. Use an addressless
+    // context so counting expired requests never affects its neighbor cache.
+    pub(super) fn expire_icmp(&mut self, handle: SocketHandle) {
+        let state = self.interfaces[1].as_mut().unwrap();
+        let dev = self.eth.as_mut().unwrap();
+        let cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(dev.info().mac)));
+        let mut iface = Interface::new(cfg, dev, self.now);
+        let h = self.empty.add(state.sockets.remove(handle));
+        self.socket_drops += drain_icmp(&mut iface, dev, &mut self.empty, h, self.now);
+        self.empty.remove(h);
+        state.count -= 1;
+    }
+
     // smoltcp 0.14 ICMP dispatch dequeues one request without emitting it
     // when there is no IPv4 source. Isolate each socket to clear neighbor
     // backoff and preserve its RX queue. Ethernet carries only IPv4.
@@ -179,10 +217,7 @@ impl<D: NetDevice> Stack<D> {
                 return;
             }
             let h = self.empty.add(state.sockets.remove(*handle));
-            while self.empty.get::<icmp::Socket>(h).send_queue() != 0 {
-                state.iface.poll_egress(self.now, self.eth.as_mut().unwrap(), &mut self.empty);
-                self.socket_drops += 1;
-            }
+            self.socket_drops += drain_icmp(&mut state.iface, self.eth.as_mut().unwrap(), &mut self.empty, h, self.now);
             *handle = state.sockets.add(self.empty.remove(h));
         };
         for e in self.entries.iter_mut().flatten() {
@@ -214,7 +249,8 @@ impl<D: NetDevice> Stack<D> {
                     server: c.server.address,
                     dns: core::array::from_fn(|i| c.dns_servers.get(i).copied()),
                 };
-                let mut ttl = c.packet.and_then(|p| duration(p, &self.frame[..len])).unwrap_or(Duration::ZERO);
+                let mut ttl =
+                    c.packet.and_then(|p| validated_duration(p, &self.frame[..len])).unwrap_or(Duration::ZERO);
                 if let Some(cap) = cap {
                     ttl = ttl.min(cap);
                 }
@@ -274,8 +310,9 @@ impl<D: NetDevice> Stack<D> {
     pub(super) fn poll_ethernet(&mut self, now: Instant, round: &mut Round) {
         let Some(state) = self.interfaces[1].as_mut() else { return };
         state.iface.poll_maintenance(now);
+        // Expiry wins even if this is the first poll since disconnect.
+        self.reap_orphans(1, now);
         if self.paused {
-            self.reap_orphans(1, now);
             return;
         }
         // reset() retains smoltcp's transaction ID until DISCOVER dispatch.
@@ -288,14 +325,13 @@ impl<D: NetDevice> Stack<D> {
                 if !dev.tx_ready() {
                     break;
                 }
-                self.interfaces[1].as_mut().unwrap().iface.poll_egress(now, dev, &mut self.discovery);
+                dev.poll_client_set(now, &mut self.interfaces[1].as_mut().unwrap().iface, &mut self.discovery);
                 if !dev.restarting_dhcp {
                     break;
                 }
                 self.reset_dhcp();
             }
             if self.eth.as_ref().unwrap().restarting_dhcp {
-                self.reap_orphans(1, now);
                 return;
             }
         }
@@ -316,15 +352,30 @@ impl<D: NetDevice> Stack<D> {
         }
         if allow && !self.dhcp_only {
             self.poll_iface_egress(1, now);
-        } else {
-            if allow {
-                self.interfaces[1].as_mut().unwrap().iface.poll_egress(
-                    now,
-                    self.eth.as_mut().unwrap(),
-                    &mut self.discovery,
-                );
-            }
-            self.reap_orphans(1, now);
+        } else if allow {
+            self.eth.as_mut().unwrap().poll_client_set(
+                now,
+                &mut self.interfaces[1].as_mut().unwrap().iface,
+                &mut self.discovery,
+            );
         }
     }
+}
+
+// smoltcp 0.14 socket/icmp.rs dispatches at most one request per
+// poll, consuming it without a TX token when there is no IPv4 source.
+fn drain_icmp<D: NetDevice>(
+    iface: &mut Interface,
+    dev: &mut Adapter<D>,
+    set: &mut SocketSet<'_>,
+    h: SocketHandle,
+    now: Instant,
+) -> u64 {
+    debug_assert!(iface.ip_addrs().is_empty());
+    let mut count = 0;
+    while set.get::<icmp::Socket>(h).send_queue() != 0 {
+        iface.poll_egress(now, dev, set);
+        count += 1;
+    }
+    count
 }

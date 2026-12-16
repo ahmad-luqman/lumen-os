@@ -13,10 +13,10 @@ pub fn is_endpoint(net: Ipv4Cidr, ip: Ipv4Address) -> bool {
         && net.contains_addr(&ip)
         && (net.prefix_len() >= 31 || (net.network().address() != ip && net.broadcast() != Some(ip)))
 }
+pub(crate) fn valid_route(addr: Ipv4Cidr, router: Option<Ipv4Address>) -> bool {
+    is_endpoint(addr, addr.address()) && router.is_none_or(|r| r != addr.address() && is_endpoint(addr, r))
+}
 pub fn valid(lease: Lease) -> bool {
     let Lease::Configured { addr, router, dns, server } = lease else { return true };
-    is_endpoint(addr, addr.address())
-        && router.is_none_or(|r| r != addr.address() && is_endpoint(addr, r))
-        && is_usable_unicast(server)
-        && dns.into_iter().flatten().all(is_usable_dns)
+    valid_route(addr, router) && is_usable_unicast(server) && dns.into_iter().flatten().all(is_usable_dns)
 }

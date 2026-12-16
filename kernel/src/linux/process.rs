@@ -1889,7 +1889,7 @@ pub fn set_exe_path(path: Option<Arc<[u8]>>) {
     drop(old);
 }
 
-/// Close VFIO and open CLOEXEC slots through release_fd; reset handled dispositions,
+/// Close every VFIO and TAP descriptor and all CLOEXEC slots. Reset handled dispositions,
 /// alternate stack and fault/frame diagnostics, preserving masks and pending signals.
 pub fn finish_exec() {
     let process = current_process();
@@ -2247,7 +2247,7 @@ pub(crate) struct PendingTraceSyscall {
 impl UserThread {
     fn new(process: Arc<Process>) -> Self {
         Self {
-            tun_scratch: crate::sync::SleepMutex::new(alloc::vec![0;1024*16]),
+            tun_scratch: crate::sync::SleepMutex::new(alloc::vec![0; crate::vfs::tun::SCRATCH_BYTES]),
             tid: AtomicU32::new(0),
             process,
             clear_child_tid: AtomicU64::new(0),

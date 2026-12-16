@@ -91,6 +91,22 @@ pub(super) fn drops() -> TestResult {
         let c = q(fd, |q| q.counters);
         kassert_eq!((c.rx_drops - before.rx_drops, c.tx_drops - before.tx_drops), (17, 16));
         kassert_eq!((c.rx_full - before.rx_full, c.tx_full - before.tx_full), (1, 1));
+        // Replacement must discard already staged frames through the
+        // kernel EthDevice wrapper, independently of socket TX drops.
+        configure(15);
+        NetStack::get()
+            .with(|s| {
+                s.device_mut().unwrap().transmit(43, |frame| {
+                    frame.fill(0);
+                    frame[12..14].copy_from_slice(&[8, 0]);
+                    frame[26..30].copy_from_slice(&ip(15).octets());
+                })
+            })
+            .map_err(|_| "stage old TX")?;
+        kassert_eq!(q(fd, |q| q.depths()), (0, 1));
+        let drops = q(fd, |q| q.counters.tx_drops);
+        configure(16);
+        kassert_eq!(q(fd, |q| (q.depths(), q.counters.tx_drops)), ((0, 0), drops + 1));
         Ok(())
     })
 }

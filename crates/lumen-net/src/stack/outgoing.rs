@@ -1,4 +1,4 @@
-//! Datagram records outlive the descriptor and are independent of unread RX.
+//! Ethernet UDP queues. Retired transports can retain unread RX independently of TX.
 use super::*;
 use crate::memory::UDP_SLOTS;
 use alloc::{collections::VecDeque, sync::Arc};
@@ -14,7 +14,11 @@ struct Datagram {
     generation: u64,
     policy: Option<Arc<NetPolicy>>,
 }
-pub(crate) struct Outgoing {
+type RxSlot = smoltcp::storage::PacketMetadata<(udp::UdpMetadata, Ipv4Address)>;
+pub(super) type Incoming = smoltcp::storage::PacketBuffer<'static, (udp::UdpMetadata, Ipv4Address)>;
+pub(crate) struct EthUdp {
+    pub(super) incoming: Incoming,
+    rx_slots: Vec<RxSlot>,
     // Loopback releases this reservation when it takes the ordinary smoltcp socket.
     _charge: Charge,
     bytes: VecDeque<u8>,
@@ -25,14 +29,13 @@ pub(crate) struct Outgoing {
     handle: SocketHandle,
     retry: Option<Instant>,
 }
-impl Outgoing {
+impl EthUdp {
     fn cost(len: usize) -> usize {
         len.saturating_add(
-            UDP_SLOTS * size_of::<Datagram>()
+            UDP_SLOTS * (size_of::<Datagram>() + size_of::<RxSlot>())
                 + size_of::<Self>()
                 + size_of::<SocketStorage>()
-                + ETH_FRAME_MAX
-                + size_of::<udp::PacketMetadata>(),
+                + 2 * (ETH_FRAME_MAX + size_of::<udp::PacketMetadata>()),
         )
     }
     pub(crate) fn prepare(budget: &'static Budget, limit: usize) -> Result<Vec<Self>, NetError> {
@@ -47,8 +50,21 @@ impl Outgoing {
             udp::PacketBuffer::new(filled(1, || udp::PacketMetadata::EMPTY)?, filled(ETH_FRAME_MAX, || 0)?),
         ));
         let mut queue = reserved(1)?;
-        queue.push(Self { _charge: charge, bytes, limit, records, stage, handle, retry: None });
+        queue.push(Self {
+            incoming: Incoming::new(Vec::new(), Vec::new()),
+            rx_slots: filled(UDP_SLOTS, || smoltcp::storage::PacketMetadata::EMPTY)?,
+            _charge: charge,
+            bytes,
+            limit,
+            records,
+            stage,
+            handle,
+            retry: None,
+        });
         Ok(queue)
+    }
+    pub(super) fn install_rx(&mut self, payload: Vec<u8>) {
+        self.incoming = Incoming::new(core::mem::take(&mut self.rx_slots), payload);
     }
     pub(super) fn fits(&self, len: usize) -> bool {
         self.records.len() < UDP_SLOTS && self.limit - self.bytes.len() >= len
@@ -139,7 +155,7 @@ impl<D: NetDevice> Stack<D> {
         let generation = self.address_generation;
         let e = self.entry_mut(id)?;
         let source = IpEndpoint::new(addr, e.bound.port_bound().unwrap().port);
-        let q = &mut e.outgoing[0];
+        let q = &mut e.eth_udp[0];
         if data.len() > q.limit {
             return Err(NetError::MsgSize);
         }
@@ -164,31 +180,31 @@ impl<D: NetDevice> Stack<D> {
         let dev = self.eth.as_mut().unwrap();
         for &idx in &self.live {
             let e = self.entries[idx].as_mut().unwrap();
-            if let Some(q) = e.outgoing.first_mut() {
+            if let Some(q) = e.eth_udp.first_mut() {
                 let before = q.records.len();
                 self.socket_drops += q.dispatch(iface, dev, self.address_generation, self.gateway.is_some(), now);
-                if before != q.records.len() {
+                if before != q.records.len() && e.datagram_tx_iface(1) {
                     self.dirty[idx] = Some(e.id);
                 }
             }
         }
         for r in &mut self.retired_udp {
-            if let Some(q) = r.outgoing.first_mut() {
+            if let Some(q) = r.eth_udp.first_mut() {
                 self.socket_drops += q.dispatch(iface, dev, self.address_generation, self.gateway.is_some(), now);
             }
         }
     }
     pub(super) fn udp_deadline(&self, now: Instant) -> Option<Instant> {
         self.live_entries()
-            .flat_map(|e| &e.outgoing)
-            .chain(self.retired_udp.iter().flat_map(|e| &e.outgoing))
+            .flat_map(|e| &e.eth_udp)
+            .chain(self.retired_udp.iter().flat_map(|e| &e.eth_udp))
             .filter(|q| q.pending())
             .map(|q| q.retry.unwrap_or(now))
             .min()
     }
     pub(super) fn discard_datagrams(&mut self) {
         for e in self.entries.iter_mut().flatten() {
-            if let Some(q) = e.outgoing.first_mut() {
+            if let Some(q) = e.eth_udp.first_mut() {
                 self.socket_drops += q.discard();
             }
         }

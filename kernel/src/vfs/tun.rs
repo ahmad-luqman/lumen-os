@@ -2,7 +2,7 @@
 //! but its authority over the boot interface ends with its last descriptor.
 use super::KernelPollHead;
 use crate::{
-    linux::{errno, ifreq::IFREQ_LEN, process},
+    linux::{errno, general, ifreq::IFREQ_LEN, process},
     net::stack::{self, tap},
     sched,
     sync::SleepMutex,
@@ -12,6 +12,9 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lumen_net::{ETH_FRAME_MAX, NetDevice, NetError, tun::*};
 use lumen_vfs::{AccessMode, PollDefer, PollGuard, PollMask, PollWaker, Pollable};
+
+const _: () = assert!(IOVEC_SIZE == size_of::<general::iovec>());
+pub(crate) const SCRATCH_BYTES: usize = general::UIO_MAXIOV as usize * IOVEC_SIZE;
 
 pub(crate) const READ: PollMask = PollMask::IN.union(PollMask::RDNORM);
 pub(crate) const WRITE: PollMask = PollMask::OUT.union(PollMask::WRNORM);
@@ -126,29 +129,37 @@ impl File {
         Ok(0)
     }
 
-    pub fn transfer(&self, addr: u64, count: u64, vector: bool, write: bool, nonblock: bool) -> Result<u64, u32> {
+    pub fn transfer(
+        &self,
+        addr: u64,
+        count: u64,
+        vector: bool,
+        write: bool,
+        nonblock: bool,
+        pos: u64,
+    ) -> Result<u64, u32> {
         check()?;
         if count == 0 {
             return Ok(0);
         }
         if vector {
-            if count > 1024 {
+            if count > u64::from(general::UIO_MAXIOV) {
                 return Err(errno::EINVAL);
             }
             let thread = process::current_thread();
             let mut scratch = thread.tun_scratch.lock();
-            let bytes = &mut scratch[..count as usize * 16];
+            let bytes = &mut scratch[..count as usize * IOVEC_SIZE];
             copy_from_user(bytes, addr).map_err(|_| errno::EFAULT)?;
-            self.frame(bytes, write, nonblock)
+            self.frame(bytes, write, nonblock, pos)
         } else {
-            let mut scalar = [0; 16];
+            let mut scalar = [0; IOVEC_SIZE];
             scalar[..8].copy_from_slice(&addr.to_ne_bytes());
             scalar[8..].copy_from_slice(&count.to_ne_bytes());
-            self.frame(&scalar, write, nonblock)
+            self.frame(&scalar, write, nonblock, pos)
         }
     }
 
-    fn frame(&self, iov: &[u8], write: bool, nonblock: bool) -> Result<u64, u32> {
+    fn frame(&self, iov: &[u8], write: bool, nonblock: bool, pos: u64) -> Result<u64, u32> {
         let len = spans(iov).try_fold(0usize, |total, (_, n)| {
             total.checked_add(n).filter(|&t| t <= isize::MAX as usize).ok_or(errno::EINVAL)
         })?;
@@ -157,6 +168,11 @@ impl File {
         }
         if spans(iov).any(|(p, n)| !user_range_valid(p as u64, n)) {
             return Err(errno::EFAULT);
+        }
+        // Linux fs/read_write.c:rw_verify_area checks the end even when
+        // the driver ignores the position.
+        if pos > i64::MAX as u64 - len as u64 {
+            return Err(errno::EINVAL);
         }
         tap::queues(self, |_| ())?;
         let mut frame = [0; ETH_FRAME_MAX];

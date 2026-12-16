@@ -6,7 +6,7 @@ use crate::packet::{Tuple, TxTrace, packet_destination, tcp_packet, udp_packet};
 use crate::port::Bound;
 use crate::*;
 use alloc::vec::Vec;
-use outgoing::Outgoing;
+use outgoing::EthUdp;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{Device, RxToken};
 use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
@@ -162,7 +162,7 @@ impl LocalBind {
 enum RetiredUdpSocket {
     /// Kept in `interfaces[iface].sockets` while outgoing datagrams await
     /// egress. Ethernet keeps its payload, neighbor backoff and deadlines
-    /// in `Outgoing`, including for empty datagrams. Never
+    /// in `EthUdp`, including for empty datagrams. Never
     /// receives new packets because `udp_action` only consults `live_entries()`.
     Polling { handle: SocketHandle, deadline: Instant, zero_len: bool },
     /// Removed from `SocketSet` (`count` freed); retained only while unread
@@ -174,23 +174,56 @@ enum RetiredUdpSocket {
 /// in oldest-first FIFO order while pending TX awaits egress (`Polling`) or
 /// unread RX datagrams remain for `owner` (`Polling` or `Detached`).
 struct RetiredUdp {
-    outgoing: Vec<Outgoing>,
+    eth_udp: Vec<EthUdp>,
     owner: Option<SockId>,
     iface: usize,
     socket: RetiredUdpSocket,
     _charge: Charge,
 }
 
-fn retired_udp_socket_mut<'a>(
-    interfaces: &'a mut [Option<InterfaceState>; 2],
-    r: &'a mut RetiredUdp,
-) -> &'a mut udp::Socket<'static> {
-    match &mut r.socket {
+// Loopback addresses never change. Ethernet records the selected local
+// address on ingress, including for empty datagrams and retired queues.
+enum UdpRx<'a> {
+    Loop(&'a mut udp::Socket<'static>),
+    Ethernet(&'a mut outgoing::Incoming, u16),
+}
+impl UdpRx<'_> {
+    fn peek(&mut self) -> Option<(&[u8], udp::UdpMetadata, Option<Ipv4Address>)> {
+        match self {
+            Self::Loop(s) => s.peek().ok().map(|(d, m)| (d, *m, None)),
+            Self::Ethernet(q, _) => q.peek().ok().map(|((m, ip), d)| (d, *m, Some(*ip))),
+        }
+    }
+    fn port(&self) -> u16 {
+        match self {
+            Self::Loop(sock) => sock.endpoint().port,
+            Self::Ethernet(_, port) => *port,
+        }
+    }
+    fn pop(&mut self) {
+        match self {
+            Self::Loop(s) => {
+                let _ = s.recv();
+            }
+            Self::Ethernet(q, _) => {
+                let _ = q.dequeue();
+            }
+        }
+    }
+}
+
+fn udp_rx<'a>(i: usize, sock: &'a mut udp::Socket<'static>, queues: &'a mut [EthUdp]) -> UdpRx<'a> {
+    if i == 1 { UdpRx::Ethernet(&mut queues[0].incoming, sock.endpoint().port) } else { UdpRx::Loop(sock) }
+}
+
+fn retired_udp_rx<'a>(interfaces: &'a mut [Option<InterfaceState>; 2], r: &'a mut RetiredUdp) -> UdpRx<'a> {
+    let sock = match &mut r.socket {
         RetiredUdpSocket::Polling { handle, .. } => {
             interfaces[r.iface].as_mut().unwrap().sockets.get_mut::<udp::Socket>(*handle)
         }
         RetiredUdpSocket::Detached(sock) => sock,
-    }
+    };
+    udp_rx(r.iface, sock, &mut r.eth_udp)
 }
 
 /// ICMP transport detached by `close` or `disconnect` while outgoing echo
@@ -215,7 +248,7 @@ enum HeldIcmpOwner {
 
 struct Entry {
     uplink: bool,
-    outgoing: Vec<Outgoing>,
+    eth_udp: Vec<EthUdp>,
     id: SockId,
     proto: Proto,
     role: Role,
@@ -310,7 +343,7 @@ impl Entry {
             proto,
             role: Role::Fresh,
             uplink: false,
-            outgoing: Vec::new(),
+            eth_udp: Vec::new(),
             bound: LocalBind::None,
             options: Options::default(),
             handles: [None; 2],
@@ -544,6 +577,7 @@ impl<D: NetDevice> Stack<D> {
     /// Attaches the single Ethernet device using storage reserved at boot.
     pub fn attach_eth(&mut self, dev: D, config: EthConfig, now: Instant, seed: u64) -> Result<(), NetError> {
         assert!(self.eth.is_none(), "only one Ethernet device is supported");
+        link::validate_config(config)?;
         let mut adapter = Adapter::new(dev, self.trace_storage.take().unwrap());
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(adapter.info().mac)));
         cfg.random_seed = seed;
@@ -920,7 +954,7 @@ impl<D: NetDevice> Stack<D> {
         if i == 1
             && let ConnectPrep::Udp(ref mut p) = prep
         {
-            self.entry_mut(id)?.outgoing = core::mem::take(&mut p.outgoing);
+            self.entry_mut(id)?.eth_udp = core::mem::take(&mut p.eth_udp);
         }
         let (h, c) = self.interfaces[i].as_mut().unwrap().add(prep)?;
         let e = self.entry_mut(id)?;
@@ -1778,7 +1812,17 @@ impl<D: NetDevice> Stack<D> {
         }
         if let Some(h) = temporary {
             let h = state.sockets.add(self.empty.remove(h));
-            self.entries[selected.unwrap()].as_mut().unwrap().handles[i] = Some(h);
+            let entry = self.entries[selected.unwrap()].as_mut().unwrap();
+            entry.handles[i] = Some(h);
+            if i == 1 && entry.proto == Proto::Udp {
+                let socket = state.sockets.get_mut::<udp::Socket>(h);
+                if let Ok((bytes, meta)) = socket.recv() {
+                    let local = state.iface.ipv4_addr().unwrap_or(Ipv4Address::UNSPECIFIED);
+                    if let Ok(buf) = entry.eth_udp[0].incoming.enqueue(bytes.len(), (meta, local)) {
+                        buf.copy_from_slice(bytes);
+                    }
+                }
+            }
             if let Some(mss) = packet.as_ref().and_then(|p| p.mss)
                 && matches!(self.snapshots[selected.unwrap()].state, Some(tcp::State::Listen | tcp::State::SynSent))
                 && matches!(
@@ -1803,16 +1847,20 @@ impl<D: NetDevice> Stack<D> {
         let keep_rx_owner = keep.then_some(id);
         let e = self.entries[id.index()].as_mut().unwrap();
         let zero_len = e.udp_zero_tx[i];
-        let outgoing = if i == 1 { core::mem::take(&mut e.outgoing) } else { Vec::new() };
+        let outgoing = if i == 1 { core::mem::take(&mut e.eth_udp) } else { Vec::new() };
         let (tx_pending, h) =
             if i == 1 { (outgoing[0].pending(), h) } else { self.udp_handle_has_tx(i, h, zero_len, now) };
+        let has_rx = if i == 1 {
+            !outgoing[0].incoming.is_empty()
+        } else {
+            self.interfaces[i].as_ref().unwrap().sockets.get::<udp::Socket>(h).can_recv()
+        };
         if tx_pending {
-            let owner =
-                keep_rx_owner.filter(|_| self.interfaces[i].as_ref().unwrap().sockets.get::<udp::Socket>(h).can_recv());
+            let owner = keep_rx_owner.filter(|_| has_rx);
             // Capacity is `3 * NET_SOCKETS` (`2 * NET_SOCKETS` polling slots +
             // `NET_SOCKETS` detached), so this push never allocates or drops TX.
             self.retired_udp.push(RetiredUdp {
-                outgoing,
+                eth_udp: outgoing,
                 owner,
                 iface: i,
                 socket: RetiredUdpSocket::Polling { handle: h, deadline: now + ORPHAN_TIMEOUT, zero_len },
@@ -1825,11 +1873,11 @@ impl<D: NetDevice> Stack<D> {
             };
             state.count -= 1;
             if let Some(owner) = keep_rx_owner
-                && sock.can_recv()
+                && has_rx
                 && self.detached_udp_count() < NET_SOCKETS
             {
                 self.retired_udp.push(RetiredUdp {
-                    outgoing,
+                    eth_udp: outgoing,
                     owner: Some(owner),
                     iface: i,
                     socket: RetiredUdpSocket::Detached(sock),
@@ -1896,10 +1944,12 @@ impl<D: NetDevice> Stack<D> {
         };
         state.count -= 1;
         let owner = self.retired_udp[pos].owner;
-        let has_rx = sock.can_recv();
-        if let Some(mut q) = self.retired_udp[pos].outgoing.pop() {
+        let has_rx = if let Some(q) = self.retired_udp[pos].eth_udp.first_mut() {
             self.socket_drops += q.discard();
-        }
+            !q.incoming.is_empty()
+        } else {
+            sock.can_recv()
+        };
         if owner.is_some() && has_rx && self.detached_udp_count() < NET_SOCKETS {
             self.retired_udp[pos].socket = RetiredUdpSocket::Detached(sock);
             true
@@ -1968,7 +2018,11 @@ impl<D: NetDevice> Stack<D> {
                     self.interfaces[i].as_ref().unwrap().sockets.get::<icmp::Socket>(o.handle).send_queue() == 0;
                 if now >= o.deadline || empty_tx {
                     let o = self.retired_icmp.swap_remove(pos);
-                    self.interfaces[i].as_mut().unwrap().remove(o.handle);
+                    if i == 1 && !empty_tx {
+                        self.expire_icmp(o.handle);
+                    } else {
+                        self.interfaces[i].as_mut().unwrap().remove(o.handle);
+                    }
                 } else {
                     pos += 1;
                 }
@@ -1991,7 +2045,7 @@ impl<D: NetDevice> Stack<D> {
                 let (still_pending, handle) = if now >= deadline {
                     (false, handle)
                 } else if i == 1 {
-                    (self.retired_udp[pos].outgoing[0].pending(), handle)
+                    (self.retired_udp[pos].eth_udp[0].pending(), handle)
                 } else if zero_len && !egress_ok {
                     (true, handle)
                 } else {
@@ -2103,10 +2157,10 @@ impl<D: NetDevice> Stack<D> {
         self.lo_needs_poll = false;
         round
     }
-    fn timer_deadline(&self) -> Option<Instant> {
-        self.next_poll
+    fn timer_deadline(&self, ethernet: Option<Instant>) -> Option<Instant> {
+        self.next_poll[0]
             .into_iter()
-            .flatten()
+            .chain(ethernet)
             .chain(self.socket_deadline)
             .chain(self.ports.deadline())
             .chain(self.dhcp_retry_at)
@@ -2124,14 +2178,14 @@ impl<D: NetDevice> Stack<D> {
         self.now = now;
         self.lo_needs_poll = false;
         let lo = IfaceId::Lo.index();
-        let before_dl = self.timer_deadline();
+        let before_dl = self.timer_deadline(self.next_poll[1]);
         self.ports.expire(now);
         self.deadlines(Some(lo));
         self.lo.sent.clear();
         let step = self.poll_lo(now, IfacePollOrder::EgressThenIngress);
         self.update_shortfalls();
         self.refresh_deadlines(now, Some(lo));
-        let after_dl = self.timer_deadline();
+        let after_dl = self.timer_deadline(self.next_poll[1]);
         let earlier_deadline = match (before_dl, after_dl) {
             (_, None) => false,
             (None, Some(_)) => true,
@@ -2211,7 +2265,12 @@ impl<D: NetDevice> Stack<D> {
         // Keep its sockets in place so neighbor-discovery retry metadata stays
         // intact. Only loopback's AnyIP aliases need the source override.
         if i == 1 {
-            state.iface.poll_egress(now, self.eth.as_mut().unwrap(), &mut state.sockets);
+            let dev = self.eth.as_mut().unwrap();
+            if self.dhcp.is_some() {
+                dev.poll_client_set(now, &mut state.iface, &mut state.sockets);
+            } else {
+                state.iface.poll_egress(now, dev, &mut state.sockets);
+            }
             self.dispatch_udp(now);
             return;
         }
@@ -2475,7 +2534,7 @@ impl<D: NetDevice> Stack<D> {
                         && h.is_some_and(|h| {
                             let s = &self.interfaces[i].as_ref().unwrap().sockets;
                             if e.proto == Proto::Udp {
-                                if i == 1 { e.outgoing[0].fits(0) } else { s.get::<udp::Socket>(h).can_send() }
+                                if i == 1 { e.eth_udp[0].fits(0) } else { s.get::<udp::Socket>(h).can_send() }
                             } else {
                                 s.get::<icmp::Socket>(h).can_send()
                             }
@@ -2540,7 +2599,7 @@ impl<D: NetDevice> Stack<D> {
         };
         let sockets = &self.interfaces[i].as_ref().unwrap().sockets;
         if e.proto == Proto::Udp && i == 1 {
-            return e.outgoing[0].fits(len) || len > e.outgoing[0].limit;
+            return e.eth_udp[0].fits(len) || len > e.eth_udp[0].limit;
         }
         let (can_send, queued, cap) = if e.proto == Proto::Udp {
             let s = sockets.get::<udp::Socket>(h);
@@ -2755,7 +2814,11 @@ impl<D: NetDevice> Stack<D> {
     }
     /// Earliest pending work or timer instant; None means the owner may wait for an event.
     pub fn poll_at(&self, now: Instant) -> Option<Instant> {
-        if self.needs_poll || self.lo_needs_poll || self.lo.queued() != 0 { Some(now) } else { self.timer_deadline() }
+        if self.needs_poll || self.lo_needs_poll || self.lo.queued() != 0 {
+            Some(now)
+        } else {
+            self.timer_deadline(self.next_poll[1])
+        }
     }
     /// Preserves loopback and Lumen timers while Ethernet cannot transmit.
     /// Only Ethernet's already-due egress request is suppressed; the owner
@@ -2764,15 +2827,7 @@ impl<D: NetDevice> Stack<D> {
         if self.needs_poll || self.lo_needs_poll || self.lo.queued() != 0 {
             return Some(now);
         }
-        self.next_poll[0]
-            .into_iter()
-            .chain(self.next_poll[1].filter(|deadline| *deadline > now))
-            .chain(self.socket_deadline)
-            .chain(self.ports.deadline())
-            .chain(self.dhcp_retry_at)
-            .chain(self.expiry)
-            .chain(self.pending_expiry)
-            .min()
+        self.timer_deadline(self.next_poll[1].filter(|deadline| *deadline > now))
     }
     /// Number of live port claims plus TIME-WAIT reservations; raw ICMP claims no identifier.
     pub fn port_count(&self) -> usize {
@@ -3253,15 +3308,19 @@ impl<D: NetDevice> Stack<D> {
             _ => (),
         }
     }
+    fn live_udp_rx(&mut self, id: SockId, i: usize, h: SocketHandle) -> UdpRx<'_> {
+        let sock = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h);
+        udp_rx(i, sock, &mut self.entries[id.index()].as_mut().unwrap().eth_udp)
+    }
     fn filter_udp(&mut self, id: SockId) {
-        fn peek_head(socket: &mut udp::Socket<'static>, v6: bool, v6only: bool, head: &mut Head, sequence: &mut u64) {
-            while let Ok((data, m)) = socket.peek() {
+        fn peek_head(socket: &mut UdpRx<'_>, v6: bool, v6only: bool, head: &mut Head, sequence: &mut u64) {
+            while let Some((data, m, _)) = socket.peek() {
                 let from = m.endpoint;
                 if family_ok(v6, v6only, from.addr) {
                     *head = Head { len: data.len(), from: Some(from), present: true };
                     break;
                 }
-                let _ = socket.recv();
+                socket.pop();
                 *sequence = sequence.wrapping_add(1);
             }
         }
@@ -3277,9 +3336,9 @@ impl<D: NetDevice> Stack<D> {
             let mut head = Head::default();
             let mut seq = self.entries[id.index()].as_ref().unwrap().sequence[i];
             while let Some(pos) = self.retired_udp.iter().position(|r| r.owner == Some(id) && r.iface == i) {
-                let sock = retired_udp_socket_mut(&mut self.interfaces, &mut self.retired_udp[pos]);
-                peek_head(sock, v6, v6only, &mut head, &mut seq);
-                if !sock.can_recv() {
+                let mut sock = retired_udp_rx(&mut self.interfaces, &mut self.retired_udp[pos]);
+                peek_head(&mut sock, v6, v6only, &mut head, &mut seq);
+                if sock.peek().is_none() {
                     match self.retired_udp[pos].socket {
                         RetiredUdpSocket::Detached(_) => {
                             self.retired_udp.remove(pos);
@@ -3296,8 +3355,7 @@ impl<D: NetDevice> Stack<D> {
             if !head.present
                 && let Some(h) = self.entries[id.index()].as_ref().unwrap().handles[i]
             {
-                let socket = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h);
-                peek_head(socket, v6, v6only, &mut head, &mut seq);
+                peek_head(&mut self.live_udp_rx(id, i, h), v6, v6only, &mut head, &mut seq);
             }
             let e = self.entries[id.index()].as_mut().unwrap();
             e.heads[i] = head;
@@ -3389,24 +3447,23 @@ impl<D: NetDevice> Stack<D> {
         let copied = buf.len().min(head.len);
         let mut datagram = None;
         if proto == Proto::Udp {
-            let socket = if let Some(r) = self.retired_udp.iter_mut().find(|r| r.owner == Some(id) && r.iface == i) {
-                retired_udp_socket_mut(&mut self.interfaces, r)
+            let mut socket = if let Some(r) = self.retired_udp.iter_mut().find(|r| r.owner == Some(id) && r.iface == i)
+            {
+                retired_udp_rx(&mut self.interfaces, r)
             } else {
-                let h = h.ok_or(NetError::Inval)?;
-                self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h)
+                self.live_udp_rx(id, i, h.ok_or(NetError::Inval)?)
             };
-            let port = socket.endpoint().port;
-            let (data, metadata) = socket.peek().map_err(|_| NetError::WouldBlock)?;
-            let metadata = *metadata;
+            let port = socket.port();
+            let (data, metadata, local) = socket.peek().ok_or(NetError::WouldBlock)?;
             buf[..copied].copy_from_slice(&data[..copied]);
             datagram = metadata.local_address.map(|addr| {
-                let spec_dst = match addr {
+                let spec_dst = local.unwrap_or_else(|| match addr {
                     IpAddress::Ipv4(v4) if v4.is_multicast() || self.broadcast(addr, ticket.iface) => {
                         self.iface_ipv4(ticket.iface)
                     }
                     IpAddress::Ipv4(v4) => v4,
                     IpAddress::Ipv6(_) => Ipv4Address::UNSPECIFIED,
-                };
+                });
                 DatagramMeta {
                     destination: IpEndpoint::new(addr, port),
                     spec_dst,
@@ -3559,9 +3616,9 @@ impl<D: NetDevice> Stack<D> {
             }
             Proto::Udp => {
                 if let Some(pos) = self.retired_udp.iter().position(|r| r.owner == Some(id) && r.iface == i) {
-                    let sock = retired_udp_socket_mut(&mut self.interfaces, &mut self.retired_udp[pos]);
-                    let _ = sock.recv();
-                    if !sock.can_recv() {
+                    let mut sock = retired_udp_rx(&mut self.interfaces, &mut self.retired_udp[pos]);
+                    sock.pop();
+                    if sock.peek().is_none() {
                         match self.retired_udp[pos].socket {
                             RetiredUdpSocket::Detached(_) => {
                                 self.retired_udp.remove(pos);
@@ -3572,12 +3629,7 @@ impl<D: NetDevice> Stack<D> {
                         }
                     }
                 } else {
-                    let _ = self.interfaces[i]
-                        .as_mut()
-                        .unwrap()
-                        .sockets
-                        .get_mut::<udp::Socket>(h.ok_or(NetError::StaleTicket)?)
-                        .recv();
+                    self.live_udp_rx(id, i, h.ok_or(NetError::StaleTicket)?).pop();
                 }
             }
             Proto::IcmpEcho { .. } => {
@@ -3627,6 +3679,14 @@ fn smoltcp_hop_limit(ttl: u8) -> Option<u8> {
 fn configure_datagram(prep: &mut ConnectPrep, proto: Proto, req: Bound, i: usize, ttl: u8) -> Result<(), NetError> {
     match (prep, proto) {
         (ConnectPrep::Udp(p), Proto::Udp) => {
+            let payload = core::mem::take(&mut p.payload);
+            if i == 1 {
+                p.eth_udp[0].install_rx(payload);
+            } else {
+                let rx = udp::PacketBuffer::new(core::mem::take(&mut p.metadata), payload);
+                let tx = core::mem::replace(&mut p.tx, udp::PacketBuffer::new(Vec::new(), Vec::new()));
+                p.socket = udp::Socket::new(rx, tx);
+            }
             p.socket.set_hop_limit(smoltcp_hop_limit(ttl));
             // Ethernet uses udp_accepts for local-address selection so re-pinning
             // never needs to close the receive socket and lose its unread queue.

@@ -875,13 +875,22 @@ def _no_pci_network(m):
 
 def test_tun_ktests(boot):
     """Exercise the shared boot stack without a PCI Ethernet function."""
+
+    def checked_boot(variant, **kwargs):
+        # Inspect every attempt before the vCPUs can reach isa-debug-exit.
+        m = boot(variant, extra=["-S"], **kwargs)
+        assert not m.qmp().command("query-status")["running"]
+        _no_pci_network(m)
+        m.qmp().command("cont")
+        return m
+
     m = boot_with_virtio_rng(
-        boot,
+        checked_boot,
         "ktest",
+        node=boot.node,
         cmdline="lumen.net=dhcp lumen.ktest=lumen_kernel::vfs::tun::,lumen_kernel::net::stack::tun_",
         devices=Devices(net_model="none", rng=True),
     )
-    _no_pci_network(m)
     assert m.wait_exit(180) == EXIT_SUCCESS
     assert "eth0 dhcp: waiting for a device" in m.output
     report = tap.parse(m.output)

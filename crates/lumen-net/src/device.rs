@@ -214,6 +214,7 @@ pub(crate) struct Adapter<D: NetDevice> {
     info: NetInfo,
     rx: [u8; ETH_FRAME_MAX],
     pub failed_transmits: usize,
+    client_egress: bool,
     dhcp_xid: Option<u32>,
     pub restarting_dhcp: bool,
     failed: bool,
@@ -232,11 +233,24 @@ impl<D: NetDevice> Adapter<D> {
             info,
             rx: [0; ETH_FRAME_MAX],
             failed_transmits: 0,
+            client_egress: false,
             dhcp_xid: None,
             restarting_dhcp: false,
             failed: false,
             sent,
         }
+    }
+    // Only the DHCP client emits UDP in these sets. All application UDP
+    // egress runs separately through per-transport staging sockets.
+    pub(crate) fn poll_client_set(
+        &mut self,
+        now: Instant,
+        iface: &mut smoltcp::iface::Interface,
+        set: &mut smoltcp::iface::SocketSet<'_>,
+    ) {
+        self.client_egress = true;
+        iface.poll_egress(now, self, set);
+        self.client_egress = false;
     }
     pub fn refresh(&mut self) {
         self.info = self.device.info();
@@ -257,6 +271,7 @@ pub(crate) struct EthTx<'a, D> {
     tos: u8,
     device: &'a mut D,
     drops: &'a mut usize,
+    client_egress: bool,
     dhcp_xid: &'a mut Option<u32>,
     restarting_dhcp: &'a mut bool,
     failed: &'a mut bool,
@@ -274,10 +289,10 @@ impl<D: NetDevice> phy::TxToken for EthTx<'_, D> {
         let result = f(&mut frame[..len]);
         crate::packet::set_udp_traffic_class(&mut frame[..len], true, self.tos);
         // smoltcp emits DHCPv4 with a fixed 14 + 20 + 8 byte header.
-        if len >= 50
+        if self.client_egress
+            && len >= 42
             && frame[12..14] == [8, 0]
             && frame[23] == 17
-            && frame[34..38] == [0, 68, 0, 67]
             && let Ok(packet) = smoltcp::wire::DhcpPacket::new_checked(&frame[42..len])
         {
             let xid = Some(packet.transaction_id());
@@ -337,6 +352,7 @@ impl<D: NetDevice> Device for Adapter<D> {
                 tos: 0,
                 device: &mut self.device,
                 drops: &mut self.failed_transmits,
+                client_egress: self.client_egress,
                 dhcp_xid: &mut self.dhcp_xid,
                 restarting_dhcp: &mut self.restarting_dhcp,
                 failed: &mut self.failed,
@@ -353,6 +369,7 @@ impl<D: NetDevice> Device for Adapter<D> {
             tos: 0,
             device: &mut self.device,
             drops: &mut self.failed_transmits,
+            client_egress: self.client_egress,
             dhcp_xid: &mut self.dhcp_xid,
             restarting_dhcp: &mut self.restarting_dhcp,
             failed: &mut self.failed,

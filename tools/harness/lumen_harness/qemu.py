@@ -212,6 +212,16 @@ def sets_memory(arg: str) -> bool:
     return arg in ("-m", "--m") or arg.startswith(("-m=", "--m="))
 
 
+def _validate_device_models(blk_model: str, net_model: str, input_model: str) -> None:
+    for name, model, valid in (
+        ("blk_model", blk_model, ("virtio", "nvme")),
+        ("net_model", net_model, ("virtio", "e1000e", "none")),
+        ("input_model", input_model, ("virtio", "usb")),
+    ):
+        if model not in valid:
+            raise ValueError(f"invalid {name}: {model!r}")
+
+
 @dataclass
 class QemuOptions:
     iso: Path
@@ -283,15 +293,7 @@ class QemuOptions:
     input_model: str = "virtio"
 
     def __post_init__(self) -> None:
-        for name, native in (
-            ("blk_model", "nvme"),
-            ("net_model", "e1000e"),
-            ("input_model", "usb"),
-        ):
-            if name == "net_model" and self.net_model == "none":
-                continue
-            if getattr(self, name) not in ("virtio", native):
-                raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
+        _validate_device_models(self.blk_model, self.net_model, self.input_model)
         if self.net_model == "none" and (
             self.net_forwards is not None or self.net_services or not self.net_restrict
         ):
@@ -599,15 +601,7 @@ class Devices:
             if self.blk_readonly and "lumen-nvme0" in serials:
                 raise ValueError("nvme_writable: lumen-nvme0 conflicts with blk_readonly")
             object.__setattr__(self, "nvme_writable", serials)
-        for name, native in (
-            ("blk_model", "nvme"),
-            ("net_model", "e1000e"),
-            ("input_model", "usb"),
-        ):
-            if name == "net_model" and self.net_model == "none":
-                continue
-            if getattr(self, name) not in ("virtio", native):
-                raise ValueError(f"invalid {name}: {getattr(self, name)!r}")
+        _validate_device_models(self.blk_model, self.net_model, self.input_model)
         if self.blk_mib is not None and self.blk_image is not None:
             raise ValueError("blk_mib and blk_image: give one (a fresh image or an existing one)")
         if self.blk_mib is not None and not (_is_int(self.blk_mib) and self.blk_mib > 0):

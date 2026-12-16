@@ -324,7 +324,7 @@ fn read(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     if let Some(tun) = file.tun() {
         file.require_readable().map_err(vfs)?;
-        return tun.transfer(buf.addr(), count, false, false, file.is_nonblock());
+        return tun.transfer(buf.addr(), count, false, false, file.is_nonblock(), 0);
     }
     let _pos = file.lock_pos();
     file.require_readable().map_err(vfs)?;
@@ -385,7 +385,7 @@ fn write(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     if let Some(tun) = file.tun() {
         file.require_writable().map_err(vfs)?;
-        return tun.transfer(buf.addr(), count, false, true, file.is_nonblock());
+        return tun.transfer(buf.addr(), count, false, true, file.is_nonblock(), 0);
     }
     let _pos = file.lock_pos();
     file.require_writable().map_err(vfs)?;
@@ -566,7 +566,7 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     if let Some(tun) = file.tun() {
         file.require_readable().map_err(vfs)?;
-        return tun.transfer(iov.addr(), iovcnt, true, false, file.is_nonblock());
+        return tun.transfer(iov.addr(), iovcnt, true, false, file.is_nonblock(), 0);
     }
     let _pos = file.lock_pos();
     file.require_readable().map_err(vfs)?;
@@ -738,7 +738,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
 pub(super) fn writev_file(file: &process::IoFile, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     if let Some(tun) = file.tun() {
         file.require_writable().map_err(vfs)?;
-        return tun.transfer(iov.addr(), iovcnt, true, true, file.is_nonblock());
+        return tun.transfer(iov.addr(), iovcnt, true, true, file.is_nonblock(), 0);
     }
     let _pos = file.lock_pos();
     file.require_writable().map_err(vfs)?;
@@ -985,7 +985,7 @@ fn lseek(fd: Fd, delta: i64, whence: u32) -> Result<u64, u32> {
     let file = fd.file()?;
     let _pos = file.lock_pos();
     file.require_non_path().map_err(vfs)?;
-    if file.inode().is_tty() || file.is_nsfs() {
+    if file.inode().is_tty() || file.is_nsfs() || file.tun().is_some() {
         return Err(errno::ESPIPE);
     }
     match file.inode().inode_type() {

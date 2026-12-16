@@ -4961,11 +4961,15 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     rules (TIME-WAIT's rebind refusal, the timeouts) are host-tested in
     `cargo:lumen-net` over a made-up `Instant`.
 
-**UDP (C3).** smoltcp UDP sockets, each direction a packet buffer of 32
-slots and the socket's buffer size in payload bytes. UDP and ICMP writable
-notifications compare both payload occupancy and `can_send()` across a poll:
-a full metadata ring becoming available must wake writers even when all
-queued payloads are zero length.
+**UDP (C3).** Each direction has 32 packet slots and the socket's
+buffer size in payload bytes. Loopback uses smoltcp's UDP buffers.
+Ethernet stages one datagram at a time through smoltcp. Its receive
+queue saves the local IPv4 address at arrival for `ipi_spec_dst`.
+Its separate Lumen transmit FIFO retains each datagram's source, peer,
+TTL, TOS, generation and permissions across backpressure and retirement.
+Writable notifications track FIFO records on Ethernet and both payload
+occupancy and `can_send()` for loopback UDP and ICMP. Freeing a full
+metadata ring must wake writers even for empty datagrams.
 - **Sizes:** a datagram longer than the MTU less its headers is
   `-EMSGSIZE`: on `lo` 65507 bytes, IPv4's limit, which Lumen applies
   over ::1 too, less IPv6's longer header (65487, where Linux allows 65527:
@@ -4988,7 +4992,8 @@ queued payloads are zero length.
   of `SocketSet`, so no new packets arrive on the released port) until drained
   or closed. Broadcast sends require `SO_BROADCAST`, otherwise `EACCES`
   (Linux **v6.12**, `net/ipv4/udp.c`, `udp_sendmsg`, lines 1247–1250). TTL is
-  applied through `set_hop_limit`; TOS is recorded/reported only. The configured
+  applied through `set_hop_limit`. IPv4 UDP transmits the TOS saved at
+  enqueue even if the socket option changes before dispatch. The configured
   device IP MTU is shared by UDP size checks and TCP_MAXSEG reporting. musl's
   resolver path (the census: a non-blocking `bind`, `sendto` port 53,
   `recvmsg`, `poll`) needs exactly these.
@@ -5391,9 +5396,10 @@ copy it before releasing the lock. `poll_round` returns each DHCP lease
 outcome in `Round::lease` (replacing the earlier `lease_event()` slot so a
 second poller cannot lose a transition): `Some(Ok(lease))` when applied
 (including smoltcp's initial `Deconfigured`, which the owner deduplicates), or
-`Some(Err(err))` when `configure_eth` fails (the pending event is kept and
-retried every 1 s via `poll_at` / `poll_at_while_eth_blocked`, and the kernel
-warns once per failure episode).
+`Some(Err(err))` when `configure_eth` fails. The kernel warns once per
+failure episode. Both `poll_at` and `poll_at_while_eth_blocked` schedule
+one-second retries until the candidate expires or is superseded. At the
+expiry instant the stack discards the candidate even if route space is free.
 
 B3 supplies independent `lumen_rand` seeds to `try_new`/`attach_eth` for TCP
 ISNs and DHCP transaction IDs; clocks are not random seeds.
@@ -7602,8 +7608,8 @@ four-byte size even where the argument points to an `ifreq`.
 | `SIOCGIFHWADDR` (`0x8927`), `SIOCSIFHWADDR` (`0x8924`) | On the **tun fd**, get or set `ifr_hwaddr` (`ARPHRD_ETHER`, six bytes). Wrong family gives `-EINVAL`. Zero or multicast gives `-EADDRNOTAVAIL`. Socket ioctls stay read-only. | `include/uapi/linux/sockios.h`, `tun.c:__tun_chr_ioctl` |
 
 Open creates an unattached description. A repeat `TUNSETIFF` on the
-attached description, even by `dup`, gives `-EEXIST`. A competing open
-gets `-EBUSY` (`tun.c:__tun_chr_ioctl`, `tun.c:tun_attach`). The MAC
+attached description, even by `dup`, gives `-EEXIST`. A second authorized
+open succeeds. Its `TUNSETIFF` gets `-EBUSY` (`tun.c:__tun_chr_ioctl`, `tun.c:tun_attach`). The MAC
 checks follow `net/core/dev.c:netif_set_mac_address` and the TAP setter
 `net/ethernet/eth.c:eth_mac_addr` and `eth.c:eth_prepare_mac_addr_change`.
 
@@ -7613,6 +7619,14 @@ give `-EFAULT`. Reserve the slot, copy out the name, then commit. Undo
 the reservation on failure or concurrent last close. `cargo:lumen-net`'s
 `tun_ioctl_numbers_and_ifreq` pins the table. `tun_io_and_poll` checks
 the refusals and rollback through syscalls.
+
+**Position.** `lseek` gives `-ESPIPE`. Positional reads and writes,
+including vectors, check the offset and length, then transfer a frame
+independently of the offset. Linux 6.18 `fs/open.c:do_dentry_open`
+clears only `FMODE_LSEEK` for the missing `llseek` in `tun_fops`.
+`drivers/net/tun.c:tun_chr_open` keeps `FMODE_PREAD` and `FMODE_PWRITE`.
+Neither `tun_chr_read_iter` nor `tun_chr_write_iter` uses the starting
+position (`tun_io_and_poll`).
 
 **One call, one frame.** Dispatch TAP before the VFS's per-buffer loop
 and before `linux/syscall/fd.rs` calls `copy_iovecs`. That helper
@@ -7817,7 +7831,7 @@ parent's flags, queues and watch are unchanged.
 In the parent check `SCM_RIGHTS` gives `-EPERM` before and after attach.
 Check exec after `dup`, `F_SETFD(0)` and `FIONCLEX` (`EBADF`).
 Repeat attach via a duplicate (`EEXIST`).
-A competing open gets `EBUSY` until the last duplicate closes.
+A competing open succeeds. Its `TUNSETIFF` gets `EBUSY` until the last duplicate closes.
 
 `tun_uplink_keeps_peer_policy` in `lumen_kernel::net::stack` checks
 allowed and denied connects, sends and incoming datagrams over TAP and
@@ -7994,7 +8008,7 @@ stack locks together.
 `close` clears RX too. Keep Ethernet TX in a Lumen FIFO per transport.
 In `memory.rs:prepare_udp` charge and reserve the payload and 32 records
 before locking. Each datagram, even empty, gets a record with length,
-source, peer, TOS, generation and any uplink grant needed to check
+source, peer, TTL, TOS, generation and any uplink grant needed to check
 locality. Carry the FIFO into `RetiredUdp` even without an owner.
 Use an immutable policy reference and `NetPolicy::allows` with current
 locality. No namespace lookup or allocation on enqueue, poll or disposal.
@@ -23380,7 +23394,9 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   - `scenario:test_net::test_tun_ktests` boots with RNG and DHCP, checks
     the waiting log and selects only `lumen_kernel::vfs::tun::` and
     `lumen_kernel::net::stack::tun_`. Its complete TAP report gates these
-    cases separately from the unfiltered virtio-net boot.
+    cases separately from the unfiltered virtio-net boot. Start each
+    attempt with `-S`, inspect PCI, then resume with QMP `cont` so even
+    a fast guest cannot exit before inspection.
   - `scenario:test_net::test_tun_access_control` runs `tun-probe` on the
     ordinary image with static configuration to check frames, permissions,
     inheritance and sandbox visibility. Separate boots check refusal with

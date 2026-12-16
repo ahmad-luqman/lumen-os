@@ -499,7 +499,7 @@ pub struct Round {
     /// DHCP lease outcome for this poll round: `Some(Ok(lease))` when a lease
     /// (including smoltcp's initial `Deconfigured`, which the owner deduplicates)
     /// was applied, or `Some(Err(err))` when `configure_eth` failed (the event
-    /// is kept and retried every 1 s).
+    /// is retried every second until superseded or expired, never at expiry).
     pub lease: Option<Result<Lease, NetError>>,
 }
 #[must_use = "handle any remaining work or tightened timer deadline"]
