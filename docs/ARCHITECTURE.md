@@ -7785,13 +7785,16 @@ holder, and per-caller denial edges across nesting, `EPOLLET` and
 `EPOLLONESHOT` did not converge in review (three rounds of new P1s).
 **What a watch still reveals.** Whoever can wait on an epoll that
 already watches a TAP sees the device's readiness: that a frame is
-queued, that RX space is free, and with `EPOLLET` each new burst of
-traffic, plus the watch's user `data`. That holds even after the holder
+queued, that RX space is free, whether the TAP is attached (`EPOLLERR`
+before attach), and with `EPOLLET` successive traffic activity (bursts
+that arrive before a waiter collects the event coalesce into one, as
+for any epoll watch) and the write wake a MAC change issues, plus the
+watch's user `data`. That holds even after the holder
 closed its own TAP descriptor, and for anyone the epoll is shared with
 (`fork`, `SCM_RIGHTS` of the epoll, an epoll kept across exec). Sharing
 an epoll that watches a TAP therefore delegates traffic-timing
 visibility, independently of owning the TAP. No frame contents,
-addresses or device state are exposed: every path that moves data or
+addresses or the MAC itself are exposed: every path that moves data or
 changes the device stays refused. A TAP watch's terminal event is still
 kept per watch (see last close).
 
@@ -19332,6 +19335,10 @@ interface above.
     after the `-EBADF` checks and before the duplicate lookup and any
     change to the shared watch: a denied caller gets `-EPERM`, never
     `-EEXIST`, and its `MOD` changes nothing. `DEL` is not checked.
+    Wherever lumen-epoll's protocol calls `Pollable::poll` on a target
+    (the poll after `ADD` and `MOD`, delivery, and an outer epoll's peek
+    of a nested one), a TAP target is sampled with
+    `tun::File::readiness` instead, so no caller check runs there.
   - **`ADD`, `MOD`, `DEL`** run exactly as lumen-epoll's docs give them,
     including the poll after linking (`ADD`) or after `apply` (`MOD`), and
     the wake that poll's result calls for, as lumen-epoll's docs give it. `ADD`
