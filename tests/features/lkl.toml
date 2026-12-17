@@ -42,3 +42,19 @@ tests = [
     "harness:test_lkl_lock::test_image_requires_current_release_and_executables[*]",
     "scenario:test_lkl::test_igb_passthrough_network",
 ]
+
+[[feature]]
+name = "MSI-X masking and readback across all ten igb entries (#746)"
+milestone = "M12"
+tests = [
+    "cargo:lumen-vfio",
+    "ktest:lumen_kernel::pci::msix::passthrough_counts_unmasked_entries_beyond_the_guest_limit",
+]
+
+[[feature]]
+name = "TAP close preserves live PCI state and igb can restart after SIGKILL (#746)"
+milestone = "M12"
+tests = [
+    "scenario:test_lkl::test_igb_passthrough_network",
+    "scenario:test_lkl::test_igb_passthrough_network_kill_and_reuse",
+]

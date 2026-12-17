@@ -677,16 +677,21 @@ crate::ktest!(
         let cap = Capability {
             offset: 0x40,
             control: 9,
-            table: m::Location { bir: 0, offset: 0 },
-            pba: m::Location { bir: 0, offset: 4096 },
+            table: m::Location { bir: 3, offset: 0 },
+            pba: m::Location { bir: 3, offset: 0x2000 },
         };
+        crate::kassert_eq!(lumen_vfio::abi::irq_count(lumen_vfio::irq::MSIX, true, cap.table_size()), Some(8));
         let table = Table::ram(cap);
         crate::kassert_eq!(table.unmasked(), Some(0));
         crate::kassert!(!table.set_mask(10, false));
-        crate::kassert!(table.program_and_verify(9, Message::fixed(1, 64)));
-        crate::kassert!(table.set_mask(9, false));
+        for (i, index) in [0, 1, 2, 8, 9].into_iter().enumerate() {
+            crate::kassert!(table.program_and_verify(index, Message::fixed(1, 64 + index as u8)));
+            crate::kassert!(table.set_mask(index, false));
+            crate::kassert_eq!(table.unmasked(), Some(i + 1));
+        }
+        crate::kassert!(table.set_mask(8, true));
+        crate::kassert_eq!(table.unmasked(), Some(4));
         let last = table.entry(9).ok_or("entry 9")?;
-        crate::kassert_eq!(table.unmasked(), Some(1));
         write_entry(last, m::ENTRY_VECTOR_CONTROL, u32::MAX);
         crate::kassert_eq!(table.unmasked(), None);
         Ok(())

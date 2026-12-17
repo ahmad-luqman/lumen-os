@@ -1075,7 +1075,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `recheck_step` derives guardless requirements from live `Subscription`
   states. Nested `Pollable::poll` retains subscriptions while outer
   epoll/poll/select recompute rechecks and allocation retries each pass
-  (including ADD while blocked, DEL/last-close, and recovery after OOM);
+  (including ADD while blocked, DEL/last-close, and recovery after OOM).
+  #750 keeps the last successful sample on a failed nested peek and
+  distinguishes a pending event from a timer recheck. In `vfs/tun/tests.rs`,
+  `nested_retry_preserves_consumed_edge` exercises two outer ET watches
+  and `nested_retry_notifies_subscriber` checks the wake after a successful
+  retry. Both run in the `tun_io_and_poll` ktest.
   `ConsoleStep` shares poll's 5 ms and serial 100 ms policy.
   `close` and `release_file` remove interests and nesting edges. Ktests cover
   confirmed infinite blocked waits, guardless nesting and drain/refill edges,
@@ -3304,6 +3309,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   igb interrupt on each queue.
   `tests/scenarios/test_lkl.py::test_igb_passthrough_network` checks Lumen's
   lease, a host file digest, RX and TX interrupts and orderly release.
+- For #746 (T2b), `lkl-net` checks the IRQ bindings before and after
+  closing TAP, the packet socket and both stop fds. Before halt it selects
+  its own group and BDF from `/proc/lumen/passthrough`, requires exactly
+  one matching record with `state=open` and `block=held` and prints only
+  that record. A failed check or print fails the orderly stop. Both igb
+  scenarios compare the record with the live sample.
+  `test_igb_passthrough_network_kill_and_reuse`
+  checks detach, FLR and worker exit after SIGKILL, then a new TAP
+  generation, lease, download and both queue interrupts in the same boot.
+  `crates/lumen-vfio/src/irq.rs` tests masking all ten entries before programming.
+  `kernel/src/pci/msix.rs` tests counting unmasked entries 8 and 9 beyond
+  the eight vectors visible to the guest.
 
 ### VFIO no-IOMMU descriptions and interrupts (#735, X3b)
 

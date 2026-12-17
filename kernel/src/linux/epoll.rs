@@ -153,13 +153,22 @@ struct Interest {
     subscription: Subscription,
     /// Last polled watched mask, for edge detection on timer-repolled sources.
     last_polled: u32,
-    /// This watch missed a nested peek. A different caller can clear the
-    /// target's shared retry flag without restoring this watch's edge.
-    retry_peek: bool,
+    /// Some(kind) means the last nested peek failed. Pending retains an
+    /// edge, Recheck does not. Track this per watch because another caller
+    /// can clear the target's shared `peek_retry`.
+    retry_peek: Option<Peek>,
     /// Target's `AccessMode`, captured on `ADD`.
     mode: AccessMode,
     /// Target's `Epoll::id` when `target` is itself an epoll instance.
     nested: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Peek {
+    /// ADD, MOD or a queued event still awaiting delivery.
+    Pending,
+    /// A timer probe with no pending event of its own.
+    Recheck,
 }
 
 enum Subscription {
@@ -324,7 +333,7 @@ impl Epoll {
         let mut step = self.peek_retry.load(Ordering::Acquire).then_some(ConsoleStep::REPOLL);
         for &h in &state.handles {
             if let Some(entry) = state.set.get(h) {
-                if entry.payload.retry_peek || matches!(entry.payload.subscription, Subscription::Repoll) {
+                if entry.payload.retry_peek.is_some() || matches!(entry.payload.subscription, Subscription::Repoll) {
                     step = ConsoleStep::merge(step, Some(ConsoleStep::REPOLL));
                 }
                 step = ConsoleStep::merge(step, ConsoleStep::for_file(&entry.payload.target));
@@ -406,7 +415,7 @@ impl Epoll {
                     target: target_io.file_ref(),
                     subscription: Subscription::Linking,
                     last_polled: 0,
-                    retry_peek: false,
+                    retry_peek: None,
                     mode,
                     nested: target_ep_id,
                 };
@@ -454,7 +463,7 @@ impl Epoll {
                     Some(guard) => Subscription::Guard { _guard: guard },
                     None => Subscription::Repoll,
                 };
-                interest.retry_peek = initial_mask.is_none();
+                interest.retry_peek = initial_mask.is_none().then_some(Peek::Pending);
                 interest.last_polled = bits & watch_mask;
             }
             state.handles.push(handle);
@@ -477,7 +486,7 @@ impl Epoll {
             let mut state = self.mtx.lock();
             let modified = state.set.modify(key, events, data).map_err(lumen_epoll::Errno::to_errno)?;
             self.rq.lock().apply(modified);
-            match poll_and_record(&mut state.set, modified.handle()) {
+            match poll_and_record(&mut state.set, modified.handle(), Peek::Pending) {
                 Some(bits) => self.rq.lock().wake(modified.handle(), bits),
                 None => Wake::Queued,
             }
@@ -629,7 +638,7 @@ impl Epoll {
             // restores the unpolled suffix to the front of `ready`.
             let mut ready_found = 0usize;
             for &h in scan.handles() {
-                let bits = poll_and_record(set, h).unwrap_or(0);
+                let bits = poll_and_record(set, h, Peek::Pending).unwrap_or(0);
                 polled_buf.push(bits);
                 if bits != 0 {
                     ready_found += 1;
@@ -683,15 +692,15 @@ impl Epoll {
 
     /// Re-poll timer-driven sources under mtx; the caller delivers the
     /// aggregated wake only after releasing mtx. Guardless ET observes an
-    /// edge when its watched mask changes from zero to ready or when the
-    /// previous event was reported (a drain/refill can occur between waits).
+    /// edge on zero-to-ready or after reporting (a drain/refill can occur
+    /// between waits). A pending nested peek also retains its original edge.
     fn poll_guardless_locked(&self, state: &mut EpState) -> Wake {
         let mut notify = Wake::Filtered;
         for &handle in &state.handles {
             let Some(entry) = state.set.get(handle) else {
                 continue;
             };
-            if !entry.payload.retry_peek
+            if entry.payload.retry_peek.is_none()
                 && !matches!(entry.payload.subscription, Subscription::Repoll)
                 && ConsoleStep::for_file(&entry.payload.target).is_none()
             {
@@ -699,10 +708,14 @@ impl Epoll {
             }
             let edge = entry.events & EPOLLET != 0;
             let previous = entry.payload.last_polled;
-            let bits = poll_and_record(&mut state.set, handle).unwrap_or(0);
-            if bits != 0 && (!edge || previous == 0) {
+            // Under Recheck, `previous` may predate a consumed edge, so only
+            // `previous == 0` grants a new one (#750).
+            let probe = entry.payload.retry_peek.unwrap_or(Peek::Recheck);
+            let new_edge = previous == 0 || probe == Peek::Pending;
+            let bits = poll_and_record(&mut state.set, handle, probe).unwrap_or(0);
+            if bits != 0 && (!edge || new_edge) {
                 let wake = self.rq.lock().wake(handle, bits);
-                if wake.should_notify_subscribers() && previous == 0 {
+                if wake.should_notify_subscribers() && new_edge {
                     notify = wake;
                 }
             }
@@ -727,7 +740,7 @@ impl Epoll {
             let EpState { set, scan_buf, polled_buf, .. } = &mut *state;
             let scan = self.rq.lock().begin_scan(scan_buf.as_mut_slice());
             for &h in scan.handles() {
-                let bits = poll_and_record(set, h).unwrap_or(0);
+                let bits = poll_and_record(set, h, Peek::Pending).unwrap_or(0);
                 polled_buf.push(bits);
                 if bits != 0 {
                     break;
@@ -894,7 +907,7 @@ pub(crate) fn release_file(file: &KernelFile) {
     }
 }
 
-fn poll_and_record(set: &mut EpollSet<Key, Interest>, h: Handle) -> Option<u32> {
+fn poll_and_record(set: &mut EpollSet<Key, Interest>, h: Handle, probe: Peek) -> Option<u32> {
     let entry = set.get(h)?;
     let target = &entry.payload.target;
     let mask = if let Some(inner) = target.epoll() {
@@ -905,11 +918,13 @@ fn poll_and_record(set: &mut EpollSet<Key, Interest>, h: Handle) -> Option<u32> 
         Some(target.pollable().map_or(PollMask::EMPTY, |p| p.poll(entry.payload.mode, None).0))
     };
     let bits = mask.map(|m| u32::from(m.bits()) & entry.watch_mask());
-    // A scan can observe zero after the timer probe saw ready. Preserve that
-    // observation too, or the next guardless ET transition would be lost.
+    // A successful scan can observe zero after the timer probe saw ready.
+    // Only that real zero rearms ET. A failed reservation says nothing.
     if let Some(interest) = set.payload_mut(h) {
-        interest.retry_peek = bits.is_none();
-        interest.last_polled = bits.unwrap_or(0);
+        interest.retry_peek = bits.is_none().then_some(probe);
+        if let Some(bits) = bits {
+            interest.last_polled = bits;
+        }
     }
     bits
 }
