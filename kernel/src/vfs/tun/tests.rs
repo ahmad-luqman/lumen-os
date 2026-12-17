@@ -215,7 +215,10 @@ fn nested_retry_preserves_consumed_edge() -> TestResult {
         }
         kassert_eq!(poll(inner, 0), 1);
         kassert!(ep.recheck_step().is_none());
-        kassert_eq!([wait(b, 0), wait(a, 0)], [1, 0]);
+        put(EVENT, &[0; 12]);
+        kassert_eq!(wait(b, 0), 1);
+        kassert_eq!(event(), (lumen_epoll::EPOLLIN, 97));
+        kassert_eq!(wait(a, 0), 0);
         kassert_eq!(wait(b, 0), 0);
         for target in extra {
             close(target);
@@ -227,7 +230,54 @@ fn nested_retry_preserves_consumed_edge() -> TestResult {
     })
 }
 
+fn nested_retry_notifies_subscriber() -> TestResult {
+    use lumen_epoll::{EPOLL_CTL_MOD, EPOLLET, EPOLLIN};
+
+    run(|fd| {
+        kassert_eq!(attach(fd), 0);
+        queue(fd, 42, 64);
+        let inner = watch(fd, READ);
+        let b = watch(inner, PollMask::IN);
+        let held = file(inner);
+        let ep = held.epoll().unwrap();
+        let outer = file(b);
+        let waiter = Arc::new(Waiter { fired: AtomicBool::new(false), queue: sched::WaitQueue::new() });
+        let waker: Arc<dyn PollWaker> = waiter.clone();
+
+        // B's non-consuming peek loses its queued event on the failed
+        // inner scan. Only the pending retry can notify this subscriber.
+        ep.fail_next_scan_reserve();
+        let (ready, guard) = outer.epoll().unwrap().poll(outer.access_mode(), Some(&waker));
+        kassert_eq!(ready, PollMask::EMPTY);
+        kassert!(guard.is_some() && ep.recheck_step().is_some());
+        kassert_eq!(poll(inner, 0), 1);
+        kassert!(!waiter.fired.load(Ordering::SeqCst));
+        kassert_eq!(wait(b, 0), 1);
+        kassert_eq!(event(), (EPOLLIN, 97));
+        kassert!(waiter.fired.swap(false, Ordering::SeqCst));
+        kassert_eq!(wait(b, 0), 0);
+
+        // MOD rearms the same still-readable watch. Distinguish the
+        // immediate MOD wake from the later successful retry.
+        ep.fail_next_scan_reserve();
+        ctl(b, EPOLL_CTL_MOD.into(), inner, EPOLLIN | EPOLLET, 99);
+        kassert!(ep.recheck_step().is_some());
+        kassert!(waiter.fired.swap(false, Ordering::SeqCst));
+        kassert_eq!(poll(inner, 0), 1);
+        kassert!(!waiter.fired.load(Ordering::SeqCst));
+        kassert_eq!(wait(b, 0), 1);
+        kassert_eq!(event(), (EPOLLIN, 99));
+        kassert!(waiter.fired.load(Ordering::SeqCst));
+        kassert_eq!(wait(b, 0), 0);
+        drop(guard);
+        close(b);
+        close(inner);
+        Ok(())
+    })
+}
+
 pub(super) fn io_and_poll() -> TestResult {
+    nested_retry_notifies_subscriber()?;
     nested_retry_preserves_consumed_edge()?;
     nested_retry_after_inner_poll()?;
     positional_io()?;

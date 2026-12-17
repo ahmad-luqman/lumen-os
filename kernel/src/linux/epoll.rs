@@ -153,8 +153,9 @@ struct Interest {
     subscription: Subscription,
     /// Last polled watched mask, for edge detection on timer-repolled sources.
     last_polled: u32,
-    /// A different caller can clear the target's shared retry without
-    /// completing this watch's own failed peek.
+    /// Some(kind) means the last nested peek failed. Pending retains an
+    /// edge, Recheck does not. Track this per watch because another caller
+    /// can clear the target's shared `peek_retry`.
     retry_peek: Option<Peek>,
     /// Target's `AccessMode`, captured on `ADD`.
     mode: AccessMode,
@@ -691,8 +692,8 @@ impl Epoll {
 
     /// Re-poll timer-driven sources under mtx; the caller delivers the
     /// aggregated wake only after releasing mtx. Guardless ET observes an
-    /// edge when its watched mask changes from zero to ready or when the
-    /// previous event was reported (a drain/refill can occur between waits).
+    /// edge on zero-to-ready or after reporting (a drain/refill can occur
+    /// between waits). A pending nested peek also retains its original edge.
     fn poll_guardless_locked(&self, state: &mut EpState) -> Wake {
         let mut notify = Wake::Filtered;
         for &handle in &state.handles {
@@ -707,8 +708,9 @@ impl Epoll {
             }
             let edge = entry.events & EPOLLET != 0;
             let previous = entry.payload.last_polled;
-            // A missed delivery still owns its edge. A timer recheck caused
-            // by another watch's failed peek must not create one (#750).
+            // On Recheck, previous may predate a failed peek. Another
+            // watch's retry can trigger this probe even after we consumed
+            // our edge, so a stale ready sample cannot grant a new one (#750).
             let probe = entry.payload.retry_peek.unwrap_or(Peek::Recheck);
             let new_edge = previous == 0 || probe == Peek::Pending;
             let bits = poll_and_record(&mut state.set, handle, probe).unwrap_or(0);

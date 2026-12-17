@@ -153,10 +153,27 @@ if test "$mode" = kill; then
     # Confirm data from a further transfer before killing the pump.
     /bin/busybox wget -q -O /tmp/traffic.bin http://10.0.2.100/traffic.bin &
     traffic=$!
-    while ! test -s /tmp/traffic.bin; do kill -0 "$traffic"; kill -0 "$pid"; done
+    wait_traffic() {{
+        status=0
+        wait "$traffic" || status=$?
+        echo traffic_exit=$status
+        test "$status" != 0
+    }}
+    require_traffic() {{
+        # kill -0 also succeeds for an unreaped zombie, whose statm is zero.
+        if read -r pages rest <"/proc/$traffic/statm" && test "$pages" -gt 0 && kill -0 "$traffic"; then
+            return
+        fi
+        wait_traffic
+        exit "$status"
+    }}
+    while ! test -s /tmp/traffic.bin; do require_traffic; kill -0 "$pid"; done
+    size=$(stat -c %s /tmp/traffic.bin)
+    if test "$size" -ge {8 << 20}; then wait_traffic; exit 1; fi
+    require_traffic
     kill -9 "$pid"
     kill -9 "$traffic" 2>/dev/null || :
-    wait "$traffic" 2>/dev/null || :
+    wait_traffic
 else
     kill -TERM "$pid"
 fi
@@ -303,6 +320,7 @@ def _igb_pass(
         assert re.search(get, records), records
     live = _igb_live(output, before, baseline)
     if kill:
+        assert re.search(r"^traffic_exit=[1-9]\d*$", output, re.MULTILINE), output
         assert output.splitlines()[-2] == "pump_exit=137", output
         assert "lkl-net: joined=" not in output and "lkl-net: post-close" not in output, output
         deconfigured = "INFO  net: eth0 dhcp deconfigured\n"
@@ -338,9 +356,16 @@ def test_igb_passthrough_network_kill_and_reuse(boot, tmp_path, artifacts, lkl_d
 
 
 def _sample(output: str, bdf: str = PASSTHROUGH_BDF) -> dict[str, str]:
-    lines = [line for line in output.splitlines() if line.startswith(f"noiommu-0 {bdf} ")]
+    prefix = f"noiommu-0 {bdf} "
+    lines = [line for line in output.splitlines() if line.startswith(prefix)]
     assert len(lines) == 1, output
-    return dict(re.findall(r"(\w+)=(\[[^\]]+\]|\S+)", lines[0]))
+    fields = lines[0].removeprefix(prefix)
+    pair = r"(\w+)=(\[[\d, ]+\]|[^\s=\[\]]+)"
+    assert re.fullmatch(rf"{pair}(?: {pair})*", fields), lines[0]
+    pairs = re.findall(pair, fields)
+    sample = dict(pairs)
+    assert len(sample) == len(pairs), lines[0]
+    return sample
 
 
 def _idle(m: Machine, before: dict[str, str], bdf: str = PASSTHROUGH_BDF) -> dict[str, str]:

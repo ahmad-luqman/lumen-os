@@ -1043,9 +1043,9 @@ impl Routing {
         }
     }
 
-    fn msix(&mut self, table: &impl irq::MsixTable, real: u16, change: Option<Update>) -> Result<(), u32> {
+    fn msix(&mut self, table: &impl irq::MsixTable, change: Option<Update>) -> Result<(), u32> {
         let result = match (self.active()?, &change) {
-            (None, Some(next)) => irq::enable_msix(table, real, next.active()),
+            (None, Some(next)) => irq::enable_msix(table, next.active()),
             (Some(old), Some(next)) => irq::rebind_msix(table, old, next),
             (Some(old), None) => irq::disable_msix(table, old),
             (None, None) => return Ok(()),
@@ -1146,7 +1146,7 @@ crate::ktest!(
                 state.routing = Routing::Verified(Some(next.into_active()));
                 return Ok(());
             }
-            state.routing.msix(&table, 2, Some(next))
+            state.routing.msix(&table, Some(next))
         };
         let mut seen = core::array::from_fn(|i| PENDING[3][i].load(Ordering::Acquire));
         let mut check = || {
@@ -1482,6 +1482,9 @@ struct Table<'a> {
 }
 
 impl irq::MsixTable for Table<'_> {
+    fn entry_count(&self) -> u16 {
+        self.hw.msix.table_size()
+    }
     fn disable_msi(&self) -> bool {
         self.hw
             .interrupts
@@ -1517,7 +1520,7 @@ impl Session {
     fn disable(&self, irq: &mut Interrupts) -> Result<(), u32> {
         let Some(active) = irq.routing.active()? else { return Ok(()) };
         if active.index() == irq::MSIX {
-            return irq.routing.msix(&self.table()?, self.hw.msix.table_size(), None);
+            return irq.routing.msix(&self.table()?, None);
         }
         self.set_msi(&mut irq.routing, None)
     }
@@ -1527,7 +1530,7 @@ impl Session {
             return Ok(());
         }
         if next.active().index() == irq::MSIX {
-            return irq.routing.msix(&self.table()?, self.hw.msix.table_size(), Some(next));
+            return irq.routing.msix(&self.table()?, Some(next));
         }
         self.set_msi(&mut irq.routing, Some(next))
     }

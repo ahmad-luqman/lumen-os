@@ -666,13 +666,76 @@ def test_ci_builds_only_unpublished_releases(tmp_path, status, fetch_exit, targe
     assert (result.returncode == 0) == success
 
 
-@pytest.mark.parametrize("required", [False, True])
-def test_image_requires_current_release_and_executables(tmp_path, monkeypatch, required):
+@pytest.fixture
+def scenario():
     spec = importlib.util.spec_from_file_location(
         "lkl_scenario", REPO_ROOT / "tests/scenarios/test_lkl.py"
     )
     scenario = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(scenario)
+    return scenario
+
+
+@pytest.mark.parametrize("bad", ["garbage state=open", "state=open junk", "state=free state=open"])
+def test_passthrough_sample_requires_complete_unique_fields(scenario, bad):
+    prefix = f"noiommu-0 {scenario.IGB_BDF} "
+    good = prefix + "state=open vectors=[64, 65] block=held"
+    assert scenario._sample(good, scenario.IGB_BDF) == {
+        "state": "open",
+        "vectors": "[64, 65]",
+        "block": "held",
+    }
+    with pytest.raises(AssertionError):
+        scenario._sample(prefix + bad, scenario.IGB_BDF)
+
+
+def test_igb_kill_requires_live_incomplete_traffic(scenario, tmp_path, monkeypatch):
+    monkeypatch.setattr(scenario, "debugfs", lambda *args, **kwargs: None)
+    scenario._igb_script(tmp_path, tmp_path / "disk")
+    script = (tmp_path / "igb.sh").read_text()
+    # Run the guest's kill branch with scripted child state and no real signals.
+    branch = script.split("traffic=$!", 1)[1].split("\nelse", 1)[0]
+    branch = branch.replace("/tmp/traffic.bin", "traffic.bin").replace("/proc/$traffic/", "")
+    stubs = """
+pid=pump
+traffic=wget
+kill() {
+    echo "$*" >> calls
+    if test "$*" = "-0 wget"; then test "$alive" = yes; fi
+}
+wait() { return "$child_status"; }
+stat() { echo "$length"; }
+"""
+
+    def check(size, alive, status, pages=1):
+        (tmp_path / "traffic.bin").write_bytes(b"x" if size else b"")
+        (tmp_path / "statm").write_text(f"{pages} 0 0 0 0 0 0\n")
+        (tmp_path / "calls").write_text("")
+        result = subprocess.run(
+            ["/bin/sh", "-eu", "-c", stubs + branch],
+            check=False,
+            cwd=tmp_path,
+            env={"length": str(size), "alive": alive, "child_status": str(status)},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return result, (tmp_path / "calls").read_text().splitlines()
+
+    result, calls = check(42, "yes", 137)
+    assert result.returncode == 0 and calls[-3:] == ["-0 wget", "-9 pump", "-9 wget"]
+    for size, alive, pages in [(0, "no", 0), (42, "no", 1), (42, "yes", 0)]:
+        result, calls = check(size, alive, 7, pages)
+        assert result.returncode == 7 and "traffic_exit=7" in result.stdout
+        assert "-9 pump" not in calls
+    result, calls = check(8 << 20, "yes", 0)
+    assert result.returncode and "-9 pump" not in calls
+    result, calls = check(42, "yes", 0)
+    assert result.returncode and "-9 pump" in calls
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_image_requires_current_release_and_executables(tmp_path, monkeypatch, required, scenario):
     if required:
         monkeypatch.setenv("LUMEN_LKL_REQUIRED", "1")
         unavailable = pytest.fail.Exception

@@ -179,6 +179,8 @@ impl SetIrqs {
 /// Every operation includes read-back. A failure can mean the write
 /// succeeded but the resulting state could not be observed.
 pub trait MsixTable {
+    /// Hardware entry count, including entries hidden from the guest.
+    fn entry_count(&self) -> u16;
     fn disable_msi(&self) -> bool;
     fn control(&self, enable: bool, masked: bool) -> bool;
     fn mask(&self, index: u16, masked: bool) -> bool;
@@ -262,12 +264,12 @@ fn restore<T>(hw: &impl MsixTable, old: &Active<T>, range: core::ops::Range<u32>
 
 /// Run under the delivery lock. Publish the prepared bindings only on
 /// success. Unverified recovery requires retiring this session on release.
-pub fn enable_msix<T>(hw: &impl MsixTable, real: u16, next: &Active<T>) -> Result<(), UpdateError> {
+pub fn enable_msix<T>(hw: &impl MsixTable, next: &Active<T>) -> Result<(), UpdateError> {
     if !hw.disable_msi() {
         return Err(UpdateError::Unverified);
     }
     if hw.control(true, true)
-        && (0..real).all(|i| hw.mask(i, true))
+        && (0..hw.entry_count()).all(|i| hw.mask(i, true))
         && (0..next.size as u16).all(|i| hw.program_and_verify(i))
         && hw.control(true, false)
         && unmask_bound(hw, next, 0..next.size)
@@ -362,6 +364,9 @@ mod programming {
         }
     }
     impl MsixTable for Table {
+        fn entry_count(&self) -> u16 {
+            ENTRIES
+        }
         fn disable_msi(&self) -> bool {
             self.step(DisableMsi)
         }
@@ -479,10 +484,18 @@ mod programming {
     }
 
     #[test]
+    fn enable_masks_stale_entries_beyond_the_guest_limit() {
+        let table = Table::new(OFF, &[]);
+        table.0.borrow_mut().masks[8..10].fill(false);
+        assert_eq!(enable_msix(&table, &active()), Ok(()));
+        table.check_active();
+    }
+
+    #[test]
     fn all_entries_masked_before_programming_and_bad_readback_disables() {
         let table = Table::new(OFF, &[]);
         table.0.borrow_mut().masks.fill(false);
-        assert_eq!(enable_msix(&table, ENTRIES, &active()), Ok(()));
+        assert_eq!(enable_msix(&table, &active()), Ok(()));
         table.check_active();
         assert_eq!(
             table.0.borrow().log,
@@ -508,12 +521,12 @@ mod programming {
             ]
         );
         let table = Table::new(OFF, &[(DisableMsi, true)]);
-        assert_eq!(enable_msix(&table, ENTRIES, &active()), Err(Unverified));
+        assert_eq!(enable_msix(&table, &active()), Err(Unverified));
         assert_eq!(table.0.borrow().log, [DisableMsi]);
         for op in [MASKED, Mask(4, true), Mask(8, true), Mask(9, true), Program(1), ON, Mask(2, false)] {
             for readback in [false, true] {
                 let table = Table::new(OFF, &[(op, readback)]);
-                assert_eq!(enable_msix(&table, ENTRIES, &active()), Err(Reverted));
+                assert_eq!(enable_msix(&table, &active()), Err(Reverted));
                 let s = table.0.borrow();
                 assert!(s.faults.is_empty());
                 assert_eq!(s.control, OFF);
@@ -524,7 +537,7 @@ mod programming {
             }
         }
         let table = Table::new(OFF, &[(Program(1), true), (OFF, false)]);
-        assert_eq!(enable_msix(&table, ENTRIES, &active()), Err(Unverified));
+        assert_eq!(enable_msix(&table, &active()), Err(Unverified));
     }
 
     #[test]
