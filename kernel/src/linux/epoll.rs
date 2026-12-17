@@ -708,9 +708,8 @@ impl Epoll {
             }
             let edge = entry.events & EPOLLET != 0;
             let previous = entry.payload.last_polled;
-            // On Recheck, previous may predate a failed peek. Another
-            // watch's retry can trigger this probe even after we consumed
-            // our edge, so a stale ready sample cannot grant a new one (#750).
+            // Under Recheck, `previous` may predate a consumed edge, so only
+            // `previous == 0` grants a new one (#750).
             let probe = entry.payload.retry_peek.unwrap_or(Peek::Recheck);
             let new_edge = previous == 0 || probe == Peek::Pending;
             let bits = poll_and_record(&mut state.set, handle, probe).unwrap_or(0);

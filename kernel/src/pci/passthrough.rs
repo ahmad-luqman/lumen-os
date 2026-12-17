@@ -1119,6 +1119,7 @@ crate::ktest!(
             messages: &[msix::Message::fixed(0, 64); VECTORS],
             hardware: super::msix::Table::ram(hw.msix),
         };
+        kassert_eq!(table.entry_count(), hw.msix.table_size());
         crate::kassert!(table.mask(0, false) && table.mask(1, false));
         let events = [EventFd::new(0, false), EventFd::new(0, false), EventFd::new(0, false)];
         let caps = InterruptCaps::new(None, Some(0x50)).ok_or("caps")?;

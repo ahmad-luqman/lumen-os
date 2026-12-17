@@ -13,6 +13,7 @@ import tarfile
 import textwrap
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from lumen_harness import BUILD_DIR, REPO_ROOT
@@ -676,7 +677,15 @@ def scenario():
     return scenario
 
 
-@pytest.mark.parametrize("bad", ["garbage state=open", "state=open junk", "state=free state=open"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "garbage state=open",
+        "state=open junk",
+        "state=free state=open",
+        "state=quarantined:bad=value",
+    ],
+)
 def test_passthrough_sample_requires_complete_unique_fields(scenario, bad):
     prefix = f"noiommu-0 {scenario.IGB_BDF} "
     good = prefix + "state=open vectors=[64, 65] block=held"
@@ -689,6 +698,33 @@ def test_passthrough_sample_requires_complete_unique_fields(scenario, bad):
         scenario._sample(prefix + bad, scenario.IGB_BDF)
 
 
+def test_passthrough_sample_quarantine_reason(scenario):
+    line = (
+        f"noiommu-0 {scenario.IGB_BDF} state=quarantined:unreadable MSI-X capability "
+        "bus_master=unknown vectors=[64, 65] block=leaked"
+    )
+    assert scenario._sample(line, scenario.IGB_BDF) == {
+        "state": "quarantined:unreadable MSI-X capability",
+        "bus_master": "unknown",
+        "vectors": "[64, 65]",
+        "block": "leaked",
+    }
+
+
+def test_igb_kill_traffic_file(scenario, tmp_path, monkeypatch):
+    def stop_at_launch(*args, **kwargs):
+        raise RuntimeError("guest launch")
+
+    monkeypatch.setattr(scenario, "run", stop_at_launch)
+    guest = SimpleNamespace(output="")
+    net = SimpleNamespace(web=tmp_path)
+    with pytest.raises(RuntimeError, match="guest launch"):
+        scenario._igb_pass(guest, net, "first.bin", {}, "", kill=True)
+    traffic = (tmp_path / "traffic.bin").stat()
+    assert traffic.st_size == 1 << 30
+    assert traffic.st_blocks == 0
+
+
 def test_igb_kill_requires_live_incomplete_traffic(scenario, tmp_path, monkeypatch):
     monkeypatch.setattr(scenario, "debugfs", lambda *args, **kwargs: None)
     scenario._igb_script(tmp_path, tmp_path / "disk")
@@ -699,12 +735,16 @@ def test_igb_kill_requires_live_incomplete_traffic(scenario, tmp_path, monkeypat
     stubs = """
 pid=pump
 traffic=wget
+reaped=no
 kill() {
     echo "$*" >> calls
     if test "$*" = "-0 wget"; then test "$alive" = yes; fi
 }
-wait() { return "$child_status"; }
-stat() { echo "$length"; }
+wait() { echo "wait $1" >> calls; reaped=yes; return "$child_status"; }
+stat() {
+    echo stat >> calls
+    if test "$reaped" = yes; then echo "$length"; else echo 42; fi
+}
 """
 
     def check(size, alive, status, pages=1):
@@ -722,14 +762,16 @@ stat() { echo "$length"; }
         )
         return result, (tmp_path / "calls").read_text().splitlines()
 
-    result, calls = check(42, "yes", 137)
-    assert result.returncode == 0 and calls[-3:] == ["-0 wget", "-9 pump", "-9 wget"]
+    killed = ["-0 wget", "-9 pump", "-9 wget", "wait wget", "stat"]
+    # wget can finish writing the file and still be killed before it exits.
+    result, calls = check(1 << 30, "yes", 137)
+    assert result.returncode and calls == killed
+    result, calls = check((1 << 30) - 1, "yes", 137)
+    assert result.returncode == 0 and calls == killed
     for size, alive, pages in [(0, "no", 0), (42, "no", 1), (42, "yes", 0)]:
         result, calls = check(size, alive, 7, pages)
         assert result.returncode == 7 and "traffic_exit=7" in result.stdout
         assert "-9 pump" not in calls
-    result, calls = check(8 << 20, "yes", 0)
-    assert result.returncode and "-9 pump" not in calls
     result, calls = check(42, "yes", 0)
     assert result.returncode and "-9 pump" in calls
 

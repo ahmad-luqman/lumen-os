@@ -876,8 +876,9 @@ cat /proc/lumen/net
 Wait for the matching NIC and TAP MACs and an active DHCP lease on
 Lumen's `eth0`. LKL handles the driver and leaves its own interface
 unaddressed. Run `kill -TERM "$pid"` and `wait "$pid"` for an orderly
-stop. The `lkl-net: post-close` line samples `/proc/lumen/passthrough`
-after closing TAP and before halting LKL. Expect `state=open`, `block=held`,
+stop. After closing TAP and before halting LKL, `lkl-net: post-close`
+shows only the pump's group and BDF record from `/proc/lumen/passthrough`,
+even with multiple claims. Expect `state=open`, `block=held`,
 `bus_master=1`, `msix=1` and `bound=3` at that point. Check for
 `lkl-net: joined=2 halted=1` and a zero exit status.
 

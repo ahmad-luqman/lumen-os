@@ -15,6 +15,8 @@ from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_dev_rootfs, debugfs, find_e2fsprogs
 from lumen_harness.shell import PROMPT, run
 
+TRAFFIC_SIZE = 1 << 30
+
 
 def _unavailable(reason: str) -> None:
     if os.environ.get("LUMEN_LKL_REQUIRED") == "1":
@@ -168,12 +170,12 @@ if test "$mode" = kill; then
         exit "$status"
     }}
     while ! test -s /tmp/traffic.bin; do require_traffic; kill -0 "$pid"; done
-    size=$(stat -c %s /tmp/traffic.bin)
-    if test "$size" -ge {8 << 20}; then wait_traffic; exit 1; fi
     require_traffic
     kill -9 "$pid"
     kill -9 "$traffic" 2>/dev/null || :
     wait_traffic
+    # A killed wget may already have written the last byte.
+    test "$(stat -c %s /tmp/traffic.bin)" -lt {TRAFFIC_SIZE}
 else
     kill -TERM "$pid"
 fi
@@ -303,7 +305,7 @@ def _igb_pass(
     (net.web / name).write_bytes(payload)
     if kill:
         with (net.web / "traffic.bin").open("wb") as traffic:
-            traffic.truncate(8 << 20)
+            traffic.truncate(TRAFFIC_SIZE)
 
     # A repeated IRQ number or lease is normal. Only this process's log and
     # serial output since this launch can demonstrate fresh delivery.
@@ -360,11 +362,16 @@ def _sample(output: str, bdf: str = PASSTHROUGH_BDF) -> dict[str, str]:
     lines = [line for line in output.splitlines() if line.startswith(prefix)]
     assert len(lines) == 1, output
     fields = lines[0].removeprefix(prefix)
-    pair = r"(\w+)=(\[[\d, ]+\]|[^\s=\[\]]+)"
-    assert re.fullmatch(rf"{pair}(?: {pair})*", fields), lines[0]
-    pairs = re.findall(pair, fields)
-    sample = dict(pairs)
-    assert len(sample) == len(pairs), lines[0]
+    sample = {}
+    # Both vector lists and quarantine reasons can contain spaces.
+    word = r"[^\s=\[\]]+"
+    for field in re.split(r" (?=\w+=)", fields):
+        assert re.fullmatch(
+            rf"\w+=(?:\[[\d, ]+\]|{word})|state=quarantined:{word}(?: {word})*", field
+        ), lines[0]
+        key, value = field.split("=", 1)
+        assert key not in sample, lines[0]
+        sample[key] = value
     return sample
 
 
