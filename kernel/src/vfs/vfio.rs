@@ -26,6 +26,11 @@ use lumen_vm::{DeviceKind, Prot};
 /// publication and the final child check through linkage into PROCS.
 pub(crate) static MAPPING: SleepMutex<()> = SleepMutex::new(());
 
+// SPIKE(#729-p5) Exercise LKL's positional BAR I/O with the DMA mapping intact.
+pub(crate) fn spike_no_bar_mmap() -> bool {
+    crate::cmdline::value("lumen.spike_no_bar_mmap") == Some("1")
+}
+
 pub(crate) fn authorized(p: &Process, c: &Creds) -> bool {
     c.uids().effective == 0 && c.capable(CAP_SYS_RAWIO) && !p.sandboxed.load(Ordering::Acquire)
 }
@@ -331,6 +336,11 @@ impl File {
                     || Region::access(d.bars(), off, len, true).is_none()
                 {
                     return Err(errno::EINVAL);
+                }
+                // SPIKE(#729-p5) vfio_resource_alloc falls back on any MAP_FAILED.
+                if spike_no_bar_mmap() {
+                    log::info!(target: "vfio", "SPIKE(#729-p5) BAR{} mmap refused ENODEV", off >> SHIFT);
+                    return Err(errno::ENODEV);
                 }
                 (d.clone(), lock)
             }

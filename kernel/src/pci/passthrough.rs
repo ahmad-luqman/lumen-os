@@ -941,6 +941,8 @@ impl Group {
             group,
             hw,
             shadow,
+            // SPIKE(#729-p5)
+            spike_log_bar: AtomicBool::new(crate::vfs::vfio::spike_no_bar_mmap()),
             messages: c.vectors.map(|v| msix::Message::fixed(apic, v)),
             update: SleepMutex::new(()),
             irq: SpinLock::new(Interrupts {
@@ -1083,6 +1085,8 @@ struct Session {
     group: usize,
     hw: Hardware<'static>,
     shadow: Shadow,
+    // SPIKE(#729-p5) One confirmation per device open.
+    spike_log_bar: AtomicBool,
     messages: [msix::Message; VECTORS],
     update: SleepMutex<()>,
     irq: SpinLock<Interrupts>,
@@ -1361,7 +1365,15 @@ impl Device {
             return Ok(());
         }
         self.0.hw.transfer_bar(&self.0.shadow, index, off, bytes, write)?;
-        if write { Ok(()) } else { copy_out(bytes) }
+        if !write {
+            copy_out(bytes)?;
+        }
+        // SPIKE(#729-p5) Count only a successful BAR transfer, excluding config.
+        if self.0.spike_log_bar.load(Ordering::Relaxed) && self.0.spike_log_bar.swap(false, Ordering::Relaxed) {
+            let op = if write { "pwrite" } else { "pread" };
+            log::info!(target: "vfio", "SPIKE(#729-p5) {addr} BAR{index} {op} ok off={off:#x} len={len}");
+        }
+        Ok(())
     }
 }
 

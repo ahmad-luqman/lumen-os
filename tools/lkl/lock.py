@@ -23,9 +23,14 @@ FILES = {
     "relink": "relink.sh",
     "kunit": "kunit.c",
     "net": "net.c",
+    # SPIKE(#729-p5)
+    "wifi": "wifi.c",
+    "wifi_shim": "wifi-shim.c",
+    "wifi_wpa": "wifi-wpa.c",
     "lock_script": "lock.py",
 }
-BINS = ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net")
+# SPIKE(#729-p5) Keep archive traversal sorted.
+BINS = ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net", "lkl-wifi")
 RELEASES = "https://github.com/ahmad-luqman/lumen-os/releases/download"
 
 

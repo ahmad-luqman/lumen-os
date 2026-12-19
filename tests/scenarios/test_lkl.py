@@ -234,7 +234,8 @@ def _igb_live(output: str, before: dict[str, str], baseline: str) -> dict[str, s
     return live
 
 
-def _igb_guest(boot, tmp_path: Path, lkl_disk: Path, net) -> Machine:
+# SPIKE(#729-p5) Allow the same igb fixture to exercise BAR positional I/O.
+def _igb_guest(boot, tmp_path: Path, lkl_disk: Path, net, *, cmdline=None) -> Machine:
     from lumen_harness.qemu import DEVICE_IDS
     from test_pci import assert_lists_what_qemu_has, lspci_rows, pci_address, qdev_addresses
 
@@ -243,6 +244,7 @@ def _igb_guest(boot, tmp_path: Path, lkl_disk: Path, net) -> Machine:
         boot,
         "qemutest",
         devices=Devices(blk_image=lkl_disk, rng=True, net_model="igb", services=net.services),
+        cmdline=cmdline,
     )
     m.expect(PROMPT, 60)
     addresses = qdev_addresses(m)
@@ -511,3 +513,149 @@ def test_vfio_probe(boot, lkl_disk):
     state = _sample(run(m, "passthrough"))
     for _ in range(3):
         state = _probe(m, "device", state)
+
+
+# SPIKE(#729-p5) Only watchdogs bound the runs. Match the program's own status.
+def _wifi(m: Machine, args: str, *, fw_run: int | None = None) -> list[str]:
+    path = "/opt/lkl/lkl-wifi"
+    output = run(m, f"linux {path} {args}", timeout=600)
+    lines = output.splitlines()
+    assert lines and re.fullmatch(rf"linux: {path} exit=0 leaked_frames=-?\d+", lines[-1]), output
+    if fw_run is not None:
+        print(f"--spike-fw run={fw_run} {lines[-1].split()[-1]}", flush=True)
+    assert "lkl-wifi: FAIL" not in output, output
+    steps = [line.removeprefix("lkl-wifi: ") for line in lines if line.startswith("lkl-wifi: ")]
+    assert steps and steps[0] == "boot ok" and steps[-1] == "halt ok", output
+    return steps[1:-1]
+
+
+# SPIKE(#729-p5) The scan must identify the AP by its actual MAC.
+def _wifi_radios(steps: list[str]) -> tuple[str, str]:
+    mac = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
+    addresses = []
+    for i in range(2):
+        match = re.fullmatch(rf"wiphy ok phy={i} net=wlan{i} index=[1-9]\d* mac=({mac})", steps[i])
+        assert match, steps
+        addresses.append(match[1])
+    ap, sta = addresses
+    assert ap != sta
+    assert steps[2] == f"scan ok sta=wlan1 ssid=lumen-hwsim freq=2412 bssid={ap}", steps
+    assert steps[-1] == "supplicant ok stopped=1", steps
+    return ap, sta
+
+
+# SPIKE(#729-p5)
+def test_wifi_spike_hwsim(boot, lkl_disk):
+    """Two distinct radios and wlan1's nl80211 BSS record for wlan0."""
+    steps = _wifi(_guest(boot, lkl_disk), "--spike-hwsim")
+    assert len(steps) == 4, steps
+    _wifi_radios(steps)
+
+
+# SPIKE(#729-p5) The foreign source result is a measurement, not a prediction.
+def _wifi_assoc(m: Machine, mode: str) -> None:
+    steps = _wifi(m, f"--spike-assoc {mode}")
+    assert len(steps) == 11, steps
+    ap, sta = _wifi_radios(steps)
+    suite = "open akm=NONE" if mode == "open" else "WPA2-PSK-CCMP akm=WPA2-PSK"
+    profile = ""
+    if mode == "sae-mixed":
+        profile = " sae-mixed fallback=WPA-PSK ieee80211w=1 reason=no-internal-ecc"
+    assert re.fullmatch(
+        rf"assoc ok sta=wlan1 state=COMPLETED suite={suite} pmf=[01]{profile}", steps[3]
+    ), steps
+    assert steps[4] == f"own ok seq=1 rx=ap src={sta}", steps
+    assert steps[6] == f"own ok seq=3 rx=ap src={sta}", steps
+    assert re.fullmatch(r"monitor ok own-ta=[1-9]\d* foreign-ta=\d+", steps[7]), steps
+    # SPIKE(#729-p5) Require both AP probes on the associated station.
+    assert steps[8] == f"ap-unicast ok seq=4 rx=sta src={ap} dst={sta}", steps
+    assert steps[9] == f"ap-broadcast ok seq=5 rx=sta src={ap} dst=ff:ff:ff:ff:ff:ff", steps
+    mac = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
+    match = re.fullmatch(
+        rf"foreign ok result=(not-seen|rewritten|unchanged) src=({mac})(?: rx=({mac}))?", steps[5]
+    )
+    assert match, steps
+    outcome, src, rx = match.groups()
+    assert src not in (ap, sta)
+    assert outcome == ("not-seen" if rx is None else "unchanged" if rx == src else "rewritten")
+
+
+# SPIKE(#729-p5)
+def test_wifi_spike_assoc_open(boot, lkl_disk):
+    """An open association carries the probes in both directions."""
+    _wifi_assoc(_guest(boot, lkl_disk), "open")
+
+
+# SPIKE(#729-p5)
+def _wifi_psk(tmp_path: Path, lkl_disk: Path) -> None:
+    dummy = tmp_path / "hwsim-psk"
+    dummy.write_bytes(b"hwsimonly729demo")
+    debugfs(lkl_disk, f'write "{dummy}" /opt/lkl/hwsim-psk', write=True)
+
+
+# SPIKE(#729-p5)
+def test_wifi_spike_assoc_psk(boot, tmp_path, lkl_disk):
+    """WPA2-PSK with CCMP carries unicast and group traffic."""
+    _wifi_psk(tmp_path, lkl_disk)
+    _wifi_assoc(_guest(boot, lkl_disk), "psk")
+
+
+# SPIKE(#729-p5)
+def test_wifi_spike_assoc_sae_mixed(boot, tmp_path, lkl_disk):
+    """Report the PSK fallback and negotiated AKM with optional PMF on both peers."""
+    _wifi_psk(tmp_path, lkl_disk)
+    _wifi_assoc(_guest(boot, lkl_disk), "sae-mixed")
+
+
+# SPIKE(#729-p5)
+def test_wifi_spike_fw(boot, lkl_disk):
+    """Check both readbacks in one boot and report each process's frame delta."""
+    m = _guest(boot, lkl_disk)
+    for attempt in (1, 2):
+        assert _wifi(m, "--spike-fw", fw_run=attempt) == [
+            "firmware-write ok bytes=9",
+            "request_firmware ok matched=9",
+        ]
+
+
+# SPIKE(#729-p5)
+def test_wifi_spike_igb_no_bar_mmap(boot, tmp_path, artifacts, lkl_disk):
+    """Run the phase-4 network flow with a refused BAR mmap and successful positional I/O."""
+    from lumen_harness.netfix import NetFixture
+
+    with NetFixture(apk_repository=False, artifacts=artifacts) as net:
+        m = _igb_guest(boot, tmp_path, lkl_disk, net, cmdline="lumen.spike_no_bar_mmap=1")
+        assert "lkl-net: selftest passed" in _run(m, "net", " --selftest")
+        start = len(m.output)
+        _igb_pass(m, net, "payload.bin", *_igb_start_state(m))
+        serial = m.output[start:]
+        prefix = "INFO  vfio: SPIKE(#729-p5)"
+        transfers = list(
+            re.finditer(
+                rf"{re.escape(prefix)} {re.escape(IGB_BDF)} (BAR[0-5]) (?:pread|pwrite) ok ",
+                serial,
+            )
+        )
+        assert len(transfers) == 1, serial
+        [transfer] = transfers
+        assert f"{prefix} {transfer[1]} mmap refused ENODEV" in serial[: transfer.start()], serial
+
+
+# SPIKE(#729-p5)
+def test_wifi_spike_rebind(boot, lkl_disk):
+    """An igb unbind removes the netdev and rebinding restores carrier on a fresh one."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=lkl_disk, rng=True, passthrough_igb=True)
+    )
+    m.expect(PROMPT, 60)
+    before = _sample(run(m, "passthrough"), IGB_BDF)
+    assert before["state"] == before["block"] == "free"
+    first, removed, last = _wifi(m, f"--spike-rebind {IGB_BDF}")
+    initial = re.fullmatch(
+        rf"igb ok host={re.escape(IGB_BDF)} pci=\S+ net=\w+ index=([1-9]\d*) carrier=1", first
+    )
+    assert initial, first
+    assert removed == "unbind ok netdev=absent"
+    rebound = re.fullmatch(r"rebind ok net=\w+ index=([1-9]\d*) carrier=1", last)
+    assert rebound and rebound[1] != initial[1], last
+    _idle(m, before, IGB_BDF)
