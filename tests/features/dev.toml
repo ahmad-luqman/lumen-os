@@ -160,3 +160,31 @@ tests = [
     "scenario:test_lkl::test_nvme_passthrough",
     "scenario:test_lkl::test_nvme_passthrough_kill_and_reuse",
 ]
+
+[[feature]]
+name = "WF1 (#755) checks the provisional AX211 identity and MSI-X layout before claim and reports the observed layout in the shell"
+milestone = "M12"
+tests = [
+    "cargo:lumen-vfio",
+    "cargo:lumen-pci",
+    "ktest:lumen_kernel::pci::passthrough::mixed_msix_claim",
+    "ktest:lumen_kernel::pci::passthrough::mixed_msix_record",
+]
+
+[[feature]]
+name = "WF1 (#755) keeps mixed BARs positional, shadows exact MSI-X extents and forwards only the live CSR window on protected pages"
+milestone = "M12"
+tests = [
+    "cargo:lumen-vfio",
+    "ktest:lumen_kernel::pci::passthrough::mixed_msix_io",
+    "ktest:lumen_kernel::vfs::vfio::mixed_bar_mmap",
+]
+
+[[feature]]
+name = "WF1 (#755) preserves dedicated MSI-X page checks, shadow serialization and NVMe BAR mappings"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::pci::passthrough::capability_and_msix_page_refusals",
+    "ktest:lumen_kernel::pci::passthrough::msix_shadow_read_waits_for_write",
+    "scenario:test_lkl::test_vfio_probe",
+]

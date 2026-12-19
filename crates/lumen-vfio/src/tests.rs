@@ -378,15 +378,15 @@ fn the_whole_hardware_table_must_fit_even_when_only_eight_vectors_are_visible() 
         table: msix::Location { bir: 0, offset: 0x2000 },
         pba: msix::Location { bir: 0, offset: 0x3000 },
     };
-    assert!(dedicated_pages(cap, &bars));
+    assert!(exclusive_pages(cap, &bars));
     cap.control += 1; // Entry 256 now aliases the PBA.
-    assert!(!dedicated_pages(cap, &bars));
+    assert!(!exclusive_pages(cap, &bars));
     cap.pba.bir = 1;
-    assert!(!dedicated_pages(cap, &bars));
+    assert!(!exclusive_pages(cap, &bars));
     bars[1] = Some(Bar::Memory { phys: 0x20000, size: 0x4000, prefetchable: false, is_64: false });
-    assert!(dedicated_pages(cap, &bars));
+    assert!(exclusive_pages(cap, &bars));
     cap.table.offset = 0x3000;
-    assert!(!dedicated_pages(cap, &bars));
+    assert!(!exclusive_pages(cap, &bars));
 }
 
 #[test]
@@ -401,24 +401,24 @@ fn msix_pages_must_be_physically_exclusive() {
         table: msix::Location { bir: 0, offset: 0 },
         pba: msix::Location { bir: 2, offset: 0 },
     };
-    assert!(!dedicated_pages(cap, &bars));
+    assert!(!exclusive_pages(cap, &bars));
     cap.table.offset = 0x2000;
     bars[2] = memory(0x12000, 4096);
-    assert!(!dedicated_pages(cap, &bars));
+    assert!(!exclusive_pages(cap, &bars));
     bars[2] = memory(0x14000, 4096);
-    assert!(dedicated_pages(cap, &bars));
+    assert!(exclusive_pages(cap, &bars));
     for alias in [0x12f00, 0x14f00] {
         bars[4] = memory(alias, 256);
-        assert!(!dedicated_pages(cap, &bars));
+        assert!(!exclusive_pages(cap, &bars));
     }
     bars[4] = None;
     bars.swap(0, 2);
     cap.table.bir = 2;
     cap.pba.bir = 2;
     cap.pba.offset = 0x3000;
-    assert!(dedicated_pages(cap, &bars));
+    assert!(exclusive_pages(cap, &bars));
     bars[0] = memory(0x12000, 4096);
-    assert!(!dedicated_pages(cap, &bars));
+    assert!(!exclusive_pages(cap, &bars));
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn identity_header_and_overlapping_bar_policy() {
         irq_pin: 0,
         buses: None,
     };
-    assert_eq!(key.check(&d), Ok(()));
+    assert_eq!(key.check(&d).unwrap().layout, Layout::Dedicated);
     assert_eq!(key.check(&DeviceInfo { subclass: 6, ..d }), Err("unvalidated class or layout"));
     struct Incomplete(PciAddr);
     impl lumen_pci::ConfigSpace for Incomplete {
@@ -466,9 +466,10 @@ fn identity_header_and_overlapping_bar_policy() {
         table: msix::Location { bir: 0, offset: 0x2000 },
         pba: msix::Location { bir: 0, offset: 0x3000 },
     };
-    let check = |header| check_capabilities(header, 1 << 28, Ok(true), cap, &d.bars);
+    let check = |header| check_capabilities(Layout::Dedicated, header, 1 << 28, Ok(true), cap, &d.bars);
     assert_eq!(check(0), Ok(cap));
     assert_eq!(check(2), Err(Refused("not a type-0 header")));
+    assert_eq!(check(u8::MAX), Err(Quarantined("unreadable header")));
     let mut other = DeviceInfo { addr: PciAddr::new(0, 0, 6, 0).unwrap(), ..d };
     other.bars[0] = Some(Bar::Memory { phys: 0x14000, size: 4096, is_64: false, prefetchable: false });
     assert_eq!(check_bars(&d, &[d, other], core::iter::empty()), Err("BAR overlaps another function"));
@@ -499,7 +500,7 @@ fn igb_requires_the_validated_class_and_layout() {
         irq_pin: 0,
         buses: None,
     };
-    assert_eq!(key.check(&d), Ok(()));
+    assert_eq!(key.check(&d).unwrap().layout, Layout::Dedicated);
     assert_eq!(key.check(&DeviceInfo { subclass: 1, ..d }), Err("unvalidated class or layout"));
     assert_eq!(key.check(&DeviceInfo { class: 4, ..d }), Err("unvalidated class or layout"));
     assert_eq!(key.check(&DeviceInfo { prog_if: 1, ..d }), Err("unvalidated class or layout"));
@@ -514,7 +515,7 @@ fn igb_requires_the_validated_class_and_layout() {
         table: msix::Location { bir: 3, offset: 0 },
         pba: msix::Location { bir: 3, offset: 0x2000 },
     };
-    let check = |bits, idle, cap| check_capabilities(0, bits, Ok(idle), cap, &d.bars);
+    let check = |bits, idle, cap| check_capabilities(Layout::Dedicated, 0, bits, Ok(idle), cap, &d.bars);
     assert_eq!(check(1 << 28, true, cap), Ok(cap));
     assert_eq!(check(0, true, cap), Err(Refused("no FLR")));
     assert_eq!(check(1 << 28, false, cap), Err(Refused("active VFs")));
@@ -528,14 +529,105 @@ fn bar_snapshot_must_match_enumeration() {
     bars[0] = Some(Bar::Memory { phys: 0x1_00010000, size: 0x8000, is_64: true, prefetchable: false });
     bars[2] = Some(Bar::Io { port: 0x80, size: 8 });
     let words = [0x10004, 1, 0x81, 0, 0, 0];
-    assert_eq!(check_snapshot(&bars, &words), Ok(()));
+    assert_eq!(check_snapshot(Layout::Dedicated, &bars, &words), Ok(()));
     for (slot, value) in [(0, 0x1000c), (0, 0x18004), (0, 0x10000), (1, 0), (2, 0x89), (3, 0x1000), (5, u32::MAX)] {
         let mut changed = words;
         changed[slot] = value;
-        assert!(matches!(check_snapshot(&bars, &changed), Err(Quarantined(_))));
+        assert!(matches!(check_snapshot(Layout::Dedicated, &bars, &changed), Err(Quarantined(_))));
     }
     bars[0] = Some(Bar::Memory { phys: 0x10000, size: 0x8000, is_64: false, prefetchable: false });
     for low in [0x10002, 0x10004, 0x10006, 0x10008] {
-        assert_eq!(check_snapshot(&bars, &[low, 0, 0x81, 0, 0, 0]), Err(Quarantined("BAR changed")));
+        assert_eq!(check_snapshot(Layout::Dedicated, &bars, &[low, 0, 0x81, 0, 0, 0]), Err(Quarantined("BAR changed")));
     }
+}
+
+#[test]
+fn ax211_requires_exact_layout() {
+    let key = Selection::parse(0, "0000:00:14.3@8086:7a70").unwrap();
+    let memory = |size, is_64, prefetchable| Some(Bar::Memory { phys: 0x10000, size, is_64, prefetchable });
+    let d = DeviceInfo {
+        addr: key.addr,
+        vendor: 0x8086,
+        device: 0x7a70,
+        class: 2,
+        subclass: 0x80,
+        prog_if: 0,
+        revision: 0x11,
+        subsystem: (0x8086, 0x94),
+        bars: [memory(0x4000, true, false), None, None, None, None, None],
+        caps: lumen_pci::CapList::EMPTY,
+        irq_pin: 4,
+        buses: None,
+    };
+    let layout = key.check(&d).unwrap().layout;
+    assert!(matches!(layout, Layout::Mixed { bar: 0, live: &[(0x2800, 0x28c0)], .. }));
+    assert_eq!(check_snapshot(layout, &d.bars, &[0x20004, 0, 0, 0, 0, 0]), Err(Refused("BAR changed")));
+    assert_eq!(abi::Region::new(0, &d.bars, layout).unwrap().words(32)[1], 3);
+    for bad in [
+        DeviceInfo { addr: PciAddr::new(0, 0, 20, 2).unwrap(), ..d },
+        DeviceInfo { vendor: 0x8085, ..d },
+        DeviceInfo { device: 0x7a71, ..d },
+        DeviceInfo { class: 4, ..d },
+        DeviceInfo { subclass: 0, ..d },
+        DeviceInfo { prog_if: 1, ..d },
+        DeviceInfo { revision: 0x10, ..d },
+        DeviceInfo { subsystem: (0x8085, 0x94), ..d },
+        DeviceInfo { subsystem: (0x8086, 0x95), ..d },
+    ] {
+        assert!(key.check(&bad).is_err());
+    }
+    for bar in [
+        None,
+        memory(0x8000, true, false),
+        memory(0x4000, false, false),
+        memory(0x4000, true, true),
+        Some(Bar::Io { port: 0x1000, size: 32 }),
+    ] {
+        let mut bad = d;
+        bad.bars[0] = bar;
+        assert!(key.check(&bad).is_err());
+    }
+    let mut moved = d;
+    moved.bars.swap(0, 2);
+    assert!(key.check(&moved).is_err());
+    for extra in [
+        d.bars[0],
+        Some(Bar::Io { port: 0x1000, size: 32 }),
+        Some(Bar::Memory { phys: 0x20000, size: 4096, is_64: false, prefetchable: false }),
+    ] {
+        let mut bad = d;
+        bad.bars[2] = extra;
+        assert!(key.check(&bad).is_err());
+    }
+    let cap = msix::Capability {
+        offset: 0x50,
+        control: 15,
+        table: msix::Location { bir: 0, offset: 0x2000 },
+        pba: msix::Location { bir: 0, offset: 0x3000 },
+    };
+    let check = |bits, idle, cap| check_capabilities(layout, 0, bits, Ok(idle), cap, &d.bars);
+    let flr = 1 << 28;
+    assert_eq!(check(flr, true, cap), Ok(cap));
+    assert_eq!(check(0, true, cap), Err(Refused("no FLR")));
+    assert_eq!(check(flr, false, cap), Err(Refused("active VFs")));
+    for bad in [
+        msix::Capability { control: 7, ..cap },
+        msix::Capability { control: 16, ..cap },
+        msix::Capability { table: msix::Location { bir: 2, ..cap.table }, ..cap },
+        msix::Capability { pba: msix::Location { bir: 2, ..cap.pba }, ..cap },
+        msix::Capability { table: msix::Location { offset: 0x1000, ..cap.table }, ..cap },
+        msix::Capability { pba: msix::Location { offset: 0, ..cap.pba }, ..cap },
+    ] {
+        assert_eq!(check(flr, true, bad), Err(Refused("unexpected MSI-X layout")));
+    }
+    let mut aliased = d.bars;
+    aliased[2] = Some(Bar::Memory { phys: 0x12000, size: abi::PAGE, is_64: false, prefetchable: false });
+    assert_eq!(check_capabilities(layout, 0, flr, Ok(true), cap, &aliased), Err(Refused("invalid MSI-X pages")));
+    let other = DeviceInfo { addr: PciAddr::new(0, 0, 5, 0).unwrap(), ..moved };
+    assert_eq!(check_bars(&d, &[other], core::iter::empty()), Err("BAR overlaps another function"));
+    assert_eq!(check_bars(&d, &[], [(0x13fff, 1)].into_iter()), Err("BAR overlaps boot memory"));
+    assert_eq!(abi::Region::access(&d.bars, layout, 0, 0x4000, true), Err(abi::AccessError::Unmappable));
+    assert_eq!(abi::Region::access(&d.bars, layout, 1, 4096, true), Err(abi::AccessError::Invalid));
+    assert_eq!(abi::irq_count(MSIX, true, cap.table_size()), Some(8));
+    assert_eq!(read(&mut filter(), 0x70, 0xf0011, IrqState::Off), 0x70011);
 }

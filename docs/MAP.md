@@ -3322,6 +3322,31 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `kernel/src/pci/msix.rs` tests counting unmasked entries 8 and 9 beyond
   the eight vectors visible to the guest.
 
+### Mixed MSI-X pages (#755, WF1)
+
+- `crates/lumen-vfio/src/lib.rs` owns the provisional AX211 model in
+  `VALIDATED` and checks its identity, single BAR and real MSI-X layout.
+  NVMe and igb keep dedicated pages. `abi.rs` owns region flags, mapping
+  errors and `bar_access` for exact shadow extents and live CSR windows.
+  `crates/lumen-pci/src/msix.rs` decodes BIRs, offsets and real lengths.
+- `kernel/src/pci/mod.rs` returns the inspection snapshot from
+  `claim_passthrough`. In `pci/passthrough.rs`, `Hardware::prepare` checks
+  layout across DMA stop and rechecks identity for mixed models. After
+  the PCI locks drop, `select` calls `publish`, which saves the mixed
+  summary from `record` in `INSPECTED` and warns only on refusal.
+  `shell_report` prints those lines before the live procfs report.
+- `prepare_shadow` clears both page-rounded spans each session.
+  `check_transfer` checks every BAR target before validating the user
+  buffer, so protected gaps take precedence. `window::BarWindow` routes
+  positional I/O to the locked shadow or a single volatile hardware access.
+  `vfs/vfio.rs` checks `admit_bar_map` before registration and
+  `Hardware::page` repeats the mixed BAR refusal at lookup.
+- `lumen-vfio` tests `ax211_requires_exact_layout`, `mixed_msix_ranges`
+  and `validated_live_windows_avoid_msix_extents`. Ktests cover preflight
+  (`mixed_msix_claim`), warnings and shell output (`mixed_msix_record`),
+  positional access (`mixed_msix_io`) and mapping (`mixed_bar_mmap`).
+  `tests/features/dev.toml` also lists dedicated-layout regressions.
+
 ### VFIO no-IOMMU descriptions and interrupts (#735, X3b)
 
 - `crates/lumen-vfio/src/abi.rs` owns the fixed ioctl prefixes, PCI region

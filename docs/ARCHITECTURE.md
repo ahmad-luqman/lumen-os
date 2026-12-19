@@ -8589,7 +8589,9 @@ Model {
   `report()`. Reserve `table=` and `pba=` for the `noiommu-` line
   (`passthrough.rs:401,425`). Use `unknown` for missing fields and
   `claim=refused:<reason>` or `claim=quarantined:<reason>` on failure.
-  Check this exact success line at A0.
+  A failure line labels a known BAR0 `boot_bar0=`, since it comes from
+  boot enumeration and was not rechecked; the success line keeps `bar0=`
+  because the claim confirmed it. Check this exact success line at A0.
 
 ```
 layout 0000:00:14.3 8086:7a70 class=0280:00 rev=11 sub=8086:0094 bar0=0x4000 64 np msix_entries=16 msix_table=0:0x2000 msix_pba=0:0x3000 claim=ok
