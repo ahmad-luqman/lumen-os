@@ -5807,7 +5807,7 @@ hardware-reduced, an HPET and an ACPI PM timer. Its MADT wasn't captured
 | SATA | Intel AHCI (`8086:7a63`), no disk attached | nothing (backlog) |
 | Wired NIC | Realtek RTL8168 (`10ec:8168`, MSI) | nothing: QEMU can't emulate it, so a driver couldn't be tested (backlog) |
 | Network on A | a USB Ethernet adapter with a CDC-ECM configuration | D3 |
-| Wi-Fi | Intel AX211 | nothing |
+| Wi-Fi | Intel AX211 | no native driver. See [#729, phase 5](#wi-fi-through-the-driver-container-phase-5-729) |
 | USB | one Intel xHCI (`8086:7a60`), **MSI only** | D3 |
 | Keyboard | the built-in one is PS/2 (8042) | already driven (`keyboard.rs`) |
 | Touchpad | I2C-HID (Synaptics on Intel Serial IO I2C) | nothing (backlog); a USB mouse instead |
@@ -6419,7 +6419,7 @@ the following.
 
 **Out of M12** (backlog issues): x2APIC mode (unless step 2 shows Limine's
 stop); `e1000e`; the Realtek RTL8168; AHCI; the
-I2C-HID touchpad; USB hubs; UAS; Wi-Fi; Intel and NVIDIA graphics beyond
+I2C-HID touchpad; USB hubs; UAS; native Wi-Fi; Intel and NVIDIA graphics beyond
 GOP; audio on real hardware; interrupt remapping; machine B's checklist
 (until it is bought).
 
@@ -6509,12 +6509,13 @@ for example `lumen.passthrough=0000:00:05.0@1b36:0010`.
     is ignored.
 - **Validated models only.** The IDs must also be in
   `lumen_vfio::VALIDATED`, a table of models checked by hand. Each entry
-  records three things:
-  - its FLR works (a real reset, not a quirk-listed hang);
-  - its MSI-X table and PBA sit on pages holding nothing else (the
-    capability can't tell us this, so it is checked against the device's
-    datasheet or QEMU's source);
-  - which classes it may be.
+  requires reliable FLR and lists the allowed classes. Check the MSI-X
+  layout against the device or emulator source. The capability alone
+  can't tell us what else shares a page.
+  - `Dedicated` requires pages holding only the table or PBA and padding.
+  - `Mixed` requires an exact identity and BAR and capability layout
+    ([phase 5](#wi-fi-through-the-driver-container-phase-5-729)).
+    A mismatch is a policy refusal. No fallback to `Dedicated`.
 - **The first entry** is QEMU's NVMe (`1b36:0010`). Phase 4 adds QEMU's
   `igb`, and phase 5 adds machine A's Wi-Fi, each in its own PR with its
   evidence.
@@ -6702,8 +6703,8 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
 - **`VFIO_DEVICE_GET_REGION_INFO`**:
   - **BARs 0–5:**
     - a memory BAR gives its real size with `READ | WRITE`;
-    - it gets `MMAP` only if it is at least 4 KiB, since then it is
-      naturally aligned and owns its pages;
+    - it gets `MMAP` if it is at least 4 KiB and doesn't hold a `Mixed`
+      table or PBA. Such a mixed BAR is positional I/O only throughout.
     - a smaller BAR is positional I/O only, which LKL's backend already
       falls back to;
     - an I/O BAR, an absent BAR and the upper half of a 64-bit BAR have size
@@ -6713,9 +6714,8 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
     bytes without.
   - **Offsets:** Linux's `index << 40`. An invalid index gives `-EINVAL`.
   - **No capability chain:** Lumen sets neither `CAPS` nor
-    `MSIX_MAPPABLE`, which Linux sets on a mappable MSI-X BAR. The table's
-    pages are shadow-mapped (below), so there is nothing for a caller to
-    learn from them.
+    `MSIX_MAPPABLE`, which Linux sets on a mappable MSI-X BAR. There is
+    no sparse-mmap capability. See the two shadow rules below.
 - **`VFIO_DEVICE_GET_IRQ_INFO`** (an index above 4 gives `-EINVAL`). Each
   count matches what the filtered config space advertises:
   - INTx: count 0. Lumen routes no PCI INTx, and LKL's backend then skips it.
@@ -6773,7 +6773,8 @@ own `ioctl`, `mmap`, `pread` and `pwrite`:
   - config goes through the filter;
   - BARs do MMIO of 1, 2, 4 or 8 bytes, aligned (any BAR, mappable or
     not);
-  - the MSI-X table and PBA ranges go to the shadow (below);
+  - use the shadow for dedicated pages or for the exact table and PBA
+    on a mixed BAR. A partial overlap gives `-EINVAL`.
   - anything else gives `-EINVAL`.
 
 **Lifetime.** The group reserves the session before starting either
@@ -6901,8 +6902,8 @@ The rules for each kind of page:
     `MAP_32BIT` and `MAP_ABOVE4G` and checks placement after validating
     the mapping. Authority and BAR bounds are checked before memlock
     admission, which can change the error for multiply invalid requests.
-- **MSI-X table and PBA pages:** each page that holds any part of either
-  maps a **separate** shadow frame, a zeroed copy of the table's layout.
+- **Dedicated MSI-X pages.** Each page containing table or PBA bytes
+  maps a **separate** zeroed shadow frame.
   - Linux's MSI code writes vector masks there and reads them back, so it
     sees consistent values.
   - The hardware table is never mapped to userspace, so no user write can
@@ -6910,11 +6911,11 @@ The rules for each kind of page:
     could inject any vector into the kernel.
   - `pread`/`pwrite` use the same shadow. A per-device lock serializes
     kernel accesses. User mappings permit ordinary loads and stores.
-- **A table or PBA that shares a page with other registers.** The MSI-X
-  capability gives only the table's and PBA's own extents, so it can't show
-  this. That is why only validated models are admitted (see the opt-in).
-  For each, the ktest still checks that the table and PBA start on page
-  boundaries.
+- **Mixed MSI-X pages.** Even a single-page mapping anywhere in such a
+  BAR fails with `-ENODEV` for an otherwise valid request. Only the exact
+  table and PBA bytes go to the shadow. Reject a partial overlap before
+  doing I/O. Both kinds still require page-aligned starts and disjoint
+  page spans (`capability_and_msix_page_refusals`, `mixed_msix_io`).
 
 #### Interrupts
 
@@ -7020,15 +7021,17 @@ release worker, which:
 
 `/proc/lumen/passthrough` gives one line per claimed function, read from
 the hardware at the time it is read. The `passthrough` shell command prints
-the same file. Each line has:
+the same file. For the phase 5 opt-in it first prints the saved layout
+and claim result, including refusals (`mixed_msix_claim`). Keep the
+proc file's format unchanged. Each line has:
 - the group, and its state: `free`, `open`, `releasing` or
   `quarantined:<why>`;
 - Bus Master and MSI-X Enable;
 - how many real table entries are unmasked;
 - each vector's delivered count;
 - the counts of completed claims, releases and FLRs, since boot;
-- whether the BARs are mapped, and the block's state (`free`, `held` or
-  `leaked`).
+- whether the kernel mapped the BARs (independent of user mmap), and
+  the block's state (`free`, `held`, `unavailable` or `leaked`).
 
 The serial shell is busy while a `linux` program runs in the foreground. So
 the patched test program reads this file itself at a handshake point (`-p`,
@@ -7060,6 +7063,8 @@ for machine A's checklist.
   - the builder image by digest (`debian:trixie@sha256:...`), with its
     packages pinned by a snapshot.debian.org date;
   - the patch's and the build script's sha256;
+  - from phase 5, the supplicant and libnl source pins and the hashes
+    of the additional patches, configuration and program sources.
   - `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_USER` and `KBUILD_BUILD_HOST`,
     fixed so the build embeds nothing host- or time-dependent.
 - **`[asset]`:** the release asset's sha256.
@@ -7067,7 +7072,8 @@ for machine A's checklist.
   `[inputs]`, so recording the asset hash leaves the tag unchanged.
 
 **The patch,** `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` (GPL-2.0; the
-repo marks it so; offered upstream). Its eleven files cover the following areas.
+repo marks it so; offered upstream). Its eleven files through T2 cover
+the following areas.
 - `tools/lkl/lib/vfio_pci.c` and `posix-host.c` manage the VFIO mappings and
   RAM reservation. Removal unregisters every BAR and unmaps each mapped
   region before closing the device.
@@ -7136,13 +7142,14 @@ repo marks it so; offered upstream). Its eleven files cover the following areas.
 - **Where it runs.** `lkl.yml` runs on pushes to `main` that change
   `tools/lkl/**` or `tools/lkl.lock`, and on manual dispatch. PRs that
   change those paths, the rootfs script, the LKL scenarios or the workflow
-  trigger a read-only run. If the tag is unpublished, the workflow builds
-  the archive in the pinned builder and runs both guest scenarios.
-- **What it builds.** The five binaries are `lkl-boot`, `lkl-disk`,
-  `lkl-disk-vfio-pci`, `lkl-kunit` and `lkl-net`.
+  trigger a read-only run. Include W2's image tooling and tests in the
+  PR paths. If the tag is unpublished, the workflow builds the archive
+  in the pinned builder and runs the required guest scenarios.
+- **What it builds.** `lkl-boot`, `lkl-disk`, `lkl-disk-vfio-pci`,
+  `lkl-kunit`, `lkl-net` (T2) and `lkl-wifi` (W0).
 - **What it publishes.** The workflow publishes the binaries and source
   bundle under the tag from `tools/lkl/lock.py tag`. Only the `publish` job
-  receives `contents: write`. It runs on `main` after both guest scenarios
+  receives `contents: write`. It runs on `main` after all required scenarios
   pass and never runs on PRs.
 - **Pinning the asset.** The lead or CI builds the archive reproducibly.
   The same PR that changes the inputs records its sha256 in `[asset]`.
@@ -7157,7 +7164,7 @@ repo marks it so; offered upstream). Its eleven files cover the following areas.
   build runs in Linux.
 - **The image.** `make rootfs-lkl` copies the minirootfs plus the binaries
   under `/opt/lkl/` into `build/alpine-lkl.ext4`. They never go in the
-  kernel ELF.
+  kernel ELF. W2 also delivers `lkl-wifi` as a Limine module.
 - **GPL-2.0, complete.** Each release carries:
   - the full GPL-2.0 text (`LICENSES/preferred/GPL-2.0`) and LKL's
     `COPYING`;
@@ -7170,7 +7177,8 @@ repo marks it so; offered upstream). Its eleven files cover the following areas.
   - glibc's corresponding source (the exact Debian source package's files,
     from the pinned snapshot);
   - what §6 needs for relinking: `liblkl.a`, the test objects, and the link
-    command.
+    command. Phase 5 extends the source and relink bundle for libnl
+    and the supplicant (W0).
 
 #### Harness
 
@@ -7321,7 +7329,9 @@ X1 and X2 also update `docs/USING.md`, with the same-ID caveat.
 - **[Phase 4 (networking)](#networking-through-the-driver-container-phase-4-729)**
   adds QEMU's `igb` to `VALIDATED` and pumps frames between it and Lumen's
   `/dev/net/tun` (TAP).
-- **Phase 5 (Wi-Fi on machine A):** a checklist report, never "verified".
+- **[Phase 5 (Wi-Fi on machine A)](#wi-fi-through-the-driver-container-phase-5-729)**
+  adds mixed MSI-X pages, boot files and `lkl-wifi`. Only the automated
+  parts can be verified. The AX211 gets a checklist report.
 - **Phase 6 (VT-d).**
 - INTx, I/O BARs, functions without FLR, several devices in one container,
   hotplug, ERR/REQ interrupts, revoking mappings.
@@ -7373,10 +7383,12 @@ observations, separate from the exits below.
   `claims=1`, `flrs=1` and `mapped=1 restored=1`. The VM had too little
   RAM for the DMA block. This measured claim and reset only.
 
+T2's model in W1's layout notation.
+
 ```rust
 Model {
     id: (0x8086, 0x10c9), classes: &[[2, 0, 0]],
-    reliable_flr: true, dedicated_msix_pages: true,
+    reliable_flr: true, layout: Dedicated,
 }
 ```
 
@@ -8271,18 +8283,746 @@ fifth LKL program `lkl-net`, its invocation, the slot-3
 `lumen.passthrough=` choice, `net_model="igb"` and the two network
 scenarios.
 
-**Phase 5.** Give the TAP the `iwlwifi` station's MAC. Firmware,
-`wpa_supplicant` and the choice of control port belong to phase 5.
-With normal network delivery the pump can see an EAPOL copy. With
-`NL80211_ATTR_CONTROL_PORT_OVER_NL80211` mac80211 delivers control
-frames through nl80211 and frees them before packet-socket delivery
-(`net/wireless/nl80211.c:nl80211_crypto_settings`,
-`net/mac80211/rx.c:ieee80211_deliver_skb_to_local_stack`).
-Leave authentication to the container in either mode.
-`lkl-net --selftest` checks only the frames the pump sees.
+**Phase 5 consequences.** Give the TAP the station's MAC and attach it
+only while associated. Keep the `ETH_P_PAE` drop. `lkl-net --selftest`
+checks the pump's filter. `test_wifi_assoc` checks EAPOL on nl80211's
+control port in both directions.
 
-**Not covered here.** Offloads or a vnet header, TUN (L3), multi-queue,
-several TAPs, bridging, IPv6 on Lumen's `eth0` and VT-d.
+**Not covered here.** [Phase 5](#wi-fi-through-the-driver-container-phase-5-729)
+covers the firmware, supplicant and reconnect path. Offloads or a vnet
+header, TUN (L3), multi-queue, several TAPs, bridging, IPv6 on Lumen's
+`eth0` and VT-d stay out of phase 4.
+
+### Wi-Fi through the driver container (phase 5, #729)
+
+One static program, `lkl-wifi`, next to `lkl-net`. On machine A (HP
+Victus 16) it owns the AX211 through VFIO. Linux 6.18 in that process
+runs `iwlwifi` and `iwlmvm`. An embedded `wpa_supplicant` joins one
+network. Lumen owns the IP address, DHCP, routes, DNS and sockets.
+
+```
+Lumen eth0 -- TAP -- pump -- AF_PACKET -- station -- AX211 ))) AP
+                                             |
+                                nl80211 including EAPOL
+                                             |
+                                      wpa_supplicant
+```
+
+Use phase 4's one MAC on both sides. This changes #729's original plan
+to route IP at L3. A three-address station can carry Lumen's Ethernet
+frames under its own MAC. A bridge with another source MAC loses frames.
+There is no need for a second IP stack on the link or a router in LKL.
+`test_wifi_assoc` checks the frames. `test_wifi_dhcp` checks the IP path.
+
+The trust boundary stays at X3b and T1. Run as root in the initial
+namespace with `CAP_SYS_RAWIO` and `CAP_NET_ADMIN`, outside a sandbox.
+Trust the program, firmware and device. There is no IOMMU protection
+until phase 6. Keep `test_vfio_access_control` and `test_tun_access_control`.
+
+#### What the spike measured
+
+The lead's [first report](https://github.com/ahmad-luqman/lumen-os/issues/729#issuecomment-7872471969)
+and [second report](https://github.com/ahmad-luqman/lumen-os/issues/729#issuecomment-7872834678)
+on #729 are one-off evidence. Start from `spike/729-wifi`,
+`p5-spike-r2.diff`. All seven cases below passed on Lumen under QEMU.
+They don't put an AX211 in CI.
+
+- Built in cfg80211, mac80211, hwsim, iwlwifi, MVM, the firmware loader
+  without a user helper and `TEST_FIRMWARE` in no-MMU LKL. `liblkl.a`
+  went from 408 to 509 MB, `lkl-boot` from 13.9 to 16.3 MB. `lkl-wifi`
+  was 17.6 MB. About 1,027 `leaked_frames` on the first run in a boot,
+  zero on the second. This looks like a first-load cost. Check the
+  repeat run for growth.
+- `test_wifi_spike_hwsim` found two wiphys with
+  `mac80211_hwsim.radios=2`. One scanned the other's AP over nl80211.
+- `test_wifi_spike_assoc_open`, `test_wifi_spike_assoc_psk` and
+  `test_wifi_spike_assoc_sae_mixed` reached `COMPLETED` in one process
+  (radio 0 AP, radio 1 station). Open, WPA2-PSK-CCMP and the run
+  reported as transition (`ieee80211w=1`, WPA2-PSK, `pmf=1`).
+  R2's `wifi.c` writes only `key_mgmt=WPA-PSK` and its assertion accepts
+  `pmf=[01]`. That leaves the advertised suites and mandatory check
+  of negotiated PMF to W0 below.
+- Station to AP worked with the station source. A foreign source was
+  sent and dropped at the AP. AP unicast and group-key broadcast arrived
+  at the station. Keep the positive deliveries in CI.
+- `test_wifi_spike_fw` loaded bytes written to LKL's ramfs through
+  `request_firmware`. `test_wifi_spike_rebind` unbound and rebound a
+  VFIO igb through sysfs. Neither exercises iwlwifi's asynchronous probe.
+- `test_wifi_spike_igb_no_bar_mmap` refused every BAR mapping with
+  `ENODEV`. Unmodified LKL fallback carried phase 4's DHCP and download
+  with the right sha256. Drop the spike's kernel key, debug output,
+  file configs and time limits.
+
+#### W0. The release
+
+Keep X1's Linux commit `642b93a7`, Docker builder (linux/amd64) and
+Debian snapshot. In `tools/lkl.lock` put the versions, tarball names
+and sha256 values under `[inputs]`. Fetch in the builder and check
+before unpacking. These are the spike's inputs.
+
+| Source | sha256 |
+|---|---|
+| `w1.fi/releases/wpa_supplicant-2.11.tar.gz` | `912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a` |
+| `github.com/thom311/libnl/releases/download/libnl3_11_0/libnl-3.11.0.tar.gz` | `2a56e1edefa3e68a7c00879496736fdbf62fc94ed3232c0baba127ecfa76874d` |
+
+- In `config.fragment` require `WIRELESS`, `CFG80211`, `MAC80211`,
+  `MAC80211_HWSIM`, `WLAN`, `WLAN_VENDOR_INTEL`, `IWLWIFI`, `IWLMVM`,
+  `RFKILL`, `FW_LOADER`, `RUNTIME_TESTING_MENU`, `TEST_FIRMWARE` and
+  `DEVTMPFS` built in. Keep `INET`, `PACKET`, proc sysctls, sysfs,
+  PCI, igb and NVMe.
+  No MMU, ACPI, firmware helper or `EXTRA_FIRMWARE`. Have `build.sh`
+  check the resolved config and VFIO backend. Set the hwsim default
+  to zero in the LKL patch (`drivers/net/wireless/virtual/mac80211_hwsim.c:48–49`).
+  Only the simulation boots with two. Keep igb discovery unambiguous.
+- Build static libnl core and genl. Build the supplicant with
+  `CONFIG_MAIN=wifi-wpa`, `CONFIG_DRIVER_NL80211`, `CONFIG_LIBNL32`,
+  `CONFIG_AP`, `CONFIG_ELOOP_POLL`, internal TLS and crypto, internal
+  LibTomMath, `CONFIG_NO_RANDOM_POOL` and `CONFIG_NO_CONFIG_WRITE`.
+  No control interface. Require seeded host randomness for every
+  nonce (`src/utils/os_unix.c:257–275`). Fail on a short read. No
+  deterministic seed. Check the host RNG on A at T1.
+- SAE requires `crypto_ec_*`. R2 measured 20 unresolved symbols with
+  internal crypto (`wpa_supplicant/Makefile:274–285`, `src/common/sae.c:45`,
+  `src/crypto/crypto_openssl.c:2329`, `crypto_wolfssl.c:1646`).
+  Leave SAE off. Only the test AP uses `CONFIG_AP`. mac80211 has no
+  in-kernel AP MLME (`net/mac80211/rx.c:1497–1505,3857–3895`).
+- Extend `lock.py` validation and builder environment for the upstream
+  pins. Add every new local file to `FILES` and seed its hash field
+  before `refresh`. Include the configs, patches, `wifi.c`, `wifi-wpa.c`,
+  Lumen's `wifi-shim.c` and the shared pump including headers. Append
+  `lkl-wifi` to sorted `BINS`. Check `lock.py stage`, `tools/rootfs-lkl.sh`
+  (allow room for all six), `/opt/lkl/RELEASE` and `_check_release`.
+- Extend `bundle.sh` with both original archives, licences and notices
+  (BSD option for the supplicant, LGPL-2.1 for libnl), dated changes,
+  local sources, configs and build instructions. Keep X1's GPL,
+  glibc and libmd bundle. Include separate objects and archives before
+  wrapping so `relink.sh` can substitute libnl as well as libc. Repeat
+  the partial link below and the static glibc link with `liblkl.a`,
+  `-lm -lrt -lpthread` and libmd for W3's SHA-256 checks. Run the
+  relinked program's selftest.
+- In `harness:test_lkl_lock` extend `test_lkl_lock_fields`,
+  `test_corresponding_source_and_relink_bundle` and
+  `test_image_requires_current_release_and_executables`. Reject a
+  changed input, missing object, stale image or wrong digest. Add
+  `test_lkl_wifi_config` on `source/kernel.config` with negative
+  fixtures for dropped symbols, modules and the helper. Keep
+  `test_lkl_network_config`, `test_lkl_boot_and_disk` and
+  `test_lkl_pci_kunit`.
+
+**Two descriptor tables** (`test_wifi_shim`). Do an
+`x86_64-linux-gnu-ld -r` link with `--wrap` only on the supplicant
+and the pulled-in libnl objects. Check undefined symbols with `nm -u`
+including libc aliases. Link the shim, pump, host main, VFIO and LKL
+outside it. A host tty, TAP, file or random read must stay a host call.
+
+- One supplicant thread owns the map and poll loop for both interfaces.
+  For each LKL socket reserve a real host `/dev/null` fd with `O_CLOEXEC`.
+  Return that number. Store `lkl_fd + 1` at its index (zero means host).
+  Bound the map at 1024. Close both on overflow (`EMFILE`) and unwind
+  on every failure. Remove the entry before reuse. Close both halves
+  even on error. Reject unsupported duplication of mapped descriptors.
+- Translate socket, bind, connect, names, options, send and receive
+  including message variants, read, write, close, `ioctl`, `fcntl`
+  (including `fcntl64`) and interface name/index queries to `lkl_sys_*`
+  for Linux networking. Pass ordinary host operations through. Check
+  sizes and offsets for shared ABI structures at build time. Translate
+  negative returns to `-1` and `errno` once.
+- For `poll` translate a scratch array, preserve ignored negative fds
+  and copy back all `revents`. Use host poll for host-only sets. Reject
+  a mixed wait with `EOPNOTSUPP`. Give the LKL eventfd for loop
+  commands its own placeholder too. Test fd zero, number collisions,
+  close and reuse, exhaustion unwind, nonblocking I/O, errors, mixed
+  waits and actual nl80211 replies.
+
+#### W0. Association and the shared pump
+
+`test_wifi_assoc` runs one `wpa_supplicant_init` and one poll loop.
+Add interfaces by wiphy and index with driver `nl80211`. Start the
+test AP first. Wait for AP enabled, then scan from the station. In real
+mode there is only the station. Supply no `confname`. Use the empty
+config, `wpa_config_add_network`, defaults, explicit SSID bytes and
+length, RSN, PSK, CCMP and optional management frame protection
+(`ieee80211w=1`). Select that network. No config parser, temporary file
+or save. See `wpa_supplicant/wpa_supplicant.c:7196–7262,7754,7978`
+and `wpa_supplicant/config.c:3154,3557–3564`.
+
+Require both `WPA_DRIVER_FLAGS_CONTROL_PORT` and
+`WPA_DRIVER_FLAGS2_CONTROL_PORT_RX`. Request
+`NL80211_ATTR_CONTROL_PORT_OVER_NL80211`. Fail closed if either
+direction would fall back to a packet socket. Check actual control
+port TX and RX on the station, including a successful key exchange.
+See `src/drivers/driver_nl80211_capa.c:632–640`,
+`driver_nl80211.c:586–593,6191–6225`, `driver_nl80211_event.c:3669–3712`,
+`wpa_supplicant/wpas_glue.c:116–125`, `net/wireless/nl80211.c:12040–12046`
+and `net/mac80211/rx.c:2626–2650`. Keep dropping `ETH_P_PAE` in both
+directions at the pump.
+
+**Sharing `tools/lkl/net.c`** (`test_igb_passthrough_network`,
+`test_wifi_dhcp`, `test_wifi_reconnect`). Move the common code into
+`tools/lkl/pump.c` and `pump.h` linked once into each program. Pass
+the selected ifindex and name. Leave `find_nic`, the three-vector igb
+check, `--selftest` and post-close PCI sampling in `net.c`.
+
+1. Prepare the station before the supplicant can raise it. Reuse the
+   aggregation disable and readback, `disable_ipv6=1` with readback
+   before `IFF_UP` if built, and `RTM_GETADDR` after up and after
+   carrier. Require no IPv4 or IPv6 including link-local. Recheck the
+   MAC and features on every association. No MAC randomization.
+2. Deliver ordered state changes from `wpas_notify_state_changed`
+   (`wpa_supplicant.c:1175`) to one pump owner. Copy values on the
+   loop thread. Never sample only the latest state. Require
+   `COMPLETED`, installed keys and carrier before attach. Cancel a
+   pending attach on link loss. Give each association a generation.
+3. Reuse `bind_packet`, `open_tap` and `wait_tap`. Bind a new nonblocking
+   raw socket to the station only, protocol zero then `PACKET_AUXDATA`
+   then `ETH_P_ALL`. Open one unnamed `IFF_TAP | IFF_NO_PI`, offloads
+   zero. Set and read back the station MAC before forwarding. Require
+   `POLLOUT` and `IFF_UP`. Phase 4 flushes frames for the temporary MAC.
+   Split `run_workers` into start and join. Use the same two workers,
+   frame limits, VLAN and direction checks, backpressure and error path.
+4. On disassociation or carrier loss stop that generation, wake both
+   waits, join, close its packet socket and last TAP fd. Discard pending
+   frames. Finish this before any new attach. Keep LKL, VFIO and the
+   supplicant alive for reconnect to the same network. A rekey with
+   continuous authorization needn't cycle the link. Treat a pump error
+   as fatal.
+5. This is phase 4's **Last descriptor**, **Disconnect and reacquisition**
+   and **Address changes**. Link down flushes the queues and withdraws
+   address, route, neighbors, DNS and lease. Link up runs fresh DHCP.
+   A surviving TCP connection can resume on the same IP. A changed IP
+   follows T1's reset rules. There is no additional carrier ioctl.
+
+Block INT, TERM and HUP before creating threads. Use a host signal
+waiter and a stop fd for the host prompt. Wake the LKL loop separately.
+Run `eloop_run` without upstream's host signal setup
+(`wpa_supplicant.c:8168–8205`). On stop or partial startup failure
+unwind the pump, interfaces, supplicant and sockets before LKL halt,
+VFIO teardown and `lkl_cleanup`. `test_wifi_kill_and_reuse` also takes
+the path with no userspace cleanup.
+
+#### W1. Mixed MSI-X pages
+
+**Evidence, checklist T0.** The lead matched machine A's recon to
+`lspci -vv` in linux-hardware.org probe `e85cafa493` (same function,
+revision and subsystem). A reports only `resource0`, `FLReset+`,
+`reset_method=flr`, MSI-X count 16, MSI 1/1 and pin D. Take the BAR
+size and offsets from the matching probe. Confirm them on A before use.
+In Linux's `drivers/net/wireless/intel/iwlwifi/` (below, `iwl/`),
+`iwl-csr.h:597–607,646` places live `CSR_MSIX_*` at `0x2800–0x2890`,
+on the table page. `CSR_MSIX_PENDING_PBA_AD` names `0x3000` itself.
+At this pin it occurs only as a definition. The PBA stays protected.
+
+Today the allowlist refuses the card. `dedicated_pages` alone would
+accept those aligned starts. `abi.rs:89–105` would then shadow live
+registers. Replace `Model::dedicated_msix_pages` with a layout enum.
+Keep NVMe and igb `Dedicated`. Add just this `Mixed` entry.
+
+```rust
+Model {
+    id: (0x8086, 0x7a70), classes: &[[0x02, 0x80, 0x00]],
+    reliable_flr: true,
+    layout: Mixed {
+        subsystem: (0x8086, 0x0094), revision: 0x11,
+        bar: 0, size: 0x4000, table: 0x2000, pba: 0x3000, entries: 16,
+    },
+}
+```
+
+- Match the subsystem and revision too. Our layout and FLR evidence
+  stops at this variant. Require one 64-bit non-prefetchable memory
+  BAR and both real BIRs zero. Keep the opt-in syntax. Carry the model
+  from `Selection::check` into `Hardware::inspect` and the session.
+  Check type-0 subsystem IDs and revision in config space. Check the
+  real capability before filtering. Keep all existing FLR, VF, class,
+  snapshot, page span, alias, memory map and other-function checks.
+- A readable mismatch at preflight gives `Refused`, one `WARN` with
+  actual layout and reason, no write and no VFIO binding. Retain the
+  per-slot inspection result for the `passthrough` shell preamble
+  even on refusal. Mark unreadable fields unknown. Keep X2's
+  fault rule. Unreadable state, failed stop or a change at the second
+  inspection in `Hardware::prepare` means quarantine. Recheck identity
+  as well as BARs and interrupt capabilities.
+- Pass the policy to `abi::Region::new` and `Region::access`.
+  `VFIO_DEVICE_GET_REGION_INFO` for BAR0 gives size `0x4000`,
+  `READ | WRITE`, no `MMAP`, no `CAPS`, capability offset zero. No
+  sparse mapping. In `vfs/vfio.rs` check authority, flags and bounds
+  as today. Then reject any otherwise legal BAR0 mmap with `ENODEV`,
+  even page zero. Refuse again in `Device::page` behind `page_at`.
+  The kernel's own UC mapping for MMIO stays (`mapped=1`). DMA
+  mappings and unrelated BARs are unchanged.
+- LKL tries one whole resource even without the flag. On `MAP_FAILED`
+  it registers I/O callbacks with a null mapping and uses `pread` and
+  `pwrite` (`tools/lkl/lib/vfio_pci.c:741–765,648–651,685–688`).
+  No holes or backend change needed for A. `test_igb_positional_io`
+  exercises this path.
+
+**Every access.** Keep `shadow_regions` for page-rounded allocation,
+table first. Zero it at each `Group::start`. Replace start-only
+`shadow_offset` in `transfer_bar` with a checked range decision in
+`lumen-vfio`. Use the real `lumen_pci::msix::Capability::regions()`.
+For `Dedicated` classify the full rounded spans as before. For `Mixed`
+use the following half-open byte intervals on the selected BAR.
+
+| Interval | Read and write |
+|---|---|
+| `[0x2000,0x2100)` (16 × 16) | locked shadow, offset `off - 0x2000` |
+| `[0x3000,0x3008)` (one 64-bit PBA word) | locked shadow, offset `4096 + off - 0x3000` |
+| wholly outside both, including `0x2800` and `0x3008` | one volatile hardware access of the requested width |
+
+Check end overflow, BAR bounds, width (1, 2, 4, 8) and alignment.
+Require full containment or full exclusion. Any partial overlap gives
+`EINVAL` before touching either side. Never split. These boundaries
+are multiples of eight, so also test crossing ranges directly against
+the classifier before the width and alignment checks.
+
+The filtered count stays eight (Table Size 7). Mask all 16 in hardware
+before programming. Even entries 8–15 stay entirely in the shadow for
+user I/O. Keep the config filter on MSI address and data and MSI-X
+enable. No user PTE, alias or forwarded access can reach the hardware
+table. Only Lumen programs the real messages. This guarantee concerns
+CPU access through VFIO. It doesn't confine DMA.
+
+**Exits.**
+- `cargo:lumen-vfio` adds `ax211_requires_exact_layout` and
+  `mixed_msix_ranges`. Vary each identity and layout field, FLR,
+  aliases and extra BARs. Cover every edge, padding, last hidden entry,
+  PBA, overflow, crossing either way and other BIRs. Keep
+  `shadow_covers_padding_and_only_the_selected_bars`,
+  `all_entries_masked_before_programming_and_bad_readback_disables`
+  and `cargo:lumen-pci` for the capability math.
+- `pci::passthrough::mixed_msix_claim` extends `fake_config`. Count
+  writes on refusal (zero), check the saved layout and reason and
+  change the capability between inspections to force quarantine.
+  `mixed_msix_io` uses that synthetic function with RAM standing in
+  for BAR0 and a separate shadow. Pass a BAR resolver into the real
+  transfer path (`mapped_bar` in production, test RAM in the ktest).
+  Check both arrays after each read and write, unchanged on error, live
+  CSR writes, shadow readback, locking and zero on reopen. Keep
+  `msix_shadow_read_waits_for_write`. `vfs::vfio::mixed_bar_mmap`
+  checks region words and rejects whole and partial mappings before
+  page installation. Repeat `test_vfio_probe` on dedicated pages.
+
+#### W2. Files on a machine without a root disk
+
+A boots a hybrid ISO from one 4 GB USB stick. D3 is parked. Lumen
+can't read the stick after boot. There is no virtio-blk and the Windows
+NVMe stays read-only. Limine can already load files. Today
+`linux/modules.rs` gives `list` and `find` to `linux/mod.rs:resolve_exec`.
+`linux busybox` runs a module by name. `open` can't read one.
+
+**Bootfs** (`vfs::bootfs::boot_module_names`, `boot_module_reads`,
+`boot_module_read_only`). Add `kernel/src/vfs/bootfs.rs`. Mount a
+flat read-only filesystem at `/dev/boot` under devfs like `/dev/pts`.
+This works even if a read-only root lacks `/boot`. No block device,
+ext4 image, journal or second copy of the whole payload.
+
+- Only when explicitly tagged modules exist, supply the devfs
+  mountpoint and mount at VFS init. Split discovery from the legacy
+  executable list. Reserve `module_string: bootfs:<name>`. Require
+  a nonempty single ASCII component (letters, digits, dot, dash and
+  underscore, at most 255 bytes). Reject `.`, `..`, duplicate names,
+  bad encodings, invalid ranges and excess lengths before publishing
+  any files. Never fall back to a basename for a bad tag. Keep tagged
+  files out of bare-name exec. Keep ordinary modules unchanged.
+- Root owns the directory (0500), `lkl-wifi` (0500) and data (0400).
+  Stable inode numbers, lookup, directory listing and stat agree.
+  Implement `VfsInode::read_at` and `read_page` over the checked
+  `BootModule` slices. Check offsets, return short reads at EOF and
+  zero the page tail. Copy into ordinary cache frames. Never loan or
+  free the reserved HHDM frames. Use `Exec::from_path` unchanged.
+  Reject mutations, truncation and shared writable mappings. A private
+  copy cannot change later reads. Cover those operations, empty files,
+  cross-page reads, overflow, name rejection and legacy exec in the
+  three ktests and `test_wifi_boot_modules`.
+
+**Firmware inputs** (`harness:test_wifi_image::test_wifi_firmware_pins`).
+Use `make deps-wifi-fw` and a separate checked-in manifest. The proposed
+kernel.org source is `linux-firmware-20250613.tar.xz`. Before landing W2
+confirm the release and its `WHENCE` entries, pin the archive sha256
+and the sha256 of each extracted file. The spike didn't supply these
+hashes. Fetch only on the build host, verify before extraction, stage
+atomically under `build/deps/wifi-fw/` and recheck cached files.
+Require the two uncompressed payloads and their licence.
+
+- `iwlwifi-so-a0-gf-a0-89.ucode`
+- `iwlwifi-so-a0-gf-a0.pnvm`
+- `LICENCE.iwlwifi_firmware` (Intel redistributable firmware, outside
+  the GPL bundle)
+
+Keep the files out of git, the kernel ELF and the published LKL asset.
+Install a manifest of names, exact sizes and hashes alongside them.
+Check the parser with truncated, missing, swapped and damaged fixtures.
+An ISO build checks the real hashes. This is integrity against the pin
+at build time. The machine still trusts the stick.
+
+**`make iso-wifi`** depends on `deps-lkl`, `deps-wifi-fw`, Limine,
+BusyBox and the kernel. Stage the checked release program. Extend
+`tools/mkiso.sh` only for this profile. Produce `build/lumen-wifi.iso`
+with the same hybrid EFI layout. Fail on missing inputs or a final
+size above 4,000,000,000 bytes. Print bytes and sha256. Budget one
+17.6 MB-class binary plus the small data files, kernel, normal modules
+and bootloader. Exclude `liblkl.a`, the tarballs and rootfs.
+
+- Show the menu instead of `timeout: 0`. Keep **Lumen** first and
+  default with no passthrough. Give **Lumen Wi-Fi** its own kernel
+  stanza, 1920×1080, `lumen.net=dhcp` and
+  `lumen.passthrough=0000:00:14.3@8086:7a70`. No `lumen.writable=`
+  or root disk argument. Repeat the normal module directives per entry.
+  Only the second adds the tagged program, firmware, licence and
+  manifest. Require their `module_path` files. Keep ordinary ISOs intact.
+- `harness:test_wifi_image::test_wifi_iso_entries` checks both stanzas,
+  paths, sizes, contents, missing file and oversize failures. For
+  `test_wifi_boot_modules` use the same packer with two binary fixtures
+  and a selected hwsim entry without passthrough. Boot with no block
+  image or network device. Check QMP for no virtio-blk and confirm
+  tmpfs root. Run `linux /dev/boot/lkl-wifi hwsim` through association
+  and frame checks. Read both fixtures by path. Run
+  `linux busybox true`. No firmware redistribution needed in CI.
+
+#### W3. First probe on A
+
+**Boot** (checklist T1, ordering in `test_wifi_firmware_order`).
+Follow T2's `lkl_init` and `lkl_vfio_noiommu_setup` for group zero.
+Use `mem=128M ip=off mac80211_hwsim.radios=0` and
+`lkl_pci=vfio-noiommu0@0000:00:14.3`. Keep the 128 MiB boot reservation.
+Require precisely the selected device. Fail on backend errors. Do
+not try another BDF.
+
+**Hold before probe.** `iwl/iwl-drv.c:1924–1969,296–320,346–384`
+starts the first asynchronous firmware request from probe. Its callback
+can retry and then call `device_release_driver`
+(`iwl-drv.c:1875–1909`). Seeing no driver once proves neither that
+probe ran nor that the callback finished. Never race the first request
+or wait for a failed probe to unbind.
+
+1. Add a small dated LKL patch. In the existing PCI walk after
+   `pci_scan_bus` and before `pci_bus_add_devices`, set an unmatched
+   `driver_override` (`lumen-hold`) with `driver_set_override` for
+   the selected function. Opt in from `lkl-wifi` before kernel start
+   with a flag in the patched PCI host operations. Check the selected
+   IDs again there. Use 8086:10c9 only for the igb order test.
+   Propagate errors out of the walk and abort addition on failure.
+   Leave other programs alone. See `arch/lkl/drivers/pci.c:221–227`,
+   `drivers/pci/bus.c:378–381`, `pci-driver.c:142–143` and
+   `drivers/base/driver.c:48–101`.
+2. Mount sysfs at `/sysfs` in LKL. Discover its **guest** BDF under
+   `/sysfs/bus/pci/devices` by identity. Require the override and no
+   driver. Read the two host files from `/dev/boot`. Check names, sizes
+   and sha256 against the manifest. Create `/lib/firmware` in LKL
+   ramfs. Loop on short writes. Close and verify both by reading them
+   back with `lkl_sys_*`. On error leave the hold in place and tear
+   down. Keep both available for later firmware requests.
+3. Write a newline to the device's `driver_override` to clear it.
+   Write the guest BDF to `/sysfs/bus/pci/drivers/iwlwifi/bind`
+   (`drivers/pci/pci-sysfs.c:618–643`, `drivers/base/bus.c:235–277`).
+   Bind success alone is insufficient. Wait for the async result,
+   MVM wiphy and station. Report release or init error as failure.
+   Check `class/rfkill/rfkill*/{hard,soft}` under LKL sysfs for the
+   selected wiphy. Raise the station and check firmware alive, PNVM
+   and rfkill again before the scan. Report a block even if raising
+   the interface fails. Never force unblock.
+
+**What counts as alive** (checklist T1). Linux selects SO/GF, API 89
+only, matching A's Fedora log (`iwl/pcie/drv.c:493,1016–1017`,
+`cfg/ax210.c:13–16,66–67`, `cfg/rf-gf.c:9–14`). Missing PNVM can mean
+an init timeout. The loader can also skip an empty SKU or failed parse.
+Record successful microcode selection, ALIVE, actual PNVM load and
+completion separately with small status hooks in the LKL patch.
+Never infer load from a file copy or a zero return on the skip path
+(`fw/pnvm.h:21–28`, `fw/pnvm.c:248–255,370–398,455–479`,
+`mvm/fw.c:416–423`). Report skipped, failed or missing evidence at T1.
+Read back interrupt mode and bound entries as in T2. One LKL CPU asks
+for two or three MSI-X vectors, within eight
+(`pcie/gen1_2/trans.c:1594–1665`). Report MSI fallback explicitly.
+
+**Channel limits** (checklist T1). Omit `regulatory.db`. cfg80211
+retains world `00` on database failure. Try 2.4 GHz channels 1–11.
+World rules restrict initiating radiation on 12–14 and 5 GHz, include
+DFS restrictions and give no 6 GHz channels
+(`net/wireless/reg.c:244–281,1004–1039,4315–4330`). Respect the actual
+wiphy flags. Intel firmware can manage its own domain with LAR
+(`iwl/mvm/mac80211.c:547`). With ACPI off the SAR, geographic, PPAG
+and TAS paths use defaults or skip tables. Missing ACPI alone doesn't
+fail probe (`fw/acpi.h:192–268`, `mvm/fw.c:1045–1072,1099–1105,1196–1254,1545–1550`,
+`fw/regulatory.c:259–267`). Make no range or power claims for A.
+
+#### W3. The console
+
+**`test_wifi_prompt`.** Use the foreground framebuffer VT and PS/2
+keyboard. `kernel/src/tty.rs:694–717,756–764,935–949` already handles
+termios, input flush and separate VT and serial output. To distinguish
+which console is behind `/dev/console`, add Linux `TIOCGDEV` for the
+physical tty (`tty::console_device_number`). Return the encoded device
+for VT1–4 (4,1–4) or serial (4,64). Require matching VT stdin and
+stdout before asking for credentials. Fail closed on serial, pipes,
+unknown devices or ioctl errors. No new password syscall.
+
+1. Print `lkl-wifi: scan count=N`. Count only. Never print neighboring
+   names or BSSIDs. Ask `lkl-wifi: SSID?` with canonical echo on.
+   Accept 1–32 bytes without the line ending. Match exactly against
+   the scan. Inspect the raw RSN suite list even when the compiled
+   parser ignores SAE. Prefer a usable PSK BSS for that SSID. Report
+   `lkl-wifi: network unsupported WPA3-only` or
+   `lkl-wifi: network unsupported 802.1X` and stop before asking for
+   a key. Distinguish no match and unsupported cipher. Never downgrade
+   to open.
+2. Save `TCGETS`, keep `ICANON`, clear `ECHO | ECHONL` with `TCSETSF`,
+   read back and only then print `lkl-wifi: passphrase?`. Read directly
+   into a bounded buffer, no stdio copies. Accept 8–63 printable ASCII
+   bytes. Drain excess with echo off. Restore the saved state with
+   input flush on success, EOF, interruption or error. Check restoration.
+   Cancel on failure. Poll for input and stop together. Keep signal
+   handling active through the prompt.
+   SIGKILL can't run cleanup. Do the kill test only after restoration.
+3. Derive directly into the in-memory network's `psk` with
+   `pbkdf2_sha1` (SSID salt, 4096 rounds, 32 bytes). Set `psk_set`.
+   Never store a supplicant passphrase. Wipe input and derivation
+   scratch with `explicit_bzero` immediately on derivation or failure.
+   For WPA2-Personal the derived PSK **is** the PMK. Retain only the
+   running key state needed for reauthentication. Clear it and cached
+   keys on teardown. No credentials in argv, environment, files, shell
+   history, debug dumps, serial or logs. Allow only fixed status fields
+   out of the supplicant and LKL. Suppress raw library and driver logs
+   even on errors.
+4. Print and flush one short `lkl-wifi:` line per step. Include the
+   failing step and errno or fixed reason on failure. Clear the VT
+   before the photograph. Repeat the result in at most 12 lines of
+   78 columns including firmware, IRQs, MAC, rfkill, scan count,
+   suite and PMF, TAP, lease, hash and first failure. Never repeat
+   the typed SSID, passphrase or PMK. A has no COM1.
+
+#### Automated exits on QEMU
+
+**Control first.** Before the Lumen runs, record the release candidate's
+sha256, commands, Alpine lts kernel and results on #729 as in T2.
+Run the same hwsim association, DHCP, reconnect and kill modes as root
+on Alpine Linux under QEMU. No VFIO or external NIC. Raise the reported
+TAP after each attach, run `udhcpc` on it, fetch with `wget` and check
+`sha256sum`. Repeat on a changed W3 candidate. This control is outside CI.
+
+**Lumen.** Add these to `tests/scenarios/test_lkl.py`. Run the release
+program with `Devices(net_model="none", rng=True, blk_image=lkl_disk)`,
+1 GiB RAM, `lumen.net=dhcp`, no passthrough, services or host network
+backend for hwsim. Check QMP for no PCI NIC. Use
+`mac80211_hwsim.radios=2`. The diskless case above omits `blk_image`.
+Use the T2 slot-3 VFIO profile only for the two igb cases below.
+Use `lkl-wifi hwsim` for the standalone two-radio check. Add
+`hwsim transition`, `hwsim dhcp`, `hwsim reconnect`, `hwsim kill` and
+`hwsim prompt`. Generate disposable fixture keys in memory. The prompt
+case uses a known dummy AP key. Keep all fixture options mutually
+exclusive with real-card startup. Drive the reconnect gate over stdin
+and flushed status lines. No supplicant control socket.
+Synchronize on observed state changes, new output and completed I/O.
+Match kernel records after the serial timestamp.
+No sleeps, elapsed-time assertions, quiet windows or throughput gates.
+Only the harness watchdog bounds a stuck run.
+
+- **`test_wifi_shim`** runs the descriptor tests above twice in one
+  boot. Repeat the full hwsim run. Require an empty descriptor map
+  and all workers joined at clean shutdown. Record both `leaked_frames`
+  deltas for comparison. Free frames are a system-wide sample.
+- **`test_wifi_assoc`** runs WPA2-PSK and transition. Inspect the scan
+  RSN element for PSK alone, then PSK and SAE (`00:0f:ac:2` and `:8`)
+  with MFPC set and MFPR clear. For the second case only, have the
+  hwsim AP fixture add the SAE selector to the common RSN element
+  builder (`src/ap/wpa_auth_ie.c:192–196,233–254`). Check bounds,
+  suite count and length. Keep beacon, probe response and message 3
+  consistent. This simulates the advertisement. Only PSK works on
+  this AP. T2 on a real transition AP remains checklist-only.
+  Require the right BSSID, `COMPLETED`, authorized AP peer, RSN-PSK,
+  pairwise and group CCMP, control-port TX and RX. Require `pmf=1`
+  on transition at both ends (`WLAN_STA_MFP` and
+  `src/rsn_supp/wpa.c:4808`). Exchange tagged payloads in both
+  directions with the station MAC. Also require AP broadcast delivery.
+- **`test_wifi_dhcp`** runs a small responder inside `lkl-wifi` only
+  in hwsim mode. Keep both radios in one LKL namespace for the one
+  supplicant loop. Give only the AP `192.0.2.1/24`. Disable forwarding
+  and set `arp_ignore=1` to prevent answering for the AP on the
+  station. Bind the UDP port 67 and TCP port 8080 sockets to the AP
+  with `SO_BINDTODEVICE`. Broadcast OFFER and ACK for `192.0.2.2/24`
+  with matching transaction ID, client MAC, server ID, mask and lease.
+  Serve a known multi-frame body at `/payload`.
+  The client is BusyBox on **Lumen**. Its only wire is the TAP.
+  Station TX injects raw frames below IP routing. Require matching
+  AP packet captures (ingress Discover, Request and TCP from the
+  station MAC), response frames at the station and both pump counters.
+  This excludes a local LKL socket shortcut. Require the lease and MAC
+  in `/proc/lumen/net`, then `wget` to a fresh file and compare its
+  sha256 to a harness-computed digest. Vary the body per pass.
+  In W3 also serve the checklist body to the host client and change
+  one byte without changing the length. Require a digest error.
+- **`test_wifi_reconnect`** forces AP disassociation after a hash pass.
+  Gate reconnect until the harness acknowledges the down event.
+  Require last close, empty queues, no link, lease, route or DNS and
+  `eth0 dhcp deconfigured`. Release the gate. Require new generations,
+  a new Discover through ACK, fresh lease output and another hash pass.
+  Don't match the old lease in serial history.
+- **`test_wifi_kill_and_reuse`** sends a body prefix and holds the
+  remainder. After the client reads the prefix, `kill -9` the pump
+  process and require `wait` status 137. Check detach as above.
+  Stop and reap the client, launch a new process and require new association,
+  lease and digest. This tests process and TAP reuse. Only checklist
+  T3 exercises an AX211 FLR.
+- **`test_igb_positional_io`** runs T2's DHCP, hash, IRQ and release
+  assertions. Use an explicit `lkl-net --positional` backend option
+  that supplies `MAP_FAILED` with `ENODEV` at the BAR mmap call only.
+  Count successful fallback reads and writes and require both with
+  zero BAR mappings. Keep DMA mmap real. No test-only Lumen boot key
+  or alternate kernel policy. W1 tests the actual kernel refusal.
+- **`test_wifi_firmware_order`** uses the same W3 hold with VFIO igb
+  as a stand-in. Check no driver or igb netdev before staging.
+  Missing or corrupt input must exit before bind. Mount devtmpfs in
+  LKL. With two binary fixtures, write each exact name without
+  newline to LKL's
+  `/sysfs/class/misc/test_firmware/trigger_request` and compare
+  `/devtmpfs/test_firmware` byte for byte before the next request
+  (`lib/test_firmware.c:151–162,666–699,1518–1522`). Only then clear
+  the override, bind igb, raise its interface, require carrier, halt and
+  check T2's `_idle`. Repeat. This checks ordering and the actual
+  loader. Firmware execution belongs to T1 on A.
+- **`test_wifi_prompt`** drives the real prompt on a QEMU VT via QMP
+  keys (`gui.confirmed_keys`) with disposable hwsim credentials.
+  Capture the prompt, type the key and Enter, then wait for a fixed
+  marker after the read and restore. In this mode hold the screen
+  before clearing it. Compare the passphrase row with the initial
+  capture, masking the cursor. Require visible SSID echo, unchanged
+  passphrase cells, successful association and visible echo afterward.
+  Compare saved termios on cancel, bad length, failed association and
+  success. Exercise unsupported scan records and serial refusal.
+  Check captured output and the whole serial transcript through exit
+  for the dummy secret, its PMK hex and neighboring SSIDs. Keep
+  `console_vt_key_encoding_and_processed_output` and
+  `console_input_backpressure_flush_and_stop`.
+
+#### Machine A checklist (copy to USING.md in W3)
+
+**Checklist only.** Post the build and release IDs, ISO digest, tier,
+last good step and cropped summary photo on #729. Never call this
+"verified". A has just the 1920×1080 framebuffer and working PS/2
+keyboard. Type one line at a time. Stop on failure. Use `q` at the
+running program's command prompt for orderly exit.
+
+**Before changing Secure Boot**, have the Windows BitLocker recovery
+key available off the laptop (account.microsoft.com/devices/recoverykey)
+or suspend BitLocker protection. Keep the key out of photos. Turn off
+airplane mode in Windows. Shut down. Use F10 BIOS setup to turn off
+Secure Boot for this session. F9 boots the prepared stick. Pick
+**Lumen Wi-Fi**. A missing menu or module goes back to the lead to
+check the ISO, Limine entry and file digests. Leave the NVMe alone.
+
+**T0. Claim.** Type `passthrough`. W1 includes a short layout line for
+this opt-in, even if refused. Expect these fields.
+
+```
+0000:00:14.3 8086:7a70 rev=11 sub=8086:0094 bar0=0x4000 64 np
+msix=16 table=0:0x2000 pba=0:0x3000 claim=ok
+noiommu-0 0000:00:14.3 state=free
+```
+
+Check `restored=1`, `block=free` and the initial FLR. Record the
+counters. A missing claim means check the entry and IDs. On mismatch
+the lead compares the photo with a new Linux BAR and capability dump.
+On quarantine or missing DMA memory check reset readback and the
+below-4-GiB reservation. Never force a match.
+
+**T1. Radio.** Type `linux /dev/boot/lkl-wifi scan`. Expect
+`lkl-wifi: rng ready` after a successful host random read,
+`lkl-wifi: firmware api=89 alive=1 pnvm=loaded`,
+`lkl-wifi: irq=msix` with the bound count,
+`lkl-wifi: mac=... rfkill hard=0 soft=0` and
+`lkl-wifi: scan count=N` with a positive count near an AP. Let scan
+exit. Check `passthrough` again for release before T2.
+
+Machine A logged `BIOS contains WGDS but no WRDS` and
+`Master Disable Timed Out, 100 usec` under Linux. A reset or init timeout is
+possible. The lead checks the hold, both file hashes, ALIVE, PNVM
+notification, interrupt mode and delivery in that order. For a block
+check airplane mode and BIOS. With zero results try an owned 2.4 GHz
+AP on 1, 6 or 11. Compare channel flags and the ACPI-free defaults
+with Linux before changing regulatory or power settings.
+
+**T2. Join and fetch.** Use an owned WPA2-Personal or transition AP
+or phone hotspot. Allow peer traffic. On another computer on that LAN,
+in an empty directory, run these two lines. The example server address
+is `192.168.1.2`. Substitute its LAN IPv4 address on both machines.
+
+```
+python3 -c "open('payload','wb').write(bytes(65536))"
+python3 -m http.server 8080 --bind 192.168.1.2
+```
+
+On A type `linux /dev/boot/lkl-wifi join 192.168.1.2`. Answer the two
+prompts. Expect `lkl-wifi: COMPLETED WPA2-PSK CCMP pmf=1` on transition
+(PMF can be zero on plain WPA2), `lkl-wifi: tap eth0 up`,
+`lkl-wifi: dhcp` with Lumen's lease and `lkl-wifi: fetch 65536 sha256 ok`.
+Use an ordinary **host** TCP socket after `/proc/lumen/net` shows a
+live lease. Require HTTP 200 for `/payload`, exactly 65,536 body bytes
+and sha256
+`de2f256064a0af797747c2b97505dc0b9f3df0de4f489eac731c23ae9ca9cc31`.
+Exercise this client and a wrong body in `test_wifi_dhcp` too.
+
+For unsupported suites change the hotspot mode. For authentication
+failure re-enter the credentials once. The lead checks the negotiated
+suite, PMF and control-port counts. After association use `net` on
+Alt+F2 to separate link or DHCP failure from a server, firewall or
+client-isolation problem. Check the shared MAC, queues and both frame
+counts. On a bad digest compare body length and server file first.
+
+**T3. Death, FLR and reuse.** While joined, use Alt+F2 and type
+`passthrough`. Note `state=open`, `flrs` and `releases`. Back on
+Alt+F1 type `traffic` for repeated checked fetches. The program prints
+its actual PID in a ready-to-type line, for example
+`linux busybox kill -9 42`. Type that line on Alt+F2 with the printed
+number during traffic. The shell's own `kill` targets WASM apps.
+Expect exit 137 on VT1. On VT2 type `net` for link down and no lease.
+Type `passthrough` until `state=free block=free` (fields needn't be
+adjacent). Require one more release and FLR, restored BARs and Bus
+Master off. On VT1 repeat `linux /dev/boot/lkl-wifi join 192.168.1.2`
+and require a fresh lease and the same checked hash. On a stuck
+release or failed second start the lead compares IRQ teardown, DMA
+stop, FLR and BAR restore with T0. Stop on quarantine. Cold boot
+before another attempt.
+
+**T4, optional.** Type `traffic` for a few minutes, then `q`. Expect
+`lkl-wifi: traffic` with completed hashes and zero failures. The lead
+compares any stall or corruption with the pump counters, interrupts
+and T2's wired control. No rate target. Stop the LAN server.
+
+**On every exit** remove the stick, re-enable Secure Boot in F10,
+return to Windows and resume BitLocker protection if suspended.
+
+#### Order and evidence
+
+After T2 start W0 and W1 together. W2 uses W0's published program and
+owns the firmware fetch so its image target has all inputs. W3 follows
+W1 and W2. Rebuild the image with W3's published binary for A. At most
+two heavy jobs at once.
+
+In W0 and again in W3 run `tools/lkl/lock.py refresh`, then
+`make lkl-build` twice. Compare archive digests and pin the asset
+in the implementing PR. Extend `lkl.yml`'s explicit scenario list
+and exact JUnit pass set with each lane's new cases.
+Require `LUMEN_LKL_REQUIRED=1`, no skips. Keep both T2 network cases.
+Check the candidate on PRs, publish only from main. After each
+publication repeat T0's empty `build/lkl` fetch, digest, config and
+bundle checks. W2 tests the actual staged W0 program. Repeat its
+diskless test with W3.
+
+Put automated exits in `tests/features/lkl.toml` and the kernel checks
+in `dev.toml`, `fs.toml` and `tty.toml` with each implementation.
+Update `docs/MAP.md`, `docs/USING.md` and section 15 then. Keep the
+checklist outside generated status.
+
+**Open evidence.** Did the measured transition run advertise both
+AKMs? R2 alone can't establish that. Keep the two-selector W0 fixture
+and record T2 against a known transition AP when available. Confirm
+the firmware release and hashes in W2 before building A's image.
+
+**Not covered here.** WPA3-only (SAE), 802.1X or enterprise, user AP,
+P2P or monitor modes, roaming policy beyond reconnect to the same
+network, regulatory or SAR tuning, CNVi Bluetooth, power management
+or suspend, VT-d (phase 6), several Wi-Fi cards and credential
+persistence.
 
 ## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647, B3 built in #649; M11 designed in #651)
 

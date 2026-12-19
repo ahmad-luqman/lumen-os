@@ -483,7 +483,8 @@ On 2026-12-15 the owner put this ahead of the rest of M12's hardware half
 **The goal:** unmodified Linux drivers run in an ordinary Lumen process and
 drive a real PCI function, the way HongMeng's Linux driver container does.
 - **The runtime:** LKL, the Linux Kernel Library, built as a static binary
-  that lives on the rootfs and never in the kernel ELF.
+  on the rootfs or, on machine A, in a Limine boot module. It stays
+  outside the kernel ELF.
 - **The kernel interface:** Linux's VFIO in no-IOMMU mode, plus one Lumen
   ioctl for the DMA block's physical address.
 - **The design:** ARCHITECTURE section 7, "Linux drivers in a container".
@@ -498,14 +499,17 @@ drive a real PCI function, the way HongMeng's Linux driver container does.
 4. **[Networking through the driver container](ARCHITECTURE.md#networking-through-the-driver-container-phase-4-729).**
    The `lkl-net` frame pump connects QEMU's `igb` to Lumen's `eth0` through
    `/dev/net/tun` (TAP). Both ends use the NIC's MAC. Lumen runs DHCP.
-5. **Wi-Fi on machine A:** `iwlwifi`, its firmware and `wpa_supplicant`. A
-   checklist report, never "verified" (QEMU has no such card).
+5. **[Wi-Fi through the driver container](ARCHITECTURE.md#wi-fi-through-the-driver-container-phase-5-729).**
+   `lkl-wifi` joins a WPA2 or transition network with the AX211 on
+   machine A. The TAP shares the station MAC. Lumen runs DHCP.
+   QEMU tests hwsim. A gets a checklist report on #729, never "verified".
 6. **VT-d:** confines a container's DMA (the patched backend stays, since
    Lumen has no `/sys/bus/pci`).
 
 **Waves.** X1, X2 and X3a together, then X3b. T0 and T1 run together
-after X3b. T2 waits for T1 and T0's published release. Run at most two
-heavy jobs at once.
+after X3b. T2 waits for T1 and T0's published release. W0 and W1 follow
+T2 together. W2 needs W0's published release. W3 follows W1 and W2.
+Run at most two heavy jobs at once.
 
 | Feature | Exit criteria (tests) |
 |---|---|
@@ -516,6 +520,10 @@ heavy jobs at once.
 | T0: LKL networking config. Build in Ethernet, igb and packet sockets. Re-pin, build and publish. | `harness:test_lkl_lock::*` including `harness:test_lkl_lock::test_lkl_network_config` on the release's `source/kernel.config`, `scenario:test_lkl::test_lkl_boot_and_disk`, `scenario:test_lkl::test_lkl_pci_kunit`. After publication fetch with `make deps-lkl` into empty `build/lkl`, check the pinned sha256 and repeat the config test. |
 | T1: Lumen's `/dev/net/tun`. The TAP ABI and queues, `EthDevice`, authority, last close, link state and DHCP restart. | `cargo:lumen-net` (`tun_ioctl_numbers_and_ifreq`, `tun_one_frame_per_call`, `tun_ring_wrap_full_and_flush`, `tap_link_cycle_preserves_sockets`, `tap_detached_cleanup`, `tap_prefix_renewal`, `tap_address_withdrawal`, `tap_dhcp_before_egress`, `tap_bad_renewal_expiry`, `tap_rejects_bad_leases`, `tap_dhcp_slot_limit`). `scenario:test_net::test_tun_ktests` gates the filtered `-nic none` boot (no PCI network function) with `vfs::tun` cases `tun_io_and_poll`, `tun_readv_faults`, `tun_vectored_no_alloc`, `tun_blocking_io`, `tun_authority_wakes_waiters`, `tun_last_close_wakes_waiters` and `net::stack` cases `tun_attach_detach_and_reuse`, `tun_exclusive_attach`, `tun_queue_drops`, `tun_uplink_keeps_peer_policy`, `tun_peer_generation`. `scenario:test_net::test_tun_access_control`, `scenario:test_net::test_tun_static_restart`. Keep `scenario:test_net::test_virtio_net_frames`, `scenario:test_net::test_dhcp_dns_and_loopback`, `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`, `ktest:lumen_kernel::net::virtio_net::stack_selftest_preserves_failure_reasons`, `ktest:lumen_kernel::net::virtio_net::stack_selftest_reports_a_reply_after_the_wait_deadline`, `ktest:lumen_kernel::linux::syscall::dir::dir_getdents64_types_on_proc_dev_and_ext4` and `ktest:lumen_kernel::vfs::procfs::procfs_root_listing_keeps_its_inodes_and_agrees_with_lookup`. |
 | T2: the static `lkl-net` frame pump and its release, `igb` in `VALIDATED`, slot 3 on restricted QEMU user-net, DHCP and a host file checked by sha256 before and after SIGKILL. | First record the Alpine Linux VFIO and TAP control on #729 (one-off, outside CI). Then `harness:test_lkl_lock::*` including `test_lkl_lock_fields`, `test_corresponding_source_and_relink_bundle` and `test_image_requires_current_release_and_executables`, `cargo:lumen-vfio` (`igb_requires_the_validated_class_and_layout`, `all_entries_masked_before_programming_and_bad_readback_disables`), `ktest:lumen_kernel::pci::msix::passthrough_counts_unmasked_entries_beyond_the_guest_limit`, `harness:test_qemu::test_igb_passthrough_args`, `scenario:test_lkl::test_igb_passthrough_network` (including `lkl-net --selftest` for aggregation readback, forwarding, busy shutdown and VFIO error propagation), `scenario:test_lkl::test_igb_passthrough_network_kill_and_reuse`. Both scenarios require fresh MSI-X delivery inside LKL on RX and TX at every launch. Check live PCI state after TAP close and before each orderly halt. Repeat T0's cold fetch, digest and `harness:test_lkl_lock::test_lkl_network_config` after publication. |
+| W0: the sixth static program `lkl-wifi`, pinned supplicant and libnl, shim, hwsim, shared pump and positional igb control. Re-pin and publish. | First record the Alpine lts hwsim control on #729. `harness:test_lkl_lock::*` including `test_lkl_wifi_config`, `scenario:test_lkl::test_wifi_shim`, `scenario:test_lkl::test_wifi_assoc` (WPA2 and transition advertisement with PMF, both directions), `scenario:test_lkl::test_wifi_dhcp` (Lumen lease and payload sha256), `scenario:test_lkl::test_wifi_reconnect`, `scenario:test_lkl::test_wifi_kill_and_reuse`, `scenario:test_lkl::test_igb_positional_io`. Keep T0 and T2. Repeat the cold fetch, digest, bundle and config checks after publication. |
+| W1: mixed MSI-X pages and the exact AX211 entry in `VALIDATED`. Refuse BAR0 mmap and shadow only the table and PBA bytes. | `cargo:lumen-vfio` (`ax211_requires_exact_layout`, `mixed_msix_ranges`), `cargo:lumen-pci`, `ktest:lumen_kernel::pci::passthrough::mixed_msix_claim`, `ktest:lumen_kernel::pci::passthrough::mixed_msix_io`, `ktest:lumen_kernel::vfs::vfio::mixed_bar_mmap`, `scenario:test_lkl::test_vfio_probe`. |
+| W2: read-only Limine files at `/dev/boot`, `make deps-wifi-fw` and `make iso-wifi` with separate default and Wi-Fi entries. | `ktest:lumen_kernel::vfs::bootfs::boot_module_names`, `ktest:lumen_kernel::vfs::bootfs::boot_module_reads`, `ktest:lumen_kernel::vfs::bootfs::boot_module_read_only`, `harness:test_wifi_image::test_wifi_firmware_pins`, `harness:test_wifi_image::test_wifi_iso_entries`, `scenario:test_lkl::test_wifi_boot_modules` (run hwsim from the ISO without virtio-blk). |
+| W3: hold PCI probe, stage firmware, bind, prompt on the VT and run the station and pump on association. Re-pin, publish and put the machine A checklist in USING.md. | Repeat the Alpine control, W0 release and traffic checks and W2 diskless boot. `ktest:lumen_kernel::tty::console_device_number`, `scenario:test_lkl::test_wifi_firmware_order` (held igb and `test_firmware`), `scenario:test_lkl::test_wifi_prompt` (no echo or serial secret), `scenario:test_lkl::test_wifi_dhcp` (also check the console client's digest rejection). Report T0–T3 and optional T4 on #729 separately from CI. |
 
 ## M13: ARM64 port
 
