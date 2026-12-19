@@ -3332,11 +3332,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `kernel/src/pci/mod.rs` returns the inspection snapshot from
   `claim_passthrough`. In `pci/passthrough.rs`, `Hardware::prepare` checks
   layout across DMA stop and rechecks identity for mixed models. After
-  the PCI locks drop, `select` uses `record` to save mixed results in
-  `INSPECTED` and warn on refusal. The shell calls `shell_report` to
-  print those lines before the live procfs report.
-- `prepare_shadow` clears the claim's frames each session. `check_transfer`
-  rejects protected gaps before user copies. `window::BarWindow` routes
+  the PCI locks drop, `select` calls `publish`, which saves the mixed
+  summary from `record` in `INSPECTED` and warns only on refusal.
+  `shell_report` prints those lines before the live procfs report.
+- `prepare_shadow` clears both page-rounded spans each session.
+  `check_transfer` checks every BAR target before validating the user
+  buffer, so protected gaps take precedence. `window::BarWindow` routes
   positional I/O to the locked shadow or a single volatile hardware access.
   `vfs/vfio.rs` checks `admit_bar_map` before registration and
   `Hardware::page` repeats the mixed BAR refusal at lookup.

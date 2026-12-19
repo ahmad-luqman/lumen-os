@@ -21,12 +21,14 @@ pub struct Model {
 }
 
 /// Only an exact identity and layout match for a mixed model permits
-/// forwarding live registers on MSI-X pages.
+/// forwarding live registers on MSI-X pages. Both layouts allocate the
+/// shadow as two page-rounded spans, table first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
-    /// The shadow covers whole MSI-X pages, including padding.
+    /// Route both full spans to the shadow, including padding.
     Dedicated,
-    /// The shadow covers only the real table and PBA bytes.
+    /// Route only the exact table and PBA bytes to the shadow. Forward
+    /// accesses in `live` windows to hardware and refuse the remaining padding.
     Mixed {
         /// Subsystem vendor and device IDs.
         subsystem: (u16, u16),

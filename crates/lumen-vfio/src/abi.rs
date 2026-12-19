@@ -82,6 +82,7 @@ impl Region {
     /// Decode one in-bounds request without spilling into another region.
     /// Mapping checks the BAR index, minimum size and page-aligned offset
     /// before a missing MMAP flag can return [`AccessError::Unmappable`].
+    /// Transfers pass `map = false` and never return `Unmappable`.
     pub fn access(
         bars: &[Option<Bar>; 6],
         layout: Layout,
@@ -350,12 +351,15 @@ mod tests {
         for edge in [0x2000, 0x2100, 0x2800, 0x28c0, 0x3000, 0x3008, 0x4000] {
             assert_eq!(classify(layout, cap, 0, edge - 1, edge + 1), None);
         }
-        // Even a bad model cannot forward a transfer straddling the table end.
+        // Even a bad model cannot forward a transfer across the table or page end.
         let mut overlap = layout;
         let Layout::Mixed { live, .. } = &mut overlap else { unreachable!() };
         *live = &[(0x20f0, 0x2110)];
         assert_eq!(classify(overlap, cap, 0, 0x20f8, 0x2108), None);
         assert_eq!(classify(overlap, cap, 0, 0x2100, 0x2108), Some(Hardware));
+        let Layout::Mixed { live, .. } = &mut overlap else { unreachable!() };
+        *live = &[(0x2ff0, 0x3010)];
+        assert_eq!(classify(overlap, cap, 0, 0x2ff8, 0x3008), None);
         for width in [1, 2, 4, 8] {
             assert_eq!(access(0, 0x2100 - width, width), Some(Shadow(256 - width)));
             assert_eq!(access(0, 0x3008 - width, width), Some(Shadow(PAGE + 8 - width)));

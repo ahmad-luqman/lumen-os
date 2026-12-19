@@ -177,6 +177,8 @@ impl fmt::Display for Summary {
             Some(Bar::Memory { size, is_64, prefetchable, .. }) => Some((size, is_64, prefetchable)),
             _ => None,
         };
+        // A0 requires bar0= on success, when check_snapshot has confirmed
+        // the address and flags. On failure, label the boot decode explicitly.
         let label = if self.result.is_err() && bar.is_some() { " boot_bar0=" } else { " bar0=" };
         field(f, label, bar, |f, (size, wide, prefetch)| {
             write!(f, "{size:#x} {} {}", if wide { 64 } else { 32 }, if prefetch { "p" } else { "np" })
@@ -221,22 +223,18 @@ fn select(group: usize, entry: &str) -> Result<(), Reason> {
 }
 
 fn publish(group: usize, key: Selection, snapshot: Snapshot, result: Result<Release, Reason>) -> Result<(), Reason> {
-    if let Some((summary, warn)) = record(key, snapshot, result)? {
+    if let Some(summary) = record(key, snapshot, result)? {
         INSPECTED.lock()[group] = Some(summary);
-        if warn {
+        if matches!(summary.result, Err(Refused(_))) {
             log::warn!(target: "passthrough", "{summary}");
         }
     }
     Ok(())
 }
 
-/// Decide which layout to save and whether to warn. Only a dedicated or
+/// Build a summary for each mixed opt-in. Only a dedicated or
 /// unknown model's refusal falls through to the generic warning in init.
-fn record(
-    key: Selection,
-    snapshot: Snapshot,
-    outcome: Result<Release, Reason>,
-) -> Result<Option<(Summary, bool)>, Reason> {
+fn record(key: Selection, snapshot: Snapshot, outcome: Result<Release, Reason>) -> Result<Option<Summary>, Reason> {
     if !matches!(key.model().map(|m| m.layout), Some(Layout::Mixed { .. })) {
         return outcome.map(|_| None);
     }
@@ -245,7 +243,7 @@ fn record(
         Ok(Release::Quarantined(why)) => Err(Quarantined(why)),
         Err(why) => Err(Refused(why)),
     };
-    Ok(Some((Summary { addr: key.addr, snapshot, result }, outcome.is_err())))
+    Ok(Some(Summary { addr: key.addr, snapshot, result }))
 }
 
 fn check_ranges(d: &DeviceInfo, all: &[DeviceInfo], map: &[&Entry]) -> Result<(), Reason> {
@@ -328,10 +326,12 @@ impl<'a> Hardware<'a> {
         let cap = info.caps.find(id::MSIX).ok_or(Refused("no MSI-X capability"))?;
         let msi = if let Some(msi) = info.caps.find(id::MSI) {
             let value = e.read(addr, msi.offset.into());
-            if mixed && value >> 16 != 0xffff && value as u8 != id::MSI {
+            let readable = value >> 16 != 0xffff;
+            let is_msi = value as u8 == id::MSI;
+            if mixed && readable && !is_msi {
                 return Err(Refused("invalid MSI capability"));
             }
-            if value as u8 != id::MSI || value >> 16 == 0xffff {
+            if !readable || !is_msi {
                 return Err(Quarantined("unreadable MSI capability"));
             }
             Some((msi.offset, (value >> 16) as u16))
@@ -1080,7 +1080,7 @@ crate::ktest!(
             });
             kassert!(matches!(result, Err(Quarantined("configuration changed"))));
         }
-        for at in [0, 8, 0x0c, 0x10, 0x2c, 0x40, 0x50, 0x54, 0x58] {
+        for at in [0, 8, 0x0c, 0x10, 0x2c, 0x40, 0x50, 0x54, 0x58, 0x60] {
             e.words = baseline;
             e.words[at / 4] = u32::MAX;
             e.writes = 0;
@@ -1212,24 +1212,37 @@ crate::ktest!(
         let saved = core::mem::replace(&mut *INSPECTED.lock(), [None; GROUPS]);
         let prior = CLAIMS.lock()[3].replace(report_claim(state));
         let checked = (|| {
+            // Count only complete lines written since the previous check, even
+            // if boot logged the same refusal or the ring has wrapped.
+            let mut log = alloc::vec![0; klog::RING_BYTES];
+            let (_, mut mark) = klog::with_line_lock(|| klog::copy_recent(&mut []));
+            let mut check_warnings = |expected: Option<Summary>| {
+                let (n, written) = klog::with_line_lock(|| klog::copy_recent(&mut log));
+                let start = n.checked_sub((written - mark) as usize).ok_or("lost log lines")?;
+                mark = written;
+                let text = core::str::from_utf8(&log[start..n]).map_err(|_| "log encoding")?;
+                let mut warnings = text.lines().filter_map(|line| line.split_once("WARN  passthrough: ").map(|p| p.1));
+                let expected = expected.map(|summary| alloc::format!("{summary}"));
+                kassert_eq!(warnings.next(), expected.as_deref());
+                kassert_eq!(warnings.count(), 0);
+                Ok(())
+            };
             // Neither BDF exists. Exercise the real store and WARN without touching PCI.
             kassert_eq!(select(0, "ffff:00:14.3@8086:7a70"), Ok(()));
-            kassert_eq!(select(1, "ffff:00:05.0@1b36:0010"), Err("no such BDF"));
+            let refused = INSPECTED.lock()[0].ok_or("missing refusal")?;
+            kassert_eq!(refused.result, Err(Refused("no such BDF")));
+            check_warnings(Some(refused))?;
+            let nvme = "ffff:00:05.0@1b36:0010";
+            kassert_eq!(select(1, nvme), Err("no such BDF"));
+            let dedicated = Selection::parse(1, nvme).ok_or("NVMe selection")?;
+            kassert_eq!(publish(1, dedicated, Snapshot::default(), Ok(state)), Ok(()));
             publish(2, key, snapshot, Ok(Release::Free))?;
             publish(3, key, snapshot, Ok(state))?;
+            check_warnings(None)?;
             let slots = *INSPECTED.lock();
-            let refused = slots[0].ok_or("missing refusal")?;
-            kassert_eq!(refused.result, Err(Refused("no such BDF")));
             kassert!(slots[1].is_none());
             kassert_eq!(slots[2].ok_or("missing success")?.result, Ok(()));
             kassert_eq!(slots[3].ok_or("missing quarantine")?.result, Err(Quarantined("FLR")));
-            let mut log = alloc::vec![0; klog::RING_BYTES];
-            let (n, _) = klog::copy_recent(&mut log);
-            let text = core::str::from_utf8(&log[..n]).map_err(|_| "log encoding")?;
-            let warning = alloc::format!("WARN  passthrough: {refused}");
-            kassert_eq!(text.matches(warning.as_str()).count(), 1);
-
-            kassert!(!text.contains("WARN  passthrough: layout 0000:00:14.3 "));
 
             let mut shell = String::new();
             shell_report(&mut shell).map_err(|_| "shell report")?;
@@ -1819,7 +1832,7 @@ impl Hardware<'_> {
     fn check_transfer(&self, pos: u64, len: u64, ptr: u64) -> Result<(), u32> {
         let (index, off) =
             abi::Region::access(&self.info.bars, self.model.layout, pos, len, false).map_err(|_| errno::EINVAL)?;
-        if self.model.layout.mixed_bar(index) {
+        if index != abi::CONFIG {
             self.bar_target(index, off, len)?;
         }
         if !crate::user::user_range_valid(ptr, len as usize) {
@@ -1909,7 +1922,8 @@ mod window {
                     // SAFETY: bar_access checked width, alignment and the entire interval.
                     // prepare_shadow backs both rounded spans. With the frame lock
                     // held, shadow deltas address whole dedicated spans or only exact
-                    // mixed table/PBA bytes. The lock test backs the one page it uses.
+                    // mixed table/PBA bytes. msix_shadow_read_waits_for_write
+                    // only accesses the first table entry in its one-page shadow.
                     // virt_of bounds the UC mapping and size_of_val bounds aligned test RAM.
                     // The claim or exclusive RAM borrow lasts through this one access.
                     // Users cannot map mixed BARs. On their protected pages only live
@@ -1991,6 +2005,7 @@ crate::ktest!(
             // A protected gap wins over a bad buffer for both reads and writes.
             kassert_eq!(hw.check_transfer(0x2100, 4, u64::MAX), Err(errno::EINVAL));
             kassert_eq!(hw.check_transfer(0x2810, 4, u64::MAX), Err(errno::EFAULT));
+            kassert_eq!(hw.check_transfer(7 << abi::SHIFT, 4, u64::MAX), Err(errno::EFAULT));
             for off in [0, 4096, 8192, 12288] {
                 kassert_eq!(hw.page(&shadow, off), None);
             }

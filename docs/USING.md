@@ -642,12 +642,13 @@ Matching the address and IDs establishes identity only. An invalid entry,
 an identity mismatch or a policy refusal (for example, no FLR support)
 logs a warning and leaves the controller available to native drivers.
 A readable BAR mismatch during AX211 preflight also refuses the claim.
-For a mixed-model refusal, the warning repeats the saved `layout` line.
+For a mixed-model refusal, one warning repeats the saved `layout` line.
 On failure, `boot_bar0` identifies the BAR size and attributes recorded
 at enumeration. A successful claim resets the controller. An unreadable
 register, a change during DMA stop, a BAR mismatch on a dedicated model
 or a failed reset quarantines it. Both successful and quarantined claims
-exclude native probing.
+exclude native probing. A quarantine logs an error without an additional
+warning that the entry was ignored.
 
 Check `lspci` for `passthrough (noiommu-0)` (the number is the zero-based
 entry position) or `passthrough (quarantined: <why>)`. Run `passthrough`
