@@ -12,18 +12,58 @@ pub const VECTORS: usize = 8;
 const NVME: (u16, u16) = (0x1b36, 0x0010);
 
 /// Facts that cannot be learned from a capability list.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Model {
     pub id: (u16, u16),
     pub classes: &'static [[u8; 3]],
     pub reliable_flr: bool,
-    pub dedicated_msix_pages: bool,
+    pub layout: Layout,
+}
+
+/// Only a measured mixed layout may expose live registers on MSI-X pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Dedicated,
+    Mixed {
+        subsystem: (u16, u16),
+        revision: u8,
+        bar: u8,
+        size: u64,
+        table: u32,
+        pba: u32,
+        entries: u16,
+        live: &'static [(u64, u64)],
+    },
+}
+
+impl Layout {
+    pub fn mixed_bar(self, index: u32) -> bool {
+        matches!(self, Self::Mixed { bar, .. } if u32::from(bar) == index)
+    }
 }
 
 /// The actual offsets, BAR numbers and extents still need checking.
 pub const VALIDATED: &[Model] = &[
-    Model { id: NVME, classes: &[[1, 8, 2]], reliable_flr: true, dedicated_msix_pages: true },
+    Model { id: NVME, classes: &[[1, 8, 2]], reliable_flr: true, layout: Layout::Dedicated },
     // QEMU 82576 uses BAR0 MMIO and dedicated table/PBA pages in BAR3.
-    Model { id: (0x8086, 0x10c9), classes: &[[2, 0, 0]], reliable_flr: true, dedicated_msix_pages: true },
+    Model { id: (0x8086, 0x10c9), classes: &[[2, 0, 0]], reliable_flr: true, layout: Layout::Dedicated },
+    // Provisional AX211 (#729, checklist A0). The matching probe e85cafa493
+    // supplies the offsets. iwl-csr.h's CSR_MSIX_* include IVAR up to 0x28be.
+    Model {
+        id: (0x8086, 0x7a70),
+        classes: &[[2, 0x80, 0]],
+        reliable_flr: true,
+        layout: Layout::Mixed {
+            subsystem: (0x8086, 0x0094),
+            revision: 0x11,
+            bar: 0,
+            size: 0x4000,
+            table: 0x2000,
+            pba: 0x3000,
+            entries: 16,
+            live: &[(0x2800, 0x28c0)],
+        },
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +95,11 @@ impl Selection {
         })
     }
 
-    pub fn check(self, d: &DeviceInfo) -> Result<(), &'static str> {
+    pub fn model(self) -> Option<&'static Model> {
+        VALIDATED.iter().find(|m| m.id == self.id)
+    }
+
+    pub fn check(self, d: &DeviceInfo) -> Result<&'static Model, &'static str> {
         if d.addr != self.addr || self.id != (d.vendor, d.device) {
             return Err("BDF or ID mismatch");
         }
@@ -65,17 +109,26 @@ impl Selection {
         if d.class == 1 && self.id != NVME {
             return Err("protected storage");
         }
-        let model = VALIDATED.iter().find(|m| m.id == self.id).ok_or("unvalidated model")?;
-        if !model.reliable_flr
-            || !model.dedicated_msix_pages
-            || !model.classes.contains(&[d.class, d.subclass, d.prog_if])
-        {
+        let model = self.model().ok_or("unvalidated model")?;
+        if !model.reliable_flr || !model.classes.contains(&[d.class, d.subclass, d.prog_if]) {
             return Err("unvalidated class or layout");
         }
         if !d.probeable() {
             return Err("incomplete capabilities");
         }
-        Ok(())
+        if let Layout::Mixed { subsystem, revision, bar, size, .. } = model.layout {
+            if d.subsystem != subsystem || d.revision != revision {
+                return Err("unexpected subsystem or revision");
+            }
+            if !matches!(d.bars[usize::from(bar)], Some(Bar::Memory {
+                size: bytes, is_64: true, prefetchable: false, ..
+            }) if bytes == size)
+                || d.bars.iter().flatten().count() != 1
+            {
+                return Err("unexpected BAR layout");
+            }
+        }
+        Ok(model)
     }
 }
 
@@ -92,9 +145,8 @@ pub fn memory_mib(value: Option<&str>) -> Option<usize> {
 
 /// Reject partial pages and aliases before any table access. The full real table
 /// and PBA matter, including entries beyond the eight advertised to the guest.
-pub fn dedicated_pages(cap: msix::Capability, bars: &[Option<Bar>; 6]) -> bool {
-    // The full pages are reserved, even when only part of the last
-    // page holds entries. Another BAR can decode the same physical bytes.
+pub fn exclusive_pages(cap: msix::Capability, bars: &[Option<Bar>; 6]) -> bool {
+    // Check full pages for both layouts. Even padding must have no alias.
     let pages = abi::shadow_regions(cap).map(|(bir, offset, span)| {
         let Some(Bar::Memory { phys, size, .. }) = bars.get(bir as usize)? else { return None };
         let start = phys.checked_add(offset)?;
@@ -128,7 +180,7 @@ use InspectionError::{Quarantined, Refused};
 
 /// Compare both halves of each memory address and the port of each I/O
 /// BAR. A newly decoding slot would also invalidate the registry's ranges.
-pub fn check_snapshot(layout: &[Option<Bar>; 6], words: &[u32; 6]) -> Result<(), InspectionError> {
+pub fn check_snapshot(policy: Layout, layout: &[Option<Bar>; 6], words: &[u32; 6]) -> Result<(), InspectionError> {
     if words.contains(&u32::MAX) {
         return Err(Quarantined("unreadable BAR"));
     }
@@ -151,7 +203,12 @@ pub fn check_snapshot(layout: &[Option<Bar>; 6], words: &[u32; 6]) -> Result<(),
             _ => return Err(Refused("invalid BAR")),
         };
         if !matches {
-            return Err(Quarantined("BAR changed"));
+            // A readable mixed-layout mismatch refuses preflight. After
+            // DMA stop the caller promotes every refusal to quarantine.
+            return Err(match policy {
+                Layout::Mixed { .. } => Refused("BAR changed"),
+                Layout::Dedicated => Quarantined("BAR changed"),
+            });
         }
         i += 1;
     }
@@ -265,6 +322,7 @@ pub fn check_bars(
 
 /// PCIe Device Capabilities bit 28 advertises Function Level Reset.
 pub fn check_capabilities(
+    layout: Layout,
     header: u8,
     device_caps: u32,
     no_vfs: Result<bool, InspectionError>,
@@ -284,7 +342,14 @@ pub fn check_capabilities(
     if !no_vfs {
         return Err(Refused("active VFs"));
     }
-    dedicated_pages(msix, bars).then_some(msix).ok_or(Refused("invalid MSI-X pages"))
+    if let Layout::Mixed { bar, table, pba, entries, .. } = layout
+        && (msix.table != (msix::Location { bir: bar, offset: table })
+            || msix.pba != (msix::Location { bir: bar, offset: pba })
+            || msix.table_size() != entries)
+    {
+        return Err(Refused("unexpected MSI-X layout"));
+    }
+    exclusive_pages(msix, bars).then_some(msix).ok_or(Refused("invalid MSI-X pages"))
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ use lumen_mm::PhysFrame;
 use lumen_pci::{cap::id, msix, reg};
 use lumen_vfio::InspectionError::{Quarantined, Refused};
 use lumen_vfio::{Command, Function, GROUPS, InspectionError, InterruptCaps, Release, Selection, VECTORS};
-use lumen_vfio::{ConfigFilter, IrqState, abi, irq};
+use lumen_vfio::{ConfigFilter, IrqState, Layout, Model, abi, irq};
 
 const PCIE: u8 = 0x10;
 const DECODE: u16 = command::MEMORY_SPACE | command::INTX_DISABLE;
@@ -99,12 +99,132 @@ pub fn init() {
     }
 }
 
+/// Observed values only. Early refusals may have no ECAM sample.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Snapshot {
+    id: Option<(u16, u16)>,
+    class: Option<[u8; 4]>,
+    subsystem: Option<(u16, u16)>,
+    bar0: Option<Bar>,
+    entries: Option<u16>,
+    table: Option<msix::Location>,
+    pba: Option<msix::Location>,
+}
+
+impl Snapshot {
+    pub(super) fn enumerated(d: &DeviceInfo) -> Self {
+        Self {
+            id: Some((d.vendor, d.device)),
+            class: Some([d.class, d.subclass, d.prog_if, d.revision]),
+            subsystem: Some(d.subsystem),
+            bar0: d.bars[0],
+            ..Self::default()
+        }
+    }
+
+    fn check_identity(&mut self, d: &DeviceInfo, e: &mut impl ConfigSpace) -> Result<(), InspectionError> {
+        let pair = |v: u32| (v != u32::MAX).then_some((v as u16, (v >> 16) as u16));
+        self.id = pair(e.read(d.addr, reg::ID));
+        let class = e.read(d.addr, reg::CLASS);
+        self.class = (class != u32::MAX).then_some(class.to_be_bytes());
+        self.subsystem = pair(e.read(d.addr, reg::SUBSYSTEM));
+        if self.id.is_none() || self.class.is_none() || self.subsystem.is_none() {
+            return Err(Quarantined("unreadable identity"));
+        }
+        let expected = Self::enumerated(d);
+        if self.id != expected.id || self.class != expected.class || self.subsystem != expected.subsystem {
+            return Err(Refused("identity mismatch"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Summary {
+    addr: PciAddr,
+    snapshot: Snapshot,
+    result: Result<(), InspectionError>,
+}
+
+static INSPECTED: SpinLock<[Option<Summary>; GROUPS]> = SpinLock::new([None; GROUPS]);
+
+impl fmt::Display for Summary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = self.snapshot;
+        write!(f, "layout {} ", self.addr)?;
+        if let Some((vendor, device)) = s.id {
+            write!(f, "{vendor:04x}:{device:04x}")?;
+        } else {
+            f.write_str("unknown")?;
+        }
+        if let Some([class, sub, prog, rev]) = s.class {
+            write!(f, " class={class:02x}{sub:02x}:{prog:02x} rev={rev:02x}")?;
+        } else {
+            f.write_str(" class=unknown rev=unknown")?;
+        }
+        if let Some((vendor, device)) = s.subsystem {
+            write!(f, " sub={vendor:04x}:{device:04x}")?;
+        } else {
+            f.write_str(" sub=unknown")?;
+        }
+        if let Some(Bar::Memory { size, is_64, prefetchable, .. }) = s.bar0 {
+            write!(f, " bar0={size:#x} {} {}", if is_64 { 64 } else { 32 }, if prefetchable { "p" } else { "np" })?;
+        } else {
+            f.write_str(" bar0=unknown")?;
+        }
+        if let Some(n) = s.entries {
+            write!(f, " msix_entries={n}")?;
+        } else {
+            f.write_str(" msix_entries=unknown")?;
+        }
+        for (name, location) in [("msix_table", s.table), ("msix_pba", s.pba)] {
+            if let Some(loc) = location {
+                write!(f, " {name}={}:{:#x}", loc.bir, loc.offset)?;
+            } else {
+                write!(f, " {name}=unknown")?;
+            }
+        }
+        match self.result {
+            Ok(()) => f.write_str(" claim=ok"),
+            Err(Refused(why)) => write!(f, " claim=refused:{why}"),
+            Err(Quarantined(why)) => write!(f, " claim=quarantined:{why}"),
+        }
+    }
+}
+
+pub fn shell_report(out: &mut dyn fmt::Write) -> fmt::Result {
+    let inspected = *INSPECTED.lock();
+    for summary in inspected.iter().flatten() {
+        writeln!(out, "{summary}")?;
+    }
+    report(out)
+}
+
 fn select(group: usize, entry: &str) -> Result<(), Reason> {
     let key = Selection::parse(group, entry).ok_or("invalid entry or more than four functions")?;
-    let d = device(key.addr).ok_or("no such BDF")?;
-    key.check(d)?;
-    check_ranges(d, devices(), boot::MEMMAP.get_response().ok_or("no boot map")?.entries())?;
-    super::claim_passthrough(group, d)
+    let info = device(key.addr);
+    let preflight = || {
+        let d = info.ok_or("no such BDF")?;
+        let model = key.check(d)?;
+        check_ranges(d, devices(), boot::MEMMAP.get_response().ok_or("no boot map")?.entries())?;
+        Ok((d, model))
+    };
+    let (snapshot, result) = match preflight() {
+        Ok((d, model)) => super::claim_passthrough(group, d, model),
+        Err(why) => (info.map(Snapshot::enumerated).unwrap_or_default(), Err(Refused(why))),
+    };
+    // No registry or ECAM guard survives claim_passthrough. Never log or
+    // take INSPECTED from inside either lock.
+    if matches!(key.model().map(|m| m.layout), Some(Layout::Mixed { .. })) {
+        let summary = Summary { addr: key.addr, snapshot, result };
+        INSPECTED.lock()[group] = Some(summary);
+        if matches!(result, Err(Refused(_))) {
+            log::warn!(target: "passthrough", "{summary}");
+        }
+    } else if let Err(Refused(why)) = result {
+        return Err(why);
+    }
+    Ok(())
 }
 
 fn check_ranges(d: &DeviceInfo, all: &[DeviceInfo], map: &[&Entry]) -> Result<(), Reason> {
@@ -133,7 +253,10 @@ pub(super) fn clear_master(e: &mut super::Ecam, addr: PciAddr) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct Hardware<'a> {
     info: &'a DeviceInfo,
+    model: &'static Model,
     pcie: u16,
+    header: u8,
+    dev_caps: u32,
     msix: msix::Capability,
     interrupts: InterruptCaps,
     bars: [u32; 6],
@@ -141,13 +264,52 @@ pub(super) struct Hardware<'a> {
 }
 
 impl<'a> Hardware<'a> {
-    fn inspect(info: &'a DeviceInfo, e: &mut impl ConfigSpace) -> Result<Self, InspectionError> {
+    fn inspect(
+        info: &'a DeviceInfo,
+        model: &'static Model,
+        e: &mut impl ConfigSpace,
+    ) -> (Snapshot, Result<Self, InspectionError>) {
+        let mut snapshot = Snapshot::enumerated(info);
+        let result = Self::read_config(info, model, e, &mut snapshot);
+        (snapshot, result)
+    }
+
+    fn read_config(
+        info: &'a DeviceInfo,
+        model: &'static Model,
+        e: &mut impl ConfigSpace,
+        snapshot: &mut Snapshot,
+    ) -> Result<Self, InspectionError> {
         let addr = info.addr;
+        let mixed = matches!(model.layout, Layout::Mixed { .. });
+        let header = e.read8(addr, reg::HEADER_TYPE + 2);
+        if mixed {
+            if header == u8::MAX {
+                return Err(Quarantined("unreadable PCIe capability"));
+            }
+            if header & 0x7f != 0 {
+                snapshot.subsystem = None;
+                return Err(Refused("not a type-0 header"));
+            }
+            snapshot.check_identity(info, e)?;
+        }
         let pcie =
             info.caps.find(PCIE).filter(|c| c.offset <= 0xf4).ok_or(Refused("no PCIe capability"))?.offset as u16;
+        if mixed {
+            let value = e.read(addr, pcie);
+            if value == u32::MAX {
+                return Err(Quarantined("unreadable PCIe capability"));
+            }
+            if value as u8 != PCIE {
+                return Err(Refused("no PCIe capability"));
+            }
+        }
         let cap = info.caps.find(id::MSIX).ok_or(Refused("no MSI-X capability"))?;
         let msi = if let Some(msi) = info.caps.find(id::MSI) {
             let value = e.read(addr, msi.offset.into());
+            if mixed && value >> 16 != 0xffff && value as u8 != id::MSI {
+                return Err(Refused("invalid MSI capability"));
+            }
             if value as u8 != id::MSI || value >> 16 == 0xffff {
                 return Err(Quarantined("unreadable MSI capability"));
             }
@@ -156,17 +318,39 @@ impl<'a> Hardware<'a> {
             None
         };
         let interrupts = InterruptCaps::new(msi, Some(cap.offset)).ok_or(Refused("short interrupt capability"))?;
-        let header = e.read8(addr, reg::HEADER_TYPE + 2);
         let dev_caps = e.read(addr, pcie + 4);
-        let msix = msix::Capability::read(e, addr, cap).map_err(|_| Quarantined("unreadable MSI-X capability"))?;
+        let msix = if mixed {
+            let at = u16::from(cap.offset);
+            let word = e.read(addr, at);
+            let control = (word >> 16) as u16;
+            let fault = Quarantined("unreadable MSI-X capability");
+            if control == u16::MAX {
+                return Err(fault);
+            }
+            if word as u8 != id::MSIX {
+                return Err(Refused("no MSI-X capability"));
+            }
+            snapshot.entries = Some((control & msix::CONTROL_TABLE_SIZE) + 1);
+            let location = |v| (v != u32::MAX).then(|| msix::Location::from_dword(v));
+            snapshot.table = location(e.read(addr, at + 4));
+            snapshot.pba = location(e.read(addr, at + 8));
+            msix::Capability {
+                offset: cap.offset,
+                control,
+                table: snapshot.table.ok_or(fault)?,
+                pba: snapshot.pba.ok_or(fault)?,
+            }
+        } else {
+            msix::Capability::read(e, addr, cap).map_err(|_| Quarantined("unreadable MSI-X capability"))?
+        };
         if msix.control == u16::MAX {
             return Err(Quarantined("unreadable MSI-X capability"));
         }
         let bars = read_bars(e, addr);
-        lumen_vfio::check_snapshot(&info.bars, &bars)?;
+        lumen_vfio::check_snapshot(model.layout, &info.bars, &bars)?;
         let no_vfs = lumen_vfio::no_vfs(|at| e.read(addr, at));
-        let msix = lumen_vfio::check_capabilities(header, dev_caps, no_vfs, msix, &info.bars)?;
-        Ok(Self { info, pcie, msix, interrupts, bars, flrs: 0 })
+        let msix = lumen_vfio::check_capabilities(model.layout, header, dev_caps, no_vfs, msix, &info.bars)?;
+        Ok(Self { info, model, pcie, header, dev_caps, msix, interrupts, bars, flrs: 0 })
     }
 
     /// Policy can refuse only during read-only preflight. The first write
@@ -174,24 +358,33 @@ impl<'a> Hardware<'a> {
     /// or disappearing device can never fall back to native probing.
     pub(super) fn prepare<C: ConfigSpace>(
         info: &'a DeviceInfo,
+        model: &'static Model,
         e: &mut C,
         stop: impl FnOnce(&mut C, PciAddr) -> bool,
-    ) -> Result<Self, InspectionError> {
-        let before = Self::inspect(info, e);
-        if let Err(Refused(why)) = before {
-            return Err(Refused(why));
+    ) -> (Snapshot, Result<Self, InspectionError>) {
+        let (snapshot, before) = Self::inspect(info, model, e);
+        if matches!(before, Err(Refused(_))) {
+            return (snapshot, before);
         }
         if !stop(e, info.addr) {
-            return Err(Quarantined("bus master"));
+            return (snapshot, Err(Quarantined("bus master")));
         }
-        let before = before?;
-        let after = Self::inspect(info, e).map_err(|err| match err {
-            Quarantined(why) | Refused(why) => Quarantined(why),
-        })?;
-        if before.bars != after.bars || before.msix != after.msix || before.interrupts != after.interrupts {
-            return Err(Quarantined("configuration changed"));
-        }
-        Ok(after)
+        let Ok(before) = before else { return (snapshot, before) };
+        let (snapshot, after) = Self::inspect(info, model, e);
+        let result = match after {
+            Err(Quarantined(why) | Refused(why)) => Err(Quarantined(why)),
+            Ok(hw)
+                if before.bars != hw.bars
+                    || before.msix != hw.msix
+                    || before.interrupts != hw.interrupts
+                    || (matches!(model.layout, Layout::Mixed { .. })
+                        && (before.header != hw.header || before.dev_caps != hw.dev_caps)) =>
+            {
+                Err(Quarantined("configuration changed"))
+            }
+            Ok(hw) => Ok(hw),
+        };
+        (snapshot, result)
     }
 
     fn bars_restored(&self) -> Option<bool> {
@@ -319,18 +512,18 @@ pub(super) enum Prepared<'a> {
 pub(super) fn reserve<'a>(
     group: usize,
     slot: &mut super::SlotState,
-    result: Result<Hardware<'a>, InspectionError>,
-) -> Result<Prepared<'a>, Reason> {
+    (snapshot, result): (Snapshot, Result<Hardware<'a>, InspectionError>),
+) -> (Snapshot, Result<Prepared<'a>, Reason>) {
     let owned = match result {
-        Err(Refused(why)) => return Err(why),
+        Err(Refused(why)) => return (snapshot, Err(why)),
         Err(Quarantined(why)) => Prepared::Quarantined(why),
         Ok(hw) => Prepared::Ready(hw),
     };
     *slot = super::SlotState::Passthrough(group);
-    Ok(owned)
+    (snapshot, Ok(owned))
 }
 
-pub(super) fn claim(group: usize, info: &'static DeviceInfo, prepared: Prepared<'static>) {
+pub(super) fn claim(group: usize, info: &'static DeviceInfo, prepared: Prepared<'static>) -> Release {
     let mut mapping_error = None;
     let (state, hardware) = match prepared {
         Prepared::Ready(mut hw) => {
@@ -364,6 +557,7 @@ pub(super) fn claim(group: usize, info: &'static DeviceInfo, prepared: Prepared<
         },
     }
     CLAIMS.lock()[group] = Some(c);
+    c.state
 }
 
 fn flag(value: Option<bool>) -> &'static str {
@@ -475,7 +669,7 @@ crate::ktest!(
         use lumen_vfio::memory_mib;
         let mut d = test_device();
         let key = Selection::parse(3, "0000:00:05.0@1B36:0010").ok_or("entry")?;
-        kassert_eq!(key.check(&d), Ok(()));
+        kassert_eq!(key.check(&d)?.layout, Layout::Dedicated);
         kassert!(Selection::parse(4, "0000:00:05.0@1b36:0010").is_none());
         for bad in [
             "",
@@ -520,7 +714,9 @@ crate::ktest!(
             table: msix::Location { bir: 0, offset: 0x1000 },
             pba: msix::Location { bir: 0, offset: 0x4000 },
         };
-        let ok = |header, bits, vfs, cap| lumen_vfio::check_capabilities(header, bits, Ok(vfs), cap, &d.bars).is_ok();
+        let ok = |header, bits, vfs, cap| {
+            lumen_vfio::check_capabilities(Layout::Dedicated, header, bits, Ok(vfs), cap, &d.bars).is_ok()
+        };
         let flr = 1 << 28;
         kassert!(ok(0x80, flr, true, cap));
         kassert!(!ok(1, flr, true, cap));
@@ -698,33 +894,176 @@ crate::ktest!(
 );
 
 #[cfg(feature = "ktest")]
-struct Fake([u32; 128]);
+struct Fake {
+    words: [u32; 128],
+    addr: PciAddr,
+    writes: usize,
+}
 #[cfg(feature = "ktest")]
 impl ConfigSpace for Fake {
     fn read(&mut self, addr: PciAddr, at: u16) -> u32 {
-        if addr == test_device().addr { self.0[usize::from(at / 4)] } else { u32::MAX }
+        if addr == self.addr { self.words[usize::from(at / 4)] } else { u32::MAX }
     }
     fn write(&mut self, _: PciAddr, at: u16, value: u32) {
-        self.0[usize::from(at / 4)] = value;
+        self.writes += 1;
+        self.words[usize::from(at / 4)] = value;
     }
 }
 #[cfg(feature = "ktest")]
+fn test_model(d: &DeviceInfo) -> &'static Model {
+    Selection { addr: d.addr, id: (d.vendor, d.device) }.check(d).expect("test model")
+}
+
+#[cfg(feature = "ktest")]
 fn fake_config() -> (DeviceInfo, Fake) {
     let mut d = test_device();
-    let mut e = Fake([0; 128]);
-    e.0[0] = 0x00101b36;
-    e.0[1] = (u32::from(lumen_pci::STATUS_CAP_LIST) << 16) | 0x406;
-    e.0[0x10 / 4] = 0x10004;
-    e.0[0x34 / 4] = 0x40;
-    e.0[0x40 / 4] = 0x5010;
-    e.0[0x44 / 4] = 1 << 28;
-    e.0[0x50 / 4] = 0x406011; // MSI-X followed by MSI.
-    e.0[0x60 / 4] = 0x800005;
-    e.0[0x54 / 4] = 0x2000;
-    e.0[0x58 / 4] = 0x3000;
+    let mut e = Fake { words: [0; 128], addr: d.addr, writes: 0 };
+    e.words[0] = 0x00101b36;
+    e.words[1] = (u32::from(lumen_pci::STATUS_CAP_LIST) << 16) | 0x406;
+    e.words[0x10 / 4] = 0x10004;
+    e.words[0x34 / 4] = 0x40;
+    e.words[0x40 / 4] = 0x5010;
+    e.words[0x44 / 4] = 1 << 28;
+    e.words[0x50 / 4] = 0x406011; // MSI-X followed by MSI.
+    e.words[0x60 / 4] = 0x800005;
+    e.words[0x54 / 4] = 0x2000;
+    e.words[0x58 / 4] = 0x3000;
     lumen_pci::enumerate(&mut e, 0, 0..=0, |info| d.caps = info.caps);
+    e.writes = 0;
     (d, e)
 }
+
+#[cfg(feature = "ktest")]
+fn ax211_config() -> (DeviceInfo, Fake) {
+    let (mut d, mut e) = fake_config();
+    d.addr = PciAddr::new(0, 0, 0x14, 3).unwrap();
+    d.vendor = 0x8086;
+    d.device = 0x7a70;
+    d.class = 2;
+    d.subclass = 0x80;
+    d.prog_if = 0;
+    d.revision = 0x11;
+    d.subsystem = (0x8086, 0x94);
+    d.irq_pin = 4;
+    d.bars[0] = Some(Bar::Memory { phys: 0x10000, size: 0x4000, is_64: true, prefetchable: false });
+    e.addr = d.addr;
+    e.words[0] = 0x7a708086;
+    e.words[1] = (u32::from(lumen_pci::STATUS_CAP_LIST) << 16) | 0x406;
+    e.words[0x08 / 4] = 0x02800011;
+    e.words[0x2c / 4] = 0x00948086;
+    e.words[0x3c / 4] = 4 << 8;
+    e.words[0x50 / 4] = 0xf6011;
+    (d, e)
+}
+
+crate::ktest!(
+    fn mixed_msix_claim() {
+        use super::SlotState;
+        use crate::{kassert, kassert_eq};
+
+        let (d, mut e) = ax211_config();
+        let model = test_model(&d);
+        let stop = |e: &mut Fake, addr| {
+            e.write_command(addr, DECODE);
+            true
+        };
+        let free = SlotState::Free { declined_by: None };
+        let baseline = e.words;
+        let mut slot = free.clone();
+        let (snapshot, result) = reserve(0, &mut slot, Hardware::prepare(&d, model, &mut e, stop));
+        kassert!(matches!(result, Ok(Prepared::Ready(hw)) if hw.msix.table_size() == 16 && hw.model == model));
+        kassert_eq!(slot, SlotState::Passthrough(0));
+        kassert_eq!(e.writes, 1);
+        let line = |snapshot, result| alloc::format!("{}", Summary { addr: d.addr, snapshot, result });
+        kassert_eq!(
+            line(snapshot, Ok(())),
+            "layout 0000:00:14.3 8086:7a70 class=0280:00 rev=11 sub=8086:0094 bar0=0x4000 64 np \
+             msix_entries=16 msix_table=0:0x2000 msix_pba=0:0x3000 claim=ok"
+        );
+        kassert_eq!(
+            line(Snapshot::enumerated(&d), Err(Refused("already claimed"))),
+            "layout 0000:00:14.3 8086:7a70 class=0280:00 rev=11 sub=8086:0094 bar0=0x4000 64 np \
+             msix_entries=unknown msix_table=unknown msix_pba=unknown claim=refused:already claimed"
+        );
+        kassert_eq!(
+            line(Snapshot::default(), Err(Refused("no such BDF"))),
+            "layout 0000:00:14.3 unknown class=unknown rev=unknown sub=unknown bar0=unknown \
+             msix_entries=unknown msix_table=unknown msix_pba=unknown claim=refused:no such BDF"
+        );
+
+        for (at, value, reason) in [
+            (0, 0x7a718086, "identity mismatch"),
+            (8, 0x02800010, "identity mismatch"),
+            (8, 0x02000011, "identity mismatch"),
+            (0x2c, 0x00958086, "identity mismatch"),
+            (0x10, 0x1000c, "BAR changed"),
+            (0x18, 0x20000, "BAR changed"),
+            (0x40, 0x5001, "no PCIe capability"),
+            (0x44, 0, "no FLR"),
+            (0x60, 0x800001, "invalid MSI capability"),
+            (0x50, 0x76011, "unexpected MSI-X layout"),
+            (0x54, 0x1000, "unexpected MSI-X layout"),
+            (0x54, 0x2002, "unexpected MSI-X layout"),
+            (0x58, 0x3007, "unexpected MSI-X layout"),
+            (0x58, 0, "unexpected MSI-X layout"),
+        ] {
+            let mut slot = free.clone();
+            e.words = baseline;
+            e.words[at / 4] = value;
+            e.writes = 0;
+            let (snapshot, refused) = reserve(0, &mut slot, Hardware::prepare(&d, model, &mut e, stop));
+            kassert_eq!(refused.err(), Some(reason));
+            kassert_eq!(e.writes, 0);
+            kassert_eq!(slot, free);
+            if at == 0x50 {
+                kassert_eq!(
+                    line(snapshot, Err(Refused(reason))),
+                    "layout 0000:00:14.3 8086:7a70 class=0280:00 rev=11 sub=8086:0094 bar0=0x4000 64 np \
+                     msix_entries=8 msix_table=0:0x2000 msix_pba=0:0x3000 claim=refused:unexpected MSI-X layout"
+                );
+            }
+            // A change after the first write may never return to native probing.
+            e.words = baseline;
+            let result = Hardware::prepare(&d, model, &mut e, |e, addr| {
+                stop(e, addr);
+                e.words[at / 4] = value;
+                true
+            });
+            let (snapshot, result) = reserve(0, &mut slot, result);
+            kassert!(matches!(result, Ok(Prepared::Quarantined(why)) if why == reason));
+            kassert_eq!(slot, SlotState::Passthrough(0));
+            kassert_eq!(e.writes, 1);
+            if at == 0x54 {
+                kassert_eq!(snapshot.table, Some(msix::Location::from_dword(value)));
+                kassert!(
+                    line(snapshot, Err(Quarantined(reason))).ends_with("claim=quarantined:unexpected MSI-X layout")
+                );
+            }
+        }
+        for (at, value) in [(0x0c, 0x00800000), (0x44, (1 << 28) | 1), (0x50, 0x400f6011)] {
+            e.words = baseline;
+            let (_, result) = Hardware::prepare(&d, model, &mut e, |e, addr| {
+                stop(e, addr);
+                e.words[at / 4] = value;
+                true
+            });
+            kassert!(matches!(result, Err(Quarantined("configuration changed"))));
+        }
+        for at in [0, 8, 0x10, 0x2c, 0x40, 0x50, 0x54, 0x58] {
+            e.words = baseline;
+            e.words[at / 4] = u32::MAX;
+            e.writes = 0;
+            let (snapshot, result) = Hardware::prepare(&d, model, &mut e, stop);
+            kassert!(matches!(result, Err(Quarantined(_))));
+            kassert_eq!(e.writes, 1);
+            if at == 0x58 {
+                kassert_eq!(snapshot.pba, None);
+                kassert_eq!(snapshot.table, Some(msix::Location { bir: 0, offset: 0x2000 }));
+            }
+        }
+        Ok(())
+    }
+);
 
 crate::ktest!(
     fn unreadable_command_still_disables_dma_and_quarantines() {
@@ -733,16 +1072,16 @@ crate::ktest!(
         let (mut d, mut fake) = fake_config();
         // Only function zero is backed by the synthetic ECAM page.
         d.addr = PciAddr::new(0, 0, 0, 0).ok_or("addr")?;
-        fake.0[1] = u32::MAX;
+        fake.words[1] = u32::MAX;
         let mut words = alloc::vec![0u32; 1024];
-        words[..fake.0.len()].copy_from_slice(&fake.0);
+        words[..fake.words.len()].copy_from_slice(&fake.words);
         let virt = lumen_mm::VirtAddr::new(words.as_mut_ptr() as u64).ok_or("address")?;
         let mcfg = EcamRegion::new(0x100000, 0, 0, 0).map_err(|_| "region")?;
         let mut e = Ecam { regions: alloc::vec![Region { mcfg, virt }] };
-        let result = Hardware::prepare(&d, &mut e, clear_master);
+        let result = Hardware::prepare(&d, test_model(&d), &mut e, clear_master);
         kassert_eq!(words[1], 0);
         let mut slot = SlotState::Free { declined_by: None };
-        kassert!(matches!(reserve(1, &mut slot, result), Ok(Prepared::Quarantined("bus master"))));
+        kassert!(matches!(reserve(1, &mut slot, result).1, Ok(Prepared::Quarantined("bus master"))));
         kassert_eq!(slot.binding(), Binding::Passthrough(1));
         Ok(())
     }
@@ -753,22 +1092,24 @@ crate::ktest!(
         use super::{Binding, SlotState};
         use crate::{kassert, kassert_eq};
         let (d, mut e) = fake_config();
-        let baseline = e.0;
+        let baseline = e.words;
         for (next, reason) in [(0, "no PCIe capability"), (0x10, "no MSI-X capability")] {
             let mut missing = d;
-            e.0 = baseline;
-            e.0[1] |= u32::from(lumen_pci::STATUS_CAP_LIST) << 16;
-            e.0[0x40 / 4] = next;
+            e.words = baseline;
+            e.words[1] |= u32::from(lumen_pci::STATUS_CAP_LIST) << 16;
+            e.words[0x40 / 4] = next;
             lumen_pci::enumerate(&mut e, 0, 0..=0, |info| missing.caps = info.caps);
-            let result = Hardware::prepare(&missing, &mut e, |_, _| panic!("absent capability wrote config"));
-            kassert!(matches!(result, Err(Refused(why)) if why == reason));
+            let result = Hardware::prepare(&missing, test_model(&missing), &mut e, |_, _| {
+                panic!("absent capability wrote config")
+            });
+            kassert!(matches!(result.1, Err(Refused(why)) if why == reason));
         }
-        e.0 = baseline;
+        e.words = baseline;
         let free = SlotState::Free { declined_by: None };
         let mut slot = free.clone();
-        e.0[0x44 / 4] = 0;
-        let refused = Hardware::prepare(&d, &mut e, |_, _| panic!("policy refusal wrote config"));
-        kassert!(matches!(reserve(0, &mut slot, refused), Err("no FLR")));
+        e.words[0x44 / 4] = 0;
+        let refused = Hardware::prepare(&d, test_model(&d), &mut e, |_, _| panic!("policy refusal wrote config"));
+        kassert!(matches!(reserve(0, &mut slot, refused).1, Err("no FLR")));
         kassert_eq!(slot, free);
         for (offset, value, why) in [
             (0x44, u32::MAX, "unreadable PCIe capability"),
@@ -783,25 +1124,25 @@ crate::ktest!(
             (0x14, 1, "BAR changed"),
             (0x44, 0, "no FLR"),
         ] {
-            e.0 = baseline;
+            e.words = baseline;
             let mut slot = free.clone();
-            let result = Hardware::prepare(&d, &mut e, |e, addr| {
+            let result = Hardware::prepare(&d, test_model(&d), &mut e, |e, addr| {
                 e.write_command(addr, DECODE);
-                e.0[offset / 4] = value;
+                e.words[offset / 4] = value;
                 true
             });
-            kassert_eq!(e.0[1], u32::from(DECODE));
-            kassert!(matches!(reserve(2, &mut slot, result), Ok(Prepared::Quarantined(reason)) if reason == why));
+            kassert_eq!(e.words[1], u32::from(DECODE));
+            kassert!(matches!(reserve(2, &mut slot, result).1, Ok(Prepared::Quarantined(reason)) if reason == why));
             kassert_eq!(slot.binding(), Binding::Passthrough(2));
         }
-        e.0 = baseline;
-        e.0[0x44 / 4] = u32::MAX;
-        let failed = Hardware::prepare(&d, &mut e, |e, addr| {
+        e.words = baseline;
+        e.words[0x44 / 4] = u32::MAX;
+        let failed = Hardware::prepare(&d, test_model(&d), &mut e, |e, addr| {
             e.write_command(addr, DECODE);
             true
         });
-        kassert!(matches!(failed, Err(Quarantined("unreadable PCIe capability"))));
-        kassert_eq!(e.0[1], u32::from(DECODE));
+        kassert!(matches!(failed.1, Err(Quarantined("unreadable PCIe capability"))));
+        kassert_eq!(e.words[1], u32::from(DECODE));
         Ok(())
     }
 );
@@ -918,24 +1259,13 @@ impl Group {
             return Err(errno::EIO);
         }
         let hw = c.hardware.ok_or(errno::EIO)?;
-        let shadow_len = abi::shadow_regions(hw.msix).iter().map(|r| r.2).sum::<u64>();
-        let shadow = match c.shadow {
-            Some(start) => start,
-            None => {
-                // The claim permanently owns these frames, like the boot vectors.
-                let start = mm::frame::alloc_contiguous((shadow_len / abi::PAGE) as usize, 1).ok_or(errno::ENOMEM)?;
-                CLAIMS.lock()[group].as_mut().unwrap().shadow = Some(start);
-                start
-            }
-        };
-        let shadow = Shadow {
-            frame: SpinLock::new(shadow),
-            #[cfg(feature = "ktest")]
-            probe: None,
-        };
-        // SAFETY: open is exclusive through the previous release and shootdown.
-        // All shadow pages are allocator RAM covered by the direct map.
-        unsafe { mm::phys_to_virt(shadow.frame.lock().start()).as_mut_ptr::<u8>().write_bytes(0, shadow_len as usize) };
+        // SAFETY: the exclusive token outlives the previous session and
+        // its final shootdown. The claim keeps the same real MSI-X layout.
+        let shadow = unsafe { prepare_shadow(hw.msix, c.shadow) }?;
+        if c.shadow.is_none() {
+            let frame = *shadow.frame.lock();
+            CLAIMS.lock()[group].as_mut().unwrap().shadow = Some(frame);
+        }
         let apic = u8::try_from(crate::smp::online_lapic_id(0).ok_or(errno::EIO)?).map_err(|_| errno::EIO)?;
         let session = Arc::new(Session {
             group,
@@ -1079,6 +1409,27 @@ struct Shadow {
     probe: Option<ShadowProbe>,
 }
 
+/// Start a session with zeroed shadow pages in table-first order.
+///
+/// # Safety
+/// A reused run must cover the same rounded spans and be exclusively
+/// owned, with no remaining translations from an earlier session.
+unsafe fn prepare_shadow(cap: msix::Capability, previous: Option<PhysFrame>) -> Result<Shadow, u32> {
+    let len = abi::shadow_regions(cap).iter().map(|r| r.2).sum::<u64>();
+    let frame = match previous {
+        Some(frame) => frame,
+        None => mm::frame::alloc_contiguous((len / abi::PAGE) as usize, 1).ok_or(errno::ENOMEM)?,
+    };
+    // SAFETY: fresh allocator RAM or the caller's exclusive run, both
+    // contiguous and covered by the direct map for all len bytes.
+    unsafe { mm::phys_to_virt(frame.start()).as_mut_ptr::<u8>().write_bytes(0, len as usize) };
+    Ok(Shadow {
+        frame: SpinLock::new(frame),
+        #[cfg(feature = "ktest")]
+        probe: None,
+    })
+}
+
 struct Session {
     group: usize,
     hw: Hardware<'static>,
@@ -1113,7 +1464,7 @@ crate::ktest!(
             return Err("test requires idle group");
         }
         let (d, mut e) = fake_config();
-        let hw = Hardware::inspect(&d, &mut e).map_err(|_| "inspect")?;
+        let hw = Hardware::inspect(&d, test_model(&d), &mut e).1.map_err(|_| "inspect")?;
         let table = Table {
             hw: &hw,
             messages: &[msix::Message::fixed(0, 64); VECTORS],
@@ -1273,6 +1624,9 @@ impl Device {
     pub fn bars(&self) -> &[Option<Bar>; 6] {
         &self.0.hw.info.bars
     }
+    pub fn layout(&self) -> Layout {
+        self.0.hw.model.layout
+    }
     pub fn irq_count(&self, index: u32) -> Result<u32, u32> {
         let hw = self.0.hw;
         abi::irq_count(index, hw.interrupts.msi().is_some(), hw.msix.table_size()).ok_or(errno::EINVAL)
@@ -1311,14 +1665,9 @@ impl Device {
         }
         result
     }
-    /// Resolve a validated BAR page, substituting RAM for the entire
-    /// page of every table and pending-bit entry.
+    /// Page lookup repeats admission even for an already registered object.
     pub fn page(&self, pos: u64) -> Option<(PhysFrame, bool)> {
-        let (bar, off) = abi::Region::access(self.bars(), pos, abi::PAGE, true)?;
-        let shadow =
-            abi::shadow_offset(self.0.hw.msix, bar, off).map(|delta| self.0.shadow.frame.lock().as_u64() + delta);
-        let Some(Bar::Memory { phys, .. }) = self.bars()[bar as usize] else { return None };
-        Some((PhysFrame::from_u64(shadow.unwrap_or(phys + off))?, shadow.is_some()))
+        self.0.hw.page(&self.0.shadow, pos)
     }
     pub fn transfer(
         &self,
@@ -1328,7 +1677,8 @@ impl Device {
         copy_out: impl FnOnce(&[u8]) -> Result<(), u32>,
     ) -> Result<(), u32> {
         let len = bytes.len() as u64;
-        let (index, off) = abi::Region::access(self.bars(), pos, len, false).ok_or(errno::EINVAL)?;
+        let (index, off) =
+            abi::Region::access(self.bars(), self.layout(), pos, len, false).map_err(|_| errno::EINVAL)?;
         let addr = self.0.hw.info.addr;
         if index == abi::CONFIG {
             // Serialize config accesses through copyout. A fault even on the
@@ -1360,35 +1710,89 @@ impl Device {
             self.0.irq.lock().filter = filter;
             return Ok(());
         }
-        self.0.hw.transfer_bar(&self.0.shadow, index, off, bytes, write)?;
+        BarWindow::claimed(self, index).transfer_bar(&self.0.shadow, off, bytes, write)?;
         if write { Ok(()) } else { copy_out(bytes) }
     }
 }
 
 impl Hardware<'_> {
-    fn transfer_bar(&self, shadow: &Shadow, index: u32, off: u64, bytes: &mut [u8], write: bool) -> Result<(), u32> {
-        let addr = self.info.addr;
+    fn page(&self, shadow: &Shadow, pos: u64) -> Option<(PhysFrame, bool)> {
+        let bars = &self.info.bars;
+        let (bar, off) = abi::Region::access(bars, self.model.layout, pos, abi::PAGE, true).ok()?;
+        let Some(Bar::Memory { phys, .. }) = bars[bar as usize] else { return None };
+        match abi::bar_page(self.model.layout, self.msix, bar, off)? {
+            abi::BarTarget::Shadow(delta) => Some((PhysFrame::from_u64(shadow.frame.lock().as_u64() + delta)?, true)),
+            abi::BarTarget::Hardware => Some((PhysFrame::from_u64(phys.checked_add(off)?)?, false)),
+        }
+    }
+}
+
+/// A transfer borrows a live claim or exclusive, naturally aligned test RAM.
+struct BarWindow<'a> {
+    hw: &'a Hardware<'a>,
+    index: u32,
+    #[cfg(feature = "ktest")]
+    ram: Option<&'a mut [u64]>,
+}
+
+impl<'a> BarWindow<'a> {
+    fn claimed(device: &'a Device, index: u32) -> Self {
+        Self {
+            hw: &device.0.hw,
+            index,
+            #[cfg(feature = "ktest")]
+            ram: None,
+        }
+    }
+
+    #[cfg(feature = "ktest")]
+    fn ram(hw: &'a Hardware<'a>, index: u32, ram: &'a mut [u64]) -> Self {
+        Self { hw, index, ram: Some(ram) }
+    }
+
+    fn hardware(&mut self, off: u64, len: u64) -> Result<*mut u8, u32> {
+        #[cfg(feature = "ktest")]
+        if let Some(ram) = &mut self.ram {
+            if off + len > core::mem::size_of_val(*ram) as u64 {
+                return Err(errno::EIO);
+            }
+            return Ok(ram.as_mut_ptr().cast::<u8>().wrapping_add(off as usize));
+        }
+        let bar = mapped_bar(self.hw.info.addr, self.index as usize).map_err(|_| errno::EIO)?;
+        let at = bar.virt_of(bar.phys().as_u64() + off, len).ok_or(errno::EIO)?;
+        Ok(at.as_mut_ptr())
+    }
+
+    fn transfer_bar(mut self, shadow: &Shadow, off: u64, bytes: &mut [u8], write: bool) -> Result<(), u32> {
         let len = bytes.len() as u64;
+        let Some(Some(Bar::Memory { size, .. })) = self.hw.info.bars.get(self.index as usize) else {
+            return Err(errno::EINVAL);
+        };
+        let target = abi::bar_access(self.hw.model.layout, self.hw.msix, self.index, *size, off, len)
+            .map_err(|_| errno::EINVAL)?;
         // As for shared page-cache RAM, serialize all kernel accesses.
         // Ring-3 loads and stores through a mapping remain ordinary memory.
         let frame;
-        let at = if let Some(delta) = abi::shadow_offset(self.msix, index, off) {
+        let at = if let abi::BarTarget::Shadow(delta) = target {
             frame = shadow.frame.lock();
             let phys = frame.as_u64() + delta;
             #[cfg(feature = "ktest")]
             if write && let Some(probe) = &shadow.probe {
                 probe.park_writer(&shadow.frame);
             }
-            mm::phys_to_virt(lumen_mm::PhysAddr::new(phys).ok_or(errno::EIO)?)
+            mm::phys_to_virt(lumen_mm::PhysAddr::new(phys).ok_or(errno::EIO)?).as_mut_ptr::<u8>()
         } else {
-            let bar = mapped_bar(addr, index as usize).map_err(|_| errno::EIO)?;
-            bar.virt_of(bar.phys().as_u64() + off, len).ok_or(errno::EIO)?
+            self.hardware(off, len)?
         };
         macro_rules! access {
             ($t:ty) => {{
-                let ptr = at.as_mut_ptr::<$t>();
-                // SAFETY: Region::access checked width, alignment and extent.
-                // Both the UC mapping and dedicated shadow live for the claim.
+                let ptr = at.cast::<$t>();
+                // SAFETY: bar_access checked width, alignment and the full
+                // interval. The locked shadow covers rounded dedicated pages
+                // or exact mixed table/PBA bytes. Mixed BARs cannot be mapped
+                // by users, and only live windows reach UC on protected pages.
+                // The claim or exclusive aligned RAM borrow lasts through
+                // this single access. Both mappings are bounds checked.
                 unsafe {
                     if write {
                         ptr.write_volatile(<$t>::from_le_bytes(bytes.try_into().unwrap()));
@@ -1433,10 +1837,102 @@ impl ShadowProbe {
 }
 
 crate::ktest!(
+    fn mixed_msix_io() {
+        use crate::{kassert, kassert_eq};
+        use abi::BarTarget::{Hardware, Shadow};
+
+        let (d, mut e) = ax211_config();
+        let hw = self::Hardware::inspect(&d, test_model(&d), &mut e).1.map_err(|_| "inspect")?;
+        let mut ram = alloc::vec![0xa5a5_a5a5_a5a5_a5a5u64; 0x4000 / 8];
+        let mut expected_bar = alloc::vec![0xa5u8; 0x4000];
+        let mut expected_shadow = alloc::vec![0u8; 8192];
+        // SAFETY: there is no previous run. This test owns the two frames
+        // until the final check and never installs any translations.
+        let shadow = unsafe { prepare_shadow(hw.msix, None) }.map_err(|_| "shadow")?;
+        let first = *shadow.frame.lock();
+        let ptr = mm::phys_to_virt(first.start()).as_mut_ptr::<u8>();
+        let check = |ram: &[u64], expected_bar: &[u8], expected_shadow: &[u8]| {
+            // SAFETY: both buffers belong to this test and no transfer
+            // runs while these short-lived views are borrowed.
+            let (bar, bytes) = unsafe {
+                (
+                    core::slice::from_raw_parts(ram.as_ptr().cast::<u8>(), core::mem::size_of_val(ram)),
+                    core::slice::from_raw_parts(ptr, 8192),
+                )
+            };
+            kassert!(bar == expected_bar);
+            kassert!(bytes == expected_shadow);
+            Ok(())
+        };
+        let result = (|| {
+            check(&ram, &expected_bar, &expected_shadow)?;
+            for off in [0, 4096, 8192, 12288] {
+                kassert_eq!(hw.page(&shadow, off), None);
+            }
+            for (off, len, target) in [
+                (0, 8, Some(Hardware)),
+                (0x1ffc, 4, Some(Hardware)),
+                (0x2000, 8, Some(Shadow(0))),
+                (0x2080, 2, Some(Shadow(0x80))),
+                (0x20f8, 8, Some(Shadow(0xf8))),
+                (0x3000, 8, Some(Shadow(4096))),
+                (0x2810, 4, Some(Hardware)),
+                (0x2881, 1, Some(Hardware)),
+                (0x28be, 1, Some(Hardware)),
+                (0x2100, 4, None),
+                (0x27fc, 4, None),
+                (0x28c0, 4, None),
+                (0x2ff8, 8, None),
+                (0x3008, 8, None),
+                (0x3ff8, 8, None),
+                (0x20ff, 2, None),
+                (0x28bc, 8, None),
+                (0x3004, 8, None),
+            ] {
+                let value = 0x1234_5678_9abc_def0u64.to_le_bytes();
+                let mut write = value;
+                let expected = target.ok_or(errno::EINVAL).map(|_| ());
+                kassert_eq!(
+                    BarWindow::ram(&hw, 0, &mut ram).transfer_bar(&shadow, off, &mut write[..len], true),
+                    expected
+                );
+                match target {
+                    Some(Hardware) => expected_bar[off as usize..][..len].copy_from_slice(&value[..len]),
+                    Some(Shadow(delta)) => expected_shadow[delta as usize..][..len].copy_from_slice(&value[..len]),
+                    None => {}
+                }
+                check(&ram, &expected_bar, &expected_shadow)?;
+                let mut read = [0x55; 8];
+                kassert_eq!(
+                    BarWindow::ram(&hw, 0, &mut ram).transfer_bar(&shadow, off, &mut read[..len], false),
+                    expected
+                );
+                kassert_eq!(&read[..len], if target.is_some() { &value[..len] } else { &[0x55; 8][..len] });
+                check(&ram, &expected_bar, &expected_shadow)?;
+            }
+            // SAFETY: no outstanding access or mapping. Dirty both pages,
+            // including padding, then reuse this exact run for the same cap.
+            let reused = unsafe {
+                ptr.write_bytes(0xcc, 8192);
+                prepare_shadow(hw.msix, Some(first))
+            }
+            .map_err(|_| "reuse")?;
+            kassert_eq!(*reused.frame.lock(), first);
+            expected_shadow.fill(0);
+            check(&ram, &expected_bar, &expected_shadow)
+        })();
+        // SAFETY: this private run was never mapped or handed to a device
+        // and every borrowed window and RAM view is gone.
+        unsafe { mm::frame::free_contiguous(first, 2) }.map_err(|_| "free shadow")?;
+        result
+    }
+);
+
+crate::ktest!(
     fn msix_shadow_read_waits_for_write() {
         use crate::{kassert, kassert_eq};
         let (d, mut e) = fake_config();
-        let hw = Hardware::inspect(&d, &mut e).map_err(|_| "inspect")?;
+        let hw = Hardware::inspect(&d, test_model(&d), &mut e).1.map_err(|_| "inspect")?;
         let (bar, off, _) = abi::shadow_regions(hw.msix)[0];
         let bar = u32::from(bar);
         let page = DmaRun::cpu_alloc(1).map_err(|_| "shadow page")?;
@@ -1456,10 +1952,10 @@ crate::ktest!(
                 while !probe.parked.load(Ordering::Acquire) {
                     core::hint::spin_loop();
                 }
-                read = Some(hw.transfer_bar(&shadow, bar, off, &mut bytes, false));
+                read = Some(BarWindow::ram(&hw, bar, &mut []).transfer_bar(&shadow, off, &mut bytes, false));
                 probe.read_done.store(true, Ordering::Release);
             })?;
-            let result = hw.transfer_bar(&shadow, bar, off, &mut value, true);
+            let result = BarWindow::ram(&hw, bar, &mut []).transfer_bar(&shadow, off, &mut value, true);
             // If the write skipped the hook, still join the reader and fail
             // the exclusion assertion instead of leaving the reader spinning.
             probe.parked.store(true, Ordering::Release);

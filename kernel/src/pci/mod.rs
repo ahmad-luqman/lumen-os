@@ -697,17 +697,29 @@ pub fn claim(addr: PciAddr, driver: &'static str) -> Result<DeviceResources, Cla
 
 /// Only read-only policy refusal leaves the slot free. After the first
 /// write (Bus Master off), every failure keeps the passthrough binding.
-fn claim_passthrough(group: usize, info: &'static DeviceInfo) -> Result<(), &'static str> {
-    let prepared = with_slot(info.addr, |slot| {
+fn claim_passthrough(
+    group: usize,
+    info: &'static DeviceInfo,
+    model: &'static lumen_vfio::Model,
+) -> (passthrough::Snapshot, Result<(), lumen_vfio::InspectionError>) {
+    use lumen_vfio::InspectionError::{Quarantined, Refused};
+    let refused = |why| (passthrough::Snapshot::enumerated(info), Err(why));
+    let (snapshot, prepared) = with_slot(info.addr, |slot| {
         if !matches!(slot.state, SlotState::Free { .. }) || slot.dma_stopped {
-            return Err("already claimed");
+            return refused("already claimed");
         }
-        let result = with_ecam(|e| passthrough::Hardware::prepare(info, e, passthrough::clear_master));
+        let result = with_ecam(|e| passthrough::Hardware::prepare(info, model, e, passthrough::clear_master));
         passthrough::reserve(group, &mut slot.state, result)
     })
-    .ok_or("no such function")??;
-    passthrough::claim(group, info, prepared);
-    Ok(())
+    .unwrap_or_else(|| refused("no such function"));
+    let result = match prepared {
+        Err(why) => Err(Refused(why)),
+        Ok(owned) => match passthrough::claim(group, info, owned) {
+            lumen_vfio::Release::Free => Ok(()),
+            lumen_vfio::Release::Quarantined(why) => Err(Quarantined(why)),
+        },
+    };
+    (snapshot, result)
 }
 
 /// How a driver's probe of the function it claimed went.

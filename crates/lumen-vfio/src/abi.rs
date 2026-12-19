@@ -1,5 +1,5 @@
 //! Linux VFIO no-IOMMU wire values and validated PCI region layout.
-use crate::{VECTORS, irq};
+use crate::{Layout, VECTORS, irq};
 use lumen_pci::{Bar, msix::Capability};
 
 pub const API_VERSION: u32 = 0x3b64;
@@ -48,12 +48,20 @@ pub struct Region {
     pub size: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessError {
+    Invalid,
+    Unmappable,
+}
+
 impl Region {
     /// Passthrough requires ECAM at claim time.
-    pub fn new(index: u32, bars: &[Option<Bar>; 6]) -> Option<Self> {
+    pub fn new(index: u32, bars: &[Option<Bar>; 6], layout: Layout) -> Option<Self> {
         let (size, flags) = match index {
             0..=5 => match bars[index as usize] {
-                Some(Bar::Memory { size, .. }) => (size, READ_WRITE | if size >= PAGE { MMAP } else { 0 }),
+                Some(Bar::Memory { size, .. }) => {
+                    (size, READ_WRITE | if size >= PAGE && !layout.mixed_bar(index) { MMAP } else { 0 })
+                }
                 _ => (0, 0),
             },
             6 => (0, 0),
@@ -68,22 +76,36 @@ impl Region {
     }
 
     /// Decode without permitting a transfer to spill into another region.
-    pub fn access(bars: &[Option<Bar>; 6], pos: u64, len: u64, map: bool) -> Option<(u32, u64)> {
+    pub fn access(
+        bars: &[Option<Bar>; 6],
+        layout: Layout,
+        pos: u64,
+        len: u64,
+        map: bool,
+    ) -> Result<(u32, u64), AccessError> {
+        use AccessError::*;
         let index = (pos >> SHIFT) as u32;
-        let region = Self::new(index, bars)?;
+        let region = Self::new(index, bars, layout).ok_or(Invalid)?;
         let off = pos & ((1 << SHIFT) - 1);
-        if len == 0 || off.checked_add(len)? > region.size || len > (1 << SHIFT) - off {
-            return None;
+        if len == 0 || len > (1 << SHIFT) - off || off + len > region.size {
+            return Err(Invalid);
         }
         if map {
-            if region.flags & MMAP == 0 || !off.is_multiple_of(PAGE) {
-                return None;
+            if index > 5 || region.size < PAGE || !off.is_multiple_of(PAGE) {
+                return Err(Invalid);
             }
-        } else if index != CONFIG && (!matches!(len, 1 | 2 | 4 | 8) || !off.is_multiple_of(len)) {
-            return None;
+            if layout.mixed_bar(index) {
+                return Err(Unmappable);
+            }
+        } else if index != CONFIG && !valid_mmio(off, len) {
+            return Err(Invalid);
         }
-        Some((index, off))
+        Ok((index, off))
     }
+}
+
+fn valid_mmio(off: u64, len: u64) -> bool {
+    matches!(len, 1 | 2 | 4 | 8) && off.is_multiple_of(len)
 }
 
 /// (BAR, byte offset, full page span) in shadow allocation order.
@@ -91,22 +113,68 @@ pub fn shadow_regions(cap: Capability) -> [(u8, u64, u64); 2] {
     cap.regions().map(|(bar, off, len)| (bar, off, len.next_multiple_of(PAGE)))
 }
 
-/// The table and PBA each occupy whole private pages, including padding
-/// and real entries beyond the guest's vector count. Table pages come first.
-pub fn shadow_offset(cap: Capability, bar: u32, off: u64) -> Option<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarTarget {
+    Hardware,
+    Shadow(u64),
+}
+
+/// Resolve one transfer within a claimed memory BAR. A transfer can never
+/// span two targets, even if both would ultimately address hardware.
+pub fn bar_access(
+    layout: Layout,
+    cap: Capability,
+    bar: u32,
+    size: u64,
+    off: u64,
+    len: u64,
+) -> Result<BarTarget, AccessError> {
+    let end = off.checked_add(len).ok_or(AccessError::Invalid)?;
+    if bar > 5 || end > size || !valid_mmio(off, len) {
+        return Err(AccessError::Invalid);
+    }
+    classify(layout, cap, bar, off, end)
+}
+
+/// Resolve a page within an admitted BAR. Mixed BARs have no user pages,
+/// including pages outside the table and PBA.
+pub fn bar_page(layout: Layout, cap: Capability, bar: u32, off: u64) -> Option<BarTarget> {
+    if bar > 5 || !off.is_multiple_of(PAGE) || layout.mixed_bar(bar) {
+        return None;
+    }
+    classify(layout, cap, bar, off, off.checked_add(PAGE)?).ok()
+}
+
+/// Classify a nonempty byte interval independently of MMIO alignment.
+/// The real table size includes entries hidden by the config filter.
+fn classify(layout: Layout, cap: Capability, bar: u32, off: u64, end: u64) -> Result<BarTarget, AccessError> {
     let mut base = 0;
-    for (bir, start, span) in shadow_regions(cap) {
-        if bar == u32::from(bir) && (start..start + span).contains(&off) {
-            return Some(base + (off - start));
+    for (bir, start, bytes) in cap.regions() {
+        let span = bytes.next_multiple_of(PAGE);
+        let limit = start + span;
+        if bar == u32::from(bir) && off < limit && end > start {
+            if off < start || end > limit {
+                return Err(AccessError::Invalid);
+            }
+            if let Layout::Mixed { live, .. } = layout
+                && end > start + bytes
+            {
+                if off >= start + bytes && live.iter().any(|&(lo, hi)| lo <= off && end <= hi) {
+                    return Ok(BarTarget::Hardware);
+                }
+                return Err(AccessError::Invalid);
+            }
+            return Ok(BarTarget::Shadow(base + off - start));
         }
         base += span;
     }
-    None
+    Ok(BarTarget::Hardware)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Layout::Dedicated;
     #[test]
     fn pci_info_and_region_wire_layout() {
         let mut bars = [None; 6];
@@ -124,10 +192,13 @@ mod tests {
             (6, 0, 0, 0),
             (7, 3, 4096, 0),
         ] {
-            assert_eq!(Region::new(index, &bars).unwrap().words(48), [48, flags, index, 0, lo, hi, 0, index * 256]);
+            assert_eq!(
+                Region::new(index, &bars, Dedicated).unwrap().words(48),
+                [48, flags, index, 0, lo, hi, 0, index * 256]
+            );
         }
-        assert!(Region::new(8, &bars).is_none());
-        assert!(Region::new(u32::MAX, &bars).is_none());
+        assert!(Region::new(8, &bars, Dedicated).is_none());
+        assert!(Region::new(u32::MAX, &bars, Dedicated).is_none());
         for (i, n) in [0, 1, 8, 0, 0].into_iter().enumerate() {
             let i = i as u32;
             assert_eq!(irq_info(16, i, true, 65), Some([16, if n == 0 { 0 } else { 9 }, i, n]));
@@ -142,9 +213,9 @@ mod tests {
         let mut bars = [None; 6];
         for size in [256, 4096] {
             bars[0] = Some(Bar::Memory { size, phys: 4096, is_64: false, prefetchable: false });
-            assert_eq!(Region::access(&bars, 0, size, true).is_some(), size == 4096);
+            assert_eq!(Region::access(&bars, Dedicated, 0, size, true).is_ok(), size == 4096);
             for width in [1, 2, 4, 8] {
-                assert_eq!(Region::access(&bars, size - width, width, false), Some((0, size - width)));
+                assert_eq!(Region::access(&bars, Dedicated, size - width, width, false), Ok((0, size - width)));
             }
             for (off, len, map) in [
                 (1, 2, false),
@@ -157,21 +228,21 @@ mod tests {
                 (0, u64::MAX, true),
                 (u64::MAX, 1, false),
             ] {
-                assert!(Region::access(&bars, off, len, map).is_none());
+                assert!(Region::access(&bars, Dedicated, off, len, map).is_err());
             }
         }
-        assert_eq!(Region::access(&bars, PAGE, PAGE, true), None);
-        assert_eq!(Region::access(&bars, PAGE, u64::MAX, true), None);
+        assert_eq!(Region::access(&bars, Dedicated, PAGE, PAGE, true), Err(AccessError::Invalid));
+        assert_eq!(Region::access(&bars, Dedicated, PAGE, u64::MAX, true), Err(AccessError::Invalid));
         bars[2] = Some(Bar::Memory { size: 8192, phys: 8192, is_64: false, prefetchable: false });
         for (len, map) in [(PAGE, true), (4, false)] {
-            assert_eq!(Region::access(&bars, (2 << 40) + 4096, len, map), Some((2, 4096)));
+            assert_eq!(Region::access(&bars, Dedicated, (2 << 40) + 4096, len, map), Ok((2, 4096)));
         }
         let boundary = 1 << 40;
         bars[0] = Some(Bar::Memory { size: boundary * 2, phys: 0, is_64: true, prefetchable: false });
-        assert_eq!(Region::access(&bars, boundary - PAGE, PAGE, true), Some((0, boundary - PAGE)));
-        assert_eq!(Region::access(&bars, boundary - PAGE, PAGE + 1, true), None);
-        assert_eq!(Region::access(&bars, (7 << 40) + 1, 4095, false), Some((7, 1)));
-        assert!(Region::access(&bars, 7 << 40, 4096, true).is_none());
+        assert_eq!(Region::access(&bars, Dedicated, boundary - PAGE, PAGE, true), Ok((0, boundary - PAGE)));
+        assert_eq!(Region::access(&bars, Dedicated, boundary - PAGE, PAGE + 1, true), Err(AccessError::Invalid));
+        assert_eq!(Region::access(&bars, Dedicated, (7 << 40) + 1, 4095, false), Ok((7, 1)));
+        assert!(Region::access(&bars, Dedicated, 7 << 40, 4096, true).is_err());
     }
 
     #[test]
@@ -186,6 +257,13 @@ mod tests {
         let exact = Capability { control: 255, ..c };
         assert_eq!(shadow_regions(exact), [(0, 4096, 4096), (2, 4096, 4096)]);
         assert_eq!(shadow_regions(c), [(0, 4096, 8192), (2, 4096, 4096)]);
+        let shadow_offset = |cap, bar, off| match classify(Dedicated, cap, bar, off, off + 1).unwrap() {
+            BarTarget::Hardware => None,
+            BarTarget::Shadow(delta) => Some(delta),
+        };
+        assert_eq!(bar_page(Dedicated, c, 0, 8192), Some(BarTarget::Shadow(PAGE)));
+        assert_eq!(bar_page(Dedicated, c, 2, PAGE), Some(BarTarget::Shadow(2 * PAGE)));
+        assert_eq!(bar_page(Dedicated, c, 1, PAGE), Some(BarTarget::Hardware));
         assert_eq!(shadow_offset(exact, 0, 8192), None);
         assert_eq!(shadow_offset(exact, 2, 4096), Some(4096));
         for (bar, off, expected) in [
@@ -200,5 +278,50 @@ mod tests {
         ] {
             assert_eq!(shadow_offset(c, bar, off), expected);
         }
+    }
+
+    #[test]
+    fn mixed_msix_ranges() {
+        use AccessError::Invalid;
+        use BarTarget::{Hardware, Shadow};
+        use lumen_pci::msix::Location;
+
+        let layout = crate::Selection::parse(0, "0000:00:14.3@8086:7a70").unwrap().model().unwrap().layout;
+        let cap = Capability {
+            offset: 0x50,
+            control: 15,
+            table: Location { bir: 0, offset: 0x2000 },
+            pba: Location { bir: 0, offset: 0x3000 },
+        };
+        assert_eq!(shadow_regions(cap), [(0, 0x2000, PAGE), (0, 0x3000, PAGE)]);
+        for off in [0, PAGE, 2 * PAGE, 3 * PAGE] {
+            assert_eq!(bar_page(layout, cap, 0, off), None);
+            assert_eq!(bar_page(layout, cap, 2, off), Some(Hardware));
+        }
+        let access = |bar, off, len| bar_access(layout, cap, bar, 0x4000, off, len);
+        for off in 0..0x4000 {
+            let expected = match off {
+                0..0x2000 | 0x2800..0x28c0 => Ok(Hardware),
+                0x2000..0x2100 => Ok(Shadow(off - 0x2000)),
+                0x3000..0x3008 => Ok(Shadow(PAGE + off - 0x3000)),
+                _ => Err(Invalid),
+            };
+            assert_eq!(access(0, off, 1), expected, "{off:#x}");
+            assert_eq!(access(2, off, 1), Ok(Hardware));
+        }
+        for edge in [0x2000, 0x2100, 0x2800, 0x28c0, 0x3000, 0x3008, 0x4000] {
+            assert_eq!(classify(layout, cap, 0, edge - 1, edge + 1), Err(Invalid));
+        }
+        for width in [1, 2, 4, 8] {
+            assert_eq!(access(0, 0x2100 - width, width), Ok(Shadow(256 - width)));
+            assert_eq!(access(0, 0x3008 - width, width), Ok(Shadow(PAGE + 8 - width)));
+            assert_eq!(access(0, 0x28c0 - width, width), Ok(Hardware));
+        }
+        for (off, len) in
+            [(0, 0), (0x2800, 3), (0x2800, 16), (0x2001, 4), (0x2801, 2), (0x4000, 1), (u64::MAX, 1), (8, u64::MAX)]
+        {
+            assert_eq!(access(0, off, len), Err(Invalid));
+        }
+        assert_eq!(access(6, 0, 1), Err(Invalid));
     }
 }

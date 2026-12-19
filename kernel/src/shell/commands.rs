@@ -297,7 +297,7 @@ pub static COMMANDS: Table<Run> = Table(&[
             if !args.is_empty() {
                 return ctx.fail("usage: passthrough");
             }
-            let _ = crate::pci::passthrough::report(ctx.out);
+            let _ = crate::pci::passthrough::shell_report(ctx.out);
         },
     },
     Command {

@@ -3322,6 +3322,24 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `kernel/src/pci/msix.rs` tests counting unmasked entries 8 and 9 beyond
   the eight vectors visible to the guest.
 
+### Mixed MSI-X pages (#755, WF1)
+
+- `crates/lumen-vfio/src/lib.rs` owns the provisional AX211 model in
+  `VALIDATED` and checks its identity, single BAR and real MSI-X layout.
+  NVMe and igb keep dedicated pages. `abi.rs` owns region flags, mapping
+  errors and `bar_access` for exact shadow extents and live CSR windows.
+  `crates/lumen-pci/src/msix.rs` decodes BIRs, offsets and real lengths.
+- `kernel/src/pci/mod.rs` returns the inspection snapshot from
+  `claim_passthrough`. In `pci/passthrough.rs`, `Hardware::prepare` checks
+  identity and layout across DMA stop. After the PCI locks drop, `select`
+  saves mixed results in `INSPECTED` and warns on refusal. Only
+  `shell/commands.rs` calls `shell_report` for the A0 prefix.
+- `prepare_shadow` clears the claim's frames each session. `BarWindow`
+  routes positional I/O to the locked shadow or a single volatile access.
+  `vfs/vfio.rs` checks `admit_bar_map` before registration and
+  `Hardware::page` repeats the mixed BAR refusal at lookup.
+  `tests/features/dev.toml` lists the WF1 exits.
+
 ### VFIO no-IOMMU descriptions and interrupts (#735, X3b)
 
 - `crates/lumen-vfio/src/abi.rs` owns the fixed ioctl prefixes, PCI region

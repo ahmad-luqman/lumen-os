@@ -47,7 +47,9 @@ pub struct Location {
 }
 
 impl Location {
-    fn from_dword(dword: u32) -> Location {
+    /// Decode even reserved BIRs for diagnostics. Callers must validate
+    /// the BAR index before using it.
+    pub fn from_dword(dword: u32) -> Location {
         Location { bir: (dword & 7) as u8, offset: dword & !7 }
     }
 }

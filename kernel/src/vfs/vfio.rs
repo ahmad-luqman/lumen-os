@@ -16,6 +16,7 @@ use core::sync::atomic::Ordering;
 use lumen_cred::{CAP_SYS_RAWIO, Creds};
 use lumen_mm::{PhysFrame, paging::Cache};
 use lumen_vfio::{
+    Layout,
     abi::*,
     irq::{self, Request, SetIrqs},
 };
@@ -132,9 +133,12 @@ unsafe impl DeviceObject for Lease {
     }
 }
 
-// SAFETY: the PCI claim owns all BAR and shadow frames permanently. Access
-// excludes I/O, absent and sub-page BARs. Both aliases and positional I/O
-// use the same substitution for every byte of every table and PBA page.
+// SAFETY: the claim owns the UC BARs and WB shadow frames permanently.
+// Each VMA holds the session through shootdown. Only full memory pages
+// with no conflicting aliases are returned. Dedicated table and PBA pages
+// use the same shadow as positional I/O, including padding. Mixed BARs
+// are excluded at admission and lookup, so only positional I/O can reach
+// their exact shadow extents and live register windows.
 unsafe impl DeviceObject for Device {
     fn kind(&self) -> DeviceKind {
         DeviceKind::Bar
@@ -290,7 +294,7 @@ impl File {
     pub fn transfer(&self, off: u64, ptr: u64, len: u64, write: bool) -> Result<u64, u32> {
         check()?;
         let Object::Device(device) = &self.0 else { return Err(errno::EINVAL) };
-        Region::access(device.bars(), off, len, false).ok_or(errno::EINVAL)?;
+        Region::access(device.bars(), device.layout(), off, len, false).map_err(|_| errno::EINVAL)?;
         if !crate::user::user_range_valid(ptr, len as usize) {
             return Err(errno::EFAULT);
         }
@@ -327,11 +331,7 @@ impl File {
             }
             Object::Device(d) => {
                 let lock = crate::linux::syscall::bar_map_lock(flags)?;
-                if flags & u64::from(general::MAP_HUGETLB | general::MAP_GROWSDOWN) != 0
-                    || Region::access(d.bars(), off, len, true).is_none()
-                {
-                    return Err(errno::EINVAL);
-                }
+                admit_bar_map(d.bars(), d.layout(), off, len, flags)?;
                 (d.clone(), lock)
             }
             _ => return Err(errno::EINVAL),
@@ -350,6 +350,60 @@ impl File {
             .map_err(|e| e.to_errno())
     }
 }
+
+/// bar_map_lock checks shared-file flags and memlock policy first.
+fn admit_bar_map(
+    bars: &[Option<lumen_pci::Bar>; 6],
+    layout: Layout,
+    off: u64,
+    len: u64,
+    flags: u64,
+) -> Result<(), u32> {
+    if flags & u64::from(general::MAP_HUGETLB | general::MAP_GROWSDOWN) != 0 {
+        return Err(errno::EINVAL);
+    }
+    Region::access(bars, layout, off, len, true).map(|_| ()).map_err(|error| match error {
+        AccessError::Invalid => errno::EINVAL,
+        AccessError::Unmappable => errno::ENODEV,
+    })
+}
+
+crate::ktest!(
+    fn mixed_bar_mmap() {
+        use crate::kassert_eq;
+        use lumen_pci::Bar;
+        let layout = lumen_vfio::Selection::parse(0, "0000:00:14.3@8086:7a70")
+            .and_then(|key| key.model())
+            .ok_or("AX211")?
+            .layout;
+        let mut bars = [None; 6];
+        bars[0] = Some(Bar::Memory { phys: 0x10000, size: 0x4000, is_64: true, prefetchable: false });
+        let shared = u64::from(general::MAP_SHARED);
+        kassert_eq!(Region::new(0, &bars, layout).ok_or("region")?.words(32), [32, 3, 0, 0, 0x4000, 0, 0, 0]);
+        for (off, len) in [(0, 0x4000), (0, PAGE), (PAGE, PAGE), (2 * PAGE, PAGE), (3 * PAGE, PAGE)] {
+            kassert_eq!(admit_bar_map(&bars, layout, off, len, shared), Err(errno::ENODEV));
+            kassert_eq!(admit_bar_map(&bars, Layout::Dedicated, off, len, shared), Ok(()));
+        }
+        for (off, len) in [
+            (0, 0),
+            (1, PAGE),
+            (PAGE, 0x4000),
+            (0x4000, 1),
+            (0, u64::MAX),
+            (1 << SHIFT, PAGE),
+            (7 << SHIFT, PAGE),
+            (9 << SHIFT, PAGE),
+        ] {
+            kassert_eq!(admit_bar_map(&bars, layout, off, len, shared), Err(errno::EINVAL));
+        }
+        for flag in [general::MAP_GROWSDOWN, general::MAP_HUGETLB] {
+            kassert_eq!(admit_bar_map(&bars, layout, 0, PAGE, shared | u64::from(flag)), Err(errno::EINVAL));
+        }
+        bars[0] = Some(Bar::Memory { phys: 0x10000, size: 256, is_64: false, prefetchable: false });
+        kassert_eq!(admit_bar_map(&bars, layout, 0, 256, shared), Err(errno::EINVAL));
+        Ok(())
+    }
+);
 
 /// Copy only the fixed ABI prefix. Extensions stay untouched.
 fn header<const N: usize>(ptr: u64, request: Request) -> Result<[u32; N], u32> {
@@ -379,7 +433,7 @@ fn device_ioctl(device: &Device, cmd: u32, arg: u64) -> Result<u64, u32> {
         GET_INFO => get_info(arg),
         GET_REGION_INFO => {
             let [size, _, index, ..] = header::<8>(arg, Request::RegionInfo)?;
-            put(arg, Region::new(index, device.bars()).ok_or(errno::EINVAL)?.words(size))
+            put(arg, Region::new(index, device.bars(), device.layout()).ok_or(errno::EINVAL)?.words(size))
         }
         GET_IRQ_INFO => {
             let [size, _, index, _] = header(arg, Request::IrqInfo)?;
