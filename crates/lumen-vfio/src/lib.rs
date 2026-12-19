@@ -20,50 +20,60 @@ pub struct Model {
     pub layout: Layout,
 }
 
-/// Only a measured mixed layout may expose live registers on MSI-X pages.
+/// Only an exact identity and layout match for a mixed model permits
+/// forwarding live registers on MSI-X pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
+    /// The shadow covers whole MSI-X pages, including padding.
     Dedicated,
+    /// The shadow covers only the real table and PBA bytes.
     Mixed {
+        /// Subsystem vendor and device IDs.
         subsystem: (u16, u16),
+        /// PCI revision ID.
         revision: u8,
+        /// Index of the single memory BAR containing both MSI-X structures.
         bar: u8,
+        /// Size of that BAR in bytes.
         size: u64,
+        /// Page-aligned byte offset of the table within the BAR.
         table: u32,
+        /// Page-aligned byte offset of the pending bit array within the BAR.
         pba: u32,
+        /// Real table size, including entries hidden from the guest.
         entries: u16,
+        /// Sorted, disjoint, half-open `[lo, hi)` BAR byte ranges forwarded
+        /// to hardware on protected pages, outside the table and PBA bytes.
         live: &'static [(u64, u64)],
     },
 }
 
 impl Layout {
+    /// Whether this BAR shares MSI-X pages with live registers.
     pub fn mixed_bar(self, index: u32) -> bool {
         matches!(self, Self::Mixed { bar, .. } if u32::from(bar) == index)
     }
 }
+
+/// Provisional AX211 layout (#729, checklist A0). Probe e85cafa493 supplies
+/// the offsets. iwl-csr.h's CSR_MSIX_* include IVAR up to 0x28be.
+pub const AX211: Layout = Layout::Mixed {
+    subsystem: (0x8086, 0x0094),
+    revision: 0x11,
+    bar: 0,
+    size: 0x4000,
+    table: 0x2000,
+    pba: 0x3000,
+    entries: 16,
+    live: &[(0x2800, 0x28c0)],
+};
 
 /// The actual offsets, BAR numbers and extents still need checking.
 pub const VALIDATED: &[Model] = &[
     Model { id: NVME, classes: &[[1, 8, 2]], reliable_flr: true, layout: Layout::Dedicated },
     // QEMU 82576 uses BAR0 MMIO and dedicated table/PBA pages in BAR3.
     Model { id: (0x8086, 0x10c9), classes: &[[2, 0, 0]], reliable_flr: true, layout: Layout::Dedicated },
-    // Provisional AX211 (#729, checklist A0). The matching probe e85cafa493
-    // supplies the offsets. iwl-csr.h's CSR_MSIX_* include IVAR up to 0x28be.
-    Model {
-        id: (0x8086, 0x7a70),
-        classes: &[[2, 0x80, 0]],
-        reliable_flr: true,
-        layout: Layout::Mixed {
-            subsystem: (0x8086, 0x0094),
-            revision: 0x11,
-            bar: 0,
-            size: 0x4000,
-            table: 0x2000,
-            pba: 0x3000,
-            entries: 16,
-            live: &[(0x2800, 0x28c0)],
-        },
-    },
+    Model { id: (0x8086, 0x7a70), classes: &[[2, 0x80, 0]], reliable_flr: true, layout: AX211 },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,14 +190,16 @@ use InspectionError::{Quarantined, Refused};
 
 /// Compare both halves of each memory address and the port of each I/O
 /// BAR. A newly decoding slot would also invalidate the registry's ranges.
-pub fn check_snapshot(policy: Layout, layout: &[Option<Bar>; 6], words: &[u32; 6]) -> Result<(), InspectionError> {
+/// A readable mismatch refuses a mixed layout at preflight and quarantines
+/// a dedicated one. After DMA stop the caller quarantines either layout.
+pub fn check_snapshot(layout: Layout, bars: &[Option<Bar>; 6], words: &[u32; 6]) -> Result<(), InspectionError> {
     if words.contains(&u32::MAX) {
         return Err(Quarantined("unreadable BAR"));
     }
     let mut i = 0;
     while i < words.len() {
         let low = words[i];
-        let matches = match layout[i] {
+        let matches = match bars[i] {
             Some(Bar::Memory { phys, is_64, prefetchable, .. }) => {
                 let high = if is_64 {
                     i += 1;
@@ -203,9 +215,7 @@ pub fn check_snapshot(policy: Layout, layout: &[Option<Bar>; 6], words: &[u32; 6
             _ => return Err(Refused("invalid BAR")),
         };
         if !matches {
-            // A readable mixed-layout mismatch refuses preflight. After
-            // DMA stop the caller promotes every refusal to quarantine.
-            return Err(match policy {
+            return Err(match layout {
                 Layout::Mixed { .. } => Refused("BAR changed"),
                 Layout::Dedicated => Quarantined("BAR changed"),
             });
@@ -320,7 +330,8 @@ pub fn check_bars(
     Ok(())
 }
 
-/// PCIe Device Capabilities bit 28 advertises Function Level Reset.
+/// Require FLR (PCIe Device Capabilities bit 28), no active VFs and
+/// exclusive pages. A mixed layout also fixes both locations and the real count.
 pub fn check_capabilities(
     layout: Layout,
     header: u8,
@@ -329,7 +340,10 @@ pub fn check_capabilities(
     msix: msix::Capability,
     bars: &[Option<Bar>; 6],
 ) -> Result<msix::Capability, InspectionError> {
-    if header == u8::MAX || device_caps == u32::MAX {
+    if header == u8::MAX {
+        return Err(Quarantined("unreadable header"));
+    }
+    if device_caps == u32::MAX {
         return Err(Quarantined("unreadable PCIe capability"));
     }
     let no_vfs = no_vfs?;

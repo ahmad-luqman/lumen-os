@@ -47,8 +47,8 @@ pub struct Location {
 }
 
 impl Location {
-    /// Decode even reserved BIRs for diagnostics. Callers must validate
-    /// the BAR index before using it.
+    /// Decode without validating the BIR. Callers must reject reserved
+    /// indices 6 and 7 as [`Capability::read`] does, or match an expected location.
     pub fn from_dword(dword: u32) -> Location {
         Location { bir: (dword & 7) as u8, offset: dword & !7 }
     }

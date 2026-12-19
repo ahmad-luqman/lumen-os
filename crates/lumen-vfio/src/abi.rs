@@ -48,14 +48,18 @@ pub struct Region {
     pub size: u64,
 }
 
+/// Why VFIO region admission failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessError {
+    /// Invalid index, range, width or alignment, or an ineligible region (EINVAL).
     Invalid,
+    /// An otherwise valid mapping on a mixed BAR has no user pages (ENODEV).
     Unmappable,
 }
 
 impl Region {
-    /// Passthrough requires ECAM at claim time.
+    /// Region info advertises MMAP only for page-sized or larger memory
+    /// BARs that the layout allows users to map. Mixed BARs omit MMAP.
     pub fn new(index: u32, bars: &[Option<Bar>; 6], layout: Layout) -> Option<Self> {
         let (size, flags) = match index {
             0..=5 => match bars[index as usize] {
@@ -75,7 +79,9 @@ impl Region {
         [argsz, self.flags, self.index, 0, self.size as u32, (self.size >> 32) as u32, 0, self.index << (SHIFT - 32)]
     }
 
-    /// Decode without permitting a transfer to spill into another region.
+    /// Decode one in-bounds request without spilling into another region.
+    /// Mapping checks the BAR index, minimum size and page-aligned offset
+    /// before a missing MMAP flag can return [`AccessError::Unmappable`].
     pub fn access(
         bars: &[Option<Bar>; 6],
         layout: Layout,
@@ -94,7 +100,7 @@ impl Region {
             if index > 5 || region.size < PAGE || !off.is_multiple_of(PAGE) {
                 return Err(Invalid);
             }
-            if layout.mixed_bar(index) {
+            if region.flags & MMAP == 0 {
                 return Err(Unmappable);
             }
         } else if index != CONFIG && !valid_mmio(off, len) {
@@ -113,25 +119,22 @@ pub fn shadow_regions(cap: Capability) -> [(u8, u64, u64); 2] {
     cap.regions().map(|(bar, off, len)| (bar, off, len.next_multiple_of(PAGE)))
 }
 
+/// Destination of an entire BAR transfer or page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarTarget {
+    /// The device's registers at the requested BAR offset.
     Hardware,
+    /// Byte offset in the table-first shadow allocation.
     Shadow(u64),
 }
 
-/// Resolve one transfer within a claimed memory BAR. A transfer can never
-/// span two targets, even if both would ultimately address hardware.
-pub fn bar_access(
-    layout: Layout,
-    cap: Capability,
-    bar: u32,
-    size: u64,
-    off: u64,
-    len: u64,
-) -> Result<BarTarget, AccessError> {
-    let end = off.checked_add(len).ok_or(AccessError::Invalid)?;
+/// Resolve one transfer within a claimed memory BAR. Use the real `cap`
+/// validated by [`crate::check_capabilities`] for this `layout`. Invalid
+/// accesses, protected gaps and transfers crossing a boundary return `None`.
+pub fn bar_access(layout: Layout, cap: Capability, bar: u32, size: u64, off: u64, len: u64) -> Option<BarTarget> {
+    let end = off.checked_add(len)?;
     if bar > 5 || end > size || !valid_mmio(off, len) {
-        return Err(AccessError::Invalid);
+        return None;
     }
     classify(layout, cap, bar, off, end)
 }
@@ -142,33 +145,33 @@ pub fn bar_page(layout: Layout, cap: Capability, bar: u32, off: u64) -> Option<B
     if bar > 5 || !off.is_multiple_of(PAGE) || layout.mixed_bar(bar) {
         return None;
     }
-    classify(layout, cap, bar, off, off.checked_add(PAGE)?).ok()
+    classify(layout, cap, bar, off, off.checked_add(PAGE)?)
 }
 
 /// Classify a nonempty byte interval independently of MMIO alignment.
 /// The real table size includes entries hidden by the config filter.
-fn classify(layout: Layout, cap: Capability, bar: u32, off: u64, end: u64) -> Result<BarTarget, AccessError> {
+fn classify(layout: Layout, cap: Capability, bar: u32, off: u64, end: u64) -> Option<BarTarget> {
     let mut base = 0;
     for (bir, start, bytes) in cap.regions() {
         let span = bytes.next_multiple_of(PAGE);
         let limit = start + span;
         if bar == u32::from(bir) && off < limit && end > start {
             if off < start || end > limit {
-                return Err(AccessError::Invalid);
+                return None;
             }
             if let Layout::Mixed { live, .. } = layout
                 && end > start + bytes
             {
                 if off >= start + bytes && live.iter().any(|&(lo, hi)| lo <= off && end <= hi) {
-                    return Ok(BarTarget::Hardware);
+                    return Some(BarTarget::Hardware);
                 }
-                return Err(AccessError::Invalid);
+                return None;
             }
-            return Ok(BarTarget::Shadow(base + off - start));
+            return Some(BarTarget::Shadow(base + off - start));
         }
         base += span;
     }
-    Ok(BarTarget::Hardware)
+    Some(BarTarget::Hardware)
 }
 
 #[cfg(test)]
@@ -281,12 +284,47 @@ mod tests {
     }
 
     #[test]
+    fn validated_live_windows_avoid_msix_extents() {
+        use lumen_pci::msix::Location;
+
+        for model in crate::VALIDATED {
+            let Layout::Mixed { bar, size, table, pba, entries, live, .. } = model.layout else { continue };
+            let id = model.id;
+            assert!(bar <= 5 && size >= PAGE && size.is_power_of_two(), "{id:04x?}");
+            assert!((1..=2048).contains(&entries), "{id:04x?}");
+            let cap = Capability {
+                offset: 0,
+                control: entries - 1,
+                table: Location { bir: bar, offset: table },
+                pba: Location { bir: bar, offset: pba },
+            };
+            let pages = shadow_regions(cap).map(|(_, start, span)| start..start + span);
+            let extents = cap.regions().map(|(_, start, len)| start..start + len);
+            for (extent, page) in extents.iter().zip(&pages) {
+                assert!(page.start.is_multiple_of(PAGE) && page.end <= size, "{id:04x?}: {page:#x?}");
+                assert!(!extent.is_empty() && extent.end <= page.end, "{id:04x?}: {extent:#x?}");
+            }
+            assert!(pages[0].end <= pages[1].start || pages[1].end <= pages[0].start, "{id:04x?}");
+            assert!(!live.is_empty(), "{id:04x?}");
+            let mut previous_end = 0;
+            for &(lo, hi) in live {
+                assert!(previous_end <= lo && lo < hi && hi <= size, "{id:04x?}: {lo:#x}..{hi:#x}");
+                assert!(lo.is_multiple_of(8) && hi.is_multiple_of(8), "{id:04x?}: {lo:#x}..{hi:#x}");
+                assert!(
+                    extents.iter().zip(&pages).any(|(extent, page)| extent.end <= lo && hi <= page.end),
+                    "{id:04x?}: {lo:#x}..{hi:#x} outside protected page padding"
+                );
+                previous_end = hi;
+            }
+        }
+    }
+
+    #[test]
     fn mixed_msix_ranges() {
-        use AccessError::Invalid;
         use BarTarget::{Hardware, Shadow};
         use lumen_pci::msix::Location;
 
-        let layout = crate::Selection::parse(0, "0000:00:14.3@8086:7a70").unwrap().model().unwrap().layout;
+        let layout = crate::AX211;
         let cap = Capability {
             offset: 0x50,
             control: 15,
@@ -301,27 +339,33 @@ mod tests {
         let access = |bar, off, len| bar_access(layout, cap, bar, 0x4000, off, len);
         for off in 0..0x4000 {
             let expected = match off {
-                0..0x2000 | 0x2800..0x28c0 => Ok(Hardware),
-                0x2000..0x2100 => Ok(Shadow(off - 0x2000)),
-                0x3000..0x3008 => Ok(Shadow(PAGE + off - 0x3000)),
-                _ => Err(Invalid),
+                0..0x2000 | 0x2800..0x28c0 => Some(Hardware),
+                0x2000..0x2100 => Some(Shadow(off - 0x2000)),
+                0x3000..0x3008 => Some(Shadow(PAGE + off - 0x3000)),
+                _ => None,
             };
             assert_eq!(access(0, off, 1), expected, "{off:#x}");
-            assert_eq!(access(2, off, 1), Ok(Hardware));
+            assert_eq!(access(2, off, 1), Some(Hardware));
         }
         for edge in [0x2000, 0x2100, 0x2800, 0x28c0, 0x3000, 0x3008, 0x4000] {
-            assert_eq!(classify(layout, cap, 0, edge - 1, edge + 1), Err(Invalid));
+            assert_eq!(classify(layout, cap, 0, edge - 1, edge + 1), None);
         }
+        // Even a bad model cannot forward a transfer straddling the table end.
+        let mut overlap = layout;
+        let Layout::Mixed { live, .. } = &mut overlap else { unreachable!() };
+        *live = &[(0x20f0, 0x2110)];
+        assert_eq!(classify(overlap, cap, 0, 0x20f8, 0x2108), None);
+        assert_eq!(classify(overlap, cap, 0, 0x2100, 0x2108), Some(Hardware));
         for width in [1, 2, 4, 8] {
-            assert_eq!(access(0, 0x2100 - width, width), Ok(Shadow(256 - width)));
-            assert_eq!(access(0, 0x3008 - width, width), Ok(Shadow(PAGE + 8 - width)));
-            assert_eq!(access(0, 0x28c0 - width, width), Ok(Hardware));
+            assert_eq!(access(0, 0x2100 - width, width), Some(Shadow(256 - width)));
+            assert_eq!(access(0, 0x3008 - width, width), Some(Shadow(PAGE + 8 - width)));
+            assert_eq!(access(0, 0x28c0 - width, width), Some(Hardware));
         }
         for (off, len) in
             [(0, 0), (0x2800, 3), (0x2800, 16), (0x2001, 4), (0x2801, 2), (0x4000, 1), (u64::MAX, 1), (8, u64::MAX)]
         {
-            assert_eq!(access(0, off, len), Err(Invalid));
+            assert_eq!(access(0, off, len), None);
         }
-        assert_eq!(access(6, 0, 1), Err(Invalid));
+        assert_eq!(access(6, 0, 1), None);
     }
 }

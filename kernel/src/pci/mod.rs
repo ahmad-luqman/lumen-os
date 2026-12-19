@@ -701,25 +701,18 @@ fn claim_passthrough(
     group: usize,
     info: &'static DeviceInfo,
     model: &'static lumen_vfio::Model,
-) -> (passthrough::Snapshot, Result<(), lumen_vfio::InspectionError>) {
-    use lumen_vfio::InspectionError::{Quarantined, Refused};
+) -> (passthrough::Snapshot, Result<lumen_vfio::Release, &'static str>) {
     let refused = |why| (passthrough::Snapshot::enumerated(info), Err(why));
     let (snapshot, prepared) = with_slot(info.addr, |slot| {
         if !matches!(slot.state, SlotState::Free { .. }) || slot.dma_stopped {
             return refused("already claimed");
         }
-        let result = with_ecam(|e| passthrough::Hardware::prepare(info, model, e, passthrough::clear_master));
-        passthrough::reserve(group, &mut slot.state, result)
+        let (snapshot, result) =
+            with_ecam(|e| passthrough::Hardware::prepare(info, model, e, passthrough::clear_master));
+        (snapshot, passthrough::reserve(group, &mut slot.state, result))
     })
     .unwrap_or_else(|| refused("no such function"));
-    let result = match prepared {
-        Err(why) => Err(Refused(why)),
-        Ok(owned) => match passthrough::claim(group, info, owned) {
-            lumen_vfio::Release::Free => Ok(()),
-            lumen_vfio::Release::Quarantined(why) => Err(Quarantined(why)),
-        },
-    };
-    (snapshot, result)
+    (snapshot, prepared.map(|owned| passthrough::claim(group, info, owned)))
 }
 
 /// How a driver's probe of the function it claimed went.

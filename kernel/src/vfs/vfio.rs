@@ -294,10 +294,7 @@ impl File {
     pub fn transfer(&self, off: u64, ptr: u64, len: u64, write: bool) -> Result<u64, u32> {
         check()?;
         let Object::Device(device) = &self.0 else { return Err(errno::EINVAL) };
-        Region::access(device.bars(), device.layout(), off, len, false).map_err(|_| errno::EINVAL)?;
-        if !crate::user::user_range_valid(ptr, len as usize) {
-            return Err(errno::EFAULT);
-        }
+        device.check_transfer(off, len, ptr)?;
         // Config transfers are bounded by the ECAM page, BAR transfers by 8.
         let mut bytes = vec![0; len as usize];
         if write {
@@ -351,7 +348,10 @@ impl File {
     }
 }
 
-/// bar_map_lock checks shared-file flags and memlock policy first.
+/// After bar_map_lock validates shared flags and captures the limit, reject
+/// MAP_HUGETLB, MAP_GROWSDOWN, invalid BAR indices, sub-page BARs, bad bounds
+/// and unaligned offsets with EINVAL. Only then can a mixed BAR give ENODEV.
+/// Memlock admission follows registration in mmap_device_with_limits.
 fn admit_bar_map(
     bars: &[Option<lumen_pci::Bar>; 6],
     layout: Layout,
@@ -372,10 +372,7 @@ crate::ktest!(
     fn mixed_bar_mmap() {
         use crate::kassert_eq;
         use lumen_pci::Bar;
-        let layout = lumen_vfio::Selection::parse(0, "0000:00:14.3@8086:7a70")
-            .and_then(|key| key.model())
-            .ok_or("AX211")?
-            .layout;
+        let layout = lumen_vfio::AX211;
         let mut bars = [None; 6];
         bars[0] = Some(Bar::Memory { phys: 0x10000, size: 0x4000, is_64: true, prefetchable: false });
         let shared = u64::from(general::MAP_SHARED);

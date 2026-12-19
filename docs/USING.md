@@ -573,7 +573,7 @@ Lumen is a teaching OS, so most of its state can be read from the shell:
 | `threads`, `ps` | kernel threads; Linux processes |
 | `mem`, `heap` | physical frames, the heap and its free list, kernel stacks |
 | `irqs`, `ticks` | I/O APIC inputs and interrupt counts; MSI rows `msi <pci>` and MSI-X rows `msix <pci> #<entry>`; timer ticks |
-| `passthrough` | Show `/proc/lumen/passthrough`, one line per claimed PCI function with group, Bus Master, MSI-X, vectors, counts, BARs and DMA block state |
+| `passthrough` | First shows a `layout` line saved at boot for each mixed-model opt-in (provisional AX211), including refused and quarantined claims. Then shows `/proc/lumen/passthrough`, one live line per claimed function with group, Bus Master, MSI-X, vectors, counts, BARs and DMA block state |
 | `lspci`, `blk`, `net` | PCI devices and drivers; block devices with kind (`virtio`, `nvme`, `part`) and address (`n<ns>`, `p<n>`), plus a `serial` column (`-` if unavailable); the network device |
 | `top` | CPUs, interrupts, heap and threads once a second (`q` quits) |
 | `perf top` | the functions the CPUs spend their time in, sampled on the timer tick |
@@ -631,6 +631,8 @@ The flags stay in `build/lumen.iso` until it is rebuilt. Run
 is no IOMMU to confine DMA. Check the address and IDs in `lspci` before
 booting with, for example, `lumen.passthrough=0000:00:10.0@1b36:0010`.
 The validated models are QEMU NVMe and QEMU igb (Intel 82576).
+The provisional Intel AX211 entry also requires an exact match for the
+subsystem, revision, BAR and MSI-X layout.
 The slot and IDs identify a model at a location.
 **Another controller of the same model in that slot also matches.** Naming
 the wrong slot can pass through the root disk and bypass `lumen.writable=`.
@@ -639,9 +641,13 @@ Keep the root disk on virtio-blk, as the harness does.
 Matching the address and IDs establishes identity only. An invalid entry,
 an identity mismatch or a policy refusal (for example, no FLR support)
 logs a warning and leaves the controller available to native drivers.
-A successful claim resets the controller. A hardware read failure, a
-changed BAR or a failed reset quarantines it. Both successful and
-quarantined claims exclude native probing.
+A readable BAR mismatch during AX211 preflight also refuses the claim.
+For a mixed-model refusal, the warning repeats the saved `layout` line.
+On failure, `boot_bar0` identifies the BAR size and attributes recorded
+at enumeration. A successful claim resets the controller. An unreadable
+register, a change during DMA stop, a BAR mismatch on a dedicated model
+or a failed reset quarantines it. Both successful and quarantined claims
+exclude native probing.
 
 Check `lspci` for `passthrough (noiommu-0)` (the number is the zero-based
 entry position) or `passthrough (quarantined: <why>)`. Run `passthrough`

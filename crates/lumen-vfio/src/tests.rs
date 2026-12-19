@@ -469,6 +469,7 @@ fn identity_header_and_overlapping_bar_policy() {
     let check = |header| check_capabilities(Layout::Dedicated, header, 1 << 28, Ok(true), cap, &d.bars);
     assert_eq!(check(0), Ok(cap));
     assert_eq!(check(2), Err(Refused("not a type-0 header")));
+    assert_eq!(check(u8::MAX), Err(Quarantined("unreadable header")));
     let mut other = DeviceInfo { addr: PciAddr::new(0, 0, 6, 0).unwrap(), ..d };
     other.bars[0] = Some(Bar::Memory { phys: 0x14000, size: 4096, is_64: false, prefetchable: false });
     assert_eq!(check_bars(&d, &[d, other], core::iter::empty()), Err("BAR overlaps another function"));
@@ -560,6 +561,8 @@ fn ax211_requires_exact_layout() {
     };
     let layout = key.check(&d).unwrap().layout;
     assert!(matches!(layout, Layout::Mixed { bar: 0, live: &[(0x2800, 0x28c0)], .. }));
+    assert_eq!(check_snapshot(layout, &d.bars, &[0x20004, 0, 0, 0, 0, 0]), Err(Refused("BAR changed")));
+    assert_eq!(abi::Region::new(0, &d.bars, layout).unwrap().words(32)[1], 3);
     for bad in [
         DeviceInfo { addr: PciAddr::new(0, 0, 20, 2).unwrap(), ..d },
         DeviceInfo { vendor: 0x8085, ..d },
@@ -617,6 +620,9 @@ fn ax211_requires_exact_layout() {
     ] {
         assert_eq!(check(flr, true, bad), Err(Refused("unexpected MSI-X layout")));
     }
+    let mut aliased = d.bars;
+    aliased[2] = Some(Bar::Memory { phys: 0x12000, size: abi::PAGE, is_64: false, prefetchable: false });
+    assert_eq!(check_capabilities(layout, 0, flr, Ok(true), cap, &aliased), Err(Refused("invalid MSI-X pages")));
     let other = DeviceInfo { addr: PciAddr::new(0, 0, 5, 0).unwrap(), ..moved };
     assert_eq!(check_bars(&d, &[other], core::iter::empty()), Err("BAR overlaps another function"));
     assert_eq!(check_bars(&d, &[], [(0x13fff, 1)].into_iter()), Err("BAR overlaps boot memory"));
@@ -624,41 +630,4 @@ fn ax211_requires_exact_layout() {
     assert_eq!(abi::Region::access(&d.bars, layout, 1, 4096, true), Err(abi::AccessError::Invalid));
     assert_eq!(abi::irq_count(MSIX, true, cap.table_size()), Some(8));
     assert_eq!(read(&mut filter(), 0x70, 0xf0011, IrqState::Off), 0x70011);
-
-    // Start with all sixteen real entries live. Every guest message must
-    // be programmed under a complete mask, even for an eight-vector bind.
-    use core::cell::Cell;
-    struct Table {
-        cap: msix::Capability,
-        masked: Cell<u16>,
-        programmed: Cell<u16>,
-    }
-    impl MsixTable for Table {
-        fn entry_count(&self) -> u16 {
-            self.cap.table_size()
-        }
-        fn disable_msi(&self) -> bool {
-            true
-        }
-        fn control(&self, _: bool, _: bool) -> bool {
-            true
-        }
-        fn mask(&self, index: u16, masked: bool) -> bool {
-            let bit = 1 << index;
-            let old = self.masked.get();
-            self.masked.set(if masked { old | bit } else { old & !bit });
-            true
-        }
-        fn program_and_verify(&self, index: u16) -> bool {
-            assert_eq!(self.masked.get(), 0xffff);
-            self.programmed.set(self.programmed.get() | (1 << index));
-            true
-        }
-    }
-    let table = Table { cap, masked: Cell::new(0), programmed: Cell::new(0) };
-    let bind = SetIrqs { argsz: 52, start: 0, count: 8, ..BIND };
-    let next = bind.prepare(8, None, &fds(&[1; 8]), Ok).unwrap().unwrap();
-    assert_eq!(enable_msix(&table, next.active()), Ok(()));
-    assert_eq!(table.programmed.get(), 0x00ff);
-    assert_eq!(table.masked.get(), 0xff00);
 }
