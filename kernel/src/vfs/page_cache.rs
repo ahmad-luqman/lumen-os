@@ -1139,6 +1139,10 @@ impl PageCache {
     /// page a mapping will pin is clean here: [`Self::map_page`] asks
     /// [`Self::admit_unreclaimable`] itself.)
     fn insert_new(&mut self, page_index: u64, page: Arc<CachePage>) -> Result<(), VfsError> {
+        // A module (including a ktest fixture in the kernel image) is
+        // reserved, never an allocator-owned page suitable for the cache.
+        #[cfg(feature = "ktest")]
+        assert!(frame::is_allocated(page.phys_frame()), "reserved frame entering page cache");
         if self.pages.contains_key(&page_index) {
             return Err(VfsError::Exist);
         }

@@ -10,48 +10,85 @@ use alloc::vec::Vec;
 
 use crate::boot;
 
-/// A read-only Linux binary loaded into memory by Limine as a boot module.
+/// A read-only file loaded into memory by Limine as a boot module.
 #[derive(Clone, Copy)]
 pub struct BootModule {
     pub name: &'static str,
     pub bytes: &'static [u8],
 }
 
-/// List all boot modules provided by Limine.
-pub fn list() -> Vec<BootModule> {
-    let Some(resp) = boot::MODULES.get_response() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for file in resp.modules() {
-        let name = file
-            .string()
-            .to_str()
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| file.path().to_str().ok().and_then(|p| p.rsplit('/').next()).filter(|s| !s.is_empty()))
-            .unwrap_or("module");
-        let bytes: &'static [u8] = if file.size() == 0 {
-            &[]
-        } else {
-            let Ok(len) = usize::try_from(file.size()) else {
-                continue;
-            };
-            if file.addr().is_null() || len > isize::MAX as usize {
-                continue;
-            }
-            // SAFETY: Limine maps boot modules in the HHDM (`EXECUTABLE_AND_MODULES`
-            // or `BOOTLOADER_RECLAIMABLE`), both of which `mm::paging` maps for the
-            // kernel's entire lifetime and `mm::frame` reserves (non-usable); `addr`
-            // is non-null and `len <= isize::MAX`.
-            unsafe { core::slice::from_raw_parts(file.addr(), len) }
-        };
-        out.push(BootModule { name, bytes });
-    }
-    out
+fn files() -> impl Iterator<Item = &'static limine::file::File> {
+    boot::MODULES.get_response().into_iter().flat_map(|r| r.modules().iter().copied())
 }
 
-/// Find a Limine boot module by its configured name (`module_string` or path basename).
+/// The whole file must belong to permanently reserved, HHDM-mapped RAM.
+pub(crate) fn checked_len(addr: u64, size: u64) -> Result<usize, &'static str> {
+    use limine::memory_map::EntryType;
+    const BAD: &str = "invalid module range";
+    if size == 0 {
+        return Ok(0);
+    }
+    if size > isize::MAX as u64 || addr.checked_add(size).is_none() {
+        return Err(BAD);
+    }
+    let mut start = addr.checked_sub(boot::HHDM.get_response().ok_or(BAD)?.offset()).ok_or(BAD)?;
+    let end = start.checked_add(size).ok_or(BAD)?;
+    for e in boot::MEMMAP.get_response().ok_or(BAD)?.entries() {
+        if [EntryType::EXECUTABLE_AND_MODULES, EntryType::BOOTLOADER_RECLAIMABLE].contains(&e.entry_type)
+            && e.base <= start
+            && start < e.base.saturating_add(e.length)
+        {
+            start = e.base.checked_add(e.length).ok_or(BAD)?;
+            if start >= end {
+                return Ok(size as usize);
+            }
+        }
+    }
+    Err(BAD)
+}
+
+fn bytes(file: &'static limine::file::File) -> Result<&'static [u8], &'static str> {
+    let len = checked_len(file.addr() as u64, file.size())?;
+    if len == 0 {
+        return Ok(&[]);
+    }
+    // SAFETY: Limine supplies one initialized immutable file. checked_len
+    // verifies the non-wrapping range and its lifetime in reserved HHDM RAM.
+    Ok(unsafe { core::slice::from_raw_parts(file.addr(), len) })
+}
+
+pub(crate) fn tagged_record(
+    raw: &'static [u8],
+    data: Result<&'static [u8], &'static str>,
+) -> Result<BootModule, &'static str> {
+    let name = core::str::from_utf8(raw).map_err(|_| "invalid module encoding")?;
+    Ok(BootModule { name, bytes: data? })
+}
+
+pub(crate) fn tagged() -> impl Iterator<Item = Result<BootModule, &'static str>> {
+    files()
+        .filter(|f| f.string().to_bytes().starts_with(b"bootfs:"))
+        .map(|f| tagged_record(f.string().to_bytes(), bytes(f)))
+}
+
+/// Only untagged files participate in legacy basename lookup. Inspect
+/// raw bytes first so even a malformed tag cannot expose its payload.
+pub fn list() -> Vec<BootModule> {
+    files()
+        .filter(|f| !f.string().to_bytes().starts_with(b"bootfs:"))
+        .filter_map(|file| {
+            let name = file
+                .string()
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| file.path().to_str().ok().and_then(|p| p.rsplit('/').next()).filter(|s| !s.is_empty()))
+                .unwrap_or("module");
+            Some(BootModule { name, bytes: bytes(file).ok()? })
+        })
+        .collect()
+}
+
 pub fn find(name: &str) -> Option<BootModule> {
     list().into_iter().find(|m| m.name == name)
 }

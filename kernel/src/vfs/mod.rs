@@ -10,6 +10,7 @@
 //! this file's code).
 
 pub mod anon;
+mod bootfs;
 pub(crate) mod cred;
 pub mod devfs;
 pub mod devpts;
@@ -658,7 +659,8 @@ pub fn init() {
     if let Err(e) = tmp_fs.root_inode().set_mode(0o1777) {
         warn!(target: "vfs", "can't make /tmp 1777: {e:?}");
     }
-    let dev_fs = devfs::Devfs::new(DevId::DEVFS);
+    let boot_fs = bootfs::Bootfs::new(crate::linux::modules::tagged());
+    let dev_fs = devfs::Devfs::for_boot(boot_fs.is_some());
     let proc_fs = procfs::Procfs::new(DevId::PROCFS);
 
     let mut mounted = String::new();
@@ -682,6 +684,12 @@ pub fn init() {
     match resolve_path_from_root("/dev/pts").and_then(|mp| TABLES.mount(mp, "/dev/pts", devpts::Devpts::new())) {
         Ok(()) => mounted.push_str(" /dev/pts"),
         Err(e) => warn!(target: "vfs", "can't mount /dev/pts: {e:?}"),
+    }
+    if let Some(fs) = boot_fs {
+        match resolve_path_from_root("/dev/boot").and_then(|mp| TABLES.mount(mp, "/dev/boot", fs)) {
+            Ok(()) => mounted.push_str(" /dev/boot"),
+            Err(e) => warn!(target: "vfs", "can't mount /dev/boot: {e:?}"),
+        }
     }
     // A separate tmpfs for musl's POSIX shared memory and named semaphores.
     let shm_fs = tmpfs::Tmpfs::new(DevId::DEV_SHM, tmpfs_quota_bytes);

@@ -329,6 +329,7 @@ impl Tty {
         let mut state = self.lock.lock();
         if master {
             state.hung_up = true;
+            let _ = state.ld.flush_input();
             state.locked = true;
             let session = state.session.clone();
             let foreground = state.foreground.clone();
@@ -756,9 +757,27 @@ impl Tty {
             ioctl::TCSETS | ioctl::TCSETSW | ioctl::TCSETSF => {
                 self.job_control(&state, true, true)?;
                 let flush = if cmd == ioctl::TCSETSF { Flush::Input } else { Flush::Keep };
-                let _ = state.ld.set_termios(termios.unwrap(), flush);
+                let settings = termios.unwrap();
+                let vt = match self.console {
+                    Some(PhysicalConsole::Vt(vt)) => Some(vt.index()),
+                    _ => None,
+                };
+                // Keep the ring redacted across both transitions. TCSETSF
+                // decodes queued scancodes while flushing the driver.
+                let echo = settings.c_lflag & general::ECHO != 0;
+                if let Some(vt) = vt
+                    && !echo
+                {
+                    crate::vt::set_echo(vt, false);
+                }
+                let _ = state.ld.set_termios(settings, flush);
                 if flush == Flush::Input {
                     self.flush_driver(&mut state);
+                }
+                if let Some(vt) = vt
+                    && echo
+                {
+                    crate::vt::set_echo(vt, true);
                 }
                 self.changed();
             }
@@ -1984,6 +2003,51 @@ crate::ktest!(
                 Ok(())
             })?;
             tty.disassociate(&mut tty.lock.lock());
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn input_slots_cleared() {
+        use crate::kassert_eq;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let tty = Tty::new(255).map_err(|_| "tty")?;
+            let mut t = Termios::console_default();
+            t.c_lflag |= general::IEXTEN;
+            t.c_lflag &= !general::ECHO;
+            t.c_cc[general::VWERASE as usize] = 23;
+            let _ = tty.lock.lock().ld.set_termios(t, Flush::Input);
+            let cleared = || tty.lock.lock().ld.cleared_slots();
+            let send = |bytes: &[u8]| -> crate::ktest::TestResult {
+                kassert_eq!(tty.write_master_nonblock(bytes), Ok(bytes.len()));
+                Ok(())
+            };
+            send(b"ab cd!\x7f")?;
+            kassert_eq!(cleared(), 1);
+            send(b"\x17")?;
+            kassert_eq!(cleared(), 3);
+            send(b"\x15")?;
+            kassert_eq!(cleared(), 6);
+            send(b"cancel\x03")?;
+            kassert_eq!(cleared(), 12);
+            send(b"xyz\n")?;
+            let base = process::KTEST_USER_VA;
+            kassert_eq!(tty.read(false, base, 1, true), Ok(1));
+            kassert_eq!(cleared(), 13);
+            kassert_eq!(tty.read(false, base + 1, 8, true), Ok(3));
+            let mut read = [0; 4];
+            copy_from_user(&mut read, base).map_err(|_| "read back")?;
+            kassert_eq!(&read, b"xyz\n");
+            kassert_eq!(cleared(), 16);
+            send(&[b'x'; BUFFER])?;
+            send(b"y")?;
+            kassert_eq!(cleared(), 17);
+            kassert_eq!(tty.ioctl(false, ioctl::TCFLSH, 0, true), Ok(0));
+            kassert_eq!(cleared(), 17 + BUFFER);
+            send(b"last")?;
+            tty.close(true);
+            kassert_eq!(cleared(), 21 + BUFFER);
             Ok(())
         })?
     }

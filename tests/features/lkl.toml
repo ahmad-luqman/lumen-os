@@ -96,3 +96,13 @@ tests = [
     "scenario:test_lkl::test_igb_passthrough_network",
     "scenario:test_lkl::test_igb_passthrough_network_kill_and_reuse",
 ]
+
+# LKL / scenarios requires test_lkl::test_wifi_boot_modules with the verified
+# release. Only the offline fixtures are unconditional in the PR feature gate.
+[[feature]]
+name = "WF2 pinned Intel firmware and two-entry diskless Wi-Fi ISO (#756)"
+milestone = "M12"
+tests = [
+    "harness:test_wifi_image::test_wifi_firmware_pins",
+    "harness:test_wifi_image::test_wifi_iso_entries",
+]

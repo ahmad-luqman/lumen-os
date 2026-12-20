@@ -613,13 +613,22 @@ pub enum Key {
 /// (A byte the queue dropped can leave the decoder out of step, e.g. shift
 /// still held, until the key is pressed again; `kbd` counts drops.)
 pub fn read_key() -> Option<Key> {
+    let redact = crate::vt::redact_keys();
     let mut keyboard = KEYBOARD.lock();
     let Keyboard { decoder, drops, .. } = keyboard.as_mut()?;
     decode(
         decoder,
         || QUEUE.pop(),
         drops,
-        |event| {
+        |mut event| {
+            // decode() already saved the real physical key for the tty.
+            if redact {
+                event.code = KeyCode::Unknown;
+                event.altgr_composed = false;
+                if let lumen_input::KeyAction::Press { text } = &mut event.action {
+                    *text = None;
+                }
+            }
             crate::input::KEYS.push(event);
         },
     )

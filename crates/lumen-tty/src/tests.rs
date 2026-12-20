@@ -1384,6 +1384,7 @@ fn snapshot(d: &LineDiscipline) -> LineDiscipline {
         column: d.column,
         winsize: d.winsize,
         stored: d.stored,
+        cleared: d.cleared,
     }
 }
 
@@ -1533,4 +1534,37 @@ fn seeded_probes_d_e_f_check_acceptance_wakes_and_full_buffers() {
         acceptance_oracle(&d);
     }
     assert!(hit4095 && hit4096 && replaced, "full-buffer phases must reach and replace overflow");
+}
+
+#[test]
+fn input_slots_cleared() {
+    for echo in [0, ECHO] {
+        let mut t = settings();
+        t.c_lflag = (t.c_lflag & !ECHO) | echo;
+        let mut d = tty(t);
+        feed(&mut d, b"ab cd\xc3\xa9");
+        let _ = receive(&mut d, ERASE);
+        assert_eq!(d.cleared_slots(), 2);
+        let _ = receive(&mut d, WERASE);
+        assert_eq!(d.cleared_slots(), 4);
+        let _ = receive(&mut d, KILL);
+        assert_eq!(d.cleared_slots(), 7);
+        feed(&mut d, b"foo\x03");
+        assert_eq!(d.cleared_slots(), 10);
+        feed(&mut d, b"bar\n");
+        let mut out = [0; 2];
+        assert_eq!(d.read(&mut out).read, got(2));
+        assert_eq!(out, *b"ba");
+        assert_eq!(d.cleared_slots(), 12);
+        assert_eq!(bytes(&mut d), b"r\n");
+        assert_eq!(d.cleared_slots(), 14);
+        fill(&mut d, b'x', BUFFER_SIZE);
+        assert_eq!(receive(&mut d, b'y').0.input, Input::Replaced);
+        assert_eq!(d.cleared_slots(), 15);
+        let _ = d.flush_input();
+        assert_eq!(d.cleared_slots(), 15 + BUFFER_SIZE);
+        let _ = receive(&mut d, EOF);
+        assert_eq!(d.read(&mut out).read, Read::Eof);
+        assert_eq!(d.cleared_slots(), 16 + BUFFER_SIZE);
+    }
 }

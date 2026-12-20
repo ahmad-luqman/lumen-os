@@ -3374,6 +3374,26 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   positional access (`mixed_msix_io`) and mapping (`mixed_bar_mmap`).
   `tests/features/dev.toml` also lists dedicated-layout regressions.
 
+### Diskless Wi-Fi image and input cleanup (#756, WF2)
+
+- `kernel/src/linux/modules.rs` keeps raw `bootfs:` tags out of legacy
+  module lookup and checks reserved memory ranges. `kernel/src/vfs/bootfs.rs`
+  validates the complete set and reads immutable slices by offset. Only
+  a valid, nonempty set gets a mountpoint in `devfs.rs` and a mount in
+  `vfs/mod.rs`. The ktest check in `page_cache.rs` rejects reserved frames.
+- `crates/lumen-tty` clears input slots before releasing them. In
+  `kernel/src/`, `tty.rs` publishes per-VT echo changes through `vt.rs`
+  across the input flush. `keyboard.rs` redacts the displayed VT's ring
+  copy. `pci/passthrough.rs` wipes held DMA memory before returning it
+  to the pool and retains quarantined runs.
+- `make deps-wifi-fw` runs `tools/fetch-wifi-fw.sh` and `tools/wifi_fw.py`
+  with `tools/wifi-fw.lock`. `make iso-wifi` stages the release with
+  `tools/lkl/lock.py` and builds the two entries with `tools/mkiso.sh`.
+  The packer also accepts individual test modules from `tests/conftest.py`.
+  `tests/harness/test_wifi_image.py` exercises local fixtures. The LKL
+  workflow's `scenarios` job requires `test_lkl::test_wifi_boot_modules`
+  with the verified release on both candidate and published tags.
+
 ### VFIO no-IOMMU descriptions and interrupts (#735, X3b)
 
 - `crates/lumen-vfio/src/abi.rs` owns the fixed ioctl prefixes, PCI region

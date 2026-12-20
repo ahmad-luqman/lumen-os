@@ -40,14 +40,19 @@ def _check_release(image: Path, identity: str) -> None:
         assert stat.S_ISREG(mode) and mode & 0o111, f"missing executable /opt/lkl/{name}"
 
 
-@pytest.fixture
-def lkl_disk(tmp_path: Path) -> Path:
+def _release_identity() -> str:
     identity = subprocess.check_output(
         [sys.executable, REPO_ROOT / "tools/lkl/lock.py", "identity"], text=True
     )
     tag, _ = identity.split()
     if not (BUILD_DIR / "lkl" / tag / "lkl.tar.gz").is_file():
-        _unavailable("no LKL asset (run make deps-lkl or make lkl-build, then make rootfs-lkl)")
+        _unavailable("no LKL asset (run make deps-lkl or make lkl-build)")
+    return identity
+
+
+@pytest.fixture
+def lkl_disk(tmp_path: Path) -> Path:
+    identity = _release_identity()
     image = BUILD_DIR / "alpine-lkl.ext4"
     if not image.is_file():
         _unavailable("no build/alpine-lkl.ext4 (run make rootfs-lkl)")
@@ -555,7 +560,7 @@ def test_igb_positional_io(boot, tmp_path, artifacts, lkl_disk):
         _igb_pass(m, net, "positional.bin", *_igb_start_state(m), positional=True)
 
 
-def _wifi_guest(boot, disk):
+def _wifi_guest(boot, disk, *, modules=()):
     from test_pci import assert_lists_what_qemu_has, lspci_rows
 
     m = boot_with_virtio_rng(
@@ -564,10 +569,18 @@ def _wifi_guest(boot, disk):
         memory="1G",
         cmdline="lumen.net=dhcp",
         devices=Devices(net_model="none", rng=True, blk_image=disk),
+        modules=modules,
     )
     m.expect(PROMPT, 60)
     functions = assert_lists_what_qemu_has(m, lspci_rows(m))
     assert not [d for d in functions if d["class_info"]["class"] >> 8 == 2]
+    if disk is None:
+        assert not [
+            d
+            for d in functions
+            if d["id"]["vendor"] == 0x1AF4 and d["id"]["device"] in (0x1001, 0x1042)
+        ]
+        assert "INFO  vfs: mounted / (tmpfs, rw)" in m.output
     return m
 
 
@@ -593,6 +606,45 @@ def _association(output, transition=False):
     assert pmf and len(pmf) == output.count("lkl-wifi: COMPLETED "), output
     if transition:
         assert all(pair == ("1", "1") for pair in pmf), output
+
+
+def test_wifi_boot_modules(boot, tmp_path):
+    _release_identity()
+    stage = tmp_path / "bin"
+    subprocess.run([sys.executable, REPO_ROOT / "tools/lkl/lock.py", "stage", stage], check=True)
+    program = stage / "lkl-wifi"
+    files = {"one.bin": b"\x00one\xff", "two.bin": bytes(range(256)) * 17}
+    modules = [("0500:lkl-wifi", program)]
+    for name, data in files.items():
+        path = tmp_path / name
+        path.write_bytes(data)
+        modules.append((f"0400:{name}", path))
+
+    stat_cmd = 'linux busybox stat -c "%a %u %g %s" /dev/boot'
+    m = _wifi_guest(boot, None, modules=modules)
+    assert "linux: busybox exit=0 " in run(m, "linux busybox true")
+    listing = run(m, "linux")
+    assert "linux: 2 boot module(s):" in listing and "hello (" in listing and "busybox (" in listing
+    assert "bootfs:" not in listing and all(path.name not in listing for _, path in modules)
+    assert "500 0 0 0" in run(m, stat_cmd).splitlines()
+    for tag, path in modules:
+        mode = tag.split(":")[0][1:]
+        assert f"{mode} 0 0 {path.stat().st_size}" in run(m, f"{stat_cmd}/{path.name}").splitlines()
+    for name, data in files.items():
+        out = run(m, f"linux busybox sha256sum /dev/boot/{name}")
+        assert f"{hashlib.sha256(data).hexdigest()}  /dev/boot/{name}" in out.splitlines()
+    for name in ("lkl-wifi", "bootfs:0500:lkl-wifi"):
+        assert f"linux: unknown binary '{name}'" in run(m, f"linux {name}")
+    out = run(m, "linux /dev/boot/lkl-wifi hwsim", timeout=180)
+    _association(out)
+    assert "frames sta-ap=1 ap-sta=1 broadcast=1" in out, out
+    assert "lkl-wifi: map=empty halted=1" in out, out
+    assert "linux: /dev/boot/lkl-wifi exit=0 leaked_frames=" in out, out
+    m.close()
+
+    m = _wifi_guest(boot, None)
+    assert "linux: busybox exit=0 " in run(m, "linux busybox true")
+    assert "'/dev/boot': No such file or directory" in run(m, stat_cmd)
 
 
 def test_wifi_shim(boot, lkl_disk, artifacts):

@@ -1,7 +1,20 @@
 name: LKL
 on:
   pull_request:
-    paths: ['tools/lkl/**', 'tools/lkl.lock', 'tools/rootfs-lkl.sh', 'tests/scenarios/test_lkl.py', '.github/workflows/lkl.yml']
+    paths:
+      - 'tools/lkl/**'
+      - 'tools/lkl.lock'
+      - 'tools/rootfs-lkl.sh'
+      - 'tools/mkiso.sh'
+      - 'boot/limine.conf'
+      - 'tools/wifi-fw.lock'
+      - 'tools/fetch-wifi-fw.sh'
+      - 'tools/wifi_fw.py'
+      - 'Makefile'
+      - 'tests/conftest.py'
+      - 'tests/harness/test_wifi_image.py'
+      - 'tests/scenarios/test_lkl.py'
+      - '.github/workflows/lkl.yml'
   push:
     branches: [main]
     paths: ['tools/lkl/**', 'tools/lkl.lock']
@@ -48,15 +61,18 @@ jobs:
 
   scenarios:
     needs: build
-    if: needs.build.outputs.built == 'true'
+    if: needs.build.outputs.built == 'true' || github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
+        if: needs.build.outputs.built == 'true'
         with:
           name: lkl
           path: build/lkl/${{ needs.build.outputs.tag }}
       - uses: astral-sh/setup-uv@v10.3.2
+      - if: needs.build.outputs.built != 'true'
+        run: make deps-lkl
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso e2fsprogs
@@ -66,11 +82,12 @@ jobs:
           test -s build/alpine-lkl.ext4
           test -s "build/lkl/$(uv run --frozen python tools/lkl/lock.py tag)/lkl.tar.gz"
       - run: |
-          uv run --frozen pytest tests/harness/test_lkl_lock.py -x --junitxml=build/lkl-harness.xml
+          uv run --frozen pytest tests/harness/test_lkl_lock.py tests/harness/test_wifi_image.py -x --junitxml=build/lkl-harness.xml
           uv run --frozen python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse("build/lkl-harness.xml").findall(".//testcase")
-          required = ("test_lkl_network_config", "test_lkl_wifi_config")
+          required = ("test_lkl_network_config", "test_lkl_wifi_config",
+                      "test_wifi_firmware_pins", "test_wifi_iso_entries")
           skipped = [c.get("name") for c in cases
                      if c.get("name").startswith(required) and c.find("skipped") is not None]
           missing = set(required) - {c.get("name") for c in cases}
@@ -84,6 +101,7 @@ jobs:
             tests/scenarios/test_lkl.py::test_igb_passthrough_network \
             tests/scenarios/test_lkl.py::test_igb_passthrough_network_kill_and_reuse \
             tests/scenarios/test_lkl.py::test_igb_positional_io \
+            tests/scenarios/test_lkl.py::test_wifi_boot_modules \
             tests/scenarios/test_lkl.py::test_wifi_shim \
             tests/scenarios/test_lkl.py::test_wifi_assoc \
             tests/scenarios/test_lkl.py::test_wifi_dhcp \
@@ -99,6 +117,7 @@ jobs:
               "test_lkl_boot_and_disk", "test_lkl_pci_kunit",
               "test_igb_passthrough_network", "test_igb_passthrough_network_kill_and_reuse",
               "test_igb_positional_io", "test_wifi_shim", "test_wifi_assoc",
+              "test_wifi_boot_modules",
               "test_wifi_dhcp", "test_wifi_interrupt", "test_wifi_reconnect", "test_wifi_kill_and_reuse",
           }:
               raise SystemExit(f"All required LKL guest scenarios must pass, got {sorted(passed)}")

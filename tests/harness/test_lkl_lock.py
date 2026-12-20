@@ -908,6 +908,8 @@ def test_lkl_required_harness(tmp_path):
         "test_lkl_wifi_config",
         "test_lkl_wifi_config_requires_release[GITHUB_WORKFLOW-LKL]",
         "test_lkl_wifi_config_checks_symbols[None]",
+        "test_wifi_firmware_pins",
+        "test_wifi_iso_entries",
     ]
     check_required_report(tmp_path, script, "lkl-harness.xml", required)
 
@@ -920,6 +922,7 @@ def test_lkl_required_guests(tmp_path):
         "test_igb_passthrough_network",
         "test_igb_passthrough_network_kill_and_reuse",
         "test_igb_positional_io",
+        "test_wifi_boot_modules",
         "test_wifi_shim",
         "test_wifi_assoc",
         "test_wifi_dhcp",

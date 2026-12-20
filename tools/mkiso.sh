@@ -1,55 +1,110 @@
 #!/usr/bin/env bash
-# Build a UEFI-bootable ISO with Limine, a kernel, and any built Linux boot modules.
-#
-#   tools/mkiso.sh <kernel-elf> <output.iso> [cmdline...]
-#
-# Example: tools/mkiso.sh build/lumen-kernel build/lumen.iso lumen.log=debug
+# tools/mkiso.sh <kernel-elf> <output.iso> [--module mode:name file]... [cmdline...]
+# tools/mkiso.sh <kernel-elf> <output.iso> --wifi <verified-lkl-wifi>
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 KERNEL=$1
 OUT=$2
 shift 2
-CMDLINE="$*"
 LIMINE="$ROOT/build/deps/limine"
+fail() { echo "mkiso: $*" >&2; exit 1; }
 
-if [[ ! -f "$LIMINE/BOOTX64.EFI" ]]; then
-    echo "mkiso: Limine not found; run tools/fetch-deps.sh" >&2
-    exit 1
-fi
-
-STAGE=$(mktemp -d "${TMPDIR:-/tmp}/lumen-iso.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
-
-mkdir -p "$STAGE/boot/limine" "$STAGE/EFI/BOOT"
+[[ -s "$LIMINE/BOOTX64.EFI" ]] || fail "Limine not found; run tools/fetch-deps.sh"
+[[ -s "$KERNEL" && -s "$LIMINE/limine-uefi-cd.bin" ]] || fail "missing kernel or EFI boot image"
+mkdir -p "$(dirname "$OUT")"
+WORK=$(mktemp -d "$(dirname "$OUT")/.lumen-iso.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+STAGE="$WORK/stage"
+CONF="$STAGE/boot/limine/limine.conf"
+mkdir -p "$STAGE/boot/limine" "$STAGE/EFI/BOOT" "$STAGE/boot/linux"
 cp "$KERNEL" "$STAGE/boot/lumen-kernel"
-sed "s|@CMDLINE@|$CMDLINE|" "$ROOT/boot/limine.conf" > "$STAGE/boot/limine/limine.conf"
-
-# Attach static Linux userspace binaries as Limine boot modules when present.
-# These stay outside the kernel binary (license hygiene: busybox is GPL and
-# fetched into build/deps/ only).
-add_module() {
-    local name=$1 src=$2
-    if [[ -f "$src" ]]; then
-        mkdir -p "$STAGE/boot/linux"
-        cp "$src" "$STAGE/boot/linux/$name"
-        {
-            echo "    module_path: boot():/boot/linux/$name"
-            echo "    module_string: $name"
-        } >> "$STAGE/boot/limine/limine.conf"
-    else
-        echo "mkiso: warning: skipping missing module $name ($src)" >&2
-    fi
-}
-
-add_module hello "$ROOT/build/linux/hello"
-add_module busybox "$ROOT/build/deps/busybox/busybox"
-
 cp "$LIMINE/limine-uefi-cd.bin" "$STAGE/boot/limine/"
 cp "$LIMINE/BOOTX64.EFI" "$STAGE/EFI/BOOT/"
 
-mkdir -p "$(dirname "$OUT")"
+wifi=false
+if [[ ${1:-} == --wifi ]]; then
+    wifi=true
+    [[ $# == 2 && -f "$2" && -s "$2" ]] || fail "missing lkl-wifi"
+    [[ ${STICK_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]] || fail "set STICK_BYTES to the device size in bytes"
+    case "${KEYMAP:-}" in
+        ''|us|uk|de|fr|no|se|jp|dvorak|colemak) ;;
+        *) fail "unknown KEYMAP" ;;
+    esac
+    program=$2
+    shift 2
+fi
+
+# Keep the normal module directives identical in every menu entry.
+: > "$WORK/normal"
+normal_module() {
+    local name=$1 src=$2
+    if [[ ! -f "$src" || ! -s "$src" ]]; then
+        if $wifi; then fail "missing $name"; fi
+        echo "mkiso: warning: skipping missing module $name ($src)" >&2
+        return
+    fi
+    cp "$src" "$STAGE/boot/linux/$name"
+    {
+        echo "    module_path: boot():/boot/linux/$name"
+        echo "    module_string: $name"
+    } >> "$WORK/normal"
+}
+normal_module hello "$ROOT/build/linux/hello"
+normal_module busybox "$ROOT/build/deps/busybox/busybox"
+
+tagged_module() {
+    local tag=$1 src=$2 name=${1#*:}
+    [[ $tag =~ ^0[45]00:[a-zA-Z0-9._-]{1,255}$ && $name != . && $name != .. ]] || fail "invalid module tag"
+    mkdir -p "$STAGE/boot/files"
+    [[ -f "$src" && ! -e "$STAGE/boot/files/$name" ]] || fail "missing or duplicate $name"
+    cp "$src" "$STAGE/boot/files/$name"
+    echo "    module_path: boot():/boot/files/$name"
+    echo "    module_string: bootfs:$tag"
+}
+
+if $wifi; then
+    sed -e 's/^timeout: 0$/timeout: 10\
+default_entry: 1\
+remember_last_entry: no/' -e 's/@CMDLINE@//' "$ROOT/boot/limine.conf" > "$CONF"
+    cat "$WORK/normal" >> "$CONF"
+    cat >> "$CONF" <<EOF
+
+/Lumen Wi-Fi
+    protocol: limine
+    path: boot():/boot/lumen-kernel
+    cmdline: lumen.net=dhcp lumen.passthrough=0000:00:14.3@8086:7a70${KEYMAP:+ lumen.keymap=$KEYMAP}
+    resolution: 1920x1080
+EOF
+    cat "$WORK/normal" >> "$CONF"
+    tagged_module 0500:lkl-wifi "$program" >> "$CONF"
+    for name in iwlwifi-so-a0-gf-a0-89.ucode iwlwifi-so-a0-gf-a0.pnvm LICENCE.iwlwifi_firmware wifi-fw.manifest; do
+        tagged_module "0400:$name" "$ROOT/build/deps/wifi-fw/$name" >> "$CONF"
+    done
+    # Check the actual ISO inputs, even if the dependency cache changed.
+    uv run --frozen python "$ROOT/tools/wifi_fw.py" verify "$STAGE/boot/files"
+else
+    while [[ ${1:-} == --module ]]; do
+        tagged_module "$2" "$3" >> "$WORK/tagged"
+        shift 3
+    done
+    sed "s|@CMDLINE@|$*|" "$ROOT/boot/limine.conf" > "$CONF"
+    cat "$WORK/normal" >> "$CONF"
+    if [[ -f "$WORK/tagged" ]]; then cat "$WORK/tagged" >> "$CONF"; fi
+fi
+
 xorriso -as mkisofs -R -r -J \
     --efi-boot boot/limine/limine-uefi-cd.bin \
     -efi-boot-part --efi-boot-image --protective-msdos-label \
-    "$STAGE" -o "$OUT" 2>/dev/null
+    "$STAGE" -o "$WORK/image.iso" 2>"$WORK/xorriso.log" || { cat "$WORK/xorriso.log" >&2; exit 1; }
+if $wifi; then
+    size=$(wc -c < "$WORK/image.iso" | tr -d ' ')
+    (( size <= STICK_BYTES )) || fail "image ($size bytes) exceeds STICK_BYTES=$STICK_BYTES"
+    if command -v sha256sum >/dev/null; then
+        digest=$(sha256sum "$WORK/image.iso")
+    else
+        digest=$(shasum -a 256 "$WORK/image.iso")
+    fi
+    echo "$OUT: $size bytes sha256=${digest%% *}"
+fi
+mv "$WORK/image.iso" "$OUT"

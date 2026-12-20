@@ -215,6 +215,8 @@ pub struct LineDiscipline {
     column: usize,
     winsize: Winsize,
     stored: u64,
+    #[cfg(any(test, feature = "test-util"))]
+    cleared: usize,
 }
 
 impl LineDiscipline {
@@ -236,6 +238,8 @@ impl LineDiscipline {
             column: 0,
             winsize: Winsize::default(),
             stored: 0,
+            #[cfg(any(test, feature = "test-util"))]
+            cleared: 0,
         })
     }
 
@@ -354,9 +358,34 @@ impl LineDiscipline {
     /// discards not-yet-received bytes. Wake all writers and readers to recheck
     /// capacity and timer decisions; reader-owned timers are not modified here.
     pub fn flush_input(&mut self) -> Wake {
-        self.input.clear();
+        self.discard_from(0);
         self.reset_line_state();
         Wake { readers: true, writers: true }
+    }
+
+    // Overwrite the actual deque slot before it goes out of scope, even
+    // when overflow is about to reuse it. Keep the stores observable.
+    fn clear_slot(&mut self, index: usize) {
+        let slot = &mut self.input[index];
+        *slot = Entry { byte: 0, kind: Kind::Plain, width: 0 };
+        core::hint::black_box(&*slot);
+        #[cfg(any(test, feature = "test-util"))]
+        if slot.byte == 0 && slot.width == 0 && slot.kind == Kind::Plain {
+            self.cleared += 1;
+        }
+    }
+
+    fn discard_from(&mut self, start: usize) {
+        for i in start..self.input.len() {
+            self.clear_slot(i);
+        }
+        self.input.truncate(start);
+    }
+
+    /// Number of zeroed slots observed just before removal.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn cleared_slots(&self) -> usize {
+        self.cleared
     }
 
     fn local(&self, flag: u32) -> bool {
@@ -550,7 +579,7 @@ impl LineDiscipline {
         }
         let replaced = self.input.len() == BUFFER_SIZE;
         if replaced {
-            self.input.pop_back();
+            self.discard_from(BUFFER_SIZE - 1);
             self.pending -= 1;
             self.overflow_bell(echo);
         }
@@ -603,7 +632,7 @@ impl LineDiscipline {
         let width: usize = self.input.range(start..).map(|entry| usize::from(entry.width)).sum();
         let unit: &[u8] = if byte == b'\t' { &[BS] } else { &[BS, b' ', BS] };
         self.pending -= self.input.len() - start;
-        self.input.truncate(start);
+        self.discard_from(start);
         if self.local(ECHO) && visual {
             for _ in 0..width {
                 self.emit(unit, echo);
@@ -629,7 +658,7 @@ impl LineDiscipline {
                 }
             }
         }
-        self.input.truncate(self.input.len() - self.pending);
+        self.discard_from(self.input.len() - self.pending);
         self.pending = 0;
     }
     fn reprint(&mut self, byte: u8, echo: &mut EchoOutput<'_>) {
@@ -672,6 +701,7 @@ impl LineDiscipline {
             if n == buf.len() && entry.kind != Kind::Eof {
                 break;
             }
+            self.clear_slot(0);
             self.input.pop_front();
             consumed = true;
             if entry.kind != Kind::Eof {
@@ -720,6 +750,12 @@ impl LineDiscipline {
             assert_eq!(records, 0);
         }
         assert!(self.input.iter().all(|e| e.width <= 8 && (e.kind != Kind::Eof || e.byte == 0)));
+    }
+}
+
+impl Drop for LineDiscipline {
+    fn drop(&mut self) {
+        self.discard_from(0);
     }
 }
 

@@ -762,3 +762,12 @@ tests = [
     "ktest:lumen_kernel::vfs::ext4::created_inodes_carry_their_final_owner_on_ext4_and_tmpfs",
     "ktest:lumen_kernel::vfs::cred::credentials_create_sgid_parent_search_and_memfd_owner",
 ]
+
+[[feature]]
+name = "WF2 read-only tagged Limine modules at /dev/boot (#756)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::vfs::bootfs::boot_module_names",
+    "ktest:lumen_kernel::vfs::bootfs::boot_module_reads",
+    "ktest:lumen_kernel::vfs::bootfs::boot_module_read_only",
+]

@@ -53,6 +53,17 @@ const RING: usize = 128;
 type Rings = Router<Key, VTS, RING>;
 
 static ROUTER: SpinLock<Rings> = SpinLock::new(Router::new());
+// Match Termios::console_default(). Never take a sleeping tty lock in the decoder.
+static ECHO: [AtomicBool; VTS] = [const { AtomicBool::new(true) }; VTS];
+
+pub(crate) fn set_echo(vt: usize, enabled: bool) {
+    let _router = ROUTER.lock();
+    ECHO[vt].store(enabled, Ordering::Release);
+}
+
+pub(crate) fn redact_keys() -> bool {
+    !desktop_shown() && !ECHO[term::shown()].load(Ordering::Acquire)
+}
 /// Bit `vt` set while terminal `vt`'s ring holds keys: [`publish`]ed under
 /// [`ROUTER`]'s lock after every change.
 static HAS_KEYS: AtomicUsize = AtomicUsize::new(0);
@@ -783,5 +794,52 @@ crate::ktest!(
         kassert_eq!(r.mask(), 1 << 1);
         drop(term::canvas(Owner::new()).map_err(|_| "no canvas after the desktop")?);
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn keys_ring_redacts_echo_off() {
+        use crate::linux::{general, ioctl, process};
+        use crate::{kassert, kassert_eq};
+        use lumen_input::KeyAction::{Press, Release};
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let _first = term::ShowFirstAfter;
+            let _attached = Attached::all();
+            let io = process::ConsoleIo::Vt(process::VtId::new(0).ok_or("VT")?);
+            let tty = crate::tty::console(&io).ok_or("tty")?;
+            let base = process::KTEST_USER_VA;
+            kassert_eq!(tty.ioctl(false, ioctl::TCGETS, base, true), Ok(0));
+            let mut settings = [0; 36];
+            crate::user::copy_from_user(&mut settings, base).map_err(|_| "termios")?;
+            settings[12] &= !(general::ECHO as u8);
+            crate::user::copy_to_user(base + 64, &settings).map_err(|_| "echo off")?;
+            kassert_eq!(tty.ioctl(false, ioctl::TCSETSF, base + 64, true), Ok(0));
+            let start = crate::input::KEYS.newest();
+            // VT2's reader decodes Shift+A on VT1, Alt+F2, then b on VT2.
+            kassert!(keyboard::queue_for_test(&[0x2a, 0x1e, 0x9e, 0xaa, 0x38, 0x3c, 0xbc, 0xb8, 0x30, 0xb0]));
+            let b = read_key(1);
+            let a = read_key(0);
+            show(0).map_err(|_| "switch back")?;
+            kassert!(keyboard::queue_for_test(&[0x2e, 0xae]));
+            kassert_eq!(tty.ioctl(false, ioctl::TCSETSF, base, true), Ok(0));
+            kassert_eq!(a, Some(Key::Char('A')));
+            kassert_eq!(b, Some(Key::Char('b')));
+            kassert_eq!(read_key(0), None);
+            kassert!(keyboard::queue_for_test(&[0x20, 0xa0]));
+            kassert_eq!(read_key(0), Some(Key::Char('d')));
+            let events: alloc::vec::Vec<_> =
+                crate::input::KEYS.recent(14).into_iter().filter(|(seq, _)| *seq > start).map(|(_, e)| e).collect();
+            kassert_eq!(events.len(), 14);
+            for i in [0, 1, 2, 3, 4, 5, 10, 11] {
+                kassert_eq!(events[i].code, KeyCode::Unknown);
+                kassert_eq!(events[i].action, if matches!(i, 2 | 3 | 11) { Release } else { Press { text: None } });
+            }
+            kassert!(events[1].mods.is_shifted() && events[2].mods.is_shifted());
+            for (i, code, c) in [(8, KeyCode::B, 'b'), (12, KeyCode::D, 'd')] {
+                kassert_eq!((events[i].code, events[i].action), (code, Press { text: Some(c) }));
+                kassert_eq!((events[i + 1].code, events[i + 1].action), (code, Release));
+            }
+            Ok(())
+        })?
     }
 );

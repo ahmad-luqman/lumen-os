@@ -1478,6 +1478,14 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        let ptr = {
+            let block = BLOCK.lock();
+            let Block::Held(run) = &*block else { return }; // Quarantine keeps the frames.
+            run.as_mut_ptr()
+        };
+        // SAFETY: the last lease reference outlives all mappings and
+        // resets. Held excludes another take until this entire run is clear.
+        unsafe { ptr.write_bytes(0, self.len as usize) };
         let mut block = BLOCK.lock();
         if matches!(*block, Block::Held(_))
             && let Block::Held(run) = core::mem::replace(&mut *block, Block::Missing)
@@ -1486,6 +1494,30 @@ impl Drop for Lease {
         }
     }
 }
+
+crate::ktest!(
+    fn dma_release_zeroes() {
+        with_test_block(|| {
+            let lease = Lease::take().map_err(|_| "lease")?;
+            let (ptr, len) = {
+                let block = BLOCK.lock();
+                let Block::Held(run) = &*block else { return Err("not held") };
+                (run.as_mut_ptr(), run.len())
+            };
+            // SAFETY: exclusive CPU-only test lease, no device or mappings.
+            unsafe { ptr.write_bytes(0xa5, len) };
+            drop(lease);
+            let block = BLOCK.lock();
+            let Block::Free(run) = &*block else { return Err("not returned") };
+            crate::kassert_eq!((run.as_mut_ptr(), run.len()), (ptr, len));
+            // SAFETY: the fixture owns the initialized run, still under
+            // BLOCK. Inspect before a second take could hide a missed wipe.
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+            crate::kassert!(bytes.iter().all(|&byte| byte == 0));
+            Ok(())
+        })
+    }
+);
 
 type Bindings = irq::Active<Arc<EventFd>>;
 type Update = irq::Prepared<Arc<EventFd>>;

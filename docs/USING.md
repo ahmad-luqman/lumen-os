@@ -827,11 +827,11 @@ make build iso rootfs-lkl
 uv run --frozen pytest tests/scenarios/test_lkl.py -x
 ```
 
-The scenarios skip if the asset or image is missing or the release tag
+The disk-backed scenarios skip if the asset or image is missing or the release tag
 and archive digest in `/opt/lkl/RELEASE` are stale. Run `make rootfs-lkl`
 after changing releases.
 
-Each scenario boots a private copy of `build/alpine-lkl.ext4` with 1 GiB
+Each disk-backed scenario boots a private copy of `build/alpine-lkl.ext4` with 1 GiB
 of RAM. The disk test creates a fresh 10 MiB ext4 image with a directory
 that must appear in LKL's listing. To try the programs in the serial shell,
 boot a writable copy of the master image.
@@ -941,6 +941,54 @@ Run
 `uv run --frozen pytest tests/scenarios/test_lkl.py -k 'wifi or positional'`
 for digest, rekey, link loss, SIGTERM, SIGKILL and BAR fallback checks. Repeated
 host stalls can exhaust the fixture's 32 EAPOL attempts.
+
+### Diskless Wi-Fi image (#756)
+
+For a diskless check with the published release, run the following after
+`make deps deps-zig build iso`. This check needs neither an Alpine image
+nor Intel firmware. It boots with 1 GiB of RAM, virtio-rng, no NIC and no
+virtio-blk, runs `linux /dev/boot/lkl-wifi hwsim`, then boots again without
+tagged modules.
+
+```bash
+make deps-lkl
+uv run --frozen pytest tests/scenarios/test_lkl.py::test_wifi_boot_modules -x
+```
+
+For machine A, set `STICK_BYTES` to the target device's measured capacity
+in bytes. The build requires a positive decimal value and rejects an
+oversized image. It prints the size and SHA-256 of `build/lumen-wifi.iso`.
+It does not write a device.
+
+```bash
+make deps-wifi-fw
+make iso-wifi STICK_BYTES="$STICK_BYTES" KEYMAP=uk
+```
+
+`make iso-wifi` also runs both dependency targets. To supply a local
+archive, set `WIFI_FW_ARCHIVE=/path/to/linux-firmware-20260916.tar.xz`.
+The fetcher checks the archive before extraction and stages the two
+Intel files, their licence and `wifi-fw.manifest` in `build/deps/wifi-fw/`.
+It rechecks file hashes and the API 89 build `89.d2579d43.0` on cache hits.
+The manifest starts with `version 89.d2579d43.0` followed by one
+space-separated `name bytes sha256` line each for ucode and PNVM.
+The firmware stays separate from the kernel and LKL release. These checks
+cover the build. Booting still requires a trusted stick.
+
+The menu always defaults to **Lumen** after ten seconds. Only **Lumen Wi-Fi**
+requests 1920×1080, DHCP and `lumen.passthrough=0000:00:14.3@8086:7a70`.
+Neither entry requests a writable drive or a root disk. Omit `KEYMAP` for
+the default US layout or choose `us`, `uk`, `de`, `fr`, `no`, `se`, `jp`,
+`dvorak` or `colemak` for the Wi-Fi entry. The current WF0 program tests
+simulated radios. Real association on machine A awaits WF3.
+
+Only the second entry supplies `/dev/boot`. Its root-owned files are
+read-only, with mode 0500 for `lkl-wifi` and 0400 for the data files.
+Use absolute paths. The `linux` list and bare-name lookup still show
+only the normal modules. While tty echo is off, key history suppresses
+text and physical key codes. The tty clears discarded input slots and
+released DMA blocks are wiped. These measures do not erase all copies
+in device queues or freed memory.
 
 ### Rebuilding LKL
 
