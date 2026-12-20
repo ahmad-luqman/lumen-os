@@ -47,7 +47,7 @@ fi
 cp ../../.config /src/release/source/kernel.config
 kit=/src/release/relink
 cp liblkl.a tests/{boot,disk,disk-vfio-pci,tests-common}-in.o "$kit/"
-for unit in kunit net pump wifi wifi-ap wifi-shim; do
+for unit in kunit net pump wifi wifi-ap wifi-shim wifi-probe wifi-console; do
     x86_64-linux-gnu-gcc -Iinclude -O2 -Wall -c "$tools/$unit.c" -o "$kit/$unit-in.o"
 done
 

@@ -23,6 +23,12 @@ static struct pump *pump;
 static const struct radios *devices;
 static uint32_t seed;
 static int hold;
+static atomic_int response;
+void wifi_response(enum response mode)
+{
+	if (response != CORRUPT)
+		response = mode;
+}
 
 int wifi_ap_init(const struct radios *r, uint32_t input, int kill_mode)
 {
@@ -169,7 +175,12 @@ static int read_request(void)
 		return s->used == sizeof(s->request_line)-1 ? -EMSGSIZE : 0;
 	unsigned pass;
 	char version;
-	if (sscanf(s->request_line, "GET /payload?pass=%9u HTTP/1.%c", &pass, &version) != 2 ||
+	if (devices->console) {
+		if (strncmp(s->request_line, "GET /payload HTTP/1.0\r\n", 23))
+			return -EPROTO;
+		pass = 0;
+		hold = response == HOLD;
+	} else if (sscanf(s->request_line, "GET /payload?pass=%9u HTTP/1.%c", &pass, &version) != 2 ||
 	    (version != '0' && version != '1'))
 		return -EPROTO;
 	static const char header[] = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
@@ -179,10 +190,13 @@ static int read_request(void)
 		uint32_t words[] = { htonl(seed), htonl(pass), htonl(i) };
 		SHA2_CTX ctx;
 		SHA256Init(&ctx);
-		SHA256Update(&ctx, (const uint8_t *)words, sizeof(words));
+		SHA256Update(&ctx, (const uint8_t *)(devices->console ? &words[2] : words),
+			     devices->console ? sizeof(words[2]) : sizeof(words));
 		SHA256Final(s->response+s->length, &ctx);
 		s->length += 32;
 	}
+	if (response == CORRUPT)
+		s->response[s->length-1] ^= 1;
 	if (hold)
 		s->length -= 32768;
 	return 0;

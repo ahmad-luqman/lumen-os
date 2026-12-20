@@ -110,7 +110,9 @@ jobs:
             tests/scenarios/test_lkl.py::test_wifi_dhcp \
             tests/scenarios/test_lkl.py::test_wifi_interrupt \
             tests/scenarios/test_lkl.py::test_wifi_reconnect \
-            tests/scenarios/test_lkl.py::test_wifi_kill_and_reuse
+            tests/scenarios/test_lkl.py::test_wifi_kill_and_reuse \
+            tests/scenarios/test_lkl.py::test_wifi_firmware_order \
+            tests/scenarios/test_lkl.py::test_wifi_prompt
           uv run --frozen python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse("build/lkl-guests.xml").findall(".//testcase")
@@ -122,6 +124,7 @@ jobs:
               "test_igb_positional_io", "test_wifi_shim", "test_wifi_assoc",
               "test_wifi_boot_modules",
               "test_wifi_dhcp", "test_wifi_interrupt", "test_wifi_reconnect", "test_wifi_kill_and_reuse",
+              "test_wifi_firmware_order", "test_wifi_prompt",
           }:
               raise SystemExit(f"All required LKL guest scenarios must pass, got {sorted(passed)}")
           PY

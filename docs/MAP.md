@@ -3329,14 +3329,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   controls check the error latch. `kernel/src/vfs/vfio.rs` counts successful
   BAR mappings since group open in `kernel/src/pci/passthrough.rs` (`user_maps`).
 - The sixth program, `lkl-wifi`, uses `tools/lkl/wifi.c` for hwsim, the event
-  queue, command acknowledgments, first failure, warning redaction and TAP lifetime.
-  `wifi-hooks.h` declares the four hooks used by the patched upstream sources.
+  queue, command acknowledgments, first failure and TAP lifetime.
+  `wifi-hooks.h` declares the hooks used by the patched upstream sources.
   `wifi.h` defines the interface with `wifi-wpa.c`
   (AP, station and one supplicant loop), `wifi-shim.c` (socket map and poll)
   and `wifi-ap.c` (DHCP, HTTP and packet captures). `kernel/src/net/stack/tap.rs`
   masks its MAC in both reports, including after detach.
 - `tools/lkl/wpa.config` and `wpa.patch` configure the in-memory PSK fixture.
-  The patch disarms AP inactivity timers at station creation and association.
+  Only hwsim disarms AP inactivity timers at station creation and association.
   Only the hwsim boot in `wifi.c` changes mac80211's beacon and probe settings.
   The release bundles pinned supplicant and libnl sources, separate archives
   and a wrapped partial link. `test_lkl_wifi_config` checks the staged kernel
@@ -3400,6 +3400,28 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/harness/test_wifi_image.py` exercises local fixtures. The LKL
   workflow's `scenarios` job requires `test_lkl::test_wifi_boot_modules`
   with the verified release on both candidate and published tags.
+
+### Held PCI probe and Wi-Fi console (#757, WF3)
+
+- `tools/lkl/0001-vfio-pci-no-IOMMU-path.patch` adds the opt-in PCI
+  override, iwlwifi status callbacks and restart and reset guards.
+  `wifi-probe.c` discovers the held device, checks the manifest and both
+  firmware files, stages and reads them back, binds and checks MVM, ALIVE,
+  PNVM, rfkill and IRQs. It filters complete printk lines for verbose
+  scans and checks unbind before halt. `test_wifi_firmware_order` uses
+  igb and the Linux test firmware loader with dummy boot modules.
+- `kernel/src/tty.rs` handles console `TIOCGDEV` including `/dev/tty`
+  (`console_device_number`). An echoed canonical name also uses private
+  key history while `lkl-wifi` sets ECHONL. Passphrases use echo-off.
+  `tools/lkl/wifi-console.c` checks the foreground VT, restores termios,
+  audits disposable fixture credentials and polls the HTTP socket with
+  owner notifications and commands. `wifi-wpa.c` ranks raw scan results,
+  pins the PSK BSS, derives the key and observes authorization and failure.
+- `test_wifi_prompt` checks scan output, selection, prompt, cancellation
+  and privacy. `test_wifi_dhcp` checks digest rejection and
+  `test_wifi_kill_and_reuse` exercises both kill paths and a clean stop.
+  These scenarios use the pinned LKL release. AX211 runs follow A0–A4
+  in `docs/USING.md` outside CI.
 
 ### VFIO no-IOMMU descriptions and interrupts (#735, X3b)
 

@@ -53,3 +53,8 @@ tests = [
     "ktest:lumen_kernel::tty::vt_session_restores_echo",
     "ktest:lumen_kernel::shell::sysinfo::kbd_events_marks_redacted_keys",
 ]
+
+[[feature]]
+name = "WF3 physical console device numbers through tty aliases (#757)"
+milestone = "M12"
+tests = ["ktest:lumen_kernel::tty::console_device_number"]

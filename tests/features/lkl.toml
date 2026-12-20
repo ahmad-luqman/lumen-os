@@ -107,3 +107,15 @@ tests = [
     "harness:test_wifi_image::test_wifi_iso_entries",
     "scenario:test_lkl::test_wifi_boot_modules",
 ]
+
+[[feature]]
+name = "WF3 held PCI probe, VT prompt and checked console traffic (#757)"
+milestone = "M12"
+tests = [
+    "scenario:test_lkl::test_wifi_firmware_order",
+    "scenario:test_lkl::test_wifi_prompt",
+    "scenario:test_lkl::test_wifi_shim",
+    "scenario:test_lkl::test_wifi_dhcp",
+    "scenario:test_lkl::test_wifi_kill_and_reuse",
+    "scenario:test_lkl::test_wifi_boot_modules",
+]

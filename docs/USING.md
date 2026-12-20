@@ -906,7 +906,7 @@ After halt, look for positive read and write counts and `maps=0` on the
 `lkl-net: positional` line. Ordinary igb runs map BARs. The separate
 `--fail-pread` and `--fail-pwrite` checks report `latched=1` and exit 1.
 
-### Wi-Fi on simulated radios (#754)
+### Wi-Fi on simulated radios (#754, #757)
 
 Boot a private `lkl_disk` image as `_wifi_guest` in
 `tests/scenarios/test_lkl.py` does. It calls `boot_with_virtio_rng` with
@@ -932,15 +932,32 @@ to start the shared TAP pump with payload seed 42. On serial, check
 Type `q` and Enter on the VT running `lkl-wifi` to detach. Any other
 line in DHCP mode ends the run with an error. The first failure prints
 `lkl-wifi: FAIL <step> (<reason>)`. Ctrl-C or SIGTERM during a run prints
-`lkl-wifi: interrupted` and exits 1. Simulated kernel warnings start with
-`lkl-wifi: kernel`. Sensitive, oversized or incomplete warnings show
-`<N> withheld` in place of the message, where N is the priority if known.
+`lkl-wifi: interrupted` and exits 1.
+Use `hwsim reconnect 42` for `gtk`, `ptk`, `loss` and `resume`.
 In reconnect mode, `lkl-wifi: busy` means the prior request is still pending.
+Use `hwsim kill 42` to hold a wget response halfway through.
 
 Run
 `uv run --frozen pytest tests/scenarios/test_lkl.py -k 'wifi or positional'`
 for digest, rekey, link loss, SIGTERM, SIGKILL and BAR fallback checks. Repeated
 host stalls can exhaust the fixture's 32 EAPOL attempts.
+
+On VT1 these commands exercise the console without a physical card.
+
+```text
+linux /opt/lkl/lkl-wifi hwsim scan
+linux /opt/lkl/lkl-wifi hwsim scan --verbose
+linux /opt/lkl/lkl-wifi hwsim join 192.0.2.1
+```
+
+Press Enter at each verbose page. The simulated join supplies disposable
+credentials. At `wifi> ` use `traffic` to start repeated transfers or
+`a3` for the single-VT kill test below. The fixture holds a transfer
+halfway through. Use `q` to stop. On a fresh simulated join, `corrupt`
+checks rejection of a bad digest. The automated tests also use
+`hwsim prompt <mode>` (psk, twin, open, sae-only, 8021x-only or tkip-only),
+`--scan-secret <id>` for the disk check and `igb-order <manifest-name>`
+in the igb guest. Never enter real credentials in a fixture.
 
 ### Diskless Wi-Fi image (#756)
 
@@ -983,8 +1000,7 @@ The menu always defaults to **Lumen** after ten seconds. Only **Lumen Wi-Fi**
 requests 1920×1080, DHCP and `lumen.passthrough=0000:00:14.3@8086:7a70`.
 Neither entry requests a writable drive or a root disk. Omit `KEYMAP` for
 the default US layout or choose `us`, `uk`, `de`, `fr`, `no`, `se`, `jp`,
-`dvorak` or `colemak` for the Wi-Fi entry. The current WF0 program tests
-simulated radios. Real association on machine A awaits WF3.
+`dvorak` or `colemak` for the Wi-Fi entry.
 
 Only the second entry supplies `/dev/boot`. Its root-owned files are
 read-only, with mode 0500 for `lkl-wifi` and 0400 for the data files.
@@ -1000,6 +1016,176 @@ The desktop and its terminal windows are unredacted, even at a password
 prompt. The VT input queues retain the real keys for delivery. The tty
 clears discarded input slots and released DMA blocks are wiped. Copies
 can remain in device queues or freed memory.
+
+### Machine A checklist (A0–A4, #757)
+
+Use `linux /dev/boot/lkl-wifi scan` or `scan --verbose` to check the
+radio. Only verbose scans show selected driver messages. Press Enter
+between pages. Use `join <ipv4>` on a foreground VT. Type credentials
+only at the two prompts. Key history is redacted during both prompts.
+
+Use A's PS/2 keyboard and 1920×1080 screen. Keep the charger connected
+and the session short.
+Photograph each result before the next command or clear, including
+verbose pages. Post cropped photos, build and release IDs, ISO digest
+and last good step on #729. Exclude the network name, passphrase, full
+MACs, disk serials and recovery screens. Never call the card "verified".
+On unresolved failure stop and send cropped evidence to the lead. Follow
+**Leave** on every path.
+
+**Prepare.**
+
+1. Back up Windows. Even a scan takes hostile input and the disk write
+   gate cannot protect Windows after kernel compromise. Use your own
+   2.4 GHz AP or hotspot with WPA2-Personal. Try WPA2/WPA3 transition
+   when available. Use printable ASCII for the name and passphrase.
+   Turn off airplane mode in Windows. Join A and the Mac to that network.
+2. On the Mac use an empty directory. Replace `en0` if Wi-Fi uses
+   another interface. Run these commands.
+
+   ```
+   mkdir -p ~/lumen-payload && cd ~/lumen-payload
+   ipconfig getifaddr en0
+   python3 -c "import hashlib;open('payload','wb').write(b''.join(hashlib.sha256(i.to_bytes(4,'big')).digest() for i in range(2048)))"
+   shasum -a 256 payload
+   ```
+
+   Require `b9309a4e3616e7589d3df18ee90be35d470309aadb0e396adadf6515e9772ca2`. Substitute the Mac's IPv4 address for `192.168.1.2`
+   throughout. Start `python3 -m http.server 8080 --bind 192.168.1.2`
+   here. Allow incoming Python connections. In Windows open `http://192.168.1.2:8080/payload`.
+   Require a 65,536-byte download. If it fails, turn off hotspot client
+   isolation or temporarily disable the Mac firewall on your own network.
+   Resolve this before booting. Leave the Mac joined and the server running.
+3. On another device open `account.microsoft.com/devices/recoverykey`.
+   Keep this laptop's 48-digit BitLocker key and Key ID privately off
+   the laptop. Stop if missing. Hold Shift while choosing Shut down.
+4. Writing the image **erases the Fedora stick**. Open another Mac
+   terminal in the repo at the build commit. Run `diskutil list` before
+   and after inserting the stick. Stop unless exactly one new whole disk
+   appears as `/dev/diskN (external, physical)`, about 4 GB, with `N`
+   greater than 3. Substitute that number throughout. If macOS reports
+   an unreadable disk, click **Ignore**, never **Initialize**.
+   From `diskutil info /dev/diskN` take the number before `Bytes` in
+   parentheses on the `Disk Size:` line. Run
+   `make iso-wifi STICK_BYTES=<bytes>` with that number. Record the ISO
+   digest. Stop if the image does not fit or the device is uncertain.
+
+   Recheck `N` before writing. Run one command at a time. Stop on error.
+
+   ```
+   diskutil unmountDisk /dev/diskN
+   sudo dd if=build/lumen-wifi.iso of=/dev/rdiskN bs=4m status=progress
+   sync
+   sudo cmp -n "$(stat -f %z build/lumen-wifi.iso)" build/lumen-wifi.iso /dev/rdiskN && echo STICK-OK
+   ```
+
+   For `Resource busy` unmount again. For `Permission denied` check
+   `sudo`. Recheck the disk before retrying. Continue only on `STICK-OK`,
+   then run `diskutil eject /dev/diskN`.
+5. **HP sequence (reported, unverified on A).** Insert the stick first.
+   From power-on tap Esc once a second for the Startup Menu, then F10.
+   Turn off only Secure Boot. Leave keys and boot mode alone. Save and
+   exit. On restart, if HP shows a four-digit code, type it and press
+   Enter. Immediately tap Esc, press F9 and choose the USB stick.
+   Try Fn+F10 or Fn+F9 if needed. If USB is missing check USB boot in
+   F10 Boot Options. If Windows shows BitLocker recovery with Secure
+   Boot off, **do not enter the key**. Hold power until off and retry
+   Esc then F9. Restore Secure Boot before any return to Windows.
+6. In Limine press Down once within 10 seconds and Enter on **Lumen Wi-Fi**.
+   If plain Lumen starts, run `shutdown` and retry Esc then F9.
+   For a missing menu or module check the write and entry. A `bootfs`
+   warning means the module set was rejected. Photograph the reason.
+   If boot hangs before `boot complete`,
+   photograph the last lines including NVMe init and power off.
+
+**A0. Claim.** Run `blk | select id kind addr size mode`. Expect one
+`nvme` row and its `part` rows. The selection hides the serial.
+Require `ro` on every row. If the disk is absent or any mode differs,
+run `shutdown` immediately. In `lspci` match the disk address to vendor
+`1c5c` and device `1959`.
+If `00:14.3` is absent check BIOS wireless settings. Run `passthrough`.
+Require this whole line.
+
+```
+layout 0000:00:14.3 8086:7a70 class=0280:00 rev=11 sub=8086:0094 bar0=0x4000 64 np msix_entries=16 msix_table=0:0x2000 msix_pba=0:0x3000 claim=ok
+```
+
+Expect `noiommu-0 0000:00:14.3 state=free` and the fields
+`claims=1 releases=0 flrs=1 mapped=1 restored=1 bus_master=0 block=free`. Never force a match.
+**Before every rerun** wait for `state=free` and `block=free`.
+Each completed release, including a retry, adds one to `releases`
+and one to `flrs`. Require `flrs = releases + 1`.
+On mismatch, quarantine, missing block or stalled release photograph
+`passthrough` and stop.
+
+Type this test line at the shell. Compare it with the keys and discard
+it with Ctrl+C. Never type the passphrase here.
+
+```
+qwertyuiop asdfghjkl zxcvbnm 1234567890 -=[];',./ !@#$%^&*()_+{}:"<>?
+```
+
+If wrong, shut down and repeat Prepare's build and write with
+`KEYMAP=<name>` added to `make iso-wifi` (for example `KEYMAP=uk`).
+Try Alt+F2 then Alt+F1. Try adding Fn.
+If switching fails, use the one-VT steps.
+
+**A1. Radio.** Run `linux /dev/boot/lkl-wifi scan`. Require `rng ready`,
+`firmware api=89 version=<version> alive=1`, SKU words, `source=file`,
+`pnvm=loaded` and completion. Record the version. Note a difference
+from Fedora's `89.d2579d43.0` and continue. Expect STEP unavailable
+(no platform equalizer settings) and `defaults` for reduced power,
+SAR, PPAG and SGOM (firmware defaults without OEM tables).
+Check `irq=msix`, bound count and delivery, masked MAC,
+`rfkill hard=0 soft=0` and positive `scan count=N`. Require unbind,
+`bound=0` and `linux: /dev/boot/lkl-wifi exit=0 leaked_frames=<n>`. Check `passthrough` for `releases=1 flrs=2`
+after the first run.
+
+For a radio block check BIOS and airplane mode. For no results try
+channel 1, 6 or 11. After clean release retry with `scan --verbose`.
+An unset LAR domain can block scans.
+`Master Disable Timed Out` means the driver timed out waiting for
+bus master disable. Fedora logged it
+too. Note it and continue if it stands alone. At any step
+on `device-error`, an assert or a reset timeout, photograph the last
+lines, power off fully and stop. Send the lead the verbose pages and
+`passthrough` output if available.
+
+**A2. Join and fetch.** Recheck `ipconfig getifaddr en0` on the Mac.
+If the address changed, restart the server and use the new IP. On A type
+`linux /dev/boot/lkl-wifi join 192.168.1.2`. Enter the network name.
+Its echo becomes masked. Nothing appears while typing the passphrase.
+Press Enter. Expect `COMPLETED WPA2-PSK CCMP pmf=1` on transition
+(PMF can be zero on plain WPA2), `tap eth0 up`, `dhcp` with Lumen's
+lease and `fetch 65536 sha256 ok`. Stay at `wifi> `.
+
+For unsupported security change hotspot mode. On auth failure retry
+once after clean release. For a stalled fetch check `net` on VT2
+**(skip with one VT)** for link and lease. With DHCP but no fetch
+check server IP, firewall and client isolation. On digest failure
+check file length and hash.
+
+**A3. Death, FLR and reuse.** Run `passthrough` on VT2
+**(skip with one VT)**. Expect `state=open releases=1 flrs=2` without retries.
+On VT1 type `traffic`. During fetches type the printed kill command
+on VT2 **(skip with one VT)**, for example `linux busybox kill -9 42`
+with the actual PID. With one VT use `a3` instead of `traffic` and
+type that line at `a3> `. Expect on VT1
+`linux: /dev/boot/lkl-wifi exit=137 signal=9 leaked_frames=<n>`. After exit run `net` on VT1 for link down
+and no lease. Run `passthrough` there until idle as in A0. Expect
+`releases=2 flrs=3` without retries. Repeat A2. Require a fresh lease
+and the same checked hash. Type `q` unless continuing.
+
+**A4 (optional).** Run `traffic` for a few minutes then `q`. Expect
+completed hashes, zero failures and clean unbind. Report stalls with
+pump and IRQ counts. There is no rate target.
+
+**Leave.** Stop the Mac server with Ctrl+C and restore any firewall or
+isolation settings you changed. In Lumen use `q` if joined, then
+`shutdown`. If hung or if `shutdown: can't power off` appears,
+hold power until off. Remove the stick and re-enable Secure Boot in F10 before starting Windows. Only then,
+if BitLocker requests recovery, enter the key matching the displayed
+ID. If Windows lacks Wi-Fi, shut down fully and start again.
 
 ### Rebuilding LKL
 

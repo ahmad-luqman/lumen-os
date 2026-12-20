@@ -205,7 +205,11 @@ impl Tty {
     /// and echo-on only after any Flush::Input driver flush, which can
     /// decode queued scancodes.
     fn apply_termios(&self, state: &mut TtyInner, settings: Termios, flush: Flush) {
-        let echo = settings.c_lflag & general::ECHO != 0;
+        self.apply_with_history(state, settings, flush, true);
+    }
+
+    fn apply_with_history(&self, state: &mut TtyInner, settings: Termios, flush: Flush, history: bool) {
+        let echo = history && settings.c_lflag & general::ECHO != 0;
         if let Some(PhysicalConsole::Vt(vt)) = self.console
             && !echo
         {
@@ -772,6 +776,18 @@ impl Tty {
         } else {
             None
         };
+        // The Wi-Fi name is deliberately visible while typed, but it must
+        // not be replayable through "kbd events". ECHONL is redundant
+        // under ECHO. lkl-wifi sets both just for this canonical read.
+        // Check the executable before taking Lock 9a.
+        let echoed_name = cmd == ioctl::TCSETSF
+            && termios.is_some_and(|t| {
+                let flags = general::ECHO | general::ECHONL | general::ICANON;
+                t.c_lflag & flags == flags
+            })
+            && process::current_process()
+                .exe_path()
+                .is_some_and(|path| path.rsplit(|&b| b == b'/').next() == Some(b"lkl-wifi"));
         let mut out = [0; 36];
         let mut length = 0;
         let mut state = self.lock.lock();
@@ -794,7 +810,11 @@ impl Tty {
             ioctl::TCSETS | ioctl::TCSETSW | ioctl::TCSETSF => {
                 self.job_control(&state, true, true)?;
                 let flush = if cmd == ioctl::TCSETSF { Flush::Input } else { Flush::Keep };
-                self.apply_termios(&mut state, termios.unwrap(), flush);
+                if echoed_name {
+                    self.apply_with_history(&mut state, termios.unwrap(), flush, false);
+                } else {
+                    self.apply_termios(&mut state, termios.unwrap(), flush);
+                }
                 self.changed();
             }
             ioctl::TCFLSH => {
@@ -883,6 +903,15 @@ impl Tty {
                     return Err(ERESTARTSYS);
                 }
                 self.changed();
+            }
+            ioctl::TIOCGDEV => {
+                // All console minors fit the low eight bits of new_encode_dev.
+                let minor = match self.console.ok_or(errno::ENOTTY)? {
+                    PhysicalConsole::Serial => 64,
+                    PhysicalConsole::Vt(vt) => vt.index() as u32 + 1,
+                };
+                out[..4].copy_from_slice(&((4 << 8) | minor).to_ne_bytes());
+                length = 4;
             }
             ioctl::TIOCGPGRP | ioctl::TIOCGSID => {
                 if !master && !self.controls(&process::current_process()) {
@@ -2123,6 +2152,47 @@ crate::ktest!(
             send(b"last")?;
             tty.close(true);
             kassert_eq!(cleared(), 21 + BUFFER);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn console_device_number() {
+        use crate::kassert_eq;
+        use lumen_vfs::OpenFlags;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let request = 0x8004_5432;
+            for minor in [64u32, 1, 2, 3, 4] {
+                let io = if minor == 64 {
+                    ConsoleIo::Serial
+                } else {
+                    ConsoleIo::Vt(process::VtId::new(minor as usize - 1).ok_or("VT")?)
+                };
+                let tty = console(&io).ok_or("console")?;
+                tty.acquire_leader().map_err(|_| "acquire console")?;
+                let flags = OpenFlags::from_bits(general::O_RDWR);
+                let file = process::open_kernel_file(b"/dev/tty", flags.bits(), 0).map_err(|_| "alias inode")?;
+                let alias = crate::vfs::devpts::open(file, flags).map_err(|_| "alias open")?;
+                for endpoint in [&tty, &alias.tty().ok_or("alias")?.tty] {
+                    copy_to_user(base, &[0xff; 8]).map_err(|_| "fill")?;
+                    kassert_eq!(endpoint.ioctl(false, request, base, true), Ok(0));
+                    kassert_eq!(input::<4>(base), Ok((0x400 | minor).to_ne_bytes()));
+                    kassert_eq!(input::<4>(base + 4), Ok([0xff; 4]));
+                    kassert_eq!(endpoint.ioctl(false, request, 0, true), Err(errno::EFAULT));
+                }
+                tty.disassociate(&mut tty.lock.lock());
+            }
+            let pty = Tty::new(255).map_err(|_| "pty")?;
+            pty.unlock_slave();
+            pty.open_slave(false).map_err(|_| "slave")?;
+            for master in [true, false] {
+                kassert_eq!(pty.ioctl(master, request, base, true), Err(errno::ENOTTY));
+            }
+            pty.close(true);
+            kassert_eq!(pty.ioctl(false, request, 0, true), Err(errno::EIO));
+            pty.close(false);
             Ok(())
         })?
     }

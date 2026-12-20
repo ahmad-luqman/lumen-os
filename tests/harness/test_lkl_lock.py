@@ -80,6 +80,8 @@ def test_lkl_lock_fields():
         "wifi_wpa_c": "wifi-wpa.c",
         "wifi_shim_c": "wifi-shim.c",
         "wifi_ap_c": "wifi-ap.c",
+        "wifi_probe_c": "wifi-probe.c",
+        "wifi_console_c": "wifi-console.c",
         "wpa_config": "wpa.config",
         "wpa_patch": "wpa.patch",
         "lock_script": "lock.py",
@@ -605,6 +607,8 @@ WIFI_KIT = (
     "pump-in.o",
     "wifi-ap-in.o",
     "wifi-shim-in.o",
+    "wifi-probe-in.o",
+    "wifi-console-in.o",
     "wpa-in.a",
     "libnl-3.a",
     "libnl-genl-3.a",
@@ -729,7 +733,9 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
             assert name in read("NOTICE").splitlines()
         described = patch.split(b"Modified files:\n", 1)[1].split(b"\n\n", 1)[0].splitlines()
         assert described == [change.split()[0][2:] for change in changes]
-        assert len(described) == 13
+        assert len(described) == 18
+        for src in ("iwl-drv.c", "iwl-trans.c", "pcie/gen1_2/trans.c", "fw/pnvm.c", "mvm/fw.c"):
+            assert f"drivers/net/wireless/intel/iwlwifi/{src}".encode() in described
         assert b"arch/lkl/include/asm/io.h" in described
         assert b"drivers/net/wireless/virtual/mac80211_hwsim.c" in described
         for change in changes:
@@ -746,10 +752,14 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
         assert b"tests-common-in.o liblkl.a" in link and b"-lrt -lpthread" in link
         assert b"-lmd" in link
         assert b"x86_64-linux-gnu-ld -r" in link and b"../bin/lkl-wifi --selftest" in link
+        assert b"wifi-probe-in.o wifi-console-in.o" in link
         assert b"libnl-genl-3.a libnl-3.a" in link and b"wifi-shim-in.o" in link
         assert re.search(rb"^for test in .*\bnet\b.*; do$", link, re.MULTILINE)
         build = read("source/tools/lkl/build.sh")
-        assert b"for unit in kunit net pump wifi wifi-ap wifi-shim; do" in build
+        assert (
+            b"for unit in kunit net pump wifi wifi-ap wifi-shim wifi-probe wifi-console; do"
+            in build
+        )
         assert b'"$tools/$unit.c" -o "$kit/$unit-in.o"' in build
         for name in BINS:
             assert read("bin/" + name) == name.encode()
@@ -931,6 +941,8 @@ def test_lkl_required_guests(tmp_path):
         "test_wifi_interrupt",
         "test_wifi_reconnect",
         "test_wifi_kill_and_reuse",
+        "test_wifi_firmware_order",
+        "test_wifi_prompt",
     }
     assert set(re.findall(r"tests/scenarios/test_lkl.py::(\w+)", script)) == required
     check_required_report(tmp_path, script, "lkl-guests.xml", required)

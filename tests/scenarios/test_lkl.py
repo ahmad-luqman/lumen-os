@@ -258,7 +258,7 @@ def _igb_live(
     return live
 
 
-def _igb_guest(boot, tmp_path: Path, lkl_disk: Path, net) -> Machine:
+def _igb_guest(boot, tmp_path: Path, lkl_disk: Path, net, *, modules=()) -> Machine:
     from lumen_harness.qemu import DEVICE_IDS
     from test_pci import assert_lists_what_qemu_has, lspci_rows, pci_address, qdev_addresses
 
@@ -267,6 +267,7 @@ def _igb_guest(boot, tmp_path: Path, lkl_disk: Path, net) -> Machine:
         boot,
         "qemutest",
         devices=Devices(blk_image=lkl_disk, rng=True, net_model="igb", services=net.services),
+        modules=modules,
     )
     m.expect(PROMPT, 60)
     addresses = qdev_addresses(m)
@@ -664,6 +665,8 @@ def test_wifi_shim(boot, lkl_disk, artifacts):
             assert "lkl-wifi: FAIL" not in out and "lkl-wifi: interrupted" not in out, out
             assert "lkl-wifi: map=empty halted=1" in out and "lkl-wifi: tap=" not in out, out
             if arg == "--selftest":
+                assert "lkl-wifi: real defaults=1 latch=first vt-checks=ok" in out
+                assert "lkl-wifi: selector twins=4 strongest=3 masks=ok" in out
                 assert out.splitlines().count("lkl-wifi: busy") == 1, out
                 assert "shim ok radios=0 psk=3 busy=1 ordered=7 attaches=2 stale=0" in out, out
             else:
@@ -1016,11 +1019,13 @@ def _wifi_traffic(boot, tmp_path, disk, mode):
         assert "wifi_exit=137" in result.splitlines(), result
         _wifi_log(run(m, "linux /bin/cat /tmp/second.log"), "dhcp")
     _wifi_privacy(m.output[serial_start:])
+    return m
 
 
 def test_wifi_dhcp(boot, tmp_path, lkl_disk):
     """Prove that a Lumen wget, DHCP and both packet captures cross the masked TAP."""
-    _wifi_traffic(boot, tmp_path, lkl_disk, "dhcp")
+    m = _wifi_traffic(boot, tmp_path, lkl_disk, "dhcp")
+    _console_session(m, "corrupt")
 
 
 def test_wifi_interrupt(boot, tmp_path, lkl_disk):
@@ -1035,4 +1040,410 @@ def test_wifi_reconnect(boot, tmp_path, lkl_disk):
 
 def test_wifi_kill_and_reuse(boot, tmp_path, lkl_disk):
     """Kill mid-body, inspect last close, reap wget and repeat with a fresh process."""
-    _wifi_traffic(boot, tmp_path, lkl_disk, "kill")
+    m = _wifi_traffic(boot, tmp_path, lkl_disk, "kill")
+    for mode in ("traffic", "a3", "q"):
+        _console_session(m, mode)
+
+
+_WIFI = "/opt/lkl/lkl-wifi"
+
+
+def _clear_vt(m, vt=1):
+    from lumen_harness.gui import confirmed_keys
+    from lumen_harness.screen import expect_screen
+
+    confirmed_keys(m, ["alt", f"f{vt}"], "clear\n")
+    expect_screen(m, r"\Alumen>\s*\Z")
+
+
+def _summary(m):
+    from lumen_harness.screen import read_screen
+
+    text = read_screen(m).text
+    _wifi_privacy(text)
+    summary = text.split("linux: ", 1)[0].rstrip()
+    assert summary.startswith("lkl-wifi: rng ready mac=02:00:00:**:**:00")
+    assert len(summary.splitlines()) <= 12
+    assert all(len(line) <= 78 for line in summary.splitlines())
+    return summary
+
+
+def _console_session(m, mode):
+    """Use the console client in the same boot as the WF0 scripted run."""
+    from lumen_harness.gui import confirmed_keys
+    from lumen_harness.klog import STAMP
+    from lumen_harness.screen import expect_screen
+
+    def records(start):
+        return re.findall(rf"{STAMP} INFO  net: eth0 dhcp ([^\n]+)\n", m.output[start:])
+
+    _clear_vt(m)
+    old = _wifi_snapshot(m, False)
+    start = len(m.output)
+    confirmed_keys(m, f"linux {_WIFI} hwsim join 192.0.2.1\n")
+    expect_screen(m, "^wifi> *$", 300)
+    summary = _summary(m)
+    assert re.search(r"COMPLETED WPA2-PSK CCMP pmf=[01] tap eth0 up dhcp 192\.0\.2\.2", summary)
+    assert "fetch 65536 sha256 ok hashes=1 failures=0" in summary
+    live = _wifi_snapshot(m, True)
+    assert live[0] > old[0]
+    _wifi_records("live", records(start))
+    start = len(m.output)
+    status = "exit=137 signal=9"
+    if mode == "corrupt":
+        confirmed_keys(m, "corrupt\n")
+        status = "exit=1"
+    else:
+        command = "a3" if mode == "a3" else "traffic"
+        confirmed_keys(m, command + "\n")
+        prompt = "a3" if mode == "a3" else "wifi"
+        checked = 2 if mode == "a3" else 1
+        line = expect_screen(
+            m,
+            rf"^lkl-wifi: traffic prefix=32768 hashes={checked}\n"
+            rf"(linux busybox kill -9 (\d+))\n{prompt}>",
+            300,
+        )
+        assert _WIFI in run(m, f"linux /bin/busybox readlink /proc/{line[2]}/exe").splitlines()
+        assert _wifi_snapshot(m, True) == live
+        if mode == "traffic":
+            _clear_vt(m, 2)
+            confirmed_keys(m, line[1] + "\n")
+            expect_screen(m, "linux: busybox exit=0 ", 60)
+            confirmed_keys(m, ["alt", "f1"])
+        elif mode == "a3":
+            confirmed_keys(m, line[1] + " extra\n")
+            expect_screen(m, "lkl-wifi: invalid command")
+            assert _wifi_snapshot(m, True) == live
+            confirmed_keys(m, line[1] + "\n")
+        else:
+            status = "exit=0"
+            confirmed_keys(m, "q\n")
+    expect_screen(m, rf"^linux: {_WIFI} {status} leaked_frames=-?\d+$", 300)
+    if mode == "corrupt":
+        summary = _summary(m)
+        assert "hashes=1 failures=1" in summary and "first failure: fetch (digest)" in summary
+    if mode == "q":
+        summary = _summary(m)
+        assert "hashes=1 failures=0" in summary and "map=empty halted=1" in summary
+    assert _wifi_snapshot(m, False)[0] > live[0]
+    _wifi_records("down", records(start))
+    _wifi_privacy(m.output[start:])
+
+
+def test_wifi_firmware_order(boot, tmp_path, artifacts, lkl_disk):
+    """No probe until both files survive staging and Linux's firmware loader."""
+    from lumen_harness.netfix import NetFixture
+
+    cases = {
+        "missing-file": "file",
+        "missing-entry": "entry",
+        "short": "size",
+        "version": "version",
+        "hash": "hash",
+        "ok": None,
+    }
+    modules = []
+
+    def module(name, data):
+        path = tmp_path / name
+        path.write_bytes(data)
+        modules.append((f"0400:{name}", path))
+
+    for case in cases:
+        manifest = "version 89.d2579d43.0\n"
+        fw = bytes(4) + b"IWL\n" + bytes(80)
+        fw += struct.pack("<5I", 36, 12, 89, 0xD2579D43, int(case == "version"))
+        for suffix, body in [("ucode", fw), ("pnvm", bytes(range(256)) * 17)]:
+            name = f"{case}.{suffix}"
+            digest = hashlib.sha256(body).hexdigest()
+            if suffix == "pnvm":
+                if case == "missing-entry":
+                    break
+                if case == "hash":
+                    digest = "0" * 64
+            manifest += f"{name} {len(body)} {digest}\n"
+            if suffix == "ucode" or case != "missing-file":
+                module(name, body[:-1] if suffix == "pnvm" and case == "short" else body)
+        module(case, manifest.encode())
+
+    with NetFixture(apk_repository=False, artifacts=artifacts) as net:
+        m = _igb_guest(boot, tmp_path, lkl_disk, net, modules=modules)
+        before = _sample(run(m, "passthrough"), IGB_BDF)
+        for args in ("scan ok", "join 192.0.2.1 ok"):
+            out = run(m, f"linux {_WIFI} {args}")
+            assert out.startswith("lkl-wifi: invalid arguments\n") and " exit=1 " in out
+            assert _sample(run(m, "passthrough"), IGB_BDF) == before
+        for case in [*cases, "ok"]:
+            out = run(m, f"linux {_WIFI} igb-order {case}", timeout=300)
+            hold = "lkl-wifi: lumen-hold driver=none netdev=none"
+            assert out.count(hold) == 2, out
+            if reason := cases[case]:
+                _, middle, last = out.split(hold)
+                assert f"FAIL firmware ({reason})" in middle, out
+                assert "lkl-wifi: bind " not in out and f"linux: {_WIFI} exit=1 " in last
+            else:
+                expected = [
+                    hold,
+                    "lkl-wifi: test_firmware ok.ucode bytes=108 ok",
+                    "lkl-wifi: test_firmware ok.pnvm bytes=4352 ok",
+                    hold,
+                    "lkl-wifi: bind igb",
+                    "lkl-wifi: igb up carrier=1",
+                    "lkl-wifi: unbind igb driver=none state=open bound=0",
+                    "lkl-wifi: map=empty halted=1",
+                ]
+                assert [line for line in out.splitlines() if line in expected] == expected, out
+                assert f"linux: {_WIFI} exit=0 " in out
+            before = _idle(m, before, IGB_BDF)
+
+
+def _fixture(text):
+    """Mirror wifi_fixture. Only the random ID may cross the command line."""
+    token = re.search(r"fixture id=([0-9a-f]{8})", text)[1]
+    digest = hashlib.sha256(bytes.fromhex(token)).hexdigest()
+    return token, "n" + digest[:10] + "z", "d" + digest[10:20] + "y", digest[20:36]
+
+
+def _audit(m, token):
+    out = run(m, f"linux {_WIFI} --scan-secret {token}", timeout=300)
+    assert re.search(r"secret-scan files=[1-9]\d* hits=0 errors=0", out)
+    assert f"linux: {_WIFI} exit=0 " in out
+
+
+def _private_frame(m, fifo):
+    """QMP writes the PNG into a pipe. Never save pixels containing the echoed name."""
+    import io
+    import threading
+
+    from PIL import Image
+
+    data = bytearray()
+    reader = threading.Thread(target=lambda: data.extend(fifo.read_bytes()), daemon=True)
+    reader.start()
+    m.qmp().command("screendump", filename=str(fifo), format="png")
+    reader.join(timeout=10)
+    assert not reader.is_alive()
+    with Image.open(io.BytesIO(data)) as frame:
+        return frame.convert("RGB")
+
+
+def _wait_frame(m, fifo, changed):
+    import time
+
+    deadline = time.monotonic() + 20 * m.timeout_scale
+    while time.monotonic() < deadline:
+        frame = _private_frame(m, fifo)
+        if changed(frame):
+            return frame
+        time.sleep(0.05)
+    raise AssertionError("missing VT redraw")
+
+
+def _private_keys(m, value):
+    from lumen_harness.gui import confirmed_keys
+    from test_input import events
+
+    start = int(events(m, "kbd events 1")[-1][0])
+    confirmed_keys(m, value)
+    rows = events(m, "kbd events 128")
+    assert len(rows) >= 2 * len(value)
+    for seq, code, _, text, _, _ in rows:
+        if int(seq) > start:
+            assert code == "redacted" and text == "-"
+    assert int(rows[-1][0]) == start + 2 * len(value)
+
+
+def _wifi_scan(m, verbose):
+    from lumen_harness.gui import confirmed_keys
+    from lumen_harness.screen import expect_screen, read_screen
+
+    _clear_vt(m)
+    start = len(m.output)
+    arg = " --verbose" if verbose else ""
+    confirmed_keys(m, f"linux {_WIFI} hwsim scan{arg}\n")
+    if verbose:
+        expect_screen(m, r"more \(Enter\)", 180)
+        output = read_screen(m).text
+        assert output.count("base HW address: aa:bb:cc:**:**:ff") == 2
+        assert "OTP minor version: 0x42" in output
+        assert (
+            "Direct firmware load for iwlwifi-so-a0-gf-a0-89.ucode failed with error -2" in output
+        )
+        confirmed_keys(m, "\n")
+        expect_screen(m, r"alpha2=\S{2}\n(?:channel \d+ flags=0x[0-9a-f]+\n){11}lkl-wifi: more", 60)
+        confirmed_keys(m, "\n")
+        expect_screen(m, r"scan count=2[\s\S]+more \(Enter\)", 180)
+        confirmed_keys(m, "\n")
+    expect_screen(m, rf"linux: {_WIFI} exit=0 ", 180)
+    screen = _summary(m)
+    assert "scan count=2" in screen
+    assert sorted(re.findall(r"^2\.4 GHz signal=-?\d+ dBm SSID=(\S+)$", screen, re.MULTILINE)) == [
+        "d**********y",
+        "n**********z",
+    ]
+    _, name, decoy, _ = _fixture(screen)
+    transcript = m.output[start:]
+    _wifi_privacy(transcript)
+    for forbidden in (name, decoy, "rejected-record", "lkl-wifi: kernel", "associated with"):
+        assert forbidden not in transcript
+    if not verbose:
+        assert "base HW address" not in transcript and "Direct firmware load" not in transcript
+
+
+def _wifi_prompt_case(m, fifo, case):
+    from lumen_harness.gui import confirmed_keys
+    from lumen_harness.screen import CELL_W, GRID_X, cursor_box, expect_screen, read_screen
+    from test_input import events
+
+    unsupported = {
+        "sae-only": "network unsupported WPA3-only",
+        "8021x-only": "network unsupported 802.1X",
+        "tkip-only": "network unsupported cipher",
+        "open": "network unsupported open",
+        "missing": "no match",
+    }
+    mode = case if case in ("twin", "sae-only", "8021x-only", "tkip-only", "open") else "psk"
+    _clear_vt(m)
+    start = len(m.output)
+    confirmed_keys(m, f"linux {_WIFI} hwsim prompt {mode}\n")
+    expect_screen(m, r"^lkl-wifi: SSID\? *$", 180)
+    screen = read_screen(m)
+    token, name, decoy, key = _fixture(screen.text)
+    typed = "x" + name[1:] if case == "missing" else name
+    x, y, _, bottom = cursor_box(screen)
+    blank = _private_frame(m, fifo)
+    _private_keys(m, typed)
+
+    # Do not use term text until the clear has erased the echoed name.
+    cells = [(x + i * CELL_W, y, x + (i + 1) * CELL_W, bottom) for i in range(1, len(typed))]
+    _wait_frame(m, fifo, lambda frame: all(frame.crop(c) != blank.crop(c) for c in cells))
+    confirmed_keys(m, "\n")
+    # The first line changes from the fixture ID to the masked redraw.
+    # A refusal or the key prompt may already occupy the second line.
+    header = (GRID_X, y - (bottom - y), x, y)
+    _wait_frame(m, fifo, lambda frame: frame.crop(header) != blank.crop(header))
+    expect_screen(m, rf"^lkl-wifi: SSID {typed[0]}\*{{10}}z$", 30)
+    entered = key
+    success = case in ("psk", "twin")
+    if case in unsupported:
+        expect_screen(m, "lkl-wifi: " + re.escape(unsupported[case]))
+        assert "passphrase?" not in m.output[start:]
+    else:
+        expect_screen(m, r"^lkl-wifi: passphrase\? *$")
+        before = read_screen(m)
+        cursor = cursor_box(before)
+
+        def row(frame):
+            frame.paste((0, 0, 0), cursor)
+            return frame.crop((GRID_X, cursor[1], frame.width - GRID_X, cursor[3]))
+
+        pixels = row(_private_frame(m, fifo))
+        if case == "short":
+            entered = key[:7]
+        elif case == "long":
+            entered = key * 4
+        elif case == "wrong":
+            entered = key + "x"
+        _private_keys(m, entered)
+        assert row(_private_frame(m, fifo)) == pixels
+        finish = {"cancel": ["ctrl", "c"], "eof": ["ctrl", "d"]}
+        confirmed_keys(m, finish.get(case, "\n"))
+        expect_screen(m, "lkl-wifi: termios restored", 60)
+        assert row(_private_frame(m, fifo)) == pixels
+        assert before.rows[before.cursor[1]] == read_screen(m).rows[before.cursor[1]]
+        rows = events(m, "kbd events 128")
+        presses = "".join(t.strip("'") for _, _, a, t, _, _ in rows if a == "press" and t != "-")
+        assert entered not in presses and name not in presses
+        assert sum(r[1] == "redacted" and r[3] == "-" for r in rows) >= min(120, 2 * len(entered))
+        if success or case == "wrong":
+            expect_screen(m, r"passphrase=unset\nlkl-wifi: more \(Enter\)")
+            confirmed_keys(m, "\n")
+            if success:
+                expect_screen(m, "^wifi> *$", 300)
+                summary = _summary(m)
+                assert "scan count=2" in summary and "ap radio=0 authorized" in summary
+                assert "COMPLETED WPA2-PSK CCMP" in summary and "fetch 65536 sha256 ok" in summary
+                _audit(m, token)
+                confirmed_keys(m, "q\n")
+            else:
+                expect_screen(m, "^lkl-wifi: auth failed$", 300)
+    expect_screen(m, rf"linux: {_WIFI} exit={0 if success else 1} ", 180)
+    confirmed_keys(m, "visible")
+    expect_screen(m, "^lumen> visible$")
+    confirmed_keys(m, ["ctrl", "c"])
+    if case not in unsupported:
+        _audit(m, token)
+    _wifi_privacy(m.output[start:])
+    for value in {key, entered}:
+        pmk = hashlib.pbkdf2_hmac("sha1", value.encode(), name.encode(), 4096, 32)
+        for forbidden in (name, typed, decoy, value, pmk.hex()):
+            assert forbidden not in m.output
+
+
+def test_wifi_prompt(boot, tmp_path, lkl_disk, monkeypatch):
+    """Suppress even failing transcripts, keyboard diagnostics and register traces on disk."""
+    import io
+
+    from lumen_harness.gui import confirmed_keys
+    from lumen_harness.screen import expect_screen
+
+    read_loop = Machine._read_loop
+    options = Machine.options
+
+    def private_options(self, vars_file):
+        opts = options(self, vars_file)
+        opts.log_file = None
+        return opts
+
+    def private_read(self, stream, log, keep):
+        read_loop(self, stream, io.BytesIO(), keep)
+
+    monkeypatch.setattr(Machine, "options", private_options)
+    monkeypatch.setattr(Machine, "_read_loop", private_read)
+    m = _wifi_guest(boot, lkl_disk)
+    for args in ("scan --scan-secret 00000000", "join 192.0.2.1 --scan-secret 00000000"):
+        assert "invalid arguments" in run(m, f"linux {_WIFI} {args}")
+    command = f"{_WIFI} hwsim prompt psk"
+    assert "foreground VT required" in run(m, "linux " + command)
+    # Differing VT numbers cannot be opened by path. Exercise those and a
+    # background pgrp through the same device/group comparison as the ioctls.
+    assert "vt-checks=ok" in _run(m, "wifi", " --selftest")
+    for script in (f"echo x | {command}", f"set -m; {command} </dev/tty & wait"):
+        _clear_vt(m)
+        confirmed_keys(m, f"linux /bin/sh -c '{script}'\n")
+        expect_screen(m, "foreground VT required", 60)
+        expect_screen(m, "linux: /bin/sh exit=")
+    fifo = tmp_path / "frame"
+    os.mkfifo(fifo)
+    for case in (
+        "scan",
+        "verbose",
+        "open",
+        "sae-only",
+        "8021x-only",
+        "tkip-only",
+        "missing",
+        "short",
+        "long",
+        "cancel",
+        "eof",
+        "wrong",
+        "psk",
+        "twin",
+    ):
+        # A failing gui helper can contain screen text or individual key labels.
+        # Never attach the original exception or locals to a pytest report.
+        try:
+            if case in ("scan", "verbose"):
+                _wifi_scan(m, case == "verbose")
+            else:
+                _wifi_prompt_case(m, fifo, case)
+        except Exception as exc:  # noqa: BLE001 - never let a private capture escape
+            failure = type(exc).__name__
+        else:
+            continue
+        pytest.fail(
+            f"Wi-Fi privacy check failed in {case} ({failure}, transcript suppressed)",
+            pytrace=False,
+        )

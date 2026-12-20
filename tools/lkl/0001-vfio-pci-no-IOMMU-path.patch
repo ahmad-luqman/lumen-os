@@ -1,4 +1,4 @@
-Lumen no-IOMMU PCI, DMA, IRQ, positional BAR I/O and hwsim defaults
+Lumen no-IOMMU PCI, DMA, IRQ, positional BAR I/O, hwsim and held Wi-Fi probe
 
 Modified files:
 arch/lkl/drivers/pci.c
@@ -14,9 +14,14 @@ tools/lkl/lib/vfio_pci.c
 tools/lkl/tests/disk-vfio-pci.c
 arch/lkl/include/asm/io.h
 drivers/net/wireless/virtual/mac80211_hwsim.c
+drivers/net/wireless/intel/iwlwifi/fw/pnvm.c
+drivers/net/wireless/intel/iwlwifi/iwl-drv.c
+drivers/net/wireless/intel/iwlwifi/iwl-trans.c
+drivers/net/wireless/intel/iwlwifi/mvm/fw.c
+drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c
 
 diff --git a/arch/lkl/drivers/pci.c b/arch/lkl/drivers/pci.c
-index f4e969fb8..bf9fb4a39 100644
+index f4e969f..e6a4cfd 100644
 --- a/arch/lkl/drivers/pci.c
 +++ b/arch/lkl/drivers/pci.c
 @@ -1,2 +1,3 @@
@@ -33,9 +38,19 @@ index f4e969fb8..bf9fb4a39 100644
 +	int *error = data;
 +	int i, irq, ret;
  	struct resource *r;
-@@ -51,2 +54,19 @@ static int lkl_pci_override_resource(struct pci_dev *dev, void *data)
+@@ -51,2 +54,29 @@ static int lkl_pci_override_resource(struct pci_dev *dev, void *data)
  
 +	dev->irq = 0;
++	if (lkl_ops->pci_ops->hold_device) {
++		if (dev->vendor != PCI_VENDOR_ID_INTEL ||
++		    dev->device != lkl_ops->pci_ops->hold_device)
++			return *error = -ENODEV;
++		ret = driver_set_override(&dev->dev, &dev->driver_override,
++					  "lumen-hold", strlen("lumen-hold"));
++		if (ret)
++			return *error = ret;
++	}
++
 +	irq = lkl_get_free_irq("pci");
 +	if (irq < 0) {
 +		*error = irq;
@@ -53,7 +68,14 @@ index f4e969fb8..bf9fb4a39 100644
 +	}
 +
  	for (i = 0; i < PCI_NUM_RESOURCES; i++) {
-@@ -90,7 +110,2 @@ static int lkl_pci_override_resource(struct pci_dev *dev, void *data)
+@@ -73,2 +103,6 @@ static int lkl_pci_override_resource(struct pci_dev *dev, void *data)
+
++			if (lkl_ops->pci_ops->hold_device && i < PCI_STD_NUM_BARS &&
++			    !remapped_start &&
++			    (pci_resource_flags(dev, i) & IORESOURCE_MEM))
++				return *error = -EIO;
+ 			if (remapped_start) {
+@@ -90,7 +124,2 @@ static int lkl_pci_override_resource(struct pci_dev *dev, void *data)
  
 -	dev->irq = lkl_get_free_irq("pci");
 -
@@ -61,7 +83,7 @@ index f4e969fb8..bf9fb4a39 100644
 -		return -ENOMEM;
 -
  	return 0;
-@@ -109,2 +124,8 @@ static struct pci_ops lkl_pci_root_ops = {
+@@ -109,2 +138,8 @@ static struct pci_ops lkl_pci_root_ops = {
  
 +struct page *lkl_dma_alloc_pages(gfp_t gfp, unsigned int order)
 +{
@@ -70,7 +92,7 @@ index f4e969fb8..bf9fb4a39 100644
 +}
 +
  static void *lkl_dma_alloc(struct device *dev, size_t size,
-@@ -113,5 +134,14 @@ static void *lkl_dma_alloc(struct device *dev, size_t size,
+@@ -113,5 +148,14 @@ static void *lkl_dma_alloc(struct device *dev, size_t size,
  {
 -	void *vaddr = page_to_virt(alloc_pages(gfp, get_order(size)));
 +	struct page *page = lkl_dma_alloc_pages(gfp, get_order(size));
@@ -86,7 +108,7 @@ index f4e969fb8..bf9fb4a39 100644
 +		return NULL;
 +	}
  	return vaddr;
-@@ -131,8 +161,4 @@ static dma_addr_t lkl_dma_map_page(struct device *dev, struct page *page,
+@@ -131,8 +175,4 @@ static dma_addr_t lkl_dma_map_page(struct device *dev, struct page *page,
  {
 -	dma_addr_t dma_handle = (dma_addr_t)lkl_ops->pci_ops->map_page(
 +	return (dma_addr_t)lkl_ops->pci_ops->map_page(
@@ -96,14 +118,14 @@ index f4e969fb8..bf9fb4a39 100644
 -
 -	return dma_handle;
  }
-@@ -146,2 +172,6 @@ static void lkl_dma_unmap_page(struct device *dev, dma_addr_t dma_addr,
+@@ -146,2 +186,6 @@ static void lkl_dma_unmap_page(struct device *dev, dma_addr_t dma_addr,
  
 +static void lkl_dma_unmap_sg(struct device *dev, struct scatterlist *sgl,
 +			     int nents, enum dma_data_direction dir,
 +			     unsigned long attrs);
 +
  static int lkl_dma_map_sg(struct device *dev, struct scatterlist *sgl,
-@@ -154,8 +184,9 @@ static int lkl_dma_map_sg(struct device *dev, struct scatterlist *sgl,
+@@ -154,8 +198,9 @@ static int lkl_dma_map_sg(struct device *dev, struct scatterlist *sgl,
  	for_each_sg(sgl, sg, nents, i) {
 -		void *va;
 -
@@ -116,15 +138,18 @@ index f4e969fb8..bf9fb4a39 100644
 +			return -EIO;
 +		}
  		sg_dma_len(sg) = sg->length;
-@@ -211,2 +242,3 @@ static int lkl_pci_probe(struct platform_device *pdev)
+@@ -211,2 +256,3 @@ static int lkl_pci_probe(struct platform_device *pdev)
  	struct pci_bus *bus;
 +	int error = 0;
  
-@@ -225,3 +257,10 @@ static int lkl_pci_probe(struct platform_device *pdev)
+@@ -225,3 +271,13 @@ static int lkl_pci_probe(struct platform_device *pdev)
  	}
 -	pci_walk_bus(bus, lkl_pci_override_resource, NULL);
 +	/* pci_walk_bus stops on error but discards the callback result. */
-+	pci_walk_bus(bus, lkl_pci_override_resource, &error);
++	if (lkl_ops->pci_ops->hold_device && !list_is_singular(&bus->devices))
++		error = -ENODEV;
++	else
++		pci_walk_bus(bus, lkl_pci_override_resource, &error);
 +	if (error) {
 +		pci_stop_root_bus(bus);
 +		pci_remove_root_bus(bus);
@@ -272,7 +297,7 @@ index 56a673267..f6bb6f5b8 100644
 +struct page *lkl_dma_alloc_pages(gfp_t gfp, unsigned int order);
  
 diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
-index 0d4887974..441ad6d7d 100644
+index 0d48879..22d8731 100644
 --- a/arch/lkl/include/uapi/asm/host_ops.h
 +++ b/arch/lkl/include/uapi/asm/host_ops.h
 @@ -1 +1,2 @@
@@ -306,11 +331,29 @@ index 0d4887974..441ad6d7d 100644
 + * @map_page - return a DMA address (zero is valid) or ~0ULL on failure.
 + *             vaddr might not be page-aligned.
   * @unmap_page - cleanup DMA region if needed
-@@ -147,2 +163,3 @@ enum lkl_prot {
+@@ -40,2 +56,6 @@ enum lkl_pci_irq_type {
+ struct lkl_dev_pci_ops {
++	/* Nonzero only for an explicitly held Intel function. */
++	unsigned int hold_device;
++	void (*wifi_status)(const char *event, unsigned int a,
++			    unsigned int b, unsigned int c);
+ 	struct lkl_pci_dev *(*add)(const char *name, void *kernel_ram,
+@@ -58,2 +78,10 @@ struct lkl_dev_pci_ops {
+
++#ifdef __KERNEL__
++#define lumen_wifi_active() (lkl_ops->pci_ops && lkl_ops->pci_ops->wifi_status)
++#define lumen_wifi_event(event, a, b, c) do { \
++	if (lumen_wifi_active()) \
++		lkl_ops->pci_ops->wifi_status(event, a, b, c); \
++} while (0)
++#endif
++
+ enum lkl_prot {
+@@ -147,2 +175,3 @@ enum lkl_prot {
   * @pci_ops - pointer to PCI host operations
 + * @bootmem_size - return the current preallocated RAM size, zero if dynamic
   */
-@@ -208,2 +225,3 @@ struct lkl_host_operations {
+@@ -208,2 +237,3 @@ struct lkl_host_operations {
  	struct lkl_dev_pci_ops *pci_ops;
 +	unsigned long (*bootmem_size)(void);
  };
@@ -493,7 +536,7 @@ index 3e4b0ed39..c35b51c8c 100644
 +	.bootmem_size = lkl_vfio_ram_size,
  	.pci_ops = &vfio_pci_ops,
 diff --git a/tools/lkl/lib/vfio_pci.c b/tools/lkl/lib/vfio_pci.c
-index 49deabd40..7558c5063 100644
+index 49deabd..37c9963 100644
 --- a/tools/lkl/lib/vfio_pci.c
 +++ b/tools/lkl/lib/vfio_pci.c
 @@ -1,2 +1,7 @@
@@ -504,7 +547,7 @@ index 49deabd40..7558c5063 100644
 +#include <sched.h>
 +#include <stdatomic.h>
  #include <stdlib.h>
-@@ -21,2 +26,162 @@
+@@ -21,2 +26,167 @@
  
 +struct lumen_vfio_dma_info { uint64_t phys, size; };
 +#define LUMEN_VFIO_DMA_INFO _IOR('L', 0x01, struct lumen_vfio_dma_info)
@@ -549,12 +592,17 @@ index 49deabd40..7558c5063 100644
 +
 +static void save_error(const char *op, int err)
 +{
++	int notify = 0;
++
 +	pthread_mutex_lock(&error_lock);
 +	if (!stop_error) {
 +		stop_operation = op;
 +		stop_error = err ? err : EIO;
++		notify = 1;
 +	}
 +	pthread_mutex_unlock(&error_lock);
++	if (notify && lkl_host_ops.pci_ops && lkl_host_ops.pci_ops->wifi_status)
++		lkl_host_ops.pci_ops->wifi_status("vfio", 0, 0, 0);
 +}
 +
 +int lkl_vfio_stop_error(const char **operation)
@@ -667,17 +715,17 @@ index 49deabd40..7558c5063 100644
 +}
 +
  struct vfio_pci_msi_vector {
-@@ -27,2 +192,4 @@ struct vfio_pci_msi_vector {
+@@ -27,2 +197,4 @@ struct vfio_pci_msi_vector {
  struct lkl_pci_dev {
 +	struct vfio_pci_resource *resources;
 +	int group_fd, container_fd;
  	struct lkl_sem *thread_init_sem;
-@@ -32,3 +199,3 @@ struct lkl_pci_dev {
+@@ -32,3 +204,3 @@ struct lkl_pci_dev {
  	int int_thread_running;
 -	int intx_quit;
 +	atomic_int intx_quit, intx_done;
  	int fd;
-@@ -37,3 +204,6 @@ struct lkl_pci_dev {
+@@ -37,3 +209,6 @@ struct lkl_pci_dev {
  	int msi_thread_running;
 -	int msi_quit;
 +	int (*msi_poll)(struct pollfd *, nfds_t, int);
@@ -685,7 +733,7 @@ index 49deabd40..7558c5063 100644
 +	atomic_int msi_quit, msi_done;
 +	int msi_bound;
  	int msi_type;
-@@ -46,2 +216,39 @@ struct lkl_pci_dev {
+@@ -46,2 +221,39 @@ struct lkl_pci_dev {
  
 +/* Only publish a successful SET_IRQS with a running interrupt thread.
 + * Indices are the MSI descriptor indices, including holes (IRQ zero).
@@ -725,12 +773,12 @@ index 49deabd40..7558c5063 100644
 +}
 +
  /**
-@@ -51,3 +258,3 @@ struct lkl_pci_dev {
+@@ -51,3 +263,3 @@ struct lkl_pci_dev {
   *
 - * @name - PCI device name (as %x:%x:%x.%x format)
 + * @name - vfio<BDF> for type1 or vfio-noiommu<group>@<BDF> after setup
   * @kernel_ram - the start address of kernel memory needed to be mapped for DMA.
-@@ -83,2 +290,17 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -83,2 +295,17 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  
 +	if (mapped_ram || !strncmp(name, "vfio-noiommu", 12)) {
 +		step = "match no-IOMMU setup";
@@ -748,35 +796,35 @@ index 49deabd40..7558c5063 100644
 +	}
 +
  	container_fd = open("/dev/vfio/vfio", O_RDWR);
-@@ -159,2 +381,3 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -159,2 +386,3 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  		 funcn);
 +get_device:
  	step = "get device fd";
-@@ -180,2 +403,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -180,2 +408,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
  
 +	/* The no-IOMMU group and container belong to the RAM reservation. */
 +	dev->group_fd = container_fd >= 0 ? group_fd : -1;
 +	dev->container_fd = container_fd;
  	return dev;
-@@ -187,3 +413,5 @@ static struct lkl_pci_dev *vfio_pci_add(const char *name, void *kernel_ram,
+@@ -187,3 +418,5 @@ error:
  		close(container_fd);
 -	if (group_fd >= 0)
 +	if (dev->fd >= 0)
 +		close(dev->fd);
 +	if (group_fd >= 0 && group_fd != group_fd_saved)
  		close(group_fd);
-@@ -216,3 +444,3 @@ static int vfio_pci_disable_irq_index(struct lkl_pci_dev *dev,
+@@ -216,3 +449,3 @@ static int vfio_pci_disable_irq_index(struct lkl_pci_dev *dev,
  
 -static void vfio_int_thread(void *_dev)
 +static void vfio_int_loop(void *_dev)
  {
-@@ -289,4 +517,4 @@ static void vfio_int_thread(void *_dev)
+@@ -289,4 +522,4 @@ static void vfio_int_thread(void *_dev)
  init_error:
 +	dev->thread_init_status = -errno;
  	lkl_printf("lkl_vfio_pci: failed to setup INTx for a device\n");
 -	dev->thread_init_status = -1;
  	lkl_host_ops.sem_up(dev->thread_init_sem);
-@@ -297,2 +525,23 @@ static void vfio_int_thread(void *_dev)
+@@ -297,2 +530,23 @@ handling_error:
  
 +static void vfio_int_thread(void *arg)
 +{
@@ -800,12 +848,12 @@ index 49deabd40..7558c5063 100644
 +}
 +
  static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
-@@ -302,3 +551,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -302,3 +556,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  	if (dev->device_info.num_irqs <= VFIO_PCI_INTX_IRQ_INDEX)
 -		return 0;
 +		return 1;
  
-@@ -306,9 +555,10 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -306,9 +560,10 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  
 -	if (ioctl(dev->fd, VFIO_DEVICE_GET_IRQ_INFO, &irq) || irq.count != 1)
 -		/*
@@ -823,16 +871,16 @@ index 49deabd40..7558c5063 100644
 +	if (!irq.count)
 +		return 1;
  
-@@ -316,3 +566,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -316,3 +571,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  	if (!dev->thread_init_sem)
 -		return -1;
 +		return errno ? -errno : -ENOMEM;
  
-@@ -320,2 +570,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -320,2 +575,3 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  	dev->intx_quit = 0;
 +	dev->intx_done = 0;
  
-@@ -324,4 +575,7 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -324,4 +580,7 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  	if (!dev->int_thread) {
 +		int err = errno;
 +
@@ -841,7 +889,7 @@ index 49deabd40..7558c5063 100644
 +		dev->thread_init_sem = NULL;
 +		return err ? -err : -EAGAIN;
  	}
-@@ -333,5 +587,6 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -333,5 +592,6 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  
 +	dev->int_thread_running = 1;
  	if (dev->thread_init_status < 0) {
@@ -850,7 +898,7 @@ index 49deabd40..7558c5063 100644
 +		if (join_intx(dev))
 +			return -1;
  		if (dev->irq_fd >= 0) {
-@@ -340,6 +595,5 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
+@@ -340,6 +600,5 @@ static int vfio_pci_start_intx(struct lkl_pci_dev *dev)
  		}
 -		return -1;
 +		return dev->thread_init_status;
@@ -858,7 +906,7 @@ index 49deabd40..7558c5063 100644
  
 -	dev->int_thread_running = 1;
  	return 0;
-@@ -351,5 +605,4 @@ static void vfio_pci_stop_intx(struct lkl_pci_dev *dev)
+@@ -351,5 +610,4 @@ static void vfio_pci_stop_intx(struct lkl_pci_dev *dev)
  		dev->intx_quit = 1;
 -		lkl_host_ops.thread_join(dev->int_thread);
 -		dev->int_thread = 0;
@@ -866,7 +914,7 @@ index 49deabd40..7558c5063 100644
 +		if (join_intx(dev))
 +			return;
  	}
-@@ -357,4 +610,6 @@ static void vfio_pci_stop_intx(struct lkl_pci_dev *dev)
+@@ -357,4 +615,6 @@ static void vfio_pci_stop_intx(struct lkl_pci_dev *dev)
  	if (dev->irq_fd >= 0) {
 -		vfio_pci_disable_irq_index(dev, VFIO_PCI_INTX_IRQ_INDEX);
 -		close(dev->irq_fd);
@@ -875,7 +923,7 @@ index 49deabd40..7558c5063 100644
 +		if (close(dev->irq_fd))
 +			save_error("close INTx eventfd", errno);
  		dev->irq_fd = -1;
-@@ -367,4 +622,9 @@ static int vfio_pci_irq_init(struct lkl_pci_dev *dev, int irq)
+@@ -367,4 +627,9 @@ static int vfio_pci_irq_init(struct lkl_pci_dev *dev, int irq)
  {
 +	int ret;
 +
@@ -886,7 +934,7 @@ index 49deabd40..7558c5063 100644
 +		dev->irq = 0;
 +	return ret;
  }
-@@ -389,10 +649,8 @@ static void vfio_msi_thread(void *_dev)
+@@ -389,10 +654,8 @@ static void vfio_msi_thread(void *_dev)
  
 -	pfds = calloc(active, sizeof(*pfds));
 -	vectors = calloc(active, sizeof(*vectors));
@@ -901,7 +949,7 @@ index 49deabd40..7558c5063 100644
 -		return;
 +		goto done;
  	}
-@@ -412,6 +670,10 @@ static void vfio_msi_thread(void *_dev)
+@@ -412,6 +675,10 @@ static void vfio_msi_thread(void *_dev)
  	while (!dev->msi_quit) {
 -		int rc = poll(pfds, active, 100);
 +		int rc = dev->msi_poll(pfds, active, 100);
@@ -914,21 +962,21 @@ index 49deabd40..7558c5063 100644
  			break;
 +		}
  		if (!rc)
-@@ -434,4 +696,6 @@ static void vfio_msi_thread(void *_dev)
+@@ -434,4 +701,6 @@ static void vfio_msi_thread(void *_dev)
  
 +done:
  	free(pfds);
  	free(vectors);
 +	dev->msi_done = 1;
  }
-@@ -446,4 +710,4 @@ static void vfio_pci_free_msi_vectors(struct lkl_pci_dev *dev)
+@@ -446,4 +715,4 @@ static void vfio_pci_free_msi_vectors(struct lkl_pci_dev *dev)
  	for (i = 0; i < dev->msi_nvec; i++) {
 -		if (dev->msi_vectors[i].fd >= 0)
 -			close(dev->msi_vectors[i].fd);
 +		if (dev->msi_vectors[i].fd >= 0 && close(dev->msi_vectors[i].fd))
 +			save_error("close MSI eventfd", errno);
  	}
-@@ -456,4 +720,21 @@ static void vfio_pci_free_msi_vectors(struct lkl_pci_dev *dev)
+@@ -456,4 +725,21 @@ static void vfio_pci_free_msi_vectors(struct lkl_pci_dev *dev)
  
 -static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
 +static void restart_intx(struct lkl_pci_dev *dev,
@@ -951,7 +999,7 @@ index 49deabd40..7558c5063 100644
 +	unsigned int index;
 +
  	if (!dev->msi_vectors)
-@@ -461,10 +742,29 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
+@@ -461,10 +747,29 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
  
 +	publish_irqs(NULL);
  	if (dev->msi_thread_running) {
@@ -985,7 +1033,7 @@ index 49deabd40..7558c5063 100644
 +	if (dev->msi_thread_running)
 +		return;
  	vfio_pci_free_msi_vectors(dev);
-@@ -472,4 +772,9 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
+@@ -472,4 +777,9 @@ static void vfio_pci_stop_msi(struct lkl_pci_dev *dev, int restart_intx)
  
 -	if (restart_intx && dev->irq > 0)
 -		vfio_pci_start_intx(dev);
@@ -997,16 +1045,16 @@ index 49deabd40..7558c5063 100644
 +	stop_msi(dev, restart_intx ? vfio_pci_start_intx : NULL,
 +		 lkl_host_ops.thread_join, vfio_pci_disable_irq_index);
  }
-@@ -480,3 +785,3 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
+@@ -480,3 +790,3 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
  	if (!dev->thread_init_sem)
 -		return -1;
 +		return setup_failure(dev->msi_type, "MSI-X semaphore", errno);
  
-@@ -485,2 +790,3 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
+@@ -485,2 +795,3 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
  
 +	dev->msi_done = 0;
  	dev->msi_thread = lkl_host_ops.thread_create(vfio_msi_thread,
-@@ -488,5 +794,7 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
+@@ -488,5 +799,7 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
  	if (!dev->msi_thread) {
 +		int err = errno;
 +
@@ -1015,7 +1063,7 @@ index 49deabd40..7558c5063 100644
 -		return -1;
 +		return setup_failure(dev->msi_type, "MSI-X thread create", err);
  	}
-@@ -497,9 +805,100 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
+@@ -497,9 +810,100 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
  
 -	if (dev->thread_init_status < 0) {
 -		lkl_host_ops.thread_join(dev->msi_thread);
@@ -1120,7 +1168,7 @@ index 49deabd40..7558c5063 100644
 +	}
 +	publish_irqs(dev);
  	return 0;
-@@ -507,2 +906,29 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
+@@ -507,2 +911,29 @@ static int vfio_pci_start_msi_thread(struct lkl_pci_dev *dev)
  
 +void lkl_vfio_test_fail_poll(void)
 +{
@@ -1150,7 +1198,7 @@ index 49deabd40..7558c5063 100644
 +}
 +
  static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
-@@ -520,11 +946,11 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -520,11 +951,11 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  		return -1;
 -	if (nvec <= 0 || dev->msi_vectors)
 +	if (lkl_vfio_stop_error(NULL) || nvec <= 0 || dev->msi_vectors)
@@ -1166,7 +1214,7 @@ index 49deabd40..7558c5063 100644
 -		return -1;
 +		return setup_failure(type, "MSI-X vector capacity", ENOSPC);
  
-@@ -533,5 +959,9 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -533,5 +964,9 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  	irq_set = malloc(sizeof(*irq_set) + sizeof(*fds) * nvec);
 -	if (!dev->msi_vectors || !fds || !irq_set)
 +	if (!dev->msi_vectors || !fds || !irq_set) {
@@ -1177,11 +1225,11 @@ index 49deabd40..7558c5063 100644
 +	for (i = 0; i < nvec; i++)
 +		dev->msi_vectors[i].fd = -1;
  
-@@ -539,3 +969,2 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -539,3 +974,2 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  		dev->msi_vectors[i].irq = irqs[i];
 -		dev->msi_vectors[i].fd = -1;
  		fds[i] = -1;
-@@ -546,4 +975,6 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -546,4 +980,6 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  		dev->msi_vectors[i].fd = eventfd(0, EFD_CLOEXEC);
 -		if (dev->msi_vectors[i].fd < 0)
 +		if (dev->msi_vectors[i].fd < 0) {
@@ -1189,12 +1237,12 @@ index 49deabd40..7558c5063 100644
  			goto out_free;
 +		}
  
-@@ -557,2 +988,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -557,2 +993,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  	vfio_pci_stop_intx(dev);
 +	if (lkl_vfio_stop_error(NULL))
 +		goto out_free;
  
-@@ -566,10 +999,18 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -566,10 +1004,18 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  
 -	if (ioctl(dev->fd, VFIO_DEVICE_SET_IRQS, irq_set))
 +	if (ioctl(dev->fd, VFIO_DEVICE_SET_IRQS, irq_set)) {
@@ -1216,7 +1264,7 @@ index 49deabd40..7558c5063 100644
  
 +	publish_irqs(dev);
  	ret = 0;
-@@ -577,7 +1018,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
+@@ -577,7 +1023,4 @@ static int vfio_pci_msi_init(struct lkl_pci_dev *dev, int type, int nvec,
  
 -out_disable_msi:
 -	vfio_pci_disable_irq_index(dev, index);
@@ -1225,7 +1273,7 @@ index 49deabd40..7558c5063 100644
 -		vfio_pci_start_intx(dev);
 +	restart_intx(dev, vfio_pci_start_intx);
  out_free:
-@@ -598,10 +1036,2 @@ static void vfio_pci_msi_teardown(struct lkl_pci_dev *dev, int type)
+@@ -598,10 +1041,2 @@ static void vfio_pci_msi_teardown(struct lkl_pci_dev *dev, int type)
  
 -static void vfio_pci_remove(struct lkl_pci_dev *dev)
 -{
@@ -1236,18 +1284,18 @@ index 49deabd40..7558c5063 100644
 -}
 -
  static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
-@@ -609,3 +1039,4 @@ static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
+@@ -609,3 +1044,4 @@ static unsigned long long vfio_map_page(struct lkl_pci_dev *dev, void *vaddr,
  {
 -	return (unsigned long long)vaddr - dev->dma_map.vaddr;
 +	return lkl_dma_range(dev->dma_map.vaddr, dev->dma_map.iova,
 +			     dev->dma_map.size, (uintptr_t)vaddr, size);
  }
-@@ -618,2 +1049,4 @@ static void vfio_unmap_page(struct lkl_pci_dev *dev,
+@@ -618,2 +1054,4 @@ static void vfio_unmap_page(struct lkl_pci_dev *dev,
  struct vfio_pci_resource {
 +	struct vfio_pci_resource *next;
 +	void *iomem;
  	struct lkl_pci_dev *dev;
-@@ -624,2 +1057,30 @@ struct vfio_pci_resource {
+@@ -624,2 +1062,30 @@ struct vfio_pci_resource {
  
 +static void vfio_pci_remove(struct lkl_pci_dev *dev)
 +{
@@ -1278,7 +1326,7 @@ index 49deabd40..7558c5063 100644
 +}
 +
  static int vfio_pci_read(struct lkl_pci_dev *dev, int where, int size,
-@@ -636,2 +1097,35 @@ static int vfio_pci_write(struct lkl_pci_dev *dev, int where, int size,
+@@ -636,2 +1102,35 @@ static int vfio_pci_write(struct lkl_pci_dev *dev, int where, int size,
 
 +/* LKL serializes iomem calls on its single CPU. The host samples after
 + * halt. This flag never affects DMA, config space or the IRQ eventfds.
@@ -1314,7 +1362,7 @@ index 49deabd40..7558c5063 100644
 +}
 +
  static int pci_resource_read(void *data, int offset, void *res, int size)
-@@ -647,6 +1141,4 @@ static int pci_resource_read(void *data, int offset, void *res, int size)
+@@ -647,6 +1146,4 @@ static int pci_resource_read(void *data, int offset, void *res, int size)
 
 -	if (!resource->mmap_addr)
 -		return pread(resource->dev->fd, res, size,
@@ -1323,7 +1371,7 @@ index 49deabd40..7558c5063 100644
 +	if (bar_failed || !resource->mmap_addr)
 +		return bar_io(resource, offset, res, size, 0);
 
-@@ -684,6 +1176,4 @@ static int pci_resource_write(void *data, int offset, void *res, int size)
+@@ -684,6 +1181,4 @@ static int pci_resource_write(void *data, int offset, void *res, int size)
 
 -	if (!resource->mmap_addr)
 -		return pwrite(resource->dev->fd, res, size,
@@ -1332,7 +1380,7 @@ index 49deabd40..7558c5063 100644
 +	if (bar_failed || !resource->mmap_addr)
 +		return bar_io(resource, offset, res, size, 1);
 
-@@ -710,2 +1200,30 @@ static int pci_resource_write(void *data, int offset, void *res, int size)
+@@ -710,2 +1205,30 @@ static int pci_resource_write(void *data, int offset, void *res, int size)
 
 +/* Separate processes exercise the production accessors on an invalid
 + * device fd. Guard bytes detect over-wide fills on narrow reads.
@@ -1363,7 +1411,7 @@ index 49deabd40..7558c5063 100644
 +}
 +
  static const struct lkl_iomem_ops pci_resource_ops = {
-@@ -750,12 +1268,18 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
+@@ -750,12 +1273,18 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
 
 -	mmio_addr = mmap(NULL, resource_size, PROT_READ | PROT_WRITE,
 -			 MAP_SHARED, dev->fd, reg.offset);
@@ -1390,7 +1438,7 @@ index 49deabd40..7558c5063 100644
  		mmio_addr = NULL;
 +	}
 
-@@ -771,4 +1295,8 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
+@@ -771,4 +1300,8 @@ static void *vfio_resource_alloc(struct lkl_pci_dev *dev,
  		free(resource);
 +		return NULL;
  	}
@@ -1666,3 +1714,113 @@ diff --git a/drivers/net/wireless/virtual/mac80211_hwsim.c b/drivers/net/wireles
 +/* Modified for Lumen, 2026-12-20: radios require an explicit opt-in. */
 +static int radios;
  module_param(radios, int, 0444);
+diff --git a/drivers/net/wireless/intel/iwlwifi/fw/pnvm.c b/drivers/net/wireless/intel/iwlwifi/fw/pnvm.c
+index f297e82..023f7a0 100644
+--- a/drivers/net/wireless/intel/iwlwifi/fw/pnvm.c
++++ b/drivers/net/wireless/intel/iwlwifi/fw/pnvm.c
+@@ -5,2 +5,4 @@
+
++/* Modified for Lumen, 2026-12-20: opt-in AX211 probe and failure reporting. */
++#include <asm/host_ops.h>
+ #include "iwl-drv.h"
+@@ -31,2 +33,3 @@ static bool iwl_pnvm_complete_fn(struct iwl_notif_wait_data *notif_wait,
+ 		     le32_to_cpu(pnvm_ntf->status));
++	lumen_wifi_event("complete", le32_to_cpu(pnvm_ntf->status), 0, 0);
+
+@@ -263,2 +266,3 @@ static u8 *iwl_pnvm_get_from_fs(struct iwl_trans *trans, size_t *len)
+
++	lumen_wifi_event("file", 0, 0, 0);
+ 	*len = new_len;
+@@ -463,6 +467,9 @@ int iwl_pnvm_load(struct iwl_trans *trans,
+ 	/* if the SKU_ID is empty, there's nothing to do */
+-	if (!sku_id[0] && !sku_id[1] && !sku_id[2])
++	if (!sku_id[0] && !sku_id[1] && !sku_id[2]) {
++		lumen_wifi_event("empty-sku", 0, 0, 0);
+ 		return 0;
++	}
+
+ 	iwl_pnvm_load_pnvm_to_trans(trans, fw, sku_id);
++	lumen_wifi_event(trans->pnvm_loaded ? "loaded" : "pnvm-failed", 0, 0, 0);
+ 	iwl_pnvm_load_reduce_power_to_trans(trans, &fw->ucode_capa, sku_id);
+diff --git a/drivers/net/wireless/intel/iwlwifi/iwl-drv.c b/drivers/net/wireless/intel/iwlwifi/iwl-drv.c
+index 607fcea..25fc9d0 100644
+--- a/drivers/net/wireless/intel/iwlwifi/iwl-drv.c
++++ b/drivers/net/wireless/intel/iwlwifi/iwl-drv.c
+@@ -6,2 +6,4 @@
+  */
++/* Modified for Lumen, 2026-12-20: opt-in AX211 probe and failure reporting. */
++#include <asm/host_ops.h>
+ #include <linux/completion.h>
+@@ -1565,3 +1567,3 @@ _iwl_op_mode_start(struct iwl_drv *drv, struct iwlwifi_opmode_table *op)
+
+-		if (PTR_ERR(op_mode) != -ETIMEDOUT)
++		if (lumen_wifi_active() || PTR_ERR(op_mode) != -ETIMEDOUT)
+ 			break;
+@@ -1877,2 +1879,10 @@ static void iwl_req_fw_callback(const struct firmware *ucode_raw, void *context)
+
++	if (lumen_wifi_active() &&
++	    (!op->ops || op != &iwlwifi_opmode_table[MVM_OP_MODE] ||
++	     api_ver != 89)) {
++		mutex_unlock(&iwlwifi_opmode_table_mtx);
++		goto out_unbind;
++	}
++	lumen_wifi_event("ucode", api_ver, 0, 0);
++
+ 	/* add this device to the list of devices using this op_mode */
+@@ -1893,2 +1903,3 @@ static void iwl_req_fw_callback(const struct firmware *ucode_raw, void *context)
+ 	complete(&drv->request_firmware_complete);
++	lumen_wifi_event("mvm", 0, 0, 0);
+
+@@ -1910,2 +1921,3 @@ static void iwl_req_fw_callback(const struct firmware *ucode_raw, void *context)
+ 	/* drv has just been freed by the release */
++	lumen_wifi_event("released", 0, 0, 0);
+ 	failure = false;
+diff --git a/drivers/net/wireless/intel/iwlwifi/iwl-trans.c b/drivers/net/wireless/intel/iwlwifi/iwl-trans.c
+index 5232f66..e529b67 100644
+--- a/drivers/net/wireless/intel/iwlwifi/iwl-trans.c
++++ b/drivers/net/wireless/intel/iwlwifi/iwl-trans.c
+@@ -6,2 +6,4 @@
+  */
++/* Modified for Lumen, 2026-12-20: opt-in AX211 probe and failure reporting. */
++#include <asm/host_ops.h>
+ #include <linux/kernel.h>
+@@ -209,2 +211,7 @@ static void iwl_trans_restart_wk(struct work_struct *wk)
+
++	if (lumen_wifi_active()) {
++		lumen_wifi_event("restart", 0, 0, 0);
++		return;
++	}
++
+ 	if (trans->restart.mode.type == IWL_ERR_TYPE_TOP_RESET_BY_BT) {
+diff --git a/drivers/net/wireless/intel/iwlwifi/mvm/fw.c b/drivers/net/wireless/intel/iwlwifi/mvm/fw.c
+index 865f973..8746edd 100644
+--- a/drivers/net/wireless/intel/iwlwifi/mvm/fw.c
++++ b/drivers/net/wireless/intel/iwlwifi/mvm/fw.c
+@@ -6,2 +6,4 @@
+  */
++/* Modified for Lumen, 2026-12-20: opt-in AX211 probe and failure reporting. */
++#include <asm/host_ops.h>
+ #include <net/mac80211.h>
+@@ -414,2 +416,5 @@ static int iwl_mvm_load_ucode_wait_alive(struct iwl_mvm *mvm,
+ 	iwl_trans_fw_alive(mvm->trans);
++	lumen_wifi_event("alive", le32_to_cpu(alive_data.sku_id[0]),
++			 le32_to_cpu(alive_data.sku_id[1]),
++			 le32_to_cpu(alive_data.sku_id[2]));
+
+diff --git a/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c b/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c
+index 59307b5..6fc2510 100644
+--- a/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c
++++ b/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/trans.c
+@@ -6,2 +6,4 @@
+  */
++/* Modified for Lumen, 2026-12-20: opt-in AX211 probe and failure reporting. */
++#include <asm/host_ops.h>
+ #include <linux/pci.h>
+@@ -2274,2 +2276,7 @@ void iwl_trans_pcie_reset(struct iwl_trans *trans, enum iwl_reset_mode mode)
+
++	if (lumen_wifi_active()) {
++		lumen_wifi_event("reset", 0, 0, 0);
++		return;
++	}
++
+ 	if (WARN_ON(mode < IWL_RESET_MODE_REMOVE_ONLY ||

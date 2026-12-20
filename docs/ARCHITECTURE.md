@@ -23547,6 +23547,24 @@ ownership (`linux::modules::boot_module_ranges`). Firmware is fetched and verifi
 `make deps-wifi-fw`. It is never committed, and never in the kernel ELF or
 the LKL asset. Only the `make iso-wifi` image carries it, as tagged modules.
 
+WF3 (#757) adds the real-card path and the console. Its scenarios run
+in the LKL workflow and main CI's scenario shards against the pinned
+release. `test_wifi_firmware_order` boots a held igb with dummy
+firmware modules and checks that no probe happens until both files pass
+staging and readback, for each bad case (missing file or entry, short,
+version, hash). `test_wifi_prompt` drives the console's refusals
+(non-VT, background group, mismatched VT through the selftest) and the
+SSID and passphrase prompts with per-run fixture secrets. It keeps the
+serial log and register trace off disk for that boot, and asserts that
+the secret, a decoy and the derived PMK are absent from the screen, key
+events and serial, and that `lkl-wifi --scan-secret` finds no copy in the
+guest's files.
+`test_wifi_kill_and_reuse` and `test_wifi_dhcp` cover `traffic`, `q`,
+`a3` and the console's digest check through `hwsim join`.
+`tty::console_device_number` checks `TIOCGDEV`. The AX211 itself, its
+firmware, IRQs and FLR are checked only by the machine-A checklist,
+whose report goes on #729 and is never called verified.
+
 | Layer | Tool | Where |
 |---|---|---|
 | Pure logic | `cargo test` on `no_std` crates | `crates/*` |

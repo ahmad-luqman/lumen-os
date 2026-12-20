@@ -214,8 +214,13 @@ you are changing first, and update it in the same PR. In short:
 - `tools/linux-ld/`: the VFIO guest probe for the LKL scenarios.
 - `tools/lkl/` holds the release checks, VFIO patch, build, bundle and relink
   scripts and six static programs pinned by `tools/lkl.lock`. `pump.c` shares
-  TAP forwarding between `net.c` (igb) and `wifi.c` (hwsim). `wifi-wpa.c` owns
+  TAP forwarding between `net.c` (igb) and `wifi.c` (hwsim and AX211). `wifi-wpa.c` owns
   the supplicant loop, `wifi-shim.c` maps its sockets and `wifi-ap.c` serves test traffic.
+  WF3 (#757) holds PCI probe in `0001` until `wifi-probe.c` stages both files.
+  `wifi-console.c` checks the foreground VT with `TIOCGDEV` and `TIOCGPGRP`
+  and runs the checked HTTP client. See `docs/USING.md` for `lkl-wifi scan`,
+  `join`, `traffic`, `a3`, `q` and the machine A procedure. Never record
+  credentials in commands, logs, screenshots or fixtures.
 - `tests/`: QEMU scenarios (`scenarios/`), harness self-tests (`harness/`),
   the feature map (`features/*.toml`), libc-test's expected failures
   (`conformance/`), golden screenshots (`golden/`), the syscall census

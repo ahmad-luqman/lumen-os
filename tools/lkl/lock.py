@@ -31,6 +31,8 @@ FILES = {
     "wifi_wpa_c": "wifi-wpa.c",
     "wifi_shim_c": "wifi-shim.c",
     "wifi_ap_c": "wifi-ap.c",
+    "wifi_probe_c": "wifi-probe.c",
+    "wifi_console_c": "wifi-console.c",
     "wpa_patch": "wpa.patch",
     "wpa_config": "wpa.config",
     "lock_script": "lock.py",
