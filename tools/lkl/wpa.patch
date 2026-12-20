@@ -1,0 +1,346 @@
+Modified for Lumen, 2026-12-20. In-memory PSK fixture, control port evidence and host RNG.
+
+diff --git a/wpa_supplicant/Makefile b/wpa_supplicant/Makefile
+--- a/wpa_supplicant/Makefile
++++ b/wpa_supplicant/Makefile
+@@ -1767,7 +1767,5 @@
+ ifdef CONFIG_NO_STDOUT_DEBUG
+ CFLAGS += -DCONFIG_NO_STDOUT_DEBUG
+-ifndef CONFIG_CTRL_IFACE
+-CFLAGS += -DCONFIG_NO_WPA_MSG
+-endif
++# Keep the event callback even without a console or control interface.
+ endif
+
+@@ -2005,4 +2003,10 @@
+ _OBJS_VAR := OBJS
+ include ../src/objs.mk
++# Preserve inter-object references for the wrapped partial link.
++wifi-objects: $(OBJS)
++	$(AR) rcsD wpa-in.a $(OBJS)
++file-control:
++	$(CC) $(CFLAGS) -fno-inline -c config_file.c -o file-control.o
++
+ wpa_supplicant: $(BCHECK) $(OBJS) $(EXTRA_progs)
+ 	$(Q)$(LDO) $(LDFLAGS) -o wpa_supplicant $(OBJS) $(LIBS) $(EXTRALIBS)
+diff --git a/src/utils/os_unix.c b/src/utils/os_unix.c
+--- a/src/utils/os_unix.c
++++ b/src/utils/os_unix.c
+@@ -257,28 +257,6 @@
+ int os_get_random(unsigned char *buf, size_t len)
+ {
+-#ifdef TEST_FUZZ
+-	size_t i;
+-
+-	for (i = 0; i < len; i++)
+-		buf[i] = i & 0xff;
+-	return 0;
+-#else /* TEST_FUZZ */
+-	FILE *f;
+-	size_t rc;
+-
+-	if (TEST_FAIL())
+-		return -1;
+-
+-	f = fopen("/dev/urandom", "rb");
+-	if (f == NULL) {
+-		printf("Could not open /dev/urandom.\n");
+-		return -1;
+-	}
+-
+-	rc = fread(buf, 1, len, f);
+-	fclose(f);
+-
+-	return rc != len ? -1 : 0;
+-#endif /* TEST_FUZZ */
++	extern int wifi_random(void *, size_t);
++	return wifi_random(buf, len);
+ }
+
+diff --git a/src/ap/ap_config.c b/src/ap/ap_config.c
+--- a/src/ap/ap_config.c
++++ b/src/ap/ap_config.c
+@@ -70,6 +70,6 @@
+ 	bss->wpa_gmk_rekey = 86400;
+ 	bss->wpa_deny_ptk0_rekey = PTK0_REKEY_ALLOW_ALWAYS;
+-	bss->wpa_group_update_count = 4;
+-	bss->wpa_pairwise_update_count = 4;
++	bss->wpa_group_update_count = 32;
++	bss->wpa_pairwise_update_count = 32;
+ 	bss->wpa_disable_eapol_key_retries =
+ 		DEFAULT_WPA_DISABLE_EAPOL_KEY_RETRIES;
+@@ -93,5 +93,5 @@
+ 	bss->eap_sim_aka_fast_reauth_limit = 1000;
+ 	bss->ap_max_inactivity = AP_MAX_INACTIVITY;
+-	bss->bss_max_idle = 1;
++	bss->bss_max_idle = 0;
+ 	bss->eapol_version = EAPOL_VERSION;
+
+diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -833,5 +833,5 @@
+ 		max_inactivity = (sta->max_idle_period * 1024 + 999) / 1000;
+
+-	if (!(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_INACTIVITY_TIMER)) {
++	if (max_inactivity && !(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_INACTIVITY_TIMER)) {
+ 		wpa_printf(MSG_DEBUG, "%s: register ap_handle_timer timeout "
+ 			   "for " MACSTR " (%d seconds - ap_max_inactivity)",
+diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
+--- a/src/ap/hostapd.c
++++ b/src/ap/hostapd.c
+@@ -4061,5 +4061,8 @@
+ 			   hapd->conf->ap_max_inactivity);
+ 		eloop_cancel_timeout(ap_handle_timer, hapd, sta);
+-		eloop_register_timeout(hapd->conf->ap_max_inactivity, 0,
+-				       ap_handle_timer, hapd, sta);
++		/* Like ap_sta_add(), leave the fixture timer disarmed.
++		 * Registering zero here polls immediately on every association. */
++		if (hapd->conf->ap_max_inactivity)
++			eloop_register_timeout(hapd->conf->ap_max_inactivity, 0,
++					       ap_handle_timer, hapd, sta);
+ 	}
+diff --git a/wpa_supplicant/ap.c b/wpa_supplicant/ap.c
+--- a/wpa_supplicant/ap.c
++++ b/wpa_supplicant/ap.c
+@@ -570,4 +570,5 @@
+ 	bss->ssid.ssid_len = ssid->ssid_len;
+ 	bss->ssid.ssid_set = 1;
++	bss->ap_max_inactivity = 0;
+
+ 	bss->ignore_broadcast_ssid = ssid->ignore_broadcast_ssid;
+diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
+--- a/src/ap/wpa_auth.c
++++ b/src/ap/wpa_auth.c
+@@ -7112,4 +7112,6 @@
+
+ 
++#endif /* CONFIG_TESTING_OPTIONS */
++
+ int wpa_auth_rekey_gtk(struct wpa_authenticator *wpa_auth)
+ {
+@@ -7135,4 +7137,5 @@
+
+ 
++#ifdef CONFIG_TESTING_OPTIONS
+ void wpa_auth_set_ft_rsnxe_used(struct wpa_authenticator *wpa_auth, int val)
+ {
+diff --git a/src/ap/wpa_auth_ie.c b/src/ap/wpa_auth_ie.c
+--- a/src/ap/wpa_auth_ie.c
++++ b/src/ap/wpa_auth_ie.c
+@@ -191,7 +191,18 @@
+ 	}
+ 	if (conf->wpa_key_mgmt & WPA_KEY_MGMT_PSK) {
++		extern int wifi_transition;
++		if ((size_t) (pos - buf) + RSN_SELECTOR_LEN + 2 > len)
++			return -1;
+ 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X);
+ 		pos += RSN_SELECTOR_LEN;
+ 		num_suites++;
++		/* Test AP advertisement only. The authenticator stays PSK. */
++		if (wifi_transition) {
++			if (num_suites != 1 || (size_t) (pos - buf) + RSN_SELECTOR_LEN + 2 > len)
++				return -1;
++			RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_SAE);
++			pos += RSN_SELECTOR_LEN;
++			num_suites++;
++		}
+ 	}
+ #ifdef CONFIG_IEEE80211R_AP
+diff --git a/src/ap/beacon.c b/src/ap/beacon.c
+--- a/src/ap/beacon.c
++++ b/src/ap/beacon.c
+@@ -739,5 +739,10 @@
+ 	pos = hostapd_eid_ext_supp_rates(hapd, pos);
+
+-	pos = hostapd_get_rsne(hapd, pos, epos - pos);
++	{
++		extern void wifi_rsn(int, const u8 *, size_t);
++		u8 *start = pos;
++		pos = hostapd_get_rsne(hapd, pos, epos - pos);
++		wifi_rsn(1, start, pos - start);
++	}
+ 	pos = hostapd_eid_bss_load(hapd, pos, epos - pos);
+ 	pos = hostapd_eid_mbssid(hapd, pos, epos, WLAN_FC_STYPE_PROBE_RESP, 0,
+@@ -2224,5 +2229,10 @@
+ 	tailpos = hostapd_eid_ext_supp_rates(hapd, tailpos);
+
+-	tailpos = hostapd_get_rsne(hapd, tailpos, tailend - tailpos);
++	{
++		extern void wifi_rsn(int, const u8 *, size_t);
++		u8 *start = tailpos;
++		tailpos = hostapd_get_rsne(hapd, tailpos, tailend - tailpos);
++		wifi_rsn(0, start, tailpos - start);
++	}
+ 	tailpos = hostapd_eid_bss_load(hapd, tailpos, tailend - tailpos);
+ 	tailpos = hostapd_eid_rm_enabled_capab(hapd, tailpos,
+diff --git a/src/rsn_supp/wpa.c b/src/rsn_supp/wpa.c
+--- a/src/rsn_supp/wpa.c
++++ b/src/rsn_supp/wpa.c
+@@ -2142,4 +2142,9 @@
+ 		wpa_msg(sm->ctx->msg_ctx, MSG_DEBUG,
+ 			"WPA: Found the current AP from updated scan results");
++	}
++
++	if (ie->rsn_ie) {
++		extern void wifi_rsn(int, const u8 *, size_t);
++		wifi_rsn(2, ie->rsn_ie, ie->rsn_ie_len);
+ 	}
+
+diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -6231,4 +6231,7 @@
+ 			   "nl80211: tx_control_port cookie=0x%llx",
+ 			   (long long unsigned int) cookie);
++		extern void wifi_control(int, int);
++		if (proto == ETH_P_PAE)
++			wifi_control(bss->ifindex, 1);
+ 		drv->eapol_tx_cookie = cookie;
+ 		drv->eapol_tx_link_id = link_id;
+@@ -6238,34 +6241,4 @@
+ }
+
+-
+-static int nl80211_send_eapol_data(struct i802_bss *bss,
+-				   const u8 *addr, const u8 *data,
+-				   size_t data_len)
+-{
+-	struct sockaddr_ll ll;
+-	int ret;
+-
+-	if (bss->drv->eapol_tx_sock < 0) {
+-		wpa_printf(MSG_DEBUG, "nl80211: No socket to send EAPOL");
+-		return -1;
+-	}
+-
+-	os_memset(&ll, 0, sizeof(ll));
+-	ll.sll_family = AF_PACKET;
+-	ll.sll_ifindex = bss->ifindex;
+-	ll.sll_protocol = htons(ETH_P_PAE);
+-	ll.sll_halen = ETH_ALEN;
+-	os_memcpy(ll.sll_addr, addr, ETH_ALEN);
+-	ret = sendto(bss->drv->eapol_tx_sock, data, data_len, 0,
+-		     (struct sockaddr *) &ll, sizeof(ll));
+-	if (ret < 0)
+-		wpa_printf(MSG_ERROR, "nl80211: EAPOL TX: %s",
+-			   strerror(errno));
+-
+-	return ret;
+-}
+-
+-
+-static const u8 rfc1042_header[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
+
+ static int wpa_driver_nl80211_hapd_send_eapol(
+@@ -6276,67 +6249,11 @@
+ 	struct i802_bss *bss = priv;
+ 	struct wpa_driver_nl80211_data *drv = bss->drv;
+-	struct ieee80211_hdr *hdr;
+-	size_t len;
+-	u8 *pos;
+-	int res;
+-	int qos = flags & WPA_STA_WMM;
+-
+-	/* For now, disable EAPOL TX over control port in AP mode by default
+-	 * since it does not provide TX status notifications. */
+-	if (drv->control_port_ap &&
+-	    (drv->capa.flags & WPA_DRIVER_FLAGS_CONTROL_PORT))
+-		return nl80211_tx_control_port(bss, addr, ETH_P_EAPOL,
+-					       data, data_len, !encrypt,
+-					       link_id);
+-
+-	if (drv->device_ap_sme || !drv->use_monitor)
+-		return nl80211_send_eapol_data(bss, addr, data, data_len);
+-
+-	len = sizeof(*hdr) + (qos ? 2 : 0) + sizeof(rfc1042_header) + 2 +
+-		data_len;
+-	hdr = os_zalloc(len);
+-	if (hdr == NULL) {
+-		wpa_printf(MSG_INFO, "nl80211: Failed to allocate EAPOL buffer(len=%lu)",
+-			   (unsigned long) len);
++
++	/* The fixture AP has no packet-socket fallback. */
++	if (!drv->control_port_ap ||
++	    !(drv->capa.flags & WPA_DRIVER_FLAGS_CONTROL_PORT))
+ 		return -1;
+-	}
+-
+-	hdr->frame_control =
+-		IEEE80211_FC(WLAN_FC_TYPE_DATA, WLAN_FC_STYPE_DATA);
+-	hdr->frame_control |= host_to_le16(WLAN_FC_FROMDS);
+-	if (encrypt)
+-		hdr->frame_control |= host_to_le16(WLAN_FC_ISWEP);
+-	if (qos) {
+-		hdr->frame_control |=
+-			host_to_le16(WLAN_FC_STYPE_QOS_DATA << 4);
+-	}
+-
+-	memcpy(hdr->IEEE80211_DA_FROMDS, addr, ETH_ALEN);
+-	memcpy(hdr->IEEE80211_BSSID_FROMDS, own_addr, ETH_ALEN);
+-	memcpy(hdr->IEEE80211_SA_FROMDS, own_addr, ETH_ALEN);
+-	pos = (u8 *) (hdr + 1);
+-
+-	if (qos) {
+-		/* Set highest priority in QoS header */
+-		pos[0] = 7;
+-		pos[1] = 0;
+-		pos += 2;
+-	}
+-
+-	memcpy(pos, rfc1042_header, sizeof(rfc1042_header));
+-	pos += sizeof(rfc1042_header);
+-	WPA_PUT_BE16(pos, ETH_P_PAE);
+-	pos += 2;
+-	memcpy(pos, data, data_len);
+-
+-	res = nl80211_send_monitor(drv, hdr, len, encrypt, 0);
+-	if (res < 0) {
+-		wpa_printf(MSG_ERROR,
+-			   "hapd_send_eapol - packet len: %lu - failed",
+-			   (unsigned long) len);
+-	}
+-	os_free(hdr);
+-
+-	return res;
++	return nl80211_tx_control_port(bss, addr, ETH_P_EAPOL, data,
++					data_len, !encrypt, link_id);
+ }
+
+diff --git a/src/drivers/driver_nl80211_event.c b/src/drivers/driver_nl80211_event.c
+--- a/src/drivers/driver_nl80211_event.c
++++ b/src/drivers/driver_nl80211_event.c
+@@ -3695,5 +3695,8 @@
+ 			   MAC2STR(src_addr));
+ 		break;
+-	case ETH_P_PAE:
++	case ETH_P_PAE: {
++		extern void wifi_control(int, int);
++		wifi_control(bss->ifindex, 0);
++	}
+ 		drv_event_eapol_rx2(bss->ctx, src_addr,
+ 				    nla_data(tb[NL80211_ATTR_FRAME]),
+diff --git a/wpa_supplicant/wpas_glue.c b/wpa_supplicant/wpas_glue.c
+--- a/wpa_supplicant/wpas_glue.c
++++ b/wpa_supplicant/wpas_glue.c
+@@ -122,8 +122,5 @@
+ 	}
+
+-	if (wpa_s->l2) {
+-		return l2_packet_send(wpa_s->l2, dest, proto, buf, len);
+-	}
+-
++	/* A station must never fall back to packet-socket EAPOL. */
+ 	return -1;
+ }
+diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -5774,4 +5774,7 @@
+ 	    !(wpa_s->drv_flags & WPA_DRIVER_FLAGS_P2P_DEDICATED_INTERFACE)) {
+ 		l2_packet_deinit(wpa_s->l2);
++		wpa_s->l2 = NULL;
++		if (wpas_eapol_needs_l2_packet(wpa_s))
++			return -1;
+ 		wpa_s->l2 = l2_packet_init(wpa_s->ifname,
+ 					   wpa_drv_get_mac_addr(wpa_s),

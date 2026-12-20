@@ -334,7 +334,7 @@ impl File {
             _ => return Err(errno::EINVAL),
         };
         let handle = DeviceHandle::register(object).map_err(|e| e.to_errno())?;
-        space
+        let mapped = space
             .mmap_device_with_limits(
                 map_place(addr, flags),
                 len,
@@ -344,7 +344,11 @@ impl File {
                 process::current_process().vm_limits(),
                 lock,
             )
-            .map_err(|e| e.to_errno())
+            .map_err(|e| e.to_errno())?;
+        if let Object::Device(device) = &self.0 {
+            device.record_bar_map();
+        }
+        Ok(mapped)
     }
 }
 

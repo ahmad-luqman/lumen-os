@@ -23,7 +23,7 @@ TOOLS = REPO_ROOT / "tools"
 SPEC = importlib.util.spec_from_file_location("lkl_lock", TOOLS / "lkl/lock.py")
 lock = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lock)
-BINS = ["lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net"]
+BINS = ["lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net", "lkl-wifi"]
 
 
 def digest(data: bytes) -> str:
@@ -54,6 +54,16 @@ def test_lkl_lock_fields():
     assert inputs["KBUILD_BUILD_USER"] == "lumen"
     assert inputs["KBUILD_BUILD_HOST"] == "lkl"
     assert inputs["KBUILD_BUILD_VERSION"] == "1"
+    env = cli(TOOLS, "env").stdout.splitlines()
+    for key, value in {
+        "wpa_version": "2.11",
+        "libnl_version": "3.11.0",
+        "wpa_archive": "wpa_supplicant-2.11.tar.gz",
+        "libnl_archive": "libnl-3.11.0.tar.gz",
+        "wpa_sha256": "912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a",
+        "libnl_sha256": "2a56e1edefa3e68a7c00879496736fdbf62fc94ed3232c0baba127ecfa76874d",
+    }.items():
+        assert inputs[key] == value and f"export {key}={value}" in env
     for key, file in {
         "patch": "0001-vfio-pci-no-IOMMU-path.patch",
         "fragment": "config.fragment",
@@ -62,6 +72,15 @@ def test_lkl_lock_fields():
         "relink": "relink.sh",
         "kunit": "kunit.c",
         "net": "net.c",
+        "pump_c": "pump.c",
+        "pump_h": "pump.h",
+        "wifi_c": "wifi.c",
+        "wifi_h": "wifi.h",
+        "wifi_wpa_c": "wifi-wpa.c",
+        "wifi_shim_c": "wifi-shim.c",
+        "wifi_ap_c": "wifi-ap.c",
+        "wpa_config": "wpa.config",
+        "wpa_patch": "wpa.patch",
         "lock_script": "lock.py",
     }.items():
         assert inputs[key + "_sha256"] == digest((TOOLS / "lkl" / file).read_bytes())
@@ -132,8 +151,11 @@ def test_reject_placeholder_pin(tools, placeholder):
             "KBUILD_BUILD_VERSION = 1",
             "input KBUILD_BUILD_VERSION must be a string",
         ),
+        ("libnl-3.11.0.tar.gz", "libnl-3.10.0.tar.gz", "invalid libnl_archive"),
+        ('wpa_version = "2.11"', 'wpa_version = "2x11"', "invalid wpa_version"),
+        ('wpa_sha256 = "', 'wpa_sha256 = "z', "invalid wpa_sha256"),
     ],
-    ids=["unknown-key", "non-string"],
+    ids=["unknown-key", "non-string", "archive", "version", "digest"],
 )
 def test_reject_unsupported_input(tools, old, new, message):
     path = tools / "lkl.lock"
@@ -372,6 +394,122 @@ def test_lkl_network_config_requires_verified_archive(tmp_path):
         check_network_config(path, digest(path.read_bytes()))
 
 
+WIFI_BUILTINS = [
+    "WIRELESS",
+    "CFG80211",
+    "MAC80211",
+    "MAC80211_HWSIM",
+    "WLAN",
+    "WLAN_VENDOR_INTEL",
+    "IWLWIFI",
+    "IWLMVM",
+    "RFKILL",
+    "FW_LOADER",
+    "RUNTIME_TESTING_MENU",
+    "TEST_FIRMWARE",
+    "EVENTFD",
+    "DEVTMPFS",
+    "INET",
+    "PACKET",
+    "PROC_SYSCTL",
+    "SYSCTL",
+    "SYSFS",
+    "PROC_FS",
+    "PCI",
+    "IGB",
+    "BLK_DEV_NVME",
+]
+
+
+def _wifi_config(text):
+    lines = text.splitlines()
+    for key in [*WIFI_BUILTINS, "EXTRA_FIRMWARE"]:
+        name = "CONFIG_" + key
+        value = '""' if key == "EXTRA_FIRMWARE" else "y"
+        assert [s for s in lines if s.startswith(name + "=") or s == f"# {name} is not set"] == [
+            f"{name}={value}"
+        ], name
+    for key in ("MMU", "ACPI", "EFI", "FW_LOADER_USER_HELPER"):
+        assert not any(s.startswith(f"CONFIG_{key}=") for s in lines), key
+
+
+def test_lkl_wifi_config(tmp_path):
+    config_lines = (TOOLS / "lkl/wpa.config").read_text().splitlines()
+    assert sorted(config_lines) == sorted(
+        [
+            "CONFIG_MAIN=wifi-wpa",
+            "CONFIG_DRIVER_NL80211=y",
+            "CONFIG_LIBNL32=y",
+            "CONFIG_AP=y",
+            "CONFIG_ELOOP_POLL=y",
+            "CONFIG_TLS=internal",
+            "CONFIG_CRYPTO=internal",
+            "CONFIG_INTERNAL_LIBTOMMATH=y",
+            "CONFIG_NO_RANDOM_POOL=y",
+            "CONFIG_NO_CONFIG_WRITE=y",
+            "CONFIG_BACKEND=none",
+            "CONFIG_NO_STDOUT_DEBUG=y",
+        ]
+    )
+    fragment = (TOOLS / "lkl/config.fragment").read_text()
+    _wifi_config(fragment)
+    for name in WIFI_BUILTINS:
+        for wrong in ("", f"CONFIG_{name}=m"):
+            with pytest.raises(AssertionError, match=name):
+                _wifi_config(fragment.replace(f"CONFIG_{name}=y\n", wrong + "\n"))
+    for name in ("MMU", "ACPI", "EFI", "FW_LOADER_USER_HELPER"):
+        with pytest.raises(AssertionError, match=name):
+            _wifi_config(fragment + f"CONFIG_{name}=y\n")
+    with pytest.raises(AssertionError, match="EXTRA_FIRMWARE"):
+        _wifi_config(fragment.replace('FIRMWARE=""', 'FIRMWARE="blob"'))
+
+    inputs, expected = lock.load()
+    path = BUILD_DIR / "lkl" / lock.tag(inputs) / "lkl.tar.gz"
+    if not path.is_file() and all(os.getenv(k) != v for k, v in REQUIRED_RELEASE_FLAGS):
+        return
+    symbols = {}
+    config = None
+    with path.open("rb") as data:
+        assert hashlib.file_digest(data, "sha256").hexdigest() == expected
+        data.seek(0)
+        with tarfile.open(fileobj=data, mode="r|gz") as archive:
+            for member in archive:
+                if member.name == "source/kernel.config":
+                    assert member.isfile()
+                    config = archive.extractfile(member).read().decode()
+                    break
+                if member.name in ("relink/file-control.o", "relink/wifi-stack.o"):
+                    assert member.isfile()
+                    obj = tmp_path / Path(member.name).name
+                    obj.write_bytes(archive.extractfile(member).read())
+                    nm = shutil.which("x86_64-elf-nm") or "nm"
+                    output = subprocess.check_output([nm, "--defined-only", obj], text=True)
+                    symbols[obj.name] = {
+                        line.split()[-1].split(".")[0] for line in output.splitlines() if line
+                    }
+    assert config
+    _wifi_config(config)
+    stack = symbols["wifi-stack.o"]
+    assert {"wpa_msg_register_cb", "__wrap_wpas_notify_state_changed", "wpa_config_read"} <= stack
+    assert "wpa_config_read_cred" in symbols["file-control.o"]
+    assert (
+        not {"wpa_printf", "wpa_hexdump_key", "wpa_debug_print_timestamp", "wpa_config_read_cred"}
+        & stack
+    )
+
+
+WIFI_KIT = (
+    "pump-in.o",
+    "wifi-ap-in.o",
+    "wifi-shim-in.o",
+    "wpa-in.a",
+    "libnl-3.a",
+    "libnl-genl-3.a",
+    "wifi-stack.o",
+    "file-control.o",
+)
+
+
 @pytest.fixture
 def release(tools, tmp_path):
     root = tmp_path / "release"
@@ -391,6 +529,16 @@ def release(tools, tmp_path):
     path = tools / "lkl.lock"
     source = tomllib.loads(path.read_text())["inputs"]["source_sha256"]
     path.write_text(path.read_text().replace(source, digest((src / "linux.tar").read_bytes())))
+    for name in WIFI_KIT:
+        (root / "relink" / name).write_text(name)
+    pins = tomllib.loads(path.read_text())["inputs"]
+    for key, licence in (("wpa", "README"), ("libnl", "COPYING")):
+        archive = src / pins[key + "_archive"]
+        with tarfile.open(archive, "w:gz") as tar:
+            put(tar, archive.name.removesuffix(".tar.gz") + "/" + licence, key.encode())
+        path.write_text(
+            path.read_text().replace(pins[key + "_sha256"], digest(archive.read_bytes()))
+        )
     for package in ("glibc", "libmd"):
         folder = src / package
         folder.mkdir()
@@ -464,9 +612,28 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
         assert digest(read("source/tools/lkl/net.c")) == pin["inputs"]["net_sha256"]
         assert b"+++ b/tools/lkl/Targets" in patch
         assert b"+LDLIBS_tests/disk-vfio-pci-y += -lmd" in patch
+        for key in ("wpa", "libnl"):
+            assert read(key + "-LICENSE") == key.encode()
+            assert (
+                digest(read("source/" + pin["inputs"][key + "_archive"]))
+                == pin["inputs"][key + "_sha256"]
+            )
+        for name in WIFI_KIT:
+            assert read("relink/" + name) == name.encode()
+        for name in re.findall(
+            rb"^\+\+\+ b/(.+)$", read("source/tools/lkl/wpa.patch"), re.MULTILINE
+        ):
+            assert name in read("NOTICE").splitlines()
+        described = patch.split(b"Modified files:\n", 1)[1].split(b"\n\n", 1)[0].splitlines()
+        assert described == [change.split()[0][2:] for change in changes]
+        assert len(described) == 13
+        assert b"arch/lkl/include/asm/io.h" in described
+        assert b"drivers/net/wireless/virtual/mac80211_hwsim.c" in described
         for change in changes:
-            assert change.split()[0][2:] in read("NOTICE")
+            assert change.split()[0][2:] in read("NOTICE").splitlines()
             date = b"2026-12-16" if change.startswith(b"a/drivers/net/") else b"2026-12-15"
+            if change.startswith((b"a/arch/lkl/include/asm/io.h ", b"a/drivers/net/wireless/")):
+                date = b"2026-12-20"
             assert re.search(rb"^\+(?:/\*|#) Modified for Lumen, " + date, change, re.MULTILINE)
             assert date in read("NOTICE")
         assert read("relink/liblkl.a") == b"archive"
@@ -475,6 +642,8 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
         assert b"x86_64-linux-gnu-gcc -static" in link
         assert b"tests-common-in.o liblkl.a" in link and b"-lrt -lpthread" in link
         assert b"-lmd" in link
+        assert b"x86_64-linux-gnu-ld -r" in link and b"../bin/lkl-wifi --selftest" in link
+        assert b"libnl-genl-3.a libnl-3.a" in link and b"wifi-shim-in.o" in link
         assert re.search(rb"^for test in .*\bnet\b.*; do$", link, re.MULTILINE)
         assert b'"$tools/net.c" -o /src/release/relink/net-in.o' in read(
             "source/tools/lkl/build.sh"
@@ -482,6 +651,17 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
         for name in BINS:
             assert read("bin/" + name) == name.encode()
             assert read("relink/" + name[4:] + "-in.o") == name.encode()
+    missing = release / "relink/wifi-shim-in.o"
+    missing.unlink()
+    assert bundle(tools, release, out, check=False).returncode
+    missing.write_text(missing.name)
+    for key in ("wpa", "libnl"):
+        archive_path = release / "source" / pin["inputs"][key + "_archive"]
+        saved = archive_path.read_bytes()
+        archive_path.write_bytes(saved + b"wrong")
+        result = bundle(tools, release, out, check=False)
+        assert result.returncode and f"wrong {key} source" in result.stderr
+        archive_path.write_bytes(saved)
     dest = tmp_path / "opt/lkl"
     lock.stage(out, dest, tag, digest(original))
     assert sorted(p.name for p in dest.iterdir()) == ["RELEASE", *BINS]
@@ -577,6 +757,36 @@ uv() {
 
 def workflow_script(step):
     return textwrap.dedent(step.split("run: |\n", 1)[1])
+
+
+def test_lkl_required_guests(tmp_path):
+    script = workflow_script(ci_step("LUMEN_LKL_REQUIRED=1", "scenarios", "lkl.yml"))
+    required = {
+        "test_lkl_boot_and_disk",
+        "test_lkl_pci_kunit",
+        "test_igb_passthrough_network",
+        "test_igb_passthrough_network_kill_and_reuse",
+        "test_igb_positional_io",
+        "test_wifi_shim",
+        "test_wifi_assoc",
+        "test_wifi_dhcp",
+        "test_wifi_reconnect",
+        "test_wifi_kill_and_reuse",
+    }
+    assert set(re.findall(r"tests/scenarios/test_lkl.py::(\w+)", script)) == required
+    check = script.split("python - <<'PY'\n")[1].split("\nPY")[0]
+    report = tmp_path / "build/lkl-guests.xml"
+    report.parent.mkdir()
+    for skipped in [None, *sorted(required)]:
+        cases = "".join(
+            f'<testcase name="{name}">{"<skipped/>" if name == skipped else ""}</testcase>'
+            for name in required
+        )
+        report.write_text(f"<testsuite>{cases}</testsuite>")
+        result = subprocess.run(
+            [sys.executable, "-c", check], cwd=tmp_path, capture_output=True, check=False
+        )
+        assert (result.returncode == 0) == (skipped is None), (skipped, result.stderr)
 
 
 @pytest.mark.parametrize("exists", [True, False])
@@ -675,6 +885,93 @@ def scenario():
     scenario = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(scenario)
     return scenario
+
+
+def test_wifi_waits_fail_fast(scenario, tmp_path):
+    # Exercise the guest shell helpers without starting the pump or sending signals.
+    helpers = scenario._WIFI_SCRIPT.split("exec >/tmp/result 2>&1\n")[1].split('launch "$mode"')[0]
+    helpers = helpers.replace("/tmp/first.log", "log").replace("/proc/$1/statm", "statm")
+    helpers = helpers.replace("/proc/lumen/net", "net")
+    (tmp_path / "net").write_text("link=up lease=active\n")
+
+    def run_wait(log, command, pages=1):
+        (tmp_path / "log").write_text(log)
+        (tmp_path / "statm").write_text(f"{pages} 0 0 0 0 0 0\n")
+        result = subprocess.run(
+            [
+                "/bin/sh",
+                "-eu",
+                "-c",
+                "exec 4>&1\nkill() { :; }\n" + helpers + "\npid=pump\n" + command,
+                "wifi.sh",
+                "reconnect",
+                "42",
+            ],
+            check=False,
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert result.returncode == 1, result
+        return result.stdout.splitlines()[-1]
+
+    old = "lkl-wifi: up generation=3\nlkl-wifi: down\n"
+    for reason in ("failed", "auth failed", "device-error"):
+        log = old + f"lkl-wifi: {reason}\n"
+        assert run_wait(log, "lease") == f"WF0-failed lkl-wifi: {reason}"
+    assert run_wait(old, "lease", pages=0) == "WF0-failed lkl-wifi exited"
+    # An active lease cannot make the pre-down marker current.
+    new = old + "lkl-wifi: up generation=7\n"
+    assert run_wait(old, 'scan; fail "up=$up"') == "WF0-failed up="
+    assert run_wait(new, 'lease; fail "up=$up"') == "WF0-failed up=7"
+    assert run_wait(new, "fixed=3; check") == "WF0-failed link changed during rekey"
+
+
+def test_wifi_reconnect_evidence(scenario):
+    lease = "192.0.2.2/24 router none dns none"
+    scenario._wifi_records("live", [lease, "deconfigured", lease])
+    for phase, bad in [
+        ("fresh", []),
+        ("down", [lease]),
+        ("gtk", [lease]),
+        ("ptk", ["deconfigured"]),
+    ]:
+        with pytest.raises(AssertionError):
+            scenario._wifi_records(phase, bad)
+    assoc = (
+        "lkl-wifi: scan akm=PSK mfpc=1 mfpr=0 beacon=probe=m3 retries=32,32\n"
+        "lkl-wifi: COMPLETED WPA2-PSK CCMP pmf=1 peer_pmf=1 authorized=1 "
+        "nl80211 tx=2 rx=3 ap_tx=3 ap_rx=2\n"
+        "lkl-wifi: tap=eth0 mac=02:00:00:**:**:00 addresses=none aggregation=off\n"
+    )
+    first = assoc + "lkl-wifi: up generation=2\nlkl-wifi: joined=2 tx=1 rx=0\n" + assoc
+    first += "lkl-wifi: up generation=4\n"
+    held = first + "lkl-wifi: holding body after 32768\n"
+    scenario._wifi_log(held, "kill")
+    with pytest.raises(AssertionError):
+        scenario._wifi_log(held + "lkl-wifi: joined=2 tx=1 rx=1\n", "kill")
+    close = (
+        "lkl-wifi: capture discover=1 offer=1 request=1 ack=1 tcp=1 reply=1\n"
+        "lkl-wifi: joined=2 tx=1 rx=1\n"
+    )
+    log = (
+        first + "lkl-wifi: rekeys=1 gtk=1 ptk=0 generation=4\n"
+        "lkl-wifi: rekeys=2 gtk=1 ptk=1 generation=4\n"
+        + close
+        + "lkl-wifi: down\n"
+        + assoc
+        + "lkl-wifi: up generation=6\n"
+        + close
+        + "lkl-wifi: map=empty halted=1\n"
+    )
+    scenario._wifi_log(log, "reconnect")
+    for bad in (
+        log.replace("ptk=1 generation=4", "ptk=1 generation=5"),
+        log.replace("up generation=6", "up generation=4"),
+    ):
+        with pytest.raises(AssertionError):
+            scenario._wifi_log(bad, "reconnect")
 
 
 @pytest.mark.parametrize(

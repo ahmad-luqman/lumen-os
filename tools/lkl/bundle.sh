@@ -5,7 +5,9 @@ tools=$(cd "$(dirname "$0")" && pwd)
 out=$2
 root=$1
 mkdir -p "$root/source/tools/lkl"
-cp "$tools"/{build.sh,bundle.sh,relink.sh,config.fragment,lock.py,kunit.c,net.c,0001-*.patch,GPL-2.0} "$root/source/tools/lkl/"
+cp "$tools"/{build.sh,bundle.sh,relink.sh,config.fragment,lock.py,kunit.c,net.c,pump.c,pump.h} \
+   "$tools"/{wifi.c,wifi.h,wifi-ap.c,wifi-shim.c,wifi-wpa.c,wpa.config,wpa.patch,0001-*.patch,GPL-2.0} \
+   "$root/source/tools/lkl/"
 cp "$tools/relink.sh" "$root/relink/"
 cp "$tools/GPL-2.0" "$root/"
 # Keep the asset digest out of its own archive.
@@ -22,13 +24,28 @@ from pathlib import Path
 root, out = map(Path, sys.argv[1:])
 src = root / "source"
 inputs = tomllib.loads((src / "tools/lkl.lock").read_text())["inputs"]
-for test in ("boot", "disk", "disk-vfio-pci", "kunit", "net"):
+for test in ("boot", "disk", "disk-vfio-pci", "kunit", "net", "wifi"):
     for name in (f"bin/lkl-{test}", f"relink/{test}-in.o"):
         if not (root / name).stat().st_size:
             sys.exit(f"empty {name}")
-for name in ("relink/liblkl.a", "relink/tests-common-in.o", "source/kernel.config"):
+for name in ("relink/liblkl.a", "relink/tests-common-in.o", "source/kernel.config",
+             "relink/pump-in.o", "relink/wifi-ap-in.o", "relink/wifi-shim-in.o",
+             "relink/wpa-in.a", "relink/libnl-3.a", "relink/libnl-genl-3.a",
+             "relink/wifi-stack.o", "relink/file-control.o"):
     if not (root / name).stat().st_size:
         sys.exit(f"empty {name}")
+
+for package, licence in (("wpa", "README"), ("libnl", "COPYING")):
+    name = inputs[package + "_archive"]
+    with (src / name).open("rb") as data:
+        if hashlib.file_digest(data, "sha256").hexdigest() != inputs[package + "_sha256"]:
+            sys.exit(f"wrong {package} source")
+        data.seek(0)
+        with tarfile.open(fileobj=data, mode="r:gz") as archive:
+            text = archive.extractfile(name.removesuffix(".tar.gz") + "/" + licence).read()
+            if not text:
+                sys.exit(f"missing {package} licence")
+            (root / (package + "-LICENSE")).write_bytes(text)
 
 # A .dsc alone is not the source. Include and verify every referenced file.
 for package in ("glibc", "libmd"):
@@ -65,16 +82,26 @@ with tarfile.open(src / "linux.tar") as linux:
 
 patch, = (src / "tools/lkl").glob("0001-*.patch")
 changed = re.findall(r"^\+\+\+ b/(.+)$", patch.read_text(), re.M)
+wpa = re.findall(r"^\+\+\+ b/(.+)$", (src / "tools/lkl/wpa.patch").read_text(), re.M)
 (root / "NOTICE").write_text(
     "LKL and Linux are distributed under GPL-2.0. See COPYING and GPL-2.0.\n"
     "Modified for Lumen, 2026-12-15, for no-IOMMU VFIO, DMA checks and tests\n"
     "Modified for Lumen, 2026-12-16, for VFIO teardown and igb MSI-X reporting.\n"
+    "Modified for Lumen, 2026-12-20, for positional VFIO BAR I/O and zero default radios.\n"
     "lkl-net is distributed under GPL-2.0-only. See source/tools/lkl/net.c.\n"
     + "\n".join(changed) + "\n"
+    "lkl-wifi and the shared pump are GPL-2.0-only. See source/tools/lkl/.\n"
+    "wpa_supplicant and hostapd are BSD-3-Clause. See wpa-LICENSE.\n"
+    "Modified for Lumen, 2026-12-20, for host randomness, station events and the hwsim AP.\n"
+    + "\n".join(wpa) + "\n"
+    "libnl is LGPL-2.1. See libnl-LICENSE. The original archives are in source/.\n"
     "The programs statically link glibc under LGPL-2.1. See LGPL-2.1 and source/glibc.\n"
-    "The NVMe check uses libmd. See source/libmd/copyright.\n"
+    "The NVMe and Wi-Fi checks use libmd. See source/libmd/copyright.\n"
     "To relink with a modified libc, install it in your compiler's search path,\n"
-    "then run bash relink.sh in relink/. See source/tools/lkl/build.sh for the build.\n"
+    "or replace libnl-3.a and libnl-genl-3.a in relink/ with compatible archives.\n"
+    "Run bash relink.sh there to repeat the partial and final links and selftest.\n"
+    "To rebuild, mount source/tools at /inputs and an output directory at /out in the\n"
+    "locked amd64 builder, set SNAPSHOT from lkl.lock and run bash /inputs/lkl/build.sh.\n"
 )
 epoch = int(inputs["SOURCE_DATE_EPOCH"])
 with out.open("wb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=epoch) as gz:

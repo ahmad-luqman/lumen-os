@@ -3273,7 +3273,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   decision, PCI KUnit cases and the NVMe test options in the LKL tree.
   `config.fragment` selects the no-MMU kernel and `kunit.c` runs its PCI suite.
 - `tools/lkl/build.sh`, `relink.sh` and `bundle.sh` build, statically link
-  and package the five programs, sources, notices and relink kit.
+  and package the six programs, sources, notices and relink kit.
   `.github/workflows/lkl.yml` runs the scenarios on the artifact and
   publishes new input tags on main. `Makefile` exposes `deps-lkl`,
   `lkl-build` and `rootfs-lkl`. `tools/rootfs-lkl.sh` builds the Alpine image.
@@ -3321,6 +3321,27 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `crates/lumen-vfio/src/irq.rs` tests masking all ten entries before programming.
   `kernel/src/pci/msix.rs` tests counting unmasked entries 8 and 9 beyond
   the eight vectors visible to the guest.
+
+- For WF0 (#754), `tools/lkl/pump.c` and `pump.h` share packet setup, TAP
+  readiness, frame checks, workers and teardown. `net.c` keeps igb discovery,
+  MSI-X and post-close checks. Its `--positional` control exercises the VFIO
+  patch's BAR fallback and error latch. `kernel/src/vfs/vfio.rs` counts device
+  mappings for `user_maps` in `kernel/src/pci/passthrough.rs`.
+- The sixth program, `lkl-wifi`, uses `tools/lkl/wifi.c` for hwsim, the event
+  queue and TAP lifetime. `wifi.h` defines the interface with `wifi-wpa.c`
+  (AP, station and one supplicant loop), `wifi-shim.c` (socket map and poll)
+  and `wifi-ap.c` (DHCP, HTTP and packet captures). `kernel/src/net/stack/tap.rs`
+  masks its MAC in both reports, including after detach.
+- `tools/lkl/wpa.config` and `wpa.patch` configure the in-memory PSK fixture.
+  The patch disarms AP inactivity timers at station creation and association.
+  Only the hwsim boot in `wifi.c` changes mac80211's beacon and probe settings.
+  The release bundles pinned supplicant and libnl sources, separate archives
+  and a wrapped partial link. `test_lkl_wifi_config` checks the kernel config
+  and symbols. The Wi-Fi scenarios in `tests/scenarios/test_lkl.py` check
+  association, leases, rekey and reuse. They require a stable link through
+  transfers and both rekeys, then a fresh TAP generation after deliberate
+  loss or SIGKILL. `test_igb_positional_io` repeats the igb transfer with
+  unmapped BARs.
 
 ### Mixed MSI-X pages (#755, WF1)
 

@@ -15,7 +15,7 @@ for type in deb deb-src; do
 done >/etc/apt/sources.list
 apt-get update -qq
 apt-get install -y --no-install-recommends build-essential flex bison bc git python3 \
-    ca-certificates xz-utils cpio libelf-dev libssl-dev libmd-dev
+    ca-certificates xz-utils cpio libelf-dev libssl-dev libmd-dev curl
 python3 "$tools/lock.py" env > build.env
 # shellcheck source=/dev/null
 source ./build.env
@@ -41,10 +41,42 @@ while read -r line; do
         CONFIG_*|'# CONFIG_'*) grep -Fxq "$line" ../../.config || { echo "Missing $line"; exit 1; } ;;
     esac
 done < "$tools/config.fragment"
+if grep -E '^CONFIG_(MMU|ACPI|EFI|FW_LOADER_USER_HELPER)=' ../../.config; then
+    exit 1
+fi
 cp ../../.config /src/release/source/kernel.config
 cp liblkl.a tests/{boot,disk,disk-vfio-pci,tests-common}-in.o /src/release/relink/
 x86_64-linux-gnu-gcc -Iinclude -O2 -c "$tools/kunit.c" -o /src/release/relink/kunit-in.o
 x86_64-linux-gnu-gcc -Iinclude -O2 -c "$tools/net.c" -o /src/release/relink/net-in.o
+kit=/src/release/relink
+for unit in pump wifi wifi-ap wifi-shim; do
+    x86_64-linux-gnu-gcc -Iinclude -O2 -Wall -c "$tools/$unit.c" -o "$kit/$unit-in.o"
+done
+
+cd /src
+fetch_source() {
+    local file="release/source/$2"
+    curl -fsSL --retry 3 -o "$file" "$1/$2"
+    echo "$3  $file" | sha256sum -c -
+    tar -xzf "$file"
+}
+fetch_source https://w1.fi/releases "$wpa_archive" "$wpa_sha256"
+fetch_source "https://github.com/thom311/libnl/releases/download/libnl${libnl_version//./_}" \
+    "$libnl_archive" "$libnl_sha256"
+cd "/src/libnl-$libnl_version"
+CC=x86_64-linux-gnu-gcc ./configure --disable-shared --enable-static --disable-cli --disable-debug
+make -j"$(nproc)" lib/libnl-3.la lib/libnl-genl-3.la
+cp lib/.libs/libnl{,-genl}-3.a "$kit/"
+
+cd "/src/wpa_supplicant-$wpa_version"
+git apply "$tools/wpa.patch"
+cd wpa_supplicant
+cp "$tools"/{wifi-wpa.c,wifi.h} .
+cp "$tools/wpa.config" .config
+flags=(LIBNL_INC="/src/libnl-$libnl_version/include" CC=x86_64-linux-gnu-gcc AR=x86_64-linux-gnu-ar)
+make -j"$(nproc)" "${flags[@]}" wifi-objects
+make "${flags[@]}" CONFIG_BACKEND=file file-control
+cp wpa-in.a file-control.o "$kit/"
 cd /src/release/relink
 bash "$tools/relink.sh"
 

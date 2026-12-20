@@ -43,6 +43,7 @@ struct Claim {
     open: bool,
     releasing: bool,
     bound: usize,
+    user_maps: u64,
     shadow: Option<PhysFrame>,
 }
 
@@ -566,6 +567,7 @@ pub(super) fn claim(group: usize, info: &'static DeviceInfo, prepared: Prepared<
         open: false,
         releasing: false,
         bound: 0,
+        user_maps: 0,
         shadow: None,
     };
     if claim_vectors(group, &mut c.vectors).is_err() && c.state == Release::Free {
@@ -643,7 +645,7 @@ pub fn report(out: &mut dyn fmt::Write) -> fmt::Result {
             out.write_str("unknown")?
         }
         if c.open {
-            write!(out, " bound={}", c.bound)?;
+            write!(out, " bound={} user_maps={}", c.bound, c.user_maps)?;
         }
         write!(out, " vectors={:?} delivered=", c.vectors)?;
         for (i, count) in PENDING[group].iter().enumerate() {
@@ -889,6 +891,7 @@ crate::ktest!(
             open: false,
             releasing: false,
             bound: 0,
+            user_maps: 0,
             shadow: None,
         });
         let result = (|| {
@@ -1195,6 +1198,7 @@ fn report_claim(state: Release) -> Claim {
         open: false,
         releasing: false,
         bound: 0,
+        user_maps: 0,
         shadow: None,
     }
 }
@@ -1344,6 +1348,7 @@ impl Group {
         if claim.open {
             return Err(VfsError::Busy);
         }
+        claim.user_maps = 0;
         claim.open = true;
         Ok(Self(index))
     }
@@ -1723,6 +1728,10 @@ impl Function for Reset<'_> {
 }
 
 impl Device {
+    pub(crate) fn record_bar_map(&self) {
+        CLAIMS.lock()[self.0.group].as_mut().unwrap().user_maps += 1;
+    }
+
     pub fn bars(&self) -> &[Option<Bar>; 6] {
         &self.0.hw.info.bars
     }
