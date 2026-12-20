@@ -909,6 +909,8 @@ def test_lkl_required_harness(tmp_path):
         "test_lkl_wifi_config_requires_release[GITHUB_WORKFLOW-LKL]",
         "test_lkl_wifi_config_checks_symbols[None]",
         "test_wifi_firmware_pins",
+        "test_wifi_firmware_schema",
+        "test_wifi_firmware_cache_recovery",
         "test_wifi_iso_entries",
     ]
     check_required_report(tmp_path, script, "lkl-harness.xml", required)

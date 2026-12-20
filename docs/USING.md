@@ -948,7 +948,9 @@ For a diskless check with the published release, run the following after
 `make deps deps-zig build iso`. This check needs neither an Alpine image
 nor Intel firmware. It boots with 1 GiB of RAM, virtio-rng, no NIC and no
 virtio-blk, runs `linux /dev/boot/lkl-wifi hwsim`, then boots again without
-tagged modules.
+tagged modules. It skips if the release asset is missing. Run
+`make deps-lkl` first. With `LUMEN_LKL_REQUIRED=1` a missing asset fails
+the test.
 
 ```bash
 make deps-lkl
@@ -958,7 +960,8 @@ uv run --frozen pytest tests/scenarios/test_lkl.py::test_wifi_boot_modules -x
 For machine A, set `STICK_BYTES` to the target device's measured capacity
 in bytes. The build requires a positive decimal value and rejects an
 oversized image. It prints the size and SHA-256 of `build/lumen-wifi.iso`.
-It does not write a device.
+A rebuild removes the previous Wi-Fi ISO first. Only flash the new file
+after the build succeeds. The build does not write a device.
 
 ```bash
 make deps-wifi-fw
@@ -985,10 +988,15 @@ simulated radios. Real association on machine A awaits WF3.
 Only the second entry supplies `/dev/boot`. Its root-owned files are
 read-only, with mode 0500 for `lkl-wifi` and 0400 for the data files.
 Use absolute paths. The `linux` list and bare-name lookup still show
-only the normal modules. While tty echo is off, key history suppresses
-text and physical key codes. The tty clears discarded input slots and
-released DMA blocks are wiped. These measures do not erase all copies
-in device queues or freed memory.
+only the normal modules.
+
+Enter credentials on a virtual terminal (VT) console. While the displayed
+VT's tty has echo off, the desktop key history records neither text nor
+physical key codes. It retains modifiers and distinguishes presses from releases.
+The desktop and its terminal windows are unredacted, even at a password
+prompt. The VT input queues retain the real keys for delivery. The tty
+clears discarded input slots and released DMA blocks are wiped. Copies
+can remain in device queues or freed memory.
 
 ### Rebuilding LKL
 

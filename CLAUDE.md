@@ -24,7 +24,7 @@ make rootfs-gui-apps # deterministic Alpine GUI apps image (build/alpine-gui-app
 make deps-lkl        # fetch and verify the pinned LKL release
 make lkl-build       # rebuild the LKL archive in the pinned Linux amd64 Docker image
 make rootfs-lkl      # stage the verified release for the LKL scenarios in build/alpine-lkl.ext4
-make deps-wifi-fw    # verify and stage the pinned Intel firmware and licence (optional WIFI_FW_ARCHIVE=path)
+make deps-wifi-fw    # fetch pinned linux-firmware, stage Intel firmware and licence (sha256 and version checked, WIFI_FW_ARCHIVE=path skips download)
 make iso-wifi STICK_BYTES=<device-bytes> # build/lumen-wifi.iso with a separate Wi-Fi entry (optional KEYMAP=uk)
 make deps-zig        # pinned zig C cross-compiler for host-built Linux test binaries (sha256-checked)
 make libc-test       # fetch musl libc-test (pinned commit) and build it with zig into build/libc-test/

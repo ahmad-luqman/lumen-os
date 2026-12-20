@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # tools/mkiso.sh <kernel-elf> <output.iso> [--module mode:name file]... [cmdline...]
 # tools/mkiso.sh <kernel-elf> <output.iso> --wifi <verified-lkl-wifi>
+# --wifi needs STICK_BYTES (device bytes) and accepts an optional KEYMAP.
+# Licence hygiene: GPL BusyBox and redistributable Intel firmware come
+# from build/deps as separate modules and stay outside the kernel ELF.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 KERNEL=$1
 OUT=$2
 shift 2
+# A failed rebuild must never leave a flashable stale Wi-Fi image.
+if [[ ${1:-} == --wifi ]]; then rm -f -- "$OUT"; fi
 LIMINE="$ROOT/build/deps/limine"
 fail() { echo "mkiso: $*" >&2; exit 1; }
 
@@ -37,6 +42,7 @@ fi
 
 # Keep the normal module directives identical in every menu entry.
 : > "$WORK/normal"
+: > "$WORK/tagged"
 normal_module() {
     local name=$1 src=$2
     if [[ ! -f "$src" || ! -s "$src" ]]; then
@@ -59,8 +65,10 @@ tagged_module() {
     mkdir -p "$STAGE/boot/files"
     [[ -f "$src" && ! -e "$STAGE/boot/files/$name" ]] || fail "missing or duplicate $name"
     cp "$src" "$STAGE/boot/files/$name"
-    echo "    module_path: boot():/boot/files/$name"
-    echo "    module_string: bootfs:$tag"
+    {
+        echo "    module_path: boot():/boot/files/$name"
+        echo "    module_string: bootfs:$tag"
+    } >> "$WORK/tagged"
 }
 
 if $wifi; then
@@ -76,22 +84,23 @@ remember_last_entry: no/' -e 's/@CMDLINE@//' "$ROOT/boot/limine.conf" > "$CONF"
     cmdline: lumen.net=dhcp lumen.passthrough=0000:00:14.3@8086:7a70${KEYMAP:+ lumen.keymap=$KEYMAP}
     resolution: 1920x1080
 EOF
-    cat "$WORK/normal" >> "$CONF"
-    tagged_module 0500:lkl-wifi "$program" >> "$CONF"
-    for name in iwlwifi-so-a0-gf-a0-89.ucode iwlwifi-so-a0-gf-a0.pnvm LICENCE.iwlwifi_firmware wifi-fw.manifest; do
-        tagged_module "0400:$name" "$ROOT/build/deps/wifi-fw/$name" >> "$CONF"
-    done
+    tagged_module 0500:lkl-wifi "$program"
+    names=$(uv run --frozen python "$ROOT/tools/wifi_fw.py" names)
+    while IFS= read -r name; do
+        tagged_module "0400:$name" "$ROOT/build/deps/wifi-fw/$name"
+    done <<< "$names"
     # Check the actual ISO inputs, even if the dependency cache changed.
     uv run --frozen python "$ROOT/tools/wifi_fw.py" verify "$STAGE/boot/files"
 else
     while [[ ${1:-} == --module ]]; do
-        tagged_module "$2" "$3" >> "$WORK/tagged"
+        [[ $# -ge 3 ]] || fail "expected --module mode:name file"
+        tagged_module "$2" "$3"
         shift 3
     done
+    [[ " $* " != *" --module "* && " $* " != *" --wifi "* ]] || fail "options must precede cmdline words"
     sed "s|@CMDLINE@|$*|" "$ROOT/boot/limine.conf" > "$CONF"
-    cat "$WORK/normal" >> "$CONF"
-    if [[ -f "$WORK/tagged" ]]; then cat "$WORK/tagged" >> "$CONF"; fi
 fi
+cat "$WORK/normal" "$WORK/tagged" >> "$CONF"
 
 xorriso -as mkisofs -R -r -J \
     --efi-boot boot/limine/limine-uefi-cd.bin \

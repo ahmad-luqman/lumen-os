@@ -1478,14 +1478,16 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let ptr = {
+        let (ptr, len) = {
             let block = BLOCK.lock();
             let Block::Held(run) = &*block else { return }; // Quarantine keeps the frames.
-            run.as_mut_ptr()
+            (run.as_mut_ptr(), run.len())
         };
+        debug_assert_eq!(len as u64, self.len);
+        debug_assert_eq!(crate::arch::irq::depth(), 0, "DMA wipe under a spin lock");
         // SAFETY: the last lease reference outlives all mappings and
         // resets. Held excludes another take until this entire run is clear.
-        unsafe { ptr.write_bytes(0, self.len as usize) };
+        unsafe { ptr.write_bytes(0, len) };
         let mut block = BLOCK.lock();
         if matches!(*block, Block::Held(_))
             && let Block::Held(run) = core::mem::replace(&mut *block, Block::Missing)
@@ -1494,6 +1496,46 @@ impl Drop for Lease {
         }
     }
 }
+
+crate::ktest!(
+    fn unset_after_container_close_wipes_unlocked() {
+        use crate::{kassert, kassert_eq, linux::process, vfs::vfio::File};
+        use lumen_vfio::abi::{NOIOMMU, SET_CONTAINER, SET_IOMMU, UNSET_CONTAINER};
+
+        with_test_block(|| {
+            CLAIMS.lock()[3] = Some(report_claim(Release::Free));
+            let result = process::in_test_process(|_| -> crate::ktest::TestResult {
+                let group = File::open(Some(3)).map_err(|_| "group")?;
+                let container = File::open(None).map_err(|_| "container")?;
+                let file = process::KernelFile::vfio_device(container).map_err(|_| "description")?;
+                let fd = process::install_current_fd(file, false).map_err(|_| "install")?;
+                let arg = process::KTEST_USER_VA;
+                crate::user::copy_to_user(arg, &fd.to_le_bytes()).map_err(|_| "container fd")?;
+                kassert_eq!(group.ioctl(SET_CONTAINER, arg), Ok(0));
+                let container = process::current_io_file(fd).and_then(|f| f.vfio()).ok_or("fd")?;
+                kassert_eq!(container.ioctl(SET_IOMMU, NOIOMMU), Ok(0));
+                drop(container);
+                process::close_current_fd(fd).map_err(|_| "close container")?;
+                {
+                    let block = BLOCK.lock();
+                    let Block::Held(run) = &*block else { return Err("released before detach") };
+                    // SAFETY: CPU-only fixture, no device or mappings, held by this group alone.
+                    unsafe { run.as_mut_ptr().write_bytes(0xa5, run.len()) };
+                }
+                // Lease::drop asserts zero IRQ-off depth at the wipe itself.
+                kassert_eq!(group.ioctl(UNSET_CONTAINER, 0), Ok(0));
+                let block = BLOCK.lock();
+                let Block::Free(run) = &*block else { return Err("still held after detach") };
+                // SAFETY: BLOCK protects the initialized fixture from reuse until the check finishes.
+                let bytes = unsafe { core::slice::from_raw_parts(run.as_mut_ptr(), run.len()) };
+                kassert!(bytes.iter().all(|&b| b == 0));
+                Ok(())
+            });
+            CLAIMS.lock()[3] = None;
+            result?
+        })
+    }
+);
 
 crate::ktest!(
     fn dma_release_zeroes() {

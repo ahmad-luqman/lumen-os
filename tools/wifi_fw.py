@@ -1,19 +1,99 @@
 """Check and publish the external Intel firmware used by the Wi-Fi ISO."""
 
 import argparse
+import ctypes
 import hashlib
 import os
+import re
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 LOCK = Path(__file__).with_name("wifi-fw.lock")
 DEPS = LOCK.parent.parent / "build/deps"
-PARTS = ("ucode", "pnvm", "licence")
+FIRMWARE = ("ucode", "pnvm")
+PARTS = (*FIRMWARE, "licence")
 MANIFEST = "wifi-fw.manifest"
+
+
+@dataclass(frozen=True)
+class Part:
+    path: str
+    size: int
+    sha256: str
+    whence_line: int | None
+
+    @property
+    def name(self) -> str:
+        return Path(self.path).name
+
+
+@dataclass(frozen=True)
+class Pin:
+    release: str
+    version: str
+    url: str
+    size: int
+    sha256: str
+    ucode: Part
+    pnvm: Part
+    licence: Part
+
+    @property
+    def parts(self) -> tuple[Part, ...]:
+        return self.ucode, self.pnvm, self.licence
+
+    def names(self) -> tuple[str, ...]:
+        return (*[part.name for part in self.parts], MANIFEST)
+
+
+def load(text: str) -> Pin:
+    raw = tomllib.loads(text)
+
+    def field(key: str, pattern: str | None = None, section: str = ""):
+        table = raw.get(section) if section else raw
+        value = table.get(key) if isinstance(table, dict) else None
+        label = f"{section}.{key}" if section else key
+        if pattern is None:
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{label} must be a positive integer")
+        elif not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise ValueError(f"missing or invalid {label}")
+        return value
+
+    release = field("release", r"[0-9]{8}")
+    sha = r"[0-9a-f]{64}"
+    parts = {}
+    names = {MANIFEST}
+    for key in PARTS:
+        path = field(
+            "path", rf"linux-firmware-{release}/(?:[a-zA-Z0-9._-]+/)*[a-zA-Z0-9._-]{{1,255}}", key
+        )
+        if any(component in (".", "..") for component in path.split("/")):
+            raise ValueError(f"invalid {key}.path")
+        part = Part(
+            path,
+            field("size", section=key),
+            field("sha256", sha, key),
+            field("whence_line", section=key) if key in FIRMWARE else None,
+        )
+        if part.name in names:
+            raise ValueError(f"duplicate basename in {key}.path")
+        names.add(part.name)
+        parts[key] = part
+    return Pin(
+        release,
+        field("version", r"[0-9]+\.[0-9a-f]{8}\.[0-9]+"),
+        field("url", r"https://\S+"),
+        field("size"),
+        field("sha256", sha),
+        **parts,
+    )
 
 
 def version(data: bytes) -> str:
@@ -41,53 +121,60 @@ def version(data: bytes) -> str:
     return found
 
 
-def manifest(pin: dict) -> bytes:
-    lines = [f"version {pin['version']}"]
-    for key in ("ucode", "pnvm"):
-        spec = pin[key]
-        lines.append(f"{Path(spec['path']).name} {spec['size']} {spec['sha256']}")
+def manifest(pin: Pin) -> bytes:
+    lines = [f"version {pin.version}"]
+    for part in pin.parts:
+        if part.whence_line is not None:
+            lines.append(f"{part.name} {part.size} {part.sha256}")
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
-def verify(pin: dict, directory: Path) -> None:
-    for key in PARTS:
-        spec = pin[key]
-        path = directory / Path(spec["path"]).name
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != spec["size"]:
-            raise ValueError(f"missing or wrong size: {path.name}")
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != spec["sha256"]:
-            raise ValueError(f"sha256 mismatch: {path.name}")
-        if key == "ucode" and version(data) != pin["version"]:
-            raise ValueError("wrong firmware version")
-    if (directory / MANIFEST).read_bytes() != manifest(pin):
-        raise ValueError("wrong firmware manifest")
+def verify(pin: Pin, directory: Path) -> None:
+    path = directory.absolute()
+    try:
+        directory = path.resolve()
+        for part in pin.parts:
+            path = directory / part.name
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != part.size:
+                raise ValueError("missing or wrong size or non-regular file")
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != part.sha256:
+                raise ValueError("sha256 mismatch")
+            if part == pin.ucode and version(data) != pin.version:
+                raise ValueError("wrong firmware version")
+        path = directory / MANIFEST
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != manifest(pin):
+            raise ValueError("wrong firmware manifest")
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"{path}: {exc}. Rerun make deps-wifi-fw with a verified WIFI_FW_ARCHIVE"
+        ) from exc
 
 
-def check_whence(pin: dict, text: str) -> None:
+def check_whence(pin: Pin, text: str) -> None:
     lines = text.splitlines()
-    for key in ("ucode", "pnvm"):
-        spec = pin[key]
-        name = Path(spec["path"]).name
-        path = f"intel/iwlwifi/{name}"
-        i = spec["whence_line"] - 1
+    for part in pin.parts:
+        if part.whence_line is None:
+            continue
+        path = part.path.removeprefix(f"linux-firmware-{pin.release}/")
+        i = part.whence_line - 1
         if not (
-            0 <= i < len(lines)
+            i < len(lines)
             and lines[i] == f"File: {path}"
-            and f"Link: {name} -> {path}" in lines
-            and "Licence: Redistributable. See LICENCE.iwlwifi_firmware for details" in lines
+            and f"Link: {part.name} -> {path}" in lines
+            and f"Licence: Redistributable. See {pin.licence.name} for details" in lines
         ):
-            raise ValueError(f"WHENCE mismatch: {name}")
+            raise ValueError(f"WHENCE mismatch: {path}")
 
 
-def extract(pin: dict, archive: Path, dest: Path) -> None:
-    whence = f"linux-firmware-{pin['release']}/WHENCE"
-    needed = {pin[key]["path"] for key in PARTS} | {whence}
+def extract(pin: Pin, archive: Path, dest: Path) -> None:
+    whence = f"linux-firmware-{pin.release}/WHENCE"
+    needed = {part.path for part in pin.parts} | {whence}
     # Extract only the pinned regular files from the same descriptor we hashed.
     with archive.open("rb") as src:
         if (
-            os.fstat(src.fileno()).st_size != pin["size"]
-            or hashlib.file_digest(src, "sha256").hexdigest() != pin["sha256"]
+            os.fstat(src.fileno()).st_size != pin.size
+            or hashlib.file_digest(src, "sha256").hexdigest() != pin.sha256
         ):
             raise ValueError("archive size or sha256 mismatch")
         src.seek(0)
@@ -111,26 +198,63 @@ def extract(pin: dict, archive: Path, dest: Path) -> None:
     verify(pin, dest)
 
 
-def fetch(pin: dict, deps: Path, local: Path | None) -> None:
+def exchange(stage: Path, generation: Path) -> None:
+    # rename() cannot replace a nonempty directory. Swap in one operation
+    # so even readers following the old symlink never see a missing target.
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(stage), os.fsencode(generation)
+    if sys.platform == "darwin":
+        result = libc.renamex_np(src, dst, 2)  # RENAME_SWAP
+    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, src, -100, dst, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    else:
+        raise OSError(f"cannot exchange directories on this host. Remove {generation} and retry")
+    if result:
+        error = ctypes.get_errno()
+        raise OSError(error, f"{os.strerror(error)}. Remove {generation} and retry")
+
+
+def valid_generation(pin: Pin, generation: Path) -> bool:
+    if generation.is_symlink():
+        print(f"wifi-fw: unexpected symlink {generation}. Rebuilding cache.", file=sys.stderr)
+        return False
+    if not generation.exists():
+        return False
+    try:
+        verify(pin, generation)
+        return True
+    except ValueError as exc:
+        print(f"wifi-fw: {exc}. Rebuilding cache.", file=sys.stderr)
+        return False
+
+
+def fetch(pin: Pin, deps: Path, local: Path | None) -> None:
     deps.mkdir(parents=True, exist_ok=True)
     current = deps / "wifi-fw"
-    generation = deps / (".wifi-fw-" + pin["sha256"])
-    if local is None and current.is_symlink() and current.readlink() == Path(generation.name):
-        verify(pin, current)
+    generation = deps / (".wifi-fw-" + pin.sha256)
+    # Always check an explicitly supplied archive. In that case verify
+    # the cached generation after extraction, just before publication.
+    cached = local is None and valid_generation(pin, generation)
+    if cached and current.is_symlink() and current.readlink() == Path(generation.name):
         return
     with tempfile.TemporaryDirectory(dir=deps) as tmp:
-        if local is None:
-            local = Path(tmp) / "firmware.tar.xz"
-            subprocess.run(["curl", "-fLsS", "--retry", "3", "-o", local, pin["url"]], check=True)
-        stage = Path(tmp) / "files"
-        stage.mkdir()
-        extract(pin, local, stage)
-        # One relative symlink swap publishes the three files and manifest
-        # together. A failed replacement leaves the previous set reachable.
-        if generation.exists():
-            verify(pin, generation)
-        else:
-            stage.rename(generation)
+        if not cached:
+            supplied = local is not None
+            if local is None:
+                local = Path(tmp) / "firmware.tar.xz"
+                subprocess.run(["curl", "-fLsS", "--retry", "3", "-o", local, pin.url], check=True)
+            stage = Path(tmp) / "files"
+            stage.mkdir()
+            try:
+                extract(pin, local, stage)
+            except (OSError, ValueError, tarfile.TarError) as exc:
+                raise ValueError(
+                    f"{local.absolute()}: {exc}. Supply the pinned release via WIFI_FW_ARCHIVE"
+                ) from exc
+            if not generation.exists() and not generation.is_symlink():
+                stage.rename(generation)
+            elif not supplied or not valid_generation(pin, generation):
+                exchange(stage, generation)
         link = Path(tmp) / "current"
         link.symlink_to(generation.name)
         link.replace(current)
@@ -138,13 +262,18 @@ def fetch(pin: dict, deps: Path, local: Path | None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["fetch", "verify"])
+    parser.add_argument("action", choices=["fetch", "verify", "names"])
     parser.add_argument("directory", nargs="?", type=Path)
     args = parser.parse_args()
-    pin = tomllib.loads(LOCK.read_text())
+    try:
+        pin = load(LOCK.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{LOCK}: {exc}. Restore the pinned lock file") from exc
     if args.action == "fetch":
         local = os.environ.get("WIFI_FW_ARCHIVE")
         fetch(pin, DEPS, Path(local) if local else None)
+    elif args.action == "names":
+        print(*pin.names(), sep="\n")
     else:
         verify(pin, args.directory or DEPS / "wifi-fw")
 
@@ -152,5 +281,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, tarfile.TarError) as exc:
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as exc:
         raise SystemExit(f"wifi-fw: {exc}") from exc

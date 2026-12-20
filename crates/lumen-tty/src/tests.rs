@@ -1,5 +1,5 @@
 use super::*;
-use alloc::{vec, vec::Vec};
+use alloc::{collections::VecDeque, vec, vec::Vec};
 
 #[derive(Debug)]
 struct Sink {
@@ -619,7 +619,7 @@ fn canonical_overflow_keeps_latest_character_and_reserves_terminator() {
     assert_eq!(receive(&mut d, b'b').0.input, Input::Stored);
     assert_eq!(receive(&mut d, b'c').0.input, Input::Replaced);
     assert_eq!(d.input.len(), 4096);
-    assert_eq!(d.input.back().unwrap().byte, b'c');
+    assert_eq!(d.input.iter().next_back().unwrap().byte, b'c');
     assert_eq!(receive(&mut d, 127).1, b"\x08 \x08");
     assert_eq!(d.input.len(), 4095);
     assert!(d.input.iter().all(|e| e.byte == b'a'));
@@ -1373,8 +1373,10 @@ fn output_max_unit_and_refusal_preserve_prefix_and_column() {
 }
 
 fn snapshot(d: &LineDiscipline) -> LineDiscipline {
-    let mut input = d.input.clone();
-    input.try_reserve_exact(BUFFER_SIZE - input.len()).unwrap();
+    let mut input = InputQueue::new(BUFFER_SIZE).unwrap();
+    for &entry in d.input.iter() {
+        input.push_back(entry);
+    }
     LineDiscipline {
         termios: d.termios,
         input,
@@ -1384,7 +1386,6 @@ fn snapshot(d: &LineDiscipline) -> LineDiscipline {
         column: d.column,
         winsize: d.winsize,
         stored: d.stored,
-        cleared: d.cleared,
     }
 }
 
@@ -1417,7 +1418,7 @@ fn acceptance_oracle(d: &LineDiscipline) {
                     clone
                         .input
                         .iter()
-                        .zip(&d.input)
+                        .zip(d.input.iter())
                         .all(|(a, b)| a.byte == b.byte && a.kind == b.kind && a.width == b.width)
                 );
             }
@@ -1567,4 +1568,16 @@ fn input_slots_cleared() {
         assert_eq!(d.read(&mut out).read, Read::Eof);
         assert_eq!(d.cleared_slots(), 16 + BUFFER_SIZE);
     }
+}
+
+#[test]
+fn drop_clears_unread_input() {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let mut d = line();
+    feed(&mut d, b"unread");
+    let count = Arc::new(AtomicUsize::new(0));
+    d.input.on_drop = Some(count.clone());
+    drop(d);
+    assert_eq!(count.load(Ordering::Relaxed), 6);
 }

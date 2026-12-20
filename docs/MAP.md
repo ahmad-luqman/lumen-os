@@ -3377,15 +3377,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 ### Diskless Wi-Fi image and input cleanup (#756, WF2)
 
 - `kernel/src/linux/modules.rs` keeps raw `bootfs:` tags out of legacy
-  module lookup and checks reserved memory ranges. `kernel/src/vfs/bootfs.rs`
-  validates the complete set and reads immutable slices by offset. Only
-  a valid, nonempty set gets a mountpoint in `devfs.rs` and a mount in
-  `vfs/mod.rs`. The ktest check in `page_cache.rs` rejects reserved frames.
-- `crates/lumen-tty` clears input slots before releasing them. In
-  `kernel/src/`, `tty.rs` publishes per-VT echo changes through `vt.rs`
-  across the input flush. `keyboard.rs` redacts the displayed VT's ring
-  copy. `pci/passthrough.rs` wipes held DMA memory before returning it
-  to the pool and retains quarantined runs.
+  module lookup, parses tags into `BootFile` records and checks reserved
+  memory ranges. `kernel/src/vfs/bootfs.rs` checks the set for duplicates
+  and reads immutable slices by offset. Only a valid, nonempty set gets
+  a mountpoint in `devfs.rs` and a mount in `vfs/mod.rs`.
+  The ktest check in `page_cache.rs` rejects reserved frames.
+- `crates/lumen-tty/src/input.rs` scrubs queued input before removal.
+  In `kernel/src/`, `tty.rs` clears staged keys and publishes per-VT echo
+  changes through `vt.rs` across the input flush. `keyboard.rs` redacts
+  the copy in the desktop key history (`input::KEYS`) only while the shown
+  VT has echo off. VT queues keep real keys. The desktop and its terminal
+  windows are unredacted.
+- `kernel/src/vfs/vfio.rs` drops the retired container after unlocking the
+  group. `kernel/src/pci/passthrough.rs` wipes held DMA memory before
+  returning it to the pool and retains quarantined runs.
 - `make deps-wifi-fw` runs `tools/fetch-wifi-fw.sh` and `tools/wifi_fw.py`
   with `tools/wifi-fw.lock`. `make iso-wifi` stages the release with
   `tools/lkl/lock.py` and builds the two entries with `tools/mkiso.sh`.

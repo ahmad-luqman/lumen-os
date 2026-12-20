@@ -23535,8 +23535,9 @@ checks modes and digests under `/dev/boot`, refuses tagged names through
 `linux <name>`, runs `/dev/boot/lkl-wifi hwsim`, then boots untagged and
 finds no `/dev/boot`. `tests/harness/test_wifi_image.py` checks the
 `tools/wifi-fw.lock` pins (`test_wifi_firmware_pins`) and the
-`make iso-wifi` entries (`test_wifi_iso_entries`). Firmware is fetched by
-`make deps-wifi-fw` and never committed or bundled.
+`make iso-wifi` entries (`test_wifi_iso_entries`). Firmware is fetched and verified by
+`make deps-wifi-fw`. It is never committed, and never in the kernel ELF or
+the LKL asset. Only the `make iso-wifi` image carries it, as tagged modules.
 
 | Layer | Tool | Where |
 |---|---|---|

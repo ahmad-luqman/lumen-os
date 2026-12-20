@@ -7,6 +7,8 @@
 //!    Bootloader-reclaimable memory stays reserved for now (the boot stack,
 //!    Limine's responses, and its page tables and AP stacks live there; the
 //!    APs use those until they switch, and CPUs past the cap for good).
+//!    Reclaim must also account for the static module slices served by
+//!    `/dev/boot` and `linux <name>` (linux::modules::checked_len).
 //! 2. **Reservations** are made explicitly, by name: frame 0, the kernel
 //!    image, the kernel ELF file (the crash reporter's symbols), the boot stack
 //!    and the framebuffer (those four found by translating their live virtual

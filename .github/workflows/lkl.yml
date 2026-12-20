@@ -5,6 +5,8 @@ on:
       - 'tools/lkl/**'
       - 'tools/lkl.lock'
       - 'tools/rootfs-lkl.sh'
+      - 'kernel/src/vfs/**'
+      - 'kernel/src/linux/modules.rs'
       - 'tools/mkiso.sh'
       - 'boot/limine.conf'
       - 'tools/wifi-fw.lock'
@@ -87,7 +89,8 @@ jobs:
           import xml.etree.ElementTree as ET
           cases = ET.parse("build/lkl-harness.xml").findall(".//testcase")
           required = ("test_lkl_network_config", "test_lkl_wifi_config",
-                      "test_wifi_firmware_pins", "test_wifi_iso_entries")
+                      "test_wifi_firmware_pins", "test_wifi_firmware_schema",
+                      "test_wifi_firmware_cache_recovery", "test_wifi_iso_entries")
           skipped = [c.get("name") for c in cases
                      if c.get("name").startswith(required) and c.find("skipped") is not None]
           missing = set(required) - {c.get("name") for c in cases}

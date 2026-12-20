@@ -612,8 +612,11 @@ pub enum Key {
 /// after the queue dropped one marked `after_drop`.
 /// (A byte the queue dropped can leave the decoder out of step, e.g. shift
 /// still held, until the key is pressed again; `kbd` counts drops.)
-pub fn read_key() -> Option<Key> {
-    let redact = crate::vt::redact_keys();
+///
+/// The caller holds vt::ROUTER from sampling the shown VT through decode.
+/// With echo off there, only the history copy loses text, physical code and
+/// AltGr composition. Modifiers, after_drop and press/release survive.
+pub(crate) fn read_key(redact: bool) -> Option<Key> {
     let mut keyboard = KEYBOARD.lock();
     let Keyboard { decoder, drops, .. } = keyboard.as_mut()?;
     decode(
@@ -632,6 +635,18 @@ pub fn read_key() -> Option<Key> {
             crate::input::KEYS.push(event);
         },
     )
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn uk_decoder_for_test() -> impl Drop {
+    struct Restore(Decoder);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            core::mem::swap(&mut KEYBOARD.lock().as_mut().unwrap().decoder, &mut self.0);
+        }
+    }
+    let decoder = new_decoder(choose_layout(Some("uk")).1);
+    Restore(core::mem::replace(&mut KEYBOARD.lock().as_mut().unwrap().decoder, decoder))
 }
 
 /// Queue `bytes` as if IRQ 1 had (for the tests: nothing else produces
@@ -828,6 +843,7 @@ crate::ktest!(
         // release) marked, and the C after it in the same call not. (The
         // queue's producer runs with interrupts off on the boot CPU, as
         // here; nothing else reads the queue in the test kernel.)
+        use crate::vt::unrouted_key_for_test as read_key;
         use crate::{kassert, kassert_eq};
         use lumen_input::{KeyAction, KeyCode};
         struct Drained;

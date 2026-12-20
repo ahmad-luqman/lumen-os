@@ -84,7 +84,7 @@ pub const KEY_EVENTS: usize = 128;
 /// The tablet's frames.
 pub static POINTER: LockedRing<PointerEvent, POINTER_EVENTS> = LockedRing::new();
 
-/// The keyboard's key events.
+/// Keyboard history, redacted while the shown VT has echo off (WF2).
 pub static KEYS: LockedRing<KeyEvent, KEY_EVENTS> = LockedRing::new();
 
 crate::ktest!(

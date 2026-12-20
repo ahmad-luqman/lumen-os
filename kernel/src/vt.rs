@@ -56,12 +56,15 @@ static ROUTER: SpinLock<Rings> = SpinLock::new(Router::new());
 // Match Termios::console_default(). Never take a sleeping tty lock in the decoder.
 static ECHO: [AtomicBool; VTS] = [const { AtomicBool::new(true) }; VTS];
 
-pub(crate) fn set_echo(vt: usize, enabled: bool) {
+/// Serialize echo changes with ROUTER so the flag cannot change mid-decode.
+pub(crate) fn set_echo(vt: crate::linux::process::VtId, enabled: bool) {
     let _router = ROUTER.lock();
-    ECHO[vt].store(enabled, Ordering::Release);
+    ECHO[vt.index()].store(enabled, Ordering::Release);
 }
 
-pub(crate) fn redact_keys() -> bool {
+/// Sample the shown VT once per read_key, whoever is reading. The desktop
+/// and its terminal windows always keep complete events.
+fn redact_keys() -> bool {
     !desktop_shown() && !ECHO[term::shown()].load(Ordering::Acquire)
 }
 /// Bit `vt` set while terminal `vt`'s ring holds keys: [`publish`]ed under
@@ -398,7 +401,7 @@ struct Pass {
 fn decode_locked(router: &mut Rings, me: Option<usize>) -> Pass {
     let readers = READERS.load(Ordering::Acquire);
     let mut pass = Pass::default();
-    while let Some(key) = keyboard::read_key() {
+    while let Some(key) = keyboard::read_key(redact_keys()) {
         match route_key(router, key, readers) {
             Routed::To(to) => pass.elsewhere |= Some(to) != me,
             Routed::Dropped(to) => {
@@ -664,6 +667,12 @@ crate::ktest!(
     }
 );
 
+#[cfg(feature = "ktest")]
+pub(crate) fn unrouted_key_for_test() -> Option<Key> {
+    let _router = ROUTER.lock();
+    keyboard::read_key(redact_keys())
+}
+
 /// Shells attached to every terminal until dropped (the test kernel runs
 /// none), which drains the keyboard's queue and detaches them, discarding
 /// their keys.
@@ -681,7 +690,7 @@ impl Attached {
 #[cfg(feature = "ktest")]
 impl Drop for Attached {
     fn drop(&mut self) {
-        while keyboard::read_key().is_some() {}
+        while unrouted_key_for_test().is_some() {}
         (0..VTS).for_each(detach);
     }
 }
@@ -805,6 +814,7 @@ crate::ktest!(
         process::in_test_process(|_| -> crate::ktest::TestResult {
             let _first = term::ShowFirstAfter;
             let _attached = Attached::all();
+            let _layout = keyboard::uk_decoder_for_test();
             let io = process::ConsoleIo::Vt(process::VtId::new(0).ok_or("VT")?);
             let tty = crate::tty::console(&io).ok_or("tty")?;
             let base = process::KTEST_USER_VA;
@@ -813,7 +823,16 @@ crate::ktest!(
             crate::user::copy_from_user(&mut settings, base).map_err(|_| "termios")?;
             settings[12] &= !(general::ECHO as u8);
             crate::user::copy_to_user(base + 64, &settings).map_err(|_| "echo off")?;
-            kassert_eq!(tty.ioctl(false, ioctl::TCSETSF, base + 64, true), Ok(0));
+            // UK AltGr+4 composes a euro sign. Check the positive control
+            // and the redacted copy with identical input.
+            let euro = [0xe0, 0x38, 0x05, 0x85, 0xe0, 0xb8];
+            kassert!(keyboard::queue_for_test(&euro));
+            kassert_eq!(read_key(0), Some(Key::Char('€')));
+            kassert!(crate::input::KEYS.recent(4)[1].1.altgr_composed);
+            kassert_eq!(tty.ioctl(false, ioctl::TCSETS, base + 64, true), Ok(0));
+            kassert!(keyboard::queue_for_test(&euro));
+            let composed = read_key(0);
+            let redacted = crate::input::KEYS.recent(4);
             let start = crate::input::KEYS.newest();
             // VT2's reader decodes Shift+A on VT1, Alt+F2, then b on VT2.
             kassert!(keyboard::queue_for_test(&[0x2a, 0x1e, 0x9e, 0xaa, 0x38, 0x3c, 0xbc, 0xb8, 0x30, 0xb0]));
@@ -822,6 +841,13 @@ crate::ktest!(
             show(0).map_err(|_| "switch back")?;
             kassert!(keyboard::queue_for_test(&[0x2e, 0xae]));
             kassert_eq!(tty.ioctl(false, ioctl::TCSETSF, base, true), Ok(0));
+            kassert_eq!(composed, Some(Key::Char('€')));
+            kassert_eq!(redacted.len(), 4);
+            for (_, event) in redacted {
+                kassert!(!event.altgr_composed);
+                kassert_eq!(event.code, KeyCode::Unknown);
+                kassert!(matches!(event.action, Press { text: None } | Release));
+            }
             kassert_eq!(a, Some(Key::Char('A')));
             kassert_eq!(b, Some(Key::Char('b')));
             kassert_eq!(read_key(0), None);
@@ -831,6 +857,7 @@ crate::ktest!(
                 crate::input::KEYS.recent(14).into_iter().filter(|(seq, _)| *seq > start).map(|(_, e)| e).collect();
             kassert_eq!(events.len(), 14);
             for i in [0, 1, 2, 3, 4, 5, 10, 11] {
+                kassert!(!events[i].altgr_composed);
                 kassert_eq!(events[i].code, KeyCode::Unknown);
                 kassert_eq!(events[i].action, if matches!(i, 2 | 3 | 11) { Release } else { Press { text: None } });
             }

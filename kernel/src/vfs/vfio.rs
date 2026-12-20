@@ -152,19 +152,8 @@ unsafe impl DeviceObject for Device {
     }
 }
 
-struct Attachment(Arc<Container>);
-impl Drop for Attachment {
-    fn drop(&mut self) {
-        let mut s = self.0.state.lock();
-        s.groups -= 1;
-        if s.groups == 0 {
-            s.typed = false;
-        }
-    }
-}
-
 struct GroupState {
-    attached: Option<Attachment>,
+    attached: Option<Arc<Container>>,
     busy: bool,
 }
 impl GroupState {
@@ -173,17 +162,36 @@ impl GroupState {
             return Err(errno::EINVAL);
         }
         c.state.lock().groups += 1;
-        self.attached = Some(Attachment(c));
+        self.attached = Some(c);
         Ok(())
     }
-    fn detach(&mut self) -> Result<(), u32> {
+    fn detach(&mut self) -> Result<Arc<Container>, u32> {
         if self.busy {
             return Err(errno::EBUSY);
         }
-        // Retire the attachment under the same lock so a concurrent
-        // reattach cannot inherit the previous type on last detach.
-        drop(self.attached.take().ok_or(errno::EINVAL)?);
-        Ok(())
+        self.retire().ok_or(errno::EINVAL)
+    }
+
+    // Retire the group count under the group lock so a concurrent reattach
+    // cannot inherit the previous type. The caller releases the reference
+    // outside the lock because the last container reference can wipe DMA.
+    fn retire(&mut self) -> Option<Arc<Container>> {
+        let retired = self.attached.take()?;
+        {
+            let mut s = retired.state.lock();
+            s.groups -= 1;
+            if s.groups == 0 {
+                s.typed = false;
+            }
+        }
+        Some(retired)
+    }
+}
+
+impl Drop for GroupState {
+    fn drop(&mut self) {
+        // Closing the group without UNSET_CONTAINER also detaches it.
+        drop(self.retire());
     }
 }
 
@@ -232,7 +240,8 @@ impl Group {
                 Ok(0)
             }
             UNSET_CONTAINER => {
-                self.state.lock().detach()?;
+                let retired = self.state.lock().detach()?;
+                drop(retired);
                 Ok(0)
             }
             GET_DEVICE_FD => {
@@ -249,7 +258,7 @@ impl Group {
                     if s.busy {
                         return Err(errno::EBUSY);
                     }
-                    s.attached.as_ref().ok_or(errno::EINVAL)?.0.block()?;
+                    s.attached.as_ref().ok_or(errno::EINVAL)?.block()?;
                     s.busy = true;
                 }
                 let token = SessionToken(self.clone());
@@ -490,8 +499,13 @@ crate::ktest!(
         kassert_eq!(group.detach().err(), Some(errno::EBUSY));
         kassert!(c.state.lock().typed);
         group.busy = false;
-        group.detach().map_err(|_| "detach")?;
+        let retired = group.detach().map_err(|_| "detach")?;
         kassert!(!c.state.lock().typed);
+        kassert_eq!(c.state.lock().groups, 0);
+        group.attach(c.clone()).map_err(|_| "reattach")?;
+        drop(retired);
+        kassert_eq!(c.state.lock().groups, 1);
+        drop(group);
         kassert_eq!(c.state.lock().groups, 0);
         Ok(())
     }

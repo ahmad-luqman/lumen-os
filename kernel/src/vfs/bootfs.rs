@@ -1,6 +1,6 @@
 //! Flat, immutable files backed by reserved Limine modules. Only read
 //! copies leave bootfs, including for exec. No module owns a cache page.
-use crate::linux::modules::BootModule;
+use crate::linux::modules::BootFile;
 use crate::sync::SleepMutex;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -10,12 +10,11 @@ use lumen_vfs::{
     pseudo::fill_readdir,
 };
 
-const DEV: DevId = DevId::makedev(0, 12);
 pub(super) struct Bootfs(Arc<Node>);
 
 impl Bootfs {
     /// Reject a broken set as a unit, before devfs exposes a mountpoint.
-    pub(super) fn new(modules: impl IntoIterator<Item = Result<BootModule, &'static str>>) -> Option<Arc<Self>> {
+    pub(super) fn new(modules: impl IntoIterator<Item = Result<BootFile, &'static str>>) -> Option<Arc<Self>> {
         match Self::parse(modules) {
             Ok(files) if files.is_empty() => None,
             Ok(files) => Some(Arc::new(Self(Node::new(1, 0o500, Contents::Directory(files))))),
@@ -26,23 +25,10 @@ impl Bootfs {
         }
     }
 
-    fn parse(modules: impl IntoIterator<Item = Result<BootModule, &'static str>>) -> Result<Files, &'static str> {
+    fn parse(modules: impl IntoIterator<Item = Result<BootFile, &'static str>>) -> Result<Files, &'static str> {
         let mut files = Files::new();
         for module in modules {
-            let BootModule { name, bytes } = module?;
-            let (mode, name) =
-                name.strip_prefix("bootfs:").and_then(|s| s.split_once(':')).ok_or("invalid module tag")?;
-            let mode = match mode {
-                "0500" => 0o500,
-                "0400" => 0o400,
-                _ => return Err("invalid module mode"),
-            };
-            if !(1..=255).contains(&name.len())
-                || matches!(name, "." | "..")
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                return Err("invalid module name");
-            }
+            let (name, mode, bytes) = module?.into_parts();
             if files.iter().any(|(seen, _)| *seen == name) {
                 return Err("duplicate module name");
             }
@@ -54,7 +40,7 @@ impl Bootfs {
 
 impl FileSystem for Bootfs {
     fn dev_id(&self) -> DevId {
-        DEV
+        DevId::BOOTFS
     }
     fn name(&self) -> &'static str {
         "bootfs"
@@ -105,7 +91,7 @@ impl VfsInode for Node {
         self.lock_id
     }
     fn dev_id(&self) -> DevId {
-        DEV
+        DevId::BOOTFS
     }
     fn ino(&self) -> Ino {
         self.ino
@@ -135,7 +121,7 @@ impl VfsInode for Node {
             Contents::File(bytes) => (bytes.len() as u64, 1),
         };
         Ok(Metadata {
-            dev: DEV,
+            dev: DevId::BOOTFS,
             ino: self.ino,
             inode_type: self.inode_type(),
             mode: self.mode,
@@ -163,7 +149,7 @@ impl VfsInode for Node {
         let Contents::Directory(files) = &self.contents else { return Err(VfsError::NotDir) };
         let entries = [(1, InodeType::Dir, "."), (1, InodeType::Dir, "..")]
             .into_iter()
-            .chain(files.iter().map(|(name, node)| (node.ino, InodeType::File, *name)));
+            .chain(files.iter().map(|(name, node)| (node.ino, node.inode_type(), *name)));
         fill_readdir(out, cursor, max, (0..).zip(entries));
         Ok(())
     }
@@ -207,18 +193,20 @@ impl VfsInode for Node {
 }
 
 #[cfg(feature = "ktest")]
-static FIXTURES: [BootModule; 3] = [
-    BootModule { name: "bootfs:0500:Run-1_a.b", bytes: b"program" },
-    BootModule {
-        name: "bootfs:0400:data",
-        bytes: &{
-            let mut bytes = [0x55; 4100];
-            bytes[4096] = 0xaa;
-            bytes
-        },
-    },
-    BootModule { name: "bootfs:0400:empty", bytes: b"" },
+static FIXTURES: [(&[u8], &[u8]); 3] = [
+    (b"bootfs:0500:Run-1_a.b", b"program"),
+    (b"bootfs:0400:data", &{
+        let mut bytes = [0x55; 4100];
+        bytes[4096] = 0xaa;
+        bytes
+    }),
+    (b"bootfs:0400:empty", b""),
 ];
+
+#[cfg(feature = "ktest")]
+fn fixtures() -> [Result<BootFile, &'static str>; 3] {
+    FIXTURES.map(|(tag, bytes)| crate::linux::modules::tagged_record(tag, Ok(bytes)))
+}
 
 crate::ktest!(
     fn boot_module_names() {
@@ -226,7 +214,7 @@ crate::ktest!(
         kassert!(Bootfs::new([]).is_none());
         kassert!(super::devfs::Devfs::for_boot(false).root_inode().lookup(b"boot").is_err());
         kassert!(super::devfs::Devfs::for_boot(true).root_inode().lookup(b"boot").is_ok());
-        let fs = Bootfs::new(FIXTURES.map(Ok)).ok_or("valid modules")?;
+        let fs = Bootfs::new(fixtures()).ok_or("valid modules")?;
         let root = fs.root_inode();
         let stat = root.stat().map_err(|_| "stat root")?;
         kassert_eq!((stat.ino, stat.mode, stat.uid, stat.gid, stat.inode_type), (1, 0o500, 0, 0, InodeType::Dir));
@@ -243,7 +231,7 @@ crate::ktest!(
             let inode = root.lookup(name.as_bytes()).map_err(|_| "lookup")?;
             let st = inode.stat().map_err(|_| "stat")?;
             kassert_eq!((st.uid, st.gid, st.mode, st.size), (0, 0, mode, size));
-            kassert_eq!((st.dev, st.ino, st.inode_type), (DEV, i.max(1) as u64, entries[i].inode_type));
+            kassert_eq!((st.dev, st.ino, st.inode_type), (DevId::BOOTFS, i.max(1) as u64, entries[i].inode_type));
             kassert_eq!(entries[i].name.as_slice(), name.as_bytes());
             kassert_eq!(entries[i].ino, st.ino);
             kassert!(Arc::ptr_eq(&inode, &root.lookup(name.as_bytes()).map_err(|_| "repeat")?));
@@ -255,7 +243,7 @@ crate::ktest!(
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         );
-        kassert!(Bootfs::new([Ok(BootModule { name: &long[..long.len() - 1], bytes: b"" })]).is_some());
+        kassert!(Bootfs::new([modules::tagged_record(&long.as_bytes()[..long.len() - 1], Ok(b""))]).is_some());
         let mut log = alloc::vec![0; klog::RING_BYTES];
         let record = |raw| modules::tagged_record(raw, Ok(b""));
         for (bad, why) in [
@@ -271,12 +259,12 @@ crate::ktest!(
             (record(b"bootfs:500:x"), "invalid module mode"),
             (record(b"bootfs:0600:x"), "invalid module mode"),
             (record(b"bootfs:0400"), "invalid module tag"),
-            (modules::checked_len(0, 1).map(|_| FIXTURES[1]), "invalid module range"),
-            (modules::checked_len(u64::MAX, 2).map(|_| FIXTURES[1]), "invalid module range"),
-            (modules::checked_len(1, u64::MAX).map(|_| FIXTURES[1]), "invalid module range"),
+            (modules::checked_len(0, 1).and(fixtures()[1]), "invalid module range"),
+            (modules::checked_len(u64::MAX, 2).and(fixtures()[1]), "invalid module range"),
+            (modules::checked_len(1, u64::MAX).and(fixtures()[1]), "invalid module range"),
         ] {
             let (_, mark) = klog::with_line_lock(|| klog::copy_recent(&mut []));
-            kassert!(Bootfs::new([Ok(FIXTURES[0]), bad]).is_none());
+            kassert!(Bootfs::new([fixtures()[0], bad]).is_none());
             let (n, written) = klog::with_line_lock(|| klog::copy_recent(&mut log));
             let start = n.checked_sub((written - mark) as usize).ok_or("lost log")?;
             let text = core::str::from_utf8(&log[start..n]).map_err(|_| "encoding")?;
@@ -298,12 +286,12 @@ crate::ktest!(
         use lumen_mm::{PhysFrame, VirtAddr};
         let source_frames = || -> Result<Vec<PhysFrame>, &'static str> {
             let mut frames = Vec::new();
-            for m in FIXTURES {
-                if m.bytes.is_empty() {
+            for (_, bytes) in FIXTURES {
+                if bytes.is_empty() {
                     continue;
                 }
-                let start = m.bytes.as_ptr() as u64;
-                for page in ((start & !4095)..start + m.bytes.len() as u64).step_by(4096) {
+                let start = bytes.as_ptr() as u64;
+                for page in ((start & !4095)..start + bytes.len() as u64).step_by(4096) {
                     let p = paging::translate(VirtAddr::new(page).ok_or("address")?).ok_or("mapping")?;
                     let frame = PhysFrame::from_u64(p.as_u64()).ok_or("alignment")?;
                     kassert!(!frame::is_allocated(frame));
@@ -313,9 +301,9 @@ crate::ktest!(
             Ok(frames)
         };
         let reserved = source_frames()?;
-        let before = FIXTURES.map(|m| m.bytes.to_vec());
+        let before = FIXTURES.map(|(_, bytes)| bytes.to_vec());
         {
-            let fs = Bootfs::new(FIXTURES.map(Ok)).ok_or("modules")?;
+            let fs = Bootfs::new(fixtures()).ok_or("modules")?;
             let root = fs.root_inode();
             let data = root.lookup(b"data").map_err(|_| "data")?;
             let empty = root.lookup(b"empty").map_err(|_| "empty")?;
@@ -344,8 +332,8 @@ crate::ktest!(
             kassert_eq!(page_cache::mmap_page(&data, 0).err(), Some(VfsError::NoDev));
         }
         kassert_eq!(source_frames()?, reserved);
-        for (m, bytes) in FIXTURES.into_iter().zip(before) {
-            kassert_eq!(m.bytes, bytes.as_slice());
+        for ((_, source), bytes) in FIXTURES.into_iter().zip(before) {
+            kassert_eq!(source, bytes.as_slice());
         }
         Ok(())
     }
@@ -359,7 +347,7 @@ crate::ktest!(
             mm::user_vm::{AddressSpace, MapLock, MappedFile, Sharing, UserVmError},
         };
         use lumen_vm::{MapPlace, Prot};
-        let fs = Bootfs::new(FIXTURES.map(Ok)).ok_or("modules")?;
+        let fs = Bootfs::new(fixtures()).ok_or("modules")?;
         kassert!(fs.read_only());
         let root = fs.root_inode();
         let f = root.lookup(b"data").map_err(|_| "data")?;

@@ -12,6 +12,7 @@ fn named_filesystem_device_ids_are_pairwise_distinct() {
         DevId::DEV_SHM,
         DevId::NSFS,
         DevId::MEMFD,
+        DevId::BOOTFS,
     ];
     for (i, device) in devices.iter().enumerate() {
         for other in &devices[i + 1..] {
