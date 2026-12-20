@@ -189,6 +189,10 @@ static struct wpa_ssid *add_network(struct wpa_supplicant *s, int is_ap, const c
 	ssid->key_mgmt = WPA_KEY_MGMT_PSK;
 	ssid->pairwise_cipher = ssid->group_cipher = WPA_CIPHER_CCMP;
 	ssid->ieee80211w = MGMT_FRAME_PROTECTION_OPTIONAL;
+	if (psk) {
+		os_memcpy(ssid->psk, psk, PMK_LEN);
+		ssid->psk_set = 1;
+	}
 	tune_fixture(s->conf, is_ap);
 	if (is_ap) {
 		ssid->mode = WPAS_MODE_AP;
@@ -196,6 +200,13 @@ static struct wpa_ssid *add_network(struct wpa_supplicant *s, int is_ap, const c
 		/* Keep discovery at the normal cadence. The simulated station
 		 * tolerates missed intervals without slowing the AP's beacons. */
 		ssid->beacon_int = 100;
+		if (!psk) {
+			ssid->key_mgmt = WPA_KEY_MGMT_NONE;
+			ssid->proto = 0;
+			ssid->pairwise_cipher = ssid->group_cipher = WPA_CIPHER_NONE;
+			ssid->ieee80211w = NO_MGMT_FRAME_PROTECTION;
+		}
+		wpa_supplicant_select_network(s, ssid);
 	} else {
 		ssid->scan_freq = os_calloc(2, sizeof(int));
 		if (!ssid->scan_freq)
@@ -204,17 +215,6 @@ static struct wpa_ssid *add_network(struct wpa_supplicant *s, int is_ap, const c
 		os_memcpy(ssid->bssid, radio->bssid, ETH_ALEN);
 		ssid->bssid_set = 1;
 	}
-	if (is_ap && !psk) {
-		ssid->key_mgmt = WPA_KEY_MGMT_NONE;
-		ssid->proto = 0;
-		ssid->pairwise_cipher = ssid->group_cipher = WPA_CIPHER_NONE;
-		ssid->ieee80211w = NO_MGMT_FRAME_PROTECTION;
-	} else if (psk) {
-		os_memcpy(ssid->psk, psk, PMK_LEN);
-		ssid->psk_set = 1;
-	}
-	if (is_ap)
-		wpa_supplicant_select_network(s, ssid);
 	return ssid;
 }
 
@@ -225,14 +225,14 @@ static int prompt_psk(struct wpa_ssid *ssid)
 	int err = wifi_key(key) || pbkdf2_sha1(key, ssid->ssid, ssid->ssid_len,
 					       4096, ssid->psk, PMK_LEN);
 	explicit_bzero(key, sizeof(key));
-	if (err || ssid->passphrase || wifi_cancel()) {
+	if (err || wifi_cancel()) {
 		explicit_bzero(ssid->psk, PMK_LEN);
 		return wifi_fail("station", "key derivation");
 	}
 	ssid->psk_set = 1;
 	if (wifi_hwsim) {
 		puts("lkl-wifi: passphrase=unset");
-		if (wifi_page(0))
+		if (wifi_page(false))
 			return -1;
 	}
 	wifi_event((struct event){ .kind = PROMPT_DONE });
@@ -300,10 +300,17 @@ static void scanned(struct wpa_supplicant *s, struct wpa_scan_results *results)
 		wifi_event((struct event){ .kind = SCANNED });
 		return;
 	}
+	const u8 *psk = NULL;
 	int len;
 	if (radio->prompt) {
 		len = wifi_name(name, radio);
 	} else {
+		/* Validate at use, after the asynchronous scan. */
+		if (!ap || !ap->current_ssid) {
+			abort_loop("missing fixture profile");
+			goto done;
+		}
+		psk = ap->current_ssid->psk;
 		strcpy(name, network);
 		len = strlen(name);
 	}
@@ -324,15 +331,15 @@ static void scanned(struct wpa_supplicant *s, struct wpa_scan_results *results)
 		goto done;
 	}
 	os_memcpy(radio->bssid, selected->bssid, ETH_ALEN);
-	if (!radio->prompt && (!ap || !ap->current_ssid)) {
-		abort_loop("missing fixture profile");
+	if (radio->inject == INJECT_HOLD_JOIN) {
+		/* Leave the command fd live without starting association. */
+		puts("lkl-wifi: fixture holding join");
 		goto done;
 	}
-	profile = add_network(s, 0, name, selected->freq,
-			      radio->prompt ? NULL : ap->current_ssid->psk);
+	profile = add_network(s, 0, name, selected->freq, psk);
 	if (!profile)
 		abort_loop("station network");
-	else if (!radio->prompt || !prompt_psk(profile))
+	else if (psk || !prompt_psk(profile))
 		wpa_supplicant_select_network(s, profile);
 done:
 	/* Includes selection refusals and allocation failures before wifi_key. */
@@ -348,7 +355,7 @@ static int scan_station(void)
 	sta->manual_scan_freqs = freqs;
 	char country[3] = {0};
 	if (radio->verbose) {
-		if (wifi_diagnostics())
+		if (wifi_diagnostics(radio, false) || wifi_cancel())
 			return -1;
 		if (!sta->driver->get_country || sta->driver->get_country(sta->drv_priv, country) ||
 		    strspn(country, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 2)
@@ -378,7 +385,7 @@ static int scan_station(void)
 	}
 	if (!count)
 		return wifi_fail("scan", "no enabled 2.4 GHz channels");
-	if ((radio->verbose && wifi_page(1)) || wifi_cancel())
+	if ((radio->verbose && wifi_page(false)) || wifi_cancel())
 		return -1;
 	sta->scan_req = MANUAL_SCAN_REQ;
 	sta->scan_res_handler = scanned;
@@ -448,8 +455,6 @@ static void observe(void *ctx, void *unused)
 		sta = wpa_supplicant_add_iface(global, &iface, NULL);
 		if (!sta)
 			return abort_loop("station interface");
-		if (ap && !ap->current_ssid)
-			return abort_loop("missing fixture profile");
 		if (!control_port(sta))
 			return abort_loop("station control port");
 		if (if_nametoindex(iface.ifname) != radio->sta_index)

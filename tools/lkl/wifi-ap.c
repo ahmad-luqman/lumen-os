@@ -20,7 +20,6 @@ struct server {
 static struct server server = { .fd = { [0 ... SOCKETS-1] = -1 } };
 static struct pump *pump;
 static const struct radios *devices;
-static uint32_t seed;
 static int hold;
 static atomic_int response;
 void wifi_response(enum response mode)
@@ -29,11 +28,10 @@ void wifi_response(enum response mode)
 		response = mode;
 }
 
-int wifi_ap_init(const struct radios *r, uint32_t input, int kill_mode)
+int wifi_ap_init(const struct radios *r)
 {
 	devices = r;
-	seed = input;
-	hold = kill_mode;
+	hold = r->mode == KILL;
 	int err = lkl_mount_fs("proc");
 	if (err < 0)
 		return err;
@@ -172,8 +170,7 @@ static int read_request(void)
 	s->request_line[s->used] = 0;
 	if (!strstr(s->request_line, "\r\n\r\n"))
 		return s->used == sizeof(s->request_line)-1 ? -EMSGSIZE : 0;
-	unsigned pass;
-	uint32_t words[3];
+	unsigned pass = 0;
 	size_t first = 0;
 	char version;
 	if (devices->console) {
@@ -184,10 +181,8 @@ static int read_request(void)
 	} else if (sscanf(s->request_line, "GET /payload?pass=%9u HTTP/1.%c", &pass, &version) != 2 ||
 	    (version != '0' && version != '1')) {
 		return -EPROTO;
-	} else {
-		words[0] = htonl(seed);
-		words[1] = htonl(pass);
 	}
+	uint32_t words[3] = { htonl(devices->seed), htonl(pass), 0 };
 	static const char header[] = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
 	memcpy(s->response, header, sizeof(header)-1);
 	s->length = sizeof(header)-1;

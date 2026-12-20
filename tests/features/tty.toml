@@ -44,7 +44,7 @@ milestone = "M8"
 tests = ["scenario:test_linux_io::test_ptyrun_console_relay"]
 
 [[feature]]
-name = "WF2 tty input slot wipes and echo-off VT key history redaction (#756)"
+name = "WF2 tty input slot wipes and VT console-session key history redaction (#756, #757)"
 milestone = "M12"
 tests = [
     "cargo:lumen-tty",

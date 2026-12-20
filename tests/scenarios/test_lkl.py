@@ -1040,9 +1040,9 @@ def test_wifi_reconnect(boot, tmp_path, lkl_disk):
 
 
 def test_wifi_kill_and_reuse(boot, tmp_path, lkl_disk):
-    """Check reuse, both mid-transfer kill paths and clean quit at wifi> and a3>."""
+    """Check reuse, both kill paths and clean quit before association and at both prompts."""
     m = _wifi_traffic(boot, tmp_path, lkl_disk, "kill")
-    for mode in ("traffic", "a3", "q", "a3-q"):
+    for mode in ("early-q", "traffic", "a3", "q", "a3-q"):
         _console_session(m, mode)
 
 
@@ -1081,6 +1081,18 @@ def _console_session(m, mode):
     _clear_vt(m)
     old = _wifi_snapshot(m, False)
     start = len(m.output)
+    if mode == "early-q":
+        # Hold selection in hwsim so association cannot win the race against q.
+        confirmed_keys(m, f"linux {_WIFI} hwsim join 192.0.2.1 early-q\n")
+        expect_screen(m, "^lkl-wifi: fixture holding join$", 300)
+        confirmed_keys(m, "q\n")
+        expect_screen(m, rf"^linux: {_WIFI} exit=0 leaked_frames=-?\d+$", 300)
+        summary = _summary(m)
+        assert "fetch hashes=0 failures=0" in summary and "map=empty halted=1" in summary
+        assert "COMPLETED" not in summary and _wifi_snapshot(m, False) == old
+        assert not records(start)
+        _wifi_privacy(m.output[start:])
+        return
     # An extra Enter during association must leave the owner running.
     confirmed_keys(m, f"linux {_WIFI} hwsim join 192.0.2.1\n\n")
     expect_screen(m, "^wifi> *$", 300)
@@ -1115,7 +1127,7 @@ def _console_session(m, mode):
             confirmed_keys(m, ["alt", "f1"])
         elif mode == "a3":
             confirmed_keys(m, line[1] + " extra\n")
-            expect_screen(m, "lkl-wifi: invalid command")
+            expect_screen(m, r"^lkl-wifi: invalid command\na3> *$")
             assert _wifi_snapshot(m, True) == live
             confirmed_keys(m, line[1] + "\n")
         else:
@@ -1142,9 +1154,11 @@ def test_wifi_firmware_order(boot, tmp_path, artifacts, lkl_disk):
         "missing-entry": "entry",
         "short": "size",
         "version": "version",
+        "header": "version",
         "hash": "hash",
         "pin": "pin",
         "device-error": None,
+        "late-device-error": None,
         "ok": None,
     }
     modules = []
@@ -1155,7 +1169,7 @@ def test_wifi_firmware_order(boot, tmp_path, artifacts, lkl_disk):
         modules.append((f"0400:{name}", path))
 
     for case in cases:
-        manifest = "version 89.d2579d43.0\n"
+        manifest = "version 89.d2579d43.0\n" if case != "header" else "version 88.d2579d43.0\n"
         fw = bytes(4) + b"IWL\n" + bytes(80)
         fw += struct.pack("<5I", 36, 12, 89, 0xD2579D43, int(case == "version"))
         for suffix, body in [("ucode", fw), ("pnvm", bytes(range(256)) * 17)]:
@@ -1180,9 +1194,10 @@ def test_wifi_firmware_order(boot, tmp_path, artifacts, lkl_disk):
             out = run(m, f"linux {_WIFI} {args}")
             assert out.startswith("lkl-wifi: invalid arguments\n") and " exit=1 " in out
             assert _sample(run(m, "passthrough"), IGB_BDF) == before
-        # The real scan must refuse an igb reservation without opening the group.
+        # Only igb is reserved. The real scan finds no free 0000:00:14.3
+        # and must refuse before opening the group.
         out = run(m, f"linux {_WIFI} scan", timeout=300)
-        assert "FAIL VFIO (group zero)" in out and f"linux: {_WIFI} exit=1 " in out
+        assert "FAIL VFIO (not reserved or busy)" in out and f"linux: {_WIFI} exit=1 " in out
         assert "lkl-wifi: bind " not in out and _sample(run(m, "passthrough"), IGB_BDF) == before
         out = run(m, f"linux {_WIFI} igb-order wrong-device", timeout=300)
         assert "FAIL PCI (identity or hold)" in out and f"linux: {_WIFI} exit=1 " in out
@@ -1197,11 +1212,17 @@ def test_wifi_firmware_order(boot, tmp_path, artifacts, lkl_disk):
                 _, middle, last = out.split(hold)
                 assert f"FAIL firmware ({reason})" in middle, out
                 assert "lkl-wifi: bind " not in out and f"linux: {_WIFI} exit=1 " in last
-            elif case == "device-error":
+            elif case in ("device-error", "late-device-error"):
                 error = "lkl-wifi: device-error device-reset"
                 unbind = "lkl-wifi: unbind igb driver=none state=open bound=0"
                 assert out.count("lkl-wifi: device-error ") == 1
-                assert out.index("lkl-wifi: bind igb") < out.index(error) < out.index(unbind)
+                assert out.splitlines().count(error) == 1
+                bind = out.index("lkl-wifi: bind igb")
+                assert bind < out.index(error) < out.index(unbind)
+                if case == "late-device-error":
+                    assert bind < out.index("lkl-wifi: FAIL PCI (fixture)") < out.index(error)
+                else:
+                    assert "lkl-wifi: FAIL" not in out
                 assert "igb up" not in out and "map=empty halted=1" not in out
                 assert f"linux: {_WIFI} exit=1 " in out
             else:
@@ -1234,9 +1255,9 @@ def _audit(m, token):
 
 
 def _audit_control(m):
-    # Only synthetic id zero. Each file tests a separate needle. Split the
-    # writes so even the binary PMK fits the serial shell's 160-byte line.
-    token, name, decoy, key = _fixture("fixture id=00000000")
+    # Four distinct bytes with hex letters exercise parsing and byte order.
+    # Split writes to fit the binary PMK in the serial shell's 160-byte line.
+    token, name, decoy, key = _fixture("fixture id=c0ffee42")
     pmk = hashlib.pbkdf2_hmac("sha1", key.encode(), name.encode(), 4096, 32)
     paths = []
     for i, data in enumerate(
@@ -1250,7 +1271,9 @@ def _audit_control(m):
             script = f'printf "{chunk}" >>{path}'
             assert "exit=0 " in run(m, f"linux /bin/sh -c '{script}'")
     out = run(m, f"linux {_WIFI} --scan-secret {token}", timeout=300)
-    assert f"hits={len(paths)} errors=0" in out and f"linux: {_WIFI} exit=1 " in out
+    assert re.search(rf"secret-scan files=[1-9]\d* hits={len(paths)} errors=0", out)
+    assert f"linux: {_WIFI} exit=1 " in out
+    _audit(m, "00000000")  # The five files must match only the planted ID.
     assert "exit=0 " in run(m, "linux /bin/busybox rm " + " ".join(paths))
     _audit(m, token)
 
@@ -1323,10 +1346,10 @@ def _wifi_scan(m, progress):
     from lumen_harness.gui import confirmed_keys
     from lumen_harness.screen import expect_screen, read_screen
 
-    _clear_vt(m)
+    _clear_vt(m, 2)
     start = len(m.output)
     progress.step = "start scan"
-    if progress.case == "verbose-failure":
+    if progress.case in ("verbose-failure", "verbose-interrupt"):
         confirmed_keys(m, f"linux {_WIFI} hwsim scan --verbose failure\n")
         for page, (first, end) in enumerate(((0, 7), (7, 17), (17, 27), (27, 29)), 1):
             progress.step = f"driver page {page}"
@@ -1341,14 +1364,28 @@ def _wifi_scan(m, progress):
             ]
             if first == 0:
                 assert "Direct firmware load" in text and "device-error device-reset" in text
+            if page == 2 and progress.case == "verbose-interrupt":
+                progress.step = "interrupt driver page 2"
+                confirmed_keys(m, ["ctrl", "c"])
+                expect_screen(m, rf"^linux: {_WIFI} exit=1 ", 180)
+                text = read_screen(m).text
+                assert "lkl-wifi: interrupted" in text
+                assert "lkl-wifi: diagnostics skipped=15" in text
+                assert "first failure: device-error device-reset" in text
+                assert re.findall(address + r"([0-9a-f]{2})", text) == [
+                    f"{i:02x}" for i in range(first, end)
+                ]
+                return
             if end == 29:
                 assert "3 more lines dropped" in text
             confirmed_keys(m, "\n")
         progress.step = "failure summary"
         expect_screen(m, rf"first failure: device-error device-reset\nlinux: {_WIFI} exit=1 ", 180)
         return
-    verbose = progress.case == "verbose"
+    verbose = progress.case in ("verbose", "verbose-late-failure")
     arg = " --verbose" if verbose else ""
+    if progress.case == "verbose-late-failure":
+        arg += " late-failure"
     confirmed_keys(m, f"linux {_WIFI} hwsim scan{arg}\n")
     if verbose:
         progress.step = "driver page"
@@ -1360,6 +1397,21 @@ def _wifi_scan(m, progress):
             "Direct firmware load for iwlwifi-so-a0-gf-a0-89.ucode failed with error -2" in output
         )
         confirmed_keys(m, "\n")
+        if progress.case == "verbose-late-failure":
+            progress.step = "reset after driver page"
+            assert "lkl-wifi: rng ready" in output and "device-error" not in output
+            expect_screen(
+                m,
+                r"device-error device-reset\nTimeout waiting for PNVM load!\nlkl-wifi: more \(Enter\)",
+                180,
+            )
+            assert "alpha2=" not in read_screen(m).text
+            confirmed_keys(m, "\n")
+            progress.step = "late reset summary"
+            expect_screen(
+                m, rf"first failure: device-error device-reset\nlinux: {_WIFI} exit=1 ", 180
+            )
+            return
         progress.step = "channel page"
         expect_screen(m, r"alpha2=\S{2}\n(?:channel \d+ flags=0x[0-9a-f]+\n){11}lkl-wifi: more", 60)
         confirmed_keys(m, "\n")
@@ -1383,6 +1435,41 @@ def _wifi_scan(m, progress):
         assert "base HW address" not in transcript and "Direct firmware load" not in transcript
 
 
+def _invalid_commands(m, progress):
+    from lumen_harness.gui import confirmed_keys, poll
+    from lumen_harness.screen import read_screen
+
+    rejected = "lkl-wifi: invalid command"
+
+    def at_prompt(screen):
+        if screen.cursor is None:
+            return False
+        col, row = screen.cursor
+        return col == len("wifi> ") and screen.rows[row].rstrip() == "wifi>"
+
+    progress.step = "command prompt after audit"
+    screen, ready = poll(m, lambda: read_screen(m), at_prompt, 30)
+    assert ready
+    for label, command in (("unknown", "zz"), ("overflow", "x" * 64)):
+        progress.step = f"{label} command echo"
+        start = screen.cursor[1]
+        assert rejected not in screen.rows[start:]
+        confirmed_keys(m, command)
+
+        def echoed(view, start=start, command=command):
+            # term text trims and separates physical rows, including a wrapped echo.
+            return "".join(view.rows[start:]).rstrip() == "wifi> " + command
+
+        _, ready = poll(m, lambda: read_screen(m), echoed, 30)
+        assert ready
+        progress.step = f"{label} command rejection"
+        confirmed_keys(m, "\n")
+        screen, ready = poll(m, lambda: read_screen(m), at_prompt, 30)
+        assert ready and screen.cursor[1] > start
+        assert screen.rows[start:].count(rejected) == 1
+        assert screen.rows[screen.cursor[1] - 1] == rejected
+
+
 def _wifi_prompt_case(m, fifo, progress):
     from lumen_harness.gui import confirmed_keys
     from lumen_harness.screen import CELL_W, GRID_X, cursor_box, expect_screen, read_screen
@@ -1398,7 +1485,9 @@ def _wifi_prompt_case(m, fifo, progress):
     case = progress.case
     mode = case if case == "twin" or (case in unsupported and case != "missing") else "psk"
     invalid = case in ("long-name", "nonprintable", "partial-eof")
-    _clear_vt(m)
+    # Kernel logs go to VT1. In particular the serial audit can log frame
+    # accounting between the first wifi> prompt and the echoed command.
+    _clear_vt(m, 2)
     start = len(m.output)
     progress.step = "SSID prompt"
     confirmed_keys(m, f"linux {_WIFI} hwsim prompt {mode}\n")
@@ -1488,13 +1577,8 @@ def _wifi_prompt_case(m, fifo, progress):
                 assert "COMPLETED WPA2-PSK CCMP" in summary and "fetch 65536 sha256 ok" in summary
                 progress.step = "live audit"
                 _audit(m, token)
-                progress.step = "invalid commands"
-                confirmed_keys(m, "zz")
-                expect_screen(m, "^wifi> zz$")
-                confirmed_keys(m, "\n")
-                expect_screen(m, "lkl-wifi: invalid command")
-                confirmed_keys(m, "x" * 64 + "\n")
-                expect_screen(m, r"invalid command[\s\S]+invalid command")
+                _invalid_commands(m, progress)
+                progress.step = "quit after invalid commands"
                 confirmed_keys(m, "q\n")
             else:
                 expect_screen(m, "^lkl-wifi: auth failed$", 300)
@@ -1582,6 +1666,8 @@ def _wifi_prompt(boot, tmp_path, lkl_disk, monkeypatch, progress):
         "scan",
         "verbose",
         "verbose-failure",
+        "verbose-interrupt",
+        "verbose-late-failure",
         "long-name",
         "nonprintable",
         "partial-eof",
@@ -1602,7 +1688,7 @@ def _wifi_prompt(boot, tmp_path, lkl_disk, monkeypatch, progress):
     ):
         progress.case = case
         progress.step = "clear VT"
-        if case in ("scan", "verbose", "verbose-failure"):
+        if case == "scan" or case.startswith("verbose"):
             _wifi_scan(m, progress)
         else:
             _wifi_prompt_case(m, fifo, progress)

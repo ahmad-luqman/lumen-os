@@ -29,21 +29,28 @@ int wifi_vt(void)
 	return 0;
 }
 
-/* Read exactly one canonical line. A short unterminated read is VEOF.
- * After overflow consume the remainder under the same echo policy. */
 enum { INVALID_LINE = -2 };
+
+static bool input_stopped(bool diagnostic)
+{
+	return diagnostic ? wifi_stopping() : wifi_cancel();
+}
+
+/* Read one canonical line. Return its length (zero for an empty line),
+ * INVALID_LINE for overflow or non-printable input, or -1 on EOF, error
+ * or cancellation. A short unterminated read is VEOF. Drain overflow
+ * under the same echo policy. Post-halt diagnostic pages ignore latched
+ * failures and their stop fd, but still stop on a signal. */
 static int input(char *s, size_t capacity, bool diagnostic)
 {
 	struct pollfd fds[] = {{0, POLLIN, 0}, {wifi_stop_fd, POLLIN, 0}};
 	bool overflow = false;
-	/* A latched failure also signals the stop fd. Diagnostic pages must
-	 * remain readable after it, while still responding to a signal. */
-	while (diagnostic ? !wifi_stopping() : !wifi_cancel()) {
+	while (!input_stopped(diagnostic)) {
 		int rc = poll(fds, diagnostic ? 1 : 2, 100);
 		if (!rc || (rc < 0 && errno == EINTR))
 			continue;
 		if (rc < 0 || fds[1].revents || !(fds[0].revents & POLLIN) ||
-		    (diagnostic ? wifi_stopping() : wifi_cancel()))
+		    input_stopped(diagnostic))
 			return -1;
 		ssize_t n = read(0, s, capacity);
 		if (n <= 0)
@@ -67,10 +74,15 @@ static int input(char *s, size_t capacity, bool diagnostic)
  * Leave the last page visible on EOF or interruption. */
 static bool page_cancelled;
 
-int wifi_page(int diagnostic)
+bool wifi_page_cancelled(void)
+{
+	return page_cancelled || wifi_stopping();
+}
+
+int wifi_page(bool diagnostic)
 {
 	char line[16];
-	if (page_cancelled)
+	if (wifi_page_cancelled())
 		return -1;
 	puts("lkl-wifi: more (Enter)");
 	int n = input(line, sizeof(line), diagnostic);
@@ -102,15 +114,18 @@ static int set_checked(struct termios *t)
 
 /* The supplicant owns this single prompt until the restore or cancellation. */
 static struct termios saved;
-static bool restore_needed;
+static bool restore_needed, restore_failed;
 
 int wifi_restore(void)
 {
 	if (!restore_needed)
 		return 0;
 	restore_needed = false;
-	if (set_checked(&saved))
+	restore_failed = set_checked(&saved);
+	if (restore_failed) {
+		puts("\nlkl-wifi: termios restore failed");
 		return wifi_fail("console", "restore");
+	}
 	puts("\nlkl-wifi: termios restored");
 	return 0;
 }
@@ -294,15 +309,16 @@ static void render_summary(FILE *out, const struct radios *r, const char *failur
 		fprintf(out, "fetch 65536 sha256 %s hashes=%u failures=%u\n", failures ? "failed" : "ok", hashes, failures);
 	else if (r->console)
 		fprintf(out, "fetch hashes=0 failures=0\n");
+	if (restore_failed)
+		fprintf(out, "lkl-wifi: termios restore failed\n");
 	if (failure)
 		fprintf(out, "first failure: %.60s\n", failure);
 }
 
 void wifi_summary(const struct radios *r, const char *failure)
 {
-	if (page_cancelled)
-		return;
-	printf(CLEAR);
+	if (!r->verbose || !wifi_page_cancelled())
+		printf(CLEAR);
 	render_summary(stdout, r, failure);
 }
 
@@ -339,6 +355,7 @@ static int summary_test(void)
 	for (int join = 0; join <= 1; join++) {
 		struct radios r = { .scan = !join, .console = join };
 		if (join) {
+			restore_failed = true;
 			pmf = 1;
 			strcpy(lease, "255.255.255.255");
 			hashes = failures = UINT32_MAX;
@@ -347,7 +364,9 @@ static int summary_test(void)
 		if (!out)
 			return -1;
 		render_summary(out, &r, reason);
-		if (fclose(out) || !fits_summary(text) || !strstr(text, "first failure: "))
+		if (fclose(out) || !fits_summary(text) || !strstr(text, "first failure: ") ||
+		    (join && !strstr(text, "termios restore failed\n")) ||
+		    !strstr(text, "unbind=failed driver released state=open bound=0 device-error=firmware-release\n"))
 			return -1;
 	}
 	return 0;
@@ -486,20 +505,29 @@ static const char *transfer(struct radios *r)
 	return NULL;
 }
 
+static int reprompt(bool invalid)
+{
+	if (invalid)
+		puts("lkl-wifi: invalid command");
+	if (hashes && (!client.traffic || client.announced))
+		printf("%s", client.a3 ? "a3> " : "wifi> ");
+	return 0;
+}
+
 static int request(struct radios *r)
 {
 	char line[64];
 	int n = input(line, sizeof(line), false);
 	if (n == -1)
 		return wifi_fail("command", "input");
+	if (n == INVALID_LINE)
+		return reprompt(true);
 	if (!n)
-		return 0;
-	if (n > 0 && !strcmp(line, "q"))
+		return reprompt(false);
+	if (!strcmp(line, "q"))
 		return 1;
-	if (n == INVALID_LINE || !hashes) {
-		puts("lkl-wifi: invalid command");
-		return 0;
-	}
+	if (!hashes)
+		return reprompt(true);
 	if (!client.traffic && (!strcmp(line, "traffic") || !strcmp(line, "a3") ||
 	    (r->simulated && !strcmp(line, "corrupt")))) {
 		client.traffic = true;
@@ -512,7 +540,7 @@ static int request(struct radios *r)
 		if (client.fd >= 0 && client.in_body && kill(getpid(), SIGKILL))
 			return wifi_fail("command", "kill");
 	} else {
-		puts("lkl-wifi: invalid command");
+		return reprompt(true);
 	}
 	return 0;
 }

@@ -53,8 +53,8 @@ const RING: usize = 128;
 type Rings = Router<Key, VTS, RING>;
 
 static ROUTER: SpinLock<Rings> = SpinLock::new(Router::new());
-// ConsoleSession ownership makes only the history copy
-// private. The decoder cannot take the sleeping tty lock.
+// While a ConsoleSession owns a VT, its key history is private.
+// The decoder cannot take the sleeping tty lock.
 static PRIVATE: [AtomicBool; VTS] = [const { AtomicBool::new(false) }; VTS];
 
 /// Serialize history policy changes with each complete decoding pass.

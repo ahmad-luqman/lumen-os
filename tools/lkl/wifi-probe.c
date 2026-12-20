@@ -13,7 +13,11 @@ extern int lkl_vfio_stop_error(const char **);
 
 #define PCI "/sysfs/bus/pci/"
 #define DEV PCI "devices/"
-#define UCODE "iwlwifi-so-a0-gf-a0-89.ucode"
+#define API 89
+#define STRINGIFY_RAW(n) #n
+#define STRINGIFY(n) STRINGIFY_RAW(n)
+#define REDUCED_UCODE "so-a0-gf-a0-" STRINGIFY(API) ".ucode"
+#define UCODE "iwlwifi-" REDUCED_UCODE
 #define PNVM "iwlwifi-so-a0-gf-a0.pnvm"
 #define VERSION "89.d2579d43.0"
 #define MAX_FILE (4u << 20)
@@ -22,9 +26,22 @@ extern int lkl_vfio_stop_error(const char **);
 #define IWL_PREFIX "iwlwifi 0000:00:00.0: "
 
 static const struct wifi_target *target;
-static const char *unbind_result = "incomplete";
+static enum {
+	UNBIND_INCOMPLETE, UNBIND_PENDING, UNBIND_OK, UNBIND_WRITE, UNBIND_LINK,
+	UNBIND_READBACK, UNBIND_HOLD_LOST, UNBIND_RELEASED
+} unbind_result;
+static const char *const unbind_names[] = {
+	[UNBIND_INCOMPLETE] = "incomplete",
+	[UNBIND_PENDING] = "pending",
+	[UNBIND_OK] = "ok state=open bound=0",
+	[UNBIND_WRITE] = "failed unbind write",
+	[UNBIND_LINK] = "failed driver link",
+	[UNBIND_READBACK] = "failed passthrough readback",
+	[UNBIND_HOLD_LOST] = "failed hold lost",
+	[UNBIND_RELEASED] = "failed driver released state=open bound=0",
+};
 static char guest[16], phy[32];
-static int bound, hard = -1, soft = -1, entries, irq_mode;
+static int hard = -1, soft = -1, entries, irq_mode;
 static unsigned long long delivered;
 static atomic_uint sku[3], api;
 static atomic_int async_done, alive, file_source, loaded, complete;
@@ -180,7 +197,7 @@ static int version(const uint8_t *data, size_t n)
 {
 	if (n < 88 || memcmp(data, "\0\0\0\0IWL\n", 8))
 		return -1;
-	static const uint32_t tuple[] = {89, 0xd2579d43, 0};
+	static const uint32_t tuple[] = {API, 0xd2579d43, 0};
 	unsigned found = 0;
 	for (size_t pos = 88; pos < n;) {
 		uint32_t hdr[2];
@@ -231,7 +248,7 @@ static int stage(const struct radios *r)
 	if (strcmp(strsep(&cursor, "\n"), "version " VERSION))
 		return wifi_fail("firmware", "version");
 	if ((lkl_sys_mkdir("/lib", 0755) && lkl_sys_access("/lib", 0)) ||
-	    lkl_sys_mkdir("/lib/firmware", 0755) || (r->order && lkl_mount_fs("devtmpfs") < 0))
+	    lkl_sys_mkdir("/lib/firmware", 0755) || (target->order_fixture && lkl_mount_fs("devtmpfs") < 0))
 		return wifi_fail("firmware", "ramfs");
 	for (int i = 0; i < 2; i++) {
 		char *line = strsep(&cursor, "\n");
@@ -242,11 +259,11 @@ static int stage(const struct radios *r)
 		    !size || size > MAX_FILE)
 			return wifi_fail("firmware", "entry");
 		char expected[80];
-		if (r->order)
+		if (target->order_fixture)
 			snprintf(expected, sizeof(expected), "%s.%s", r->manifest, i ? "pnvm" : "ucode");
 		else
 			strcpy(expected, files[i]);
-		if (strcmp(name, expected) || (!r->order && strcmp(hash[i], hex)))
+		if (strcmp(name, expected) || (real_card(r) && strcmp(hash[i], hex)))
 			return wifi_fail("firmware", "pin");
 		uint8_t *data = malloc(size+1);
 		if (!data)
@@ -264,7 +281,7 @@ static int stage(const struct radios *r)
 			error = "version";
 		else if (write_file(path, data, size, true) || compare(path, data, size))
 			error = "readback";
-		else if (r->order) {
+		else if (target->order_fixture) {
 			if (write_file("/sysfs/class/misc/test_firmware/trigger_request",
 				       name, strlen(name), false) ||
 			    compare("/devtmpfs/test_firmware", data, size))
@@ -353,12 +370,12 @@ int wifi_setup(struct radios *r)
 	target = r->target;
 	/* Opening the group reserves DMA before VFIO checks the device name. */
 	if (sample(false, 0))
-		return wifi_fail("VFIO", "group zero");
+		return wifi_fail("VFIO", "not reserved or busy");
 	if (!lkl_host_ops.pci_ops)
 		return wifi_fail("PCI", "no backend");
 	lkl_host_ops.pci_ops->hold_device = target->id;
 	/* Exercise the resource walk's mismatch refusal before driver addition. */
-	if (r->order && !strcmp(r->manifest, "wrong-device"))
+	if (target->order_fixture && r->inject == INJECT_WRONG_DEVICE)
 		lkl_host_ops.pci_ops->hold_device = 0xffff;
 	lkl_host_ops.pci_ops->wifi_status = status;
 	if (lkl_vfio_noiommu_setup(0, target->bdf, RAM_MIB << 20))
@@ -368,7 +385,7 @@ int wifi_setup(struct radios *r)
 
 static bool radio_ready(void)
 {
-	return api == 89 && alive && file_source && loaded && complete;
+	return api == API && alive && file_source && loaded && complete;
 }
 
 int wifi_check_radio(void)
@@ -410,7 +427,9 @@ void wifi_radio_summary(FILE *out)
 	fprintf(out, "reduce_power=defaults SAR=defaults PPAG=defaults SGOM=defaults\n");
 	fprintf(out, "irq=%s bound=%d delivered=%llu rfkill hard=%d soft=%d\n",
 	       irq, entries, delivered, hard, soft);
-	fprintf(out, "unbind=%s\n", unbind_result);
+	const char *reason = wifi_device_reason();
+	fprintf(out, "unbind=%s%s%s\n", unbind_names[unbind_result],
+		reason ? " device-error=" : "", reason ? reason : "");
 }
 
 int wifi_probe(struct radios *r)
@@ -422,7 +441,7 @@ int wifi_probe(struct radios *r)
 		return wifi_fail("PCI", "identity or hold");
 	if (stage(r) || wifi_cancel()) {
 		if (held()) {
-			unbind_result = "failed hold lost";
+			unbind_result = UNBIND_HOLD_LOST;
 			puts("lkl-wifi: hold lost");
 			if (sample(true, 0))
 				puts("lkl-wifi: passthrough unknown");
@@ -433,25 +452,25 @@ int wifi_probe(struct radios *r)
 	if (held() || wifi_cancel() || write_file(path, "\n", 1, false) ||
 	    wifi_cancel() || control("bind"))
 		return wifi_fail("PCI", "bind");
-	bound = 1;
-	unbind_result = "pending";
+	unbind_result = UNBIND_PENDING;
 	printf("lkl-wifi: bind %s\n", target->driver);
-	if (r->order && !strcmp(r->manifest, "device-error"))
+	if (target->order_fixture && r->inject == INJECT_LATE_RESET)
+		wifi_fail("PCI", "fixture");
+	if (target->order_fixture && (r->inject == INJECT_RESET || r->inject == INJECT_LATE_RESET)) {
 		status("reset", 0, 0, 0);
-	/* Do not race device_release_driver, even on signal or reset. */
-	while (!r->order && !async_done)
-		poll(NULL, 0, 100);
-	if (async_done < 0) {
-		bound = 0;
-		unbind_result = "driver released";
-		return wifi_fail("firmware", "driver released");
+		status("vfio", 0, 0, 0); /* A second callback must not print again. */
 	}
+	/* Do not race device_release_driver, even on signal or reset. */
+	while (real_card(r) && !async_done)
+		poll(NULL, 0, 100);
+	if (async_done < 0)
+		return wifi_fail("firmware", "driver released");
 	if (wifi_cancel() || driver_link())
 		return wifi_fail("PCI", "driver link");
 	snprintf(path, sizeof(path), DEV "%s/net", guest);
 	if (unique(path, r->sta, sizeof(r->sta)))
 		return wifi_fail("PCI", "station");
-	if (!r->order) {
+	if (real_card(r)) {
 		snprintf(path, sizeof(path), DEV "%s/ieee80211", guest);
 		if (unique(path, phy, sizeof(phy)) || rfkill())
 			return wifi_fail("PCI", "wiphy");
@@ -461,21 +480,26 @@ int wifi_probe(struct radios *r)
 
 int wifi_unbind(void)
 {
-	if (!bound)
+	if (unbind_result != UNBIND_PENDING)
 		return 0;
-	int err = control("unbind");
+	/* The async failure callback publishes release after device_release_driver.
+	 * Only the write is redundant. Both readbacks still precede halt. */
+	bool released = async_done < 0;
+	int err = released ? 0 : control("unbind");
 	int gone = driver_link() == -ENOENT;
 	int clear = !sample(true, 0);
 	printf("lkl-wifi: unbind %s driver=%s %s\n", target->driver, gone ? "none" : "present",
 	       clear ? "state=open bound=0" : "passthrough=unknown");
 	if (err)
-		unbind_result = "failed unbind write";
+		unbind_result = UNBIND_WRITE;
 	else if (!gone)
-		unbind_result = "failed driver link";
+		unbind_result = UNBIND_LINK;
 	else if (!clear)
-		unbind_result = "failed passthrough readback";
+		unbind_result = UNBIND_READBACK;
+	else if (released)
+		unbind_result = UNBIND_RELEASED;
 	else {
-		unbind_result = "ok state=open bound=0";
+		unbind_result = UNBIND_OK;
 		return 0;
 	}
 	return wifi_fail("PCI", "unbind");
@@ -500,7 +524,7 @@ static void accept_line(const char *line)
 {
 	static const char *const known[] = {
 		"Master Disable Timed Out, 100 usec",
-		"loaded firmware version " VERSION " so-a0-gf-a0-89.ucode op_mode iwlmvm",
+		"loaded firmware version " VERSION " " REDUCED_UCODE " op_mode iwlmvm",
 		"Loaded ucode is not valid!",
 		"Timeout waiting for PNVM load!",
 		"Direct firmware load for " UCODE " failed with error -2",
@@ -568,9 +592,13 @@ void wifi_print(const char *data, int len)
 	pthread_mutex_unlock(&diagnostics);
 }
 
-int wifi_diagnostics(void)
+int wifi_diagnostics(const struct radios *r, bool final)
 {
+	/* Only post-halt pages can wait for Enter after a fault. During the
+	 * scan the owner must be able to join this thread and unbind. */
 	size_t lines = 0;
+	if (wifi_page_cancelled())
+		goto skipped;
 	for (;;) {
 		pthread_mutex_lock(&diagnostics);
 		const char *line = shown < recorded ? messages[shown] : NULL;
@@ -578,8 +606,8 @@ int wifi_diagnostics(void)
 		pthread_mutex_unlock(&diagnostics);
 		if (!line && !lost)
 			break;
-		if (lines && lines % 10 == 0 && wifi_page(1))
-			return -1;
+		if (lines && lines % 10 == 0 && wifi_page(final))
+			goto skipped;
 		if (!line) {
 			printf("lkl-wifi: %zu more lines dropped\n", lost);
 			pthread_mutex_lock(&diagnostics);
@@ -591,7 +619,20 @@ int wifi_diagnostics(void)
 		shown++;
 		lines++;
 	}
-	return wifi_page(1);
+	if (wifi_page(final))
+		goto skipped;
+	if (!final && r->inject == INJECT_SCAN_RESET) {
+		/* Leave a new record for the owner to page after unwind. */
+		static const char line[] = IWL_PREFIX "Timeout waiting for PNVM load!\n";
+		wifi_print(line, sizeof(line)-1);
+		status("reset", 0, 0, 0);
+	}
+	return 0;
+skipped:
+	/* Only the owner after halt knows how many lines remain. */
+	if (final)
+		printf("lkl-wifi: diagnostics skipped=%zu\n", recorded - shown + dropped);
+	return -1;
 }
 
 static void inject_printk_fixture(int failure)
@@ -623,7 +664,7 @@ void wifi_init_output(const struct radios *r)
 {
 	verbose = r->scan && r->verbose;
 	if (r->scan && r->simulated)
-		inject_printk_fixture(r->fail_scan);
+		inject_printk_fixture(r->inject == INJECT_SCAN_FAILURE);
 }
 
 int wifi_probe_test(void)
@@ -645,7 +686,7 @@ int wifi_probe_test(void)
 		if (!!radio_blocked() != !!i)
 			return -1;
 	}
-	status("ucode", 89, 0, 0);
+	status("ucode", API, 0, 0);
 	status("alive", 1, 2, 3);
 	status("file", 0, 0, 0);
 	status("loaded", 0, 0, 0);
@@ -659,18 +700,17 @@ int wifi_probe_test(void)
 			return -1;
 		*gates[i] = 1;
 	}
-	status("ucode", 88, 0, 0);
+	status("ucode", API-1, 0, 0);
 	if (radio_ready())
 		return -1;
+	/* Leave the widest radio fields for the console summary test. */
 	irq_mode = LKL_PCI_IRQ_MSI;
 	entries = 8;
 	delivered = UINT64_MAX;
 	hard = soft = -1;
 	loaded = 0;
-	unbind_result = "failed passthrough readback";
-	if (wifi_console_test())
-		return -1;
+	unbind_result = UNBIND_RELEASED;
+	status("released", 0, 0, 0);
 	status("reset", 0, 0, 0);
-	status("vfio", 0, 0, 0);
-	return !wifi_cancel();
+	return async_done != -1;
 }

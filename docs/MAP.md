@@ -3408,21 +3408,29 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `wifi-probe.c` discovers the held device, checks the manifest and both
   firmware files, stages and reads them back, binds and checks MVM, ALIVE,
   PNVM, rfkill and IRQs. It filters complete printk lines for verbose
-  scans, pages even after failure and checks unbind before halt.
+  scans and checks the driver link and passthrough state before halt,
+  even after driver release. A device fault interrupts mid-scan paging.
+  After halt the owner pages through diagnostics even on failure. Cancelling
+  leaves the skipped count, first failure and unbind result visible.
   `test_wifi_probe_pins` checks the loader against the ISO inputs.
   `test_wifi_firmware_order` uses igb and the Linux test firmware loader
-  with dummy boot modules and injects a reset after bind.
+  with dummy boot modules and injects resets both as the first fault
+  and after a prior failure. `wifi.c` reports the first device fault once
+  independently of the first failure.
 - `kernel/src/tty.rs` handles console `TIOCGDEV` including `/dev/tty`
-  (`console_device_number`). `keyboard.rs` encodes Ctrl+backslash for
-  VQUIT. The echoed name and echo-off passphrase share session privacy.
+  (`console_device_number`). `keyboard.rs` encodes Ctrl+backslash as
+  0x1c for tty VQUIT. The kernel shell ignores it. The echoed name and
+  echo-off passphrase share session privacy.
   `tools/lkl/wifi-console.c` checks the foreground VT, restores termios,
   audits disposable fixture credentials and polls the HTTP socket with
   owner notifications and commands. `wifi-wpa.c` ranks raw scan results,
   pins the PSK BSS, derives the key and observes authorization and failure.
 - `test_wifi_prompt` checks scan pages, selection, live echo restoration,
-  cancellation and privacy, including a positive disk audit control.
+  cancellation, command rejection and privacy, including matching and
+  different IDs in the disk audit control.
   `test_wifi_dhcp` checks digest rejection and `test_wifi_kill_and_reuse`
-  exercises both kill paths and clean quits at both prompts.
+  exercises both kill paths and clean quits before association and at
+  both prompts.
   These scenarios use the pinned LKL release. AX211 runs follow A0–A4
   in `docs/USING.md` outside CI.
 

@@ -1015,6 +1015,8 @@ nor physical key codes, even when echo is on. `kbd events` shows
 `redacted` in the code column and retains modifiers and the press or
 release action. When the session ends, the VT returns to its defaults,
 including echo. The kernel shell records full key events again.
+On a VT, Ctrl+backslash sends the control byte 0x1c for tty VQUIT.
+The kernel shell ignores this key combination.
 The desktop and its terminal windows are unredacted, even at a password
 prompt. The VT input queues retain the real keys for delivery. The tty
 clears discarded input slots and released DMA blocks are wiped. Copies
@@ -1025,9 +1027,11 @@ can remain in device queues or freed memory.
 Use `linux /dev/boot/lkl-wifi scan` or `scan --verbose` to check the
 radio. Only verbose scans show selected driver messages. Press Enter
 at every page, including after a failure. A dropped-line count means
-the driver produced more than 32 matching lines. Use `join <ipv4>` on
-a foreground VT. Type credentials only at the two prompts. Key history
-is redacted during both prompts.
+the driver produced more than 32 matching lines. Ctrl+C cancels paging.
+The final screen shows `diagnostics skipped=N` for unshown lines, the
+unbind result and the first failure. Use `join <ipv4>` on a foreground VT.
+Type credentials only at the two prompts. Key history is redacted during
+both prompts.
 
 Use A's PS/2 keyboard and 1920×1080 screen. Keep the charger connected
 and the session short.
@@ -1051,12 +1055,7 @@ On unresolved failure stop and send cropped evidence to the lead. Follow
    ```
    mkdir -p ~/lumen-payload && cd ~/lumen-payload
    ipconfig getifaddr en0
-   python3 - <<'PYTHON'
-   import hashlib
-   with open("payload", "wb") as f:
-       for i in range(2048):
-           f.write(hashlib.sha256(i.to_bytes(4, "big")).digest())
-   PYTHON
+   python3 -c "import hashlib as h;open('payload','wb').write(b''.join(h.sha256(i.to_bytes(4,'big')).digest() for i in range(2048)))"
    shasum -a 256 payload
    ```
 
@@ -1152,7 +1151,7 @@ If switching fails, use the one-VT steps.
 
 **A1. Radio.** Run `linux /dev/boot/lkl-wifi scan`. Require `rng ready`,
 `firmware api=89 version=89.d2579d43.0 alive=1`, SKU words, `source=file`,
-`pnvm=loaded` and `complete=1`. Record the version. Expect STEP unavailable
+`pnvm=loaded` and `complete=1`. Expect STEP unavailable
 (no platform equalizer settings) and `defaults` for reduced power,
 SAR, PPAG and SGOM (firmware defaults without OEM tables).
 Check `irq=msix`, bound count and delivery, masked MAC,
@@ -1161,6 +1160,9 @@ Check `irq=msix`, bound count and delivery, masked MAC,
 `linux: /dev/boot/lkl-wifi exit=0 leaked_frames=<n>`. Check
 `passthrough` for `releases=1 flrs=2` after the first run.
 
+For `FAIL VFIO (not reserved or busy)`, check the reservation in
+`passthrough` and wait for `state=free` and `block=free` as in A0.
+`FAIL VFIO (group zero)` means opening or setting up the group failed.
 For a radio block check BIOS and airplane mode. For `scan count=0`
 or `scan (no results)`, set the AP to channel 1, 6 or 11. An unset
 LAR domain can block scans. After clean release retry with
@@ -1188,9 +1190,13 @@ Ctrl+C, Ctrl+backslash and Ctrl+Z interrupt the run and exit 1.
 
 For unsupported security change hotspot mode. On auth failure retry
 once after clean release. For a stalled fetch check `net` on VT2
-**(skip with one VT)** for link and lease. With DHCP but no fetch
-check server IP, firewall and client isolation. On digest failure
-check file length and hash.
+**(skip with one VT)** for link and lease. With DHCP but no fetch,
+use the reason on the `fetch` line.
+
+- For `ECONNREFUSED`, check that the Mac server is listening on port 8080.
+- For `EHOSTUNREACH` or `ENETUNREACH`, check the IP and client isolation.
+- For `ETIMEDOUT`, check the firewall and whether the Mac is still reachable.
+- For `digest`, check the file length and hash.
 
 **A3. Death, FLR and reuse.** Run `passthrough` on VT2
 **(skip with one VT)**. Expect `state=open releases=1 flrs=2` without retries.
