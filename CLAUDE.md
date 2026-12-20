@@ -210,8 +210,10 @@ you are changing first, and update it in the same PR. In short:
   dependency scripts, the Linux test programs (`tools/linux-m7/`,
   `tools/linux-m8/`).
 - `tools/linux-ld/`: the VFIO guest probe for the LKL scenarios.
-- `tools/lkl/`: LKL release checks, VFIO patch, the `lkl-net` frame pump (`net.c`), build and source bundle
-  scripts, pinned by `tools/lkl.lock`.
+- `tools/lkl/` holds the release checks, VFIO patch, build, bundle and relink
+  scripts and six static programs pinned by `tools/lkl.lock`. `pump.c` shares
+  TAP forwarding between `net.c` (igb) and `wifi.c` (hwsim). `wifi-wpa.c` owns
+  the supplicant loop, `wifi-shim.c` maps its sockets and `wifi-ap.c` serves test traffic.
 - `tests/`: QEMU scenarios (`scenarios/`), harness self-tests (`harness/`),
   the feature map (`features/*.toml`), libc-test's expected failures
   (`conformance/`), golden screenshots (`golden/`), the syscall census

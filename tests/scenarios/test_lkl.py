@@ -3,7 +3,9 @@
 import hashlib
 import os
 import re
+import secrets
 import stat
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -33,7 +35,7 @@ def _check_release(image: Path, identity: str) -> None:
         or debugfs(image, "cat /opt/lkl/RELEASE") != identity
     ):
         _unavailable("stale LKL image (run make rootfs-lkl)")
-    for name in ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net"):
+    for name in ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net", "lkl-wifi"):
         mode = modes.get(name, 0)
         assert stat.S_ISREG(mode) and mode & 0o111, f"missing executable /opt/lkl/{name}"
 
@@ -137,17 +139,25 @@ digest=$2
 mode=$3
 log=/tmp/$file.log
 : >"$log"
-/opt/lkl/lkl-net -n noiommu0@{IGB_BDF} >"$log" 2>&1 &
+option=
+if test "$mode" = positional; then option=--positional; fi
+/opt/lkl/lkl-net $option -n noiommu0@{IGB_BDF} >"$log" 2>&1 &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || :; cat "$log"' EXIT
-while ! grep -q '^lkl-net: tap=' "$log"; do kill -0 "$pid"; done
-while ! grep -q 'link=up .*mode=dhcp .*lease=active' /proc/lumen/net; do kill -0 "$pid"; done
+poll_igb() {{
+    kill -0 "$pid"
+    # Yield guest CPU to the IRQ and driver threads, especially during
+    # positional BAR I/O. Only the observed log and lease advance the test.
+    sleep 0.2
+}}
+while ! grep -q '^lkl-net: tap=' "$log"; do poll_igb; done
+while ! grep -q 'link=up .*mode=dhcp .*lease=active' /proc/lumen/net; do poll_igb; done
 cat /proc/lumen/net
 /bin/busybox wget -q -O "/tmp/$file" "http://10.0.2.100/$file"
 echo "$digest  /tmp/$file" | /bin/busybox sha256sum -c -
 /bin/busybox sha256sum "/tmp/$file"
 for queue in rx tx; do
-    while ! grep -q "igb_msix_ring .*-$queue-0 count=1" "$log"; do kill -0 "$pid"; done
+    while ! grep -q "igb_msix_ring .*-$queue-0 count=1" "$log"; do poll_igb; done
 done
 cat /proc/lumen/passthrough
 cat /proc/lumen/net
@@ -169,7 +179,7 @@ if test "$mode" = kill; then
         wait_traffic
         exit "$status"
     }}
-    while ! test -s /tmp/traffic.bin; do require_traffic; kill -0 "$pid"; done
+    while ! test -s /tmp/traffic.bin; do require_traffic; poll_igb; done
     require_traffic
     kill -9 "$pid"
     kill -9 "$traffic" 2>/dev/null || :
@@ -200,7 +210,9 @@ def _tap_counter(sample: str, field: str) -> int:
     return int(match[1])
 
 
-def _igb_live(output: str, before: dict[str, str], baseline: str) -> dict[str, str]:
+def _igb_live(
+    output: str, before: dict[str, str], baseline: str, positional: bool
+) -> dict[str, str]:
     mac = r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}"
     [handshake] = re.findall(
         rf"^lkl-net: tap=eth0 nic=(\w+) index=([1-9]\d*) mac=({mac}) tap_mac=({mac}) "
@@ -216,6 +228,13 @@ def _igb_live(output: str, before: dict[str, str], baseline: str) -> dict[str, s
     live = _sample(output, IGB_BDF)
     assert live["state"] == "open" and live["block"] == "held", live
     assert live["bus_master"] == live["msix"] == live["mapped"] == "1", live
+    if positional:
+        assert live["user_maps"] == "0", live
+        assert re.search(
+            r"^lkl-net: positional reads=[1-9]\d* writes=[1-9]\d* maps=0$", output, re.MULTILINE
+        ), output
+    else:
+        assert int(live["user_maps"]) > 0, live
     assert live["unmasked"] == live["bound"] == "3", live
     for field in ("vectors", "releases", "flrs"):
         assert live[field] == before[field], live
@@ -281,7 +300,7 @@ def _igb_orderly_stop(output: str, live: dict[str, str]) -> None:
     # The pump also reads back the three exact index/IRQ pairs on both
     # sides of close. The host report gives the binding count and vectors.
     fields = ("state", "block", "bus_master", "msix", "bound", "unmasked", "vectors", "mapped")
-    for field in (*fields, "releases", "flrs"):
+    for field in (*fields, "user_maps", "releases", "flrs"):
         assert closed[field] == live[field], (live, closed)
     assert output.index(records[0]) < output.index("reboot: Restarting system"), output
     drops = re.findall(
@@ -296,7 +315,14 @@ def _igb_orderly_stop(output: str, live: dict[str, str]) -> None:
 
 
 def _igb_pass(
-    m: Machine, net, name: str, before: dict[str, str], baseline: str, *, kill: bool = False
+    m: Machine,
+    net,
+    name: str,
+    before: dict[str, str],
+    baseline: str,
+    *,
+    kill: bool = False,
+    positional: bool = False,
 ) -> dict[str, str]:
     from lumen_harness.qemu import RESTRICTED_DHCP_LEASE_LINE
 
@@ -310,7 +336,7 @@ def _igb_pass(
     # A repeated IRQ number or lease is normal. Only this process's log and
     # serial output since this launch can demonstrate fresh delivery.
     start = len(m.output)
-    mode = "kill" if kill else "stop"
+    mode = "kill" if kill else "positional" if positional else "stop"
     output = run(m, f"linux /bin/sh /opt/lkl/igb.sh {name} {digest} {mode}", timeout=300)
     assert "linux: /bin/sh exit=0 " in output and "lkl-net: FAIL" not in output, output
     serial = m.output[start:]
@@ -320,7 +346,7 @@ def _igb_pass(
     for path in (name, "traffic.bin") if kill else (name,):
         get = rf'service=http .*"GET /{re.escape(path)} HTTP/1\.[01]" 200 '
         assert re.search(get, records), records
-    live = _igb_live(output, before, baseline)
+    live = _igb_live(output, before, baseline, positional)
     if kill:
         assert re.search(r"^traffic_exit=[1-9]\d*$", output, re.MULTILINE), output
         assert output.splitlines()[-2] == "pump_exit=137", output
@@ -378,7 +404,7 @@ def _sample(output: str, bdf: str = PASSTHROUGH_BDF) -> dict[str, str]:
 def _idle(m: Machine, before: dict[str, str], bdf: str = PASSTHROUGH_BDF) -> dict[str, str]:
     # The shell can return before the worker finishes FLR. Wait for the
     # observable transition, with the harness watchdog guarding a hung guest.
-    wait = 'while ! grep -q "state=free .*block=free" /proc/lumen/passthrough; do :; done'
+    wait = 'while ! grep -q "state=free .*block=free" /proc/lumen/passthrough; do sleep 0.2; done'
     output = run(m, f"linux /bin/sh -c '{wait}'", timeout=120)
     assert "linux: /bin/sh exit=0 " in output, output
     after = _sample(run(m, "passthrough"), bdf)
@@ -411,7 +437,8 @@ case "$mode" in
     kill)
         "$@" -l /tmp/io-started &
         pid=$!
-        while ! test -f /tmp/io-started; do kill -0 "$pid" || exit 2; done
+        # Poll briefly to catch the hashed read while I/O is still in flight.
+        while ! test -f /tmp/io-started; do kill -0 "$pid" || exit 2; sleep 0.01; done
         kill -9 "$pid"
         status=0
         wait "$pid" || status=$?
@@ -511,3 +538,448 @@ def test_vfio_probe(boot, lkl_disk):
     state = _sample(run(m, "passthrough"))
     for _ in range(3):
         state = _probe(m, "device", state)
+
+
+def test_igb_positional_io(boot, tmp_path, artifacts, lkl_disk):
+    """Fault each BAR accessor independently, then repeat T2 with real DMA and no BAR maps."""
+    from lumen_harness.netfix import NetFixture
+
+    with NetFixture(apk_repository=False, artifacts=artifacts) as net:
+        m = _igb_guest(boot, tmp_path, lkl_disk, net)
+        for op in ("pread", "pwrite"):
+            out = run(m, f"linux /opt/lkl/lkl-net --fail-{op}")
+            # Only a verified first-error latch and suppressed subsequent I/O emit this line.
+            latch = f"lkl-net: BAR {op} errno=9 ones=1 attempts=1 suppressed=4 latched=1"
+            assert out.splitlines().count(latch) == 1 and "lkl-net: FAIL" not in out, out
+            assert "linux: /opt/lkl/lkl-net exit=1 leaked_frames=" in out, out
+        _igb_pass(m, net, "positional.bin", *_igb_start_state(m), positional=True)
+
+
+def _wifi_guest(boot, disk):
+    from test_pci import assert_lists_what_qemu_has, lspci_rows
+
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        memory="1G",
+        cmdline="lumen.net=dhcp",
+        devices=Devices(net_model="none", rng=True, blk_image=disk),
+    )
+    m.expect(PROMPT, 60)
+    functions = assert_lists_what_qemu_has(m, lspci_rows(m))
+    assert not [d for d in functions if d["class_info"]["class"] >> 8 == 2]
+    return m
+
+
+def _wifi_privacy(output):
+    # Bare addresses must be separate from the longer SHA-256 payload digests.
+    mac = r"\b(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:. -]+){5}[0-9a-f]{2})\b"
+    assert not re.search(mac, output, re.IGNORECASE), "full Wi-Fi MAC in output"
+
+
+def _association(output, transition=False):
+    _wifi_privacy(output)
+    suites = "PSK,SAE" if transition else "PSK"
+    assert (
+        f"lkl-wifi: scan akm={suites} mfpc=1 mfpr=0 beacon=probe=m3 retries=32,32"
+        in output.splitlines()
+    ), output
+    pmf = re.findall(
+        r"^lkl-wifi: COMPLETED WPA2-PSK CCMP pmf=([01]) peer_pmf=([01]) authorized=1 "
+        r"nl80211 tx=[1-9]\d* rx=[1-9]\d* ap_tx=[1-9]\d* ap_rx=[1-9]\d*$",
+        output,
+        re.MULTILINE,
+    )
+    assert pmf and len(pmf) == output.count("lkl-wifi: COMPLETED "), output
+    if transition:
+        assert all(pair == ("1", "1") for pair in pmf), output
+
+
+def test_wifi_shim(boot, lkl_disk, artifacts):
+    """Exercise both fd tables, the state wrapper, PSK capability and teardown in one boot."""
+    m = _wifi_guest(boot, lkl_disk)
+    start = len(m.output)
+    for setting in ("NLCB=debug", "NLDBG=1"):
+        out = run(m, f"linux /bin/busybox env {setting} /opt/lkl/lkl-wifi --selftest")
+        refusal, status = out.splitlines()
+        assert refusal == "lkl-wifi: unsafe libnl environment", out
+        assert re.fullmatch(r"linux: /bin/busybox exit=[1-9]\d* leaked_frames=-?\d+", status), out
+    for arg in ("--selftest", "hwsim"):
+        deltas = []
+        for _ in range(3):
+            out = _run(m, "wifi", " " + arg)
+            assert "lkl-wifi: FAIL" not in out and "lkl-wifi: interrupted" not in out, out
+            assert "lkl-wifi: map=empty halted=1" in out and "lkl-wifi: tap=" not in out, out
+            if arg == "--selftest":
+                assert out.splitlines().count("lkl-wifi: busy") == 1, out
+                assert "shim ok radios=0 psk=3 busy=1 ordered=7 attaches=2 stale=0" in out, out
+            else:
+                _association(out)
+                assert "frames sta-ap=1 ap-sta=1 broadcast=1" in out, out
+            deltas.append(int(out.splitlines()[-1].split("leaked_frames=")[1]))
+        (artifacts / f"{arg.lstrip('-')}-frames.txt").write_text(
+            "".join(f"run={i} leaked_frames={delta}\n" for i, delta in enumerate(deltas, 1))
+        )
+        assert deltas[-1] == 0, (arg, deltas)
+        assert "tap attached=0 generation=0 " in run(m, "net")
+    _wifi_privacy(m.output[start:])
+
+
+def test_wifi_assoc(boot, lkl_disk):
+    """Check the negotiated suite and both directions on each hwsim advertisement."""
+    m = _wifi_guest(boot, lkl_disk)
+    start = len(m.output)
+    for transition in (False, True):
+        out = _run(m, "wifi", " hwsim transition" if transition else " hwsim")
+        _association(out, transition)
+        assert "frames sta-ap=1 ap-sta=1 broadcast=1" in out, out
+        assert "lkl-wifi: map=empty halted=1" in out, out
+        assert "tap attached=0 generation=0 " in run(m, "net")
+    _wifi_privacy(m.output[start:])
+
+
+# A foreground script on VT2 holds the FIFO writer. Only the serial harness
+# acknowledges a phase, after inspecting both live views and the kernel log.
+# Host tests source the helpers with WF0_HELPERS_ONLY=1 and point LOG, NET
+# and STATM_DIR at fixtures. The guest sets none of these variables.
+_WIFI_SCRIPT = """set -eu
+exec 4>&1
+if test -z "${WF0_HELPERS_ONLY:-}"; then exec >/tmp/result 2>&1; fi
+mode=$1
+seed=$2
+log=${LOG:-/tmp/first.log}
+proc=${STATM_DIR:-/proc}
+net=${NET:-/proc/lumen/net}
+pid=
+client=
+fixed=
+expected=
+reason="script error"
+failed() {
+    test -z "$client" || kill -9 "$client" 2>/dev/null || :
+    test -z "$pid" || kill -9 "$pid" 2>/dev/null || :
+    cat "$log" || :
+    echo "WF0-failed $reason" >&4
+}
+trap failed EXIT
+fail() {
+    reason=$1
+    exit 1
+}
+trap 'fail "lkl-wifi command pipe closed"' PIPE
+# Under TCG a busy poll starves the radio timers. Only observed events
+# advance the test, regardless of how long the guest actually sleeps.
+pause() { sleep 0.2; }
+alive() {
+    # kill -0 alone also succeeds for an unreaped zombie.
+    read -r pages rest 2>/dev/null <"$proc/$1/statm" &&
+        test "$pages" -gt 0 && kill -0 "$1" 2>/dev/null
+}
+scan() {
+    # One pass to EOF. Check the entire sequence so even a disconnect and
+    # reattach between polls fails unless we requested loss and resume.
+    events=
+    up=
+    rekey=
+    holding=
+    while IFS= read -r line; do
+        case "$line" in
+            "lkl-wifi: interrupted")
+                test "${1:-}" = interrupted || fail "$line" ;;
+            "lkl-wifi: FAIL"*|"lkl-wifi: auth failed"*)
+                fail "$line" ;;
+            "lkl-wifi: up generation="*) events=$events/up; up=${line##*=} ;;
+            "lkl-wifi: joined="*) events=$events/joined; up=; holding= ;;
+            "lkl-wifi: rekeys="*) rekey=$line ;;
+            "lkl-wifi: holding body after 32768") holding=yes ;;
+            "lkl-wifi: down") events=$events/down; up= ;;
+        esac
+    done <"$log"
+    # The log may contain any prefix of the transitions requested so far.
+    case "$expected" in
+        ""|"$events"*) ;;
+        *) fail "unexpected link change" ;;
+    esac
+}
+check() {
+    scan
+    alive "$pid" || fail "lkl-wifi exited"
+    if test -n "$fixed" && test "$up" != "$fixed"; then
+        fail "link changed during rekey"
+    fi
+}
+phase() {
+    if test -n "$pid"; then check; fi
+    echo "WF0-$1" >&4
+    read -r answer && test "$answer" = go || fail "missing go for $1"
+    if test -n "$pid"; then check; fi
+}
+lease() {
+    while :; do
+        check
+        if test -n "$up" && grep -q 'link=up .*lease=active' "$net"; then
+            return
+        fi
+        pause
+    done
+}
+launch() {
+    expected=/up
+    : >"$log"
+    mkfifo "$log.gate"
+    /opt/lkl/lkl-wifi hwsim "$1" "$seed" <"$log.gate" >"$log" 2>&1 &
+    pid=$!
+    exec 3>"$log.gate"
+}
+url=http://192.0.2.1:8080/payload?pass
+fetch() {
+    lease
+    file=/tmp/body$1
+    if test "$mode" = kill && test "$1" = 1; then file=/tmp/prefix; fi
+    : >"$file"
+    /bin/busybox wget -q -O "$file" "$url=$1" &
+    client=$!
+    while :; do
+        check
+        alive "$client" || break
+        if test "$file" = /tmp/prefix && test -n "$holding" && test -s "$file"; then
+            return
+        fi
+        pause
+    done
+    wait "$client" || fail "wget failed"
+    client=
+    test "$file" != /tmp/prefix || fail "prefix wget exited"
+    /bin/busybox sha256sum "$file"
+}
+rekey_to() {
+    previous=$rekey
+    echo "$1" >&3
+    while :; do
+        check
+        if test "$rekey" != "$previous"; then
+            test "$rekey" = "lkl-wifi: rekeys=$2 generation=$fixed" || fail "unexpected $rekey"
+            return
+        fi
+        pause
+    done
+}
+if test -n "${WF0_HELPERS_ONLY:-}"; then return 0; fi
+if test "$mode" = interrupt; then launch dhcp; else launch "$mode"; fi
+fetch 1
+phase live
+if test "$mode" = kill; then
+    alive "$client" || fail "prefix wget exited"
+    test -n "$holding" || fail "lost held response"
+    kill -9 "$pid"
+    status=0
+    wait "$pid" || status=$?
+    pid=
+    echo wifi_exit=$status
+    test "$status" = 137 || fail "lkl-wifi exit $status after kill"
+    scan
+    exec 3>&-
+    phase down
+    kill -9 "$client" 2>/dev/null || :
+    status=0
+    wait "$client" || status=$?
+    client=
+    test "$status" != 0 || fail "prefix wget succeeded"
+    test "$(stat -c %s /tmp/prefix)" -le 32768 || fail "oversized prefix"
+    log=/tmp/second.log
+    launch dhcp
+    fetch 2
+    phase fresh
+elif test "$mode" = reconnect; then
+    fixed=$up
+    rekey_to gtk '1 gtk=1 ptk=0'
+    phase gtk
+    rekey_to ptk '2 gtk=1 ptk=1'
+    fetch 2
+    phase ptk
+    fixed=
+    expected=$expected/joined/down
+    echo loss >&3
+    while test "$events" != "$expected"; do pause; check; done
+    phase down
+    expected=$expected/up
+    echo resume >&3
+    fetch 3
+    phase fresh
+fi
+expected=$expected/joined
+if test "$mode" = interrupt; then
+    # Keep the FIFO open through wait so EOF cannot race SIGTERM.
+    kill -TERM "$pid"
+    status=0
+    wait "$pid" || status=$?
+    pid=
+    echo wifi_exit=$status
+    test "$status" = 1 || fail "lkl-wifi exit $status after TERM"
+    scan interrupted
+else
+    echo q >&3
+    while alive "$pid"; do scan; pause; done
+    wait "$pid" || fail "lkl-wifi exit $?"
+    pid=
+    scan
+fi
+test "$events" = "$expected" || fail "missing pump shutdown"
+exec 3>&-
+trap - EXIT
+echo WF0-finished >&4
+"""
+
+
+def _wifi_snapshot(m, up):
+    reports = (run(m, "net"), run(m, "linux /bin/cat /proc/lumen/net"))
+    generations = []
+    for report in reports:
+        _wifi_privacy(report)
+        [sample] = re.findall(r"^(?:net: )?(tap attached=.*)$", report, re.MULTILINE)
+        assert f"tap attached={int(up)} " in sample, sample
+        link = "up" if up else "down"
+        assert f"link={link} mac=02:00:00:**:**:00 mode=dhcp " in sample, sample
+        if up:
+            assert (
+                "address=192.0.2.2/24 router none dns none lease=active server=192.0.2.1 " in sample
+            ), sample
+            assert min(_tap_counter(sample, key) for key in ("rx", "tx")) > 0, sample
+        else:
+            assert "address=none router none dns none lease=none server=none " in sample, sample
+            assert "rx_depth=0 tx_depth=0 " in sample, sample
+        generations.append(
+            (_tap_counter(sample, "generation"), _tap_counter(sample, "address_generation"))
+        )
+    first, last = generations
+    assert first == last, ("unexpected link change", generations)
+    return last
+
+
+def _wifi_records(phase, records):
+    if phase in ("gtk", "ptk"):
+        assert not records, records
+        return
+    lease = "192.0.2.2/24 router none dns none"
+    expected = "deconfigured" if phase in ("down", "finished") else lease
+    assert records == [expected], records
+
+
+def _wifi_log(log, mode):
+    _wifi_privacy(log)
+    assert "lkl-wifi: FAIL" not in log, log
+    if mode == "interrupt":
+        assert log.splitlines().count("lkl-wifi: interrupted") == 1, log
+        assert "map=empty" not in log, log
+    else:
+        assert "lkl-wifi: interrupted" not in log, log
+    generations = [
+        int(n) for n in re.findall(r"^lkl-wifi: up generation=(\d+)$", log, re.MULTILINE)
+    ]
+    assert generations and generations[0] > 0 and generations == sorted(set(generations)), log
+    if mode == "kill":
+        _association(log)
+        # Earlier generations may have joined. SIGKILL must interrupt the
+        # generation that served the prefix, without orderly teardown.
+        active = log.rsplit("lkl-wifi: up generation=", 1)[1]
+        assert "holding body after 32768" in active and "joined=" not in active, log
+        assert "halted=" not in log, log
+        return
+    sessions = log.split("lkl-wifi: down\n")
+    if mode == "reconnect":
+        before, after = sessions
+        assert "lkl-wifi: up generation=" in after and "rekeys=" not in after, log
+        # Both completions must belong to one uninterrupted attachment.
+        attachments = before.split("lkl-wifi: up generation=")[1:]
+        [active] = [part for part in attachments if "rekeys=" in part]
+        generation = active.splitlines()[0]
+        assert active.partition("lkl-wifi: joined=")[0].count("rekeys=") == 2, log
+        assert re.findall(r"^lkl-wifi: rekeys=(.*)$", log, re.MULTILINE) == [
+            f"1 gtk=1 ptk=0 generation={generation}",
+            f"2 gtk=1 ptk=1 generation={generation}",
+        ], log
+    else:
+        assert len(sessions) == 1, log
+    for session in sessions:
+        _association(session)
+        assert "tap=eth0 mac=02:00:00:**:**:00 addresses=none aggregation=off" in session
+        assert re.search(r"joined=2 tx=[1-9]\d* rx=[1-9]\d*", session), session
+        assert re.search(
+            r"capture discover=[1-9]\d* offer=[1-9]\d* request=[1-9]\d* ack=[1-9]\d* "
+            r"tcp=[1-9]\d* reply=[1-9]\d*",
+            session,
+        ), session
+    if mode != "interrupt":
+        assert "lkl-wifi: map=empty halted=1" in log, log
+
+
+def _wifi_traffic(boot, tmp_path, disk, mode):
+    from lumen_harness.gui import confirmed_keys, type_confirmed
+    from lumen_harness.klog import STAMP
+    from lumen_harness.screen import expect_screen
+
+    script = tmp_path / "wifi.sh"
+    script.write_text(_WIFI_SCRIPT)
+    debugfs(disk, f'write "{script}" /opt/lkl/wifi.sh', write=True)
+    m = _wifi_guest(boot, disk)
+    seed = secrets.randbits(32)
+    confirmed_keys(m, ["alt", "f2"])
+    type_confirmed(m, "clear\n")
+    expect_screen(m, r"\Alumen>\s*\Z")
+    serial_start = start = len(m.output)
+    type_confirmed(m, f"linux /bin/sh /opt/lkl/wifi.sh {mode} {seed}\n")
+
+    phases = ["live"]
+    if mode == "reconnect":
+        phases.extend(["gtk", "ptk"])
+    if mode in ("kill", "reconnect"):
+        phases.extend(["down", "fresh"])
+    generation = (0, 0)
+    for phase in [*phases, "finished"]:
+        found = expect_screen(m, rf"^WF0-({phase}|failed .*)$", 300)
+        assert found[1] == phase, (found[1], run(m, "linux /bin/cat /tmp/result"))
+        current = _wifi_snapshot(m, phase not in ("down", "finished"))
+        if phase in ("gtk", "ptk"):
+            assert current == generation
+        else:
+            assert current[0] > generation[0]
+        generation = current
+        records = re.findall(rf"{STAMP} INFO  net: eth0 dhcp ([^\n]+)\n", m.output[start:])
+        _wifi_records(phase, records)
+        start = len(m.output)
+        if phase != "finished":
+            type_confirmed(m, "go\n")
+    expect_screen(m, r"linux: /bin/sh exit=0 ", 60)
+    result = run(m, "linux /bin/cat /tmp/result")
+    for number in {"dhcp": [1], "interrupt": [1], "kill": [2], "reconnect": [1, 2, 3]}[mode]:
+        digest = hashlib.sha256()
+        for index in range(2048):
+            digest.update(hashlib.sha256(struct.pack(">III", seed, number, index)).digest())
+        assert f"{digest.hexdigest()}  /tmp/body{number}" in result.splitlines(), result
+    _wifi_log(run(m, "linux /bin/cat /tmp/first.log"), mode)
+    if mode == "interrupt":
+        assert "wifi_exit=1" in result.splitlines(), result
+    if mode == "kill":
+        assert "wifi_exit=137" in result.splitlines(), result
+        _wifi_log(run(m, "linux /bin/cat /tmp/second.log"), "dhcp")
+    _wifi_privacy(m.output[serial_start:])
+
+
+def test_wifi_dhcp(boot, tmp_path, lkl_disk):
+    """Prove that a Lumen wget, DHCP and both packet captures cross the masked TAP."""
+    _wifi_traffic(boot, tmp_path, lkl_disk, "dhcp")
+
+
+def test_wifi_interrupt(boot, tmp_path, lkl_disk):
+    """SIGTERM after a live transfer interrupts once, exits 1 and releases TAP."""
+    _wifi_traffic(boot, tmp_path, lkl_disk, "interrupt")
+
+
+def test_wifi_reconnect(boot, tmp_path, lkl_disk):
+    """Preserve one lease across GTK and PTK, then require withdrawal and a fresh generation."""
+    _wifi_traffic(boot, tmp_path, lkl_disk, "reconnect")
+
+
+def test_wifi_kill_and_reuse(boot, tmp_path, lkl_disk):
+    """Kill mid-body, inspect last close, reap wget and repeat with a fresh process."""
+    _wifi_traffic(boot, tmp_path, lkl_disk, "kill")

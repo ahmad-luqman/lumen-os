@@ -811,7 +811,7 @@ audit log's `agent` field is unique only within a boot.
 ## Linux Kernel Library (X1, #732)
 
 LKL runs Linux 6.18 as an ordinary x86-64 program on Lumen. The optional
-Alpine image keeps its five static programs under `/opt/lkl/`. The boot,
+Alpine image keeps its six static programs under `/opt/lkl/`. The boot,
 disk and PCI DMA tests need no passthrough device.
 
 Install the regular build prerequisites and dependencies, including `uv`.
@@ -899,6 +899,49 @@ Before restarting, check for link down and no lease in `/proc/lumen/net`,
 `threads`. The second launch must acquire a lease, deliver fresh interrupts
 on both queues and fetch a different file with its own SHA-256.
 
+For WF0 (#754), run `/opt/lkl/lkl-net --positional -n noiommu0@0000:00:03.0`
+in the same igb guest to exercise BAR reads and writes through file offsets.
+DMA stays enabled. Expect `user_maps=0` in the live passthrough record.
+After halt, look for positive read and write counts and `maps=0` on the
+`lkl-net: positional` line. Ordinary igb runs map BARs. The separate
+`--fail-pread` and `--fail-pwrite` checks report `latched=1` and exit 1.
+
+### Wi-Fi on simulated radios (#754)
+
+Boot a private `lkl_disk` image as `_wifi_guest` in
+`tests/scenarios/test_lkl.py` does. It calls `boot_with_virtio_rng` with
+1 GiB RAM, `cmdline="lumen.net=dhcp"` and
+`Devices(net_model="none", rng=True, blk_image=disk)`.
+Leave passthrough and host network services off.
+The sixth program creates a disposable key in memory. Its selftest
+expects no radios. The next two commands create an hwsim AP and station
+and exchange frames without opening TAP.
+
+```text
+linux /opt/lkl/lkl-wifi --selftest
+linux /opt/lkl/lkl-wifi hwsim
+linux /opt/lkl/lkl-wifi hwsim transition
+```
+
+The transition fixture advertises PSK and SAE and uses PSK with protected
+management frames. Run `linux /opt/lkl/lkl-wifi hwsim dhcp 42` on a VT
+to start the shared TAP pump with payload seed 42. On serial, check
+`net` and `linux /bin/cat /proc/lumen/net` for a masked MAC and a
+192.0.2.2/24 lease. Fetch a payload with
+`linux /bin/busybox wget -O /tmp/body http://192.0.2.1:8080/payload?pass=1`.
+Type `q` and Enter on the VT running `lkl-wifi` to detach. Any other
+line in DHCP mode ends the run with an error. The first failure prints
+`lkl-wifi: FAIL <step> (<reason>)`. Ctrl-C or SIGTERM during a run prints
+`lkl-wifi: interrupted` and exits 1. Simulated kernel warnings start with
+`lkl-wifi: kernel`. Sensitive, oversized or incomplete warnings show
+`<N> withheld` in place of the message, where N is the priority if known.
+In reconnect mode, `lkl-wifi: busy` means the prior request is still pending.
+
+Run
+`uv run --frozen pytest tests/scenarios/test_lkl.py -k 'wifi or positional'`
+for digest, rekey, link loss, SIGTERM, SIGKILL and BAR fallback checks. Repeated
+host stalls can exhaust the fixture's 32 EAPOL attempts.
+
 ### Rebuilding LKL
 
 Use Docker with Linux amd64 support. The case-sensitive source tree stays
@@ -918,7 +961,9 @@ running `make rootfs-lkl`. Include the pin in the same PR as the input
 changes. The tag is `lkl-<sha256>`, where the hash covers only `[inputs]`.
 Recording the asset digest leaves the tag unchanged. The release at
 `build/lkl/<tag>/lkl.tar.gz` includes the Linux archive, patch, configuration,
-build scripts, Debian glibc and libmd sources, licence texts and notices.
-To relink on Debian amd64, install `gcc`, `libc6-dev` and `libmd-dev`.
-Put the desired static libc on the toolchain's search path and run
-`bash relink.sh` from the archive's `relink/` directory.
+build scripts, supplicant and libnl archives, Debian glibc and libmd
+sources, licence texts and notices. To relink on Debian amd64, install
+`gcc`, `libc6-dev` and `libmd-dev`. Put the desired static libc on the
+toolchain's search path or replace `libnl-3.a` and `libnl-genl-3.a`
+in `relink/`. Run `bash relink.sh` there to repeat the partial link,
+build all six programs and run the Wi-Fi selftest.

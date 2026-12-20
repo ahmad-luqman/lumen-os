@@ -23,9 +23,19 @@ FILES = {
     "relink": "relink.sh",
     "kunit": "kunit.c",
     "net": "net.c",
+    "pump_c": "pump.c",
+    "pump_h": "pump.h",
+    "wifi_c": "wifi.c",
+    "wifi_h": "wifi.h",
+    "wifi_hooks_h": "wifi-hooks.h",
+    "wifi_wpa_c": "wifi-wpa.c",
+    "wifi_shim_c": "wifi-shim.c",
+    "wifi_ap_c": "wifi-ap.c",
+    "wpa_patch": "wpa.patch",
+    "wpa_config": "wpa.config",
     "lock_script": "lock.py",
 }
-BINS = ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net")
+BINS = ("lkl-boot", "lkl-disk", "lkl-disk-vfio-pci", "lkl-kunit", "lkl-net", "lkl-wifi")
 RELEASES = "https://github.com/ahmad-luqman/lumen-os/releases/download"
 
 
@@ -58,31 +68,40 @@ def refresh() -> None:
 def load(*, require_asset: bool = True) -> tuple[dict[str, str], str]:
     lock = tomllib.loads(LOCK.read_text())
     inputs = lock["inputs"]
+    if not isinstance(inputs, dict):
+        raise TypeError(f"expected [inputs] in {LOCK}")
+    versions = {"wpa_version": r"[0-9]+\.[0-9]+", "libnl_version": r"[0-9]+\.[0-9]+\.[0-9]+"}
+    for key, pattern in versions.items():
+        value = inputs.get(key)
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise ValueError(f"invalid {key} in {LOCK}")
     patterns = {
         "commit": "[a-f0-9]{40}",
         "source_sha256": "[a-f0-9]{64}",
         "builder": r"debian:trixie@sha256:[a-f0-9]{64}",
         "snapshot": "[0-9]{8}T[0-9]{6}Z",
         "config": "defconfig",
+        "wpa_sha256": "[a-f0-9]{64}",
+        "libnl_sha256": "[a-f0-9]{64}",
+        "wpa_archive": re.escape(f"wpa_supplicant-{inputs['wpa_version']}.tar.gz"),
+        "libnl_archive": re.escape(f"libnl-{inputs['libnl_version']}.tar.gz"),
         "SOURCE_DATE_EPOCH": "[0-9]+",
         "KBUILD_BUILD_VERSION": "[0-9]+",
         "KBUILD_BUILD_TIMESTAMP": ".+",
         "KBUILD_BUILD_USER": ".+",
         "KBUILD_BUILD_HOST": ".+",
     }
-    if not isinstance(inputs, dict):
-        raise TypeError(f"expected [inputs] in {LOCK}")
-    unknown = inputs.keys() - patterns.keys() - {f"{key}_sha256" for key in FILES}
+    unknown = inputs.keys() - versions.keys() - patterns.keys() - {f"{key}_sha256" for key in FILES}
     if unknown:
         raise ValueError(f"unknown input {min(unknown)} in {LOCK}")
     for key, value in inputs.items():
         if not isinstance(value, str):
             raise TypeError(f"input {key} must be a string in {LOCK}")
     for key, name in FILES.items():
-        if inputs[key + "_sha256"] != sha256(HERE / name):
+        if inputs.get(key + "_sha256") != sha256(HERE / name):
             raise ValueError(f"stale {key}_sha256 for {name} in {LOCK}")
     for key, pattern in patterns.items():
-        if not re.fullmatch(pattern, inputs[key]):
+        if not re.fullmatch(pattern, inputs.get(key, "")):
             raise ValueError(f"invalid {key} in {LOCK}")
     # The corresponding-source bundle can rebuild itself with [inputs] alone.
     section = lock.get("asset", {})
@@ -157,6 +176,12 @@ def main() -> None:
             "commit",
             "config",
             "source_sha256",
+            "wpa_version",
+            "wpa_archive",
+            "wpa_sha256",
+            "libnl_version",
+            "libnl_archive",
+            "libnl_sha256",
             "SOURCE_DATE_EPOCH",
             "KBUILD_BUILD_TIMESTAMP",
             "KBUILD_BUILD_HOST",

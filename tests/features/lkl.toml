@@ -58,3 +58,41 @@ tests = [
     "scenario:test_lkl::test_igb_passthrough_network",
     "scenario:test_lkl::test_igb_passthrough_network_kill_and_reuse",
 ]
+
+[[feature]]
+name = "WF0 pinned Wi-Fi stack, descriptor shim and hwsim association (#754)"
+milestone = "M12"
+tests = [
+    "harness:test_lkl_lock::test_lkl_lock_fields",
+    "harness:test_lkl_lock::test_lkl_wifi_fragment",
+    "harness:test_lkl_lock::test_lkl_required_harness",
+    "harness:test_lkl_lock::test_wifi_bundle_rejects_empty_binary[*]",
+    "harness:test_lkl_lock::test_lkl_wifi_config_checks_symbols[*]",
+    "harness:test_lkl_lock::test_lkl_wifi_config_requires_release[*]",
+    "harness:test_lkl_lock::test_lkl_wifi_config_skips_missing_optional_release",
+    "harness:test_lkl_lock::test_corresponding_source_and_relink_bundle",
+    "harness:test_lkl_lock::test_image_requires_current_release_and_executables[*]",
+    "scenario:test_lkl::test_wifi_shim",
+    "scenario:test_lkl::test_wifi_assoc",
+]
+
+[[feature]]
+name = "WF0 Lumen DHCP, rekey, reconnect and reuse through the shared TAP pump (#754)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::net::stack::tap::tap_mask_follows_reattach",
+    "scenario:test_lkl::test_wifi_dhcp",
+    "scenario:test_lkl::test_wifi_interrupt",
+    "scenario:test_lkl::test_wifi_reconnect",
+    "scenario:test_lkl::test_wifi_kill_and_reuse",
+]
+
+[[feature]]
+name = "WF0 positional igb BAR access and failure handling (#754)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::pci::passthrough::bar_maps_reset_on_reopen",
+    "scenario:test_lkl::test_igb_positional_io",
+    "scenario:test_lkl::test_igb_passthrough_network",
+    "scenario:test_lkl::test_igb_passthrough_network_kill_and_reuse",
+]
