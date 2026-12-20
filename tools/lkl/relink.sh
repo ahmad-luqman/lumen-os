@@ -23,13 +23,14 @@ for symbol in socket poll sendmsg recvmsg; do
 done
 # The state wrapper is defined inside this link. Verify actual calls to it.
 x86_64-linux-gnu-objdump -r wifi-stack.o | grep -E '(PLT32|PC32)[[:space:]]+__wrap_wpas_notify_state_changed' >/dev/null
-# Reject direct calls, fortified entry points and glibc internal aliases.
+# Each mapped socket reserves a host /dev/null fd to prevent number collisions.
+# An unwrapped descriptor call (including a libc alias) would act on that placeholder.
 for symbol in "${wrap[@]}" socketpair sendmmsg recvmmsg accept accept4 listen shutdown ppoll select pselect \
     readv writev pread pwrite pread64 pwrite64 preadv pwritev preadv64 pwritev64 \
     preadv2 pwritev2 preadv64v2 pwritev64v2 sendfile sendfile64 splice vmsplice tee copy_file_range \
     'epoll_.*' getifaddrs lseek lseek64 fstat fstat64 fxstat fxstat64 fdopen fsync; do
     if grep -Ex "(_+((libc|GI|GI___libc)_+)?)?${symbol}(_chk|_nocancel)?" <<<"$undefined"; then
-        echo "unwrapped network call: $symbol" >&2
+        echo "unwrapped descriptor call: $symbol" >&2
         exit 1
     fi
 done

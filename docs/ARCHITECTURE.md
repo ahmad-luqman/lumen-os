@@ -9010,8 +9010,9 @@ Avoid elapsed-time assertions, quiet windows and throughput gates, and
 never use a sleep in place of a confirmed state change. Every guest wait
 loop still pauses briefly between polls: under TCG a busy-spinning shell
 loop starves LKL of guest CPU, stalls its timers and drops the hwsim link
-(measured in #759: 341 s and reconnects with spins, 31 s with a 0.2 s
-pause). Only the harness watchdog bounds a stuck run.
+(measured in #759: unloaded `test_wifi_kill_and_reuse` took 341 s with
+spins and 31 s with a 0.2 s pause; under host load the spins also caused
+reconnects and `auth failed`). Only the harness watchdog bounds a stuck run.
 
 Raise the fixture AP's `wpa_pairwise_update_count` and
 `wpa_group_update_count` from 4 to 32 before authenticator setup.

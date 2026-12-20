@@ -70,6 +70,9 @@ struct pump {
 	struct worker workers[END_COUNT];
 	struct script *test;
 	int (*fatal)(const char *name, const char *step, const char *reason);
+	/* When failure already wakes the owner, request_stop must not signal
+	 * a separate coordinator. This is independent of the log callback. */
+	bool owner_wakes_on_failure;
 	bool (*cancel)(void);
 };
 
@@ -130,6 +133,7 @@ int write_value(const char *path, const char *value);
 int nic_identity(int fd, const char *name, int *index, uint8_t *mac);
 /* Caller owns the returned LKL fd. Failure returns negative errno. */
 int packet_socket(int index, bool auxdata);
+const char *errno_name(int err);
 int failure(struct pump *, const char *, int);
 int host(int);
 int wait_fd(struct pump *, enum end, int, short, int, struct worker *);

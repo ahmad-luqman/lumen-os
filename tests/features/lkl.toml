@@ -65,6 +65,9 @@ milestone = "M12"
 tests = [
     "harness:test_lkl_lock::test_lkl_lock_fields",
     "harness:test_lkl_lock::test_lkl_wifi_fragment",
+    "harness:test_lkl_lock::test_lkl_wifi_config",
+    "harness:test_lkl_lock::test_lkl_required_harness",
+    "harness:test_lkl_lock::test_wifi_bundle_rejects_empty_binary[*]",
     "harness:test_lkl_lock::test_lkl_wifi_config_checks_symbols[*]",
     "harness:test_lkl_lock::test_lkl_wifi_config_requires_release[*]",
     "harness:test_lkl_lock::test_lkl_wifi_config_skips_missing_optional_release",
@@ -80,6 +83,7 @@ milestone = "M12"
 tests = [
     "ktest:lumen_kernel::net::stack::tap::tap_mask_follows_reattach",
     "scenario:test_lkl::test_wifi_dhcp",
+    "scenario:test_lkl::test_wifi_interrupt",
     "scenario:test_lkl::test_wifi_reconnect",
     "scenario:test_lkl::test_wifi_kill_and_reuse",
 ]

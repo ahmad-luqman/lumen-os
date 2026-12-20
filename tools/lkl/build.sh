@@ -69,7 +69,7 @@ cp lib/.libs/libnl{,-genl}-3.a "$kit/"
 cd "/src/wpa_supplicant-$wpa_version"
 git apply "$tools/wpa.patch"
 cd wpa_supplicant
-cp "$tools"/{wifi-wpa.c,wifi.h} .
+cp "$tools"/{wifi-wpa.c,wifi.h,wifi-hooks.h} .
 cp "$tools/wpa.config" .config
 flags=(LIBNL_INC="/src/libnl-$libnl_version/include" CC=x86_64-linux-gnu-gcc AR=x86_64-linux-gnu-ar)
 make -j"$(nproc)" "${flags[@]}" wifi-objects

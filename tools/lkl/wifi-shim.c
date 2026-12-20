@@ -140,34 +140,27 @@ int __wrap_fdatasync(int fd)
 
 int __wrap_fcntl(int fd, int op, ...)
 {
+	/* Forward one x86-64 argument word. Never read an absent argument
+	 * for a two-argument getter. */
+	unsigned long arg = 0;
+	if (op != F_GETFL && op != F_GETFD && op != F_GETOWN && op != F_GETSIG &&
+	    op != F_GETLEASE && op != F_GETPIPE_SZ && op != F_GET_SEALS) {
+		va_list ap;
+		va_start(ap, op);
+		arg = va_arg(ap, unsigned long);
+		va_end(ap);
+	}
 	int s = guest(fd);
-	if (op == F_GETFL || op == F_GETFD)
-		return s < 0 ? fcntl(fd, op) : result(lkl_sys_fcntl(s, op, 0));
-	if (s >= 0) {
-		if (op == F_DUPFD || op == F_DUPFD_CLOEXEC)
-			return result(-EOPNOTSUPP);
-		if (op != F_SETFL && op != F_SETFD)
-			return result(-EINVAL);
-	}
-	if (op == F_GETOWN || op == F_GETSIG || op == F_GETLEASE ||
-	    op == F_GETPIPE_SZ || op == F_GET_SEALS)
-		return fcntl(fd, op);
-	va_list ap;
-	va_start(ap, op);
-	int ret;
+	if (s < 0)
+		return fcntl(fd, op, arg);
 	switch (op) {
-	case F_SETFL: case F_SETFD: case F_DUPFD: case F_DUPFD_CLOEXEC:
-	case F_SETOWN: case F_SETSIG: case F_SETLEASE: case F_SETPIPE_SZ: case F_ADD_SEALS: {
-		int arg = va_arg(ap, int);
-		ret = s < 0 ? fcntl(fd, op, arg) : result(lkl_sys_fcntl(s, op, arg));
-		break;
-	}
+	case F_GETFL: case F_GETFD: case F_SETFL: case F_SETFD:
+		return result(lkl_sys_fcntl(s, op, (int)arg));
+	case F_DUPFD: case F_DUPFD_CLOEXEC:
+		return result(-EOPNOTSUPP);
 	default:
-		/* Remaining Linux commands pass a pointer or word on x86-64. */
-		ret = fcntl(fd, op, va_arg(ap, unsigned long));
+		return result(-EINVAL);
 	}
-	va_end(ap);
-	return ret;
 }
 extern __typeof(__wrap_fcntl) __wrap_fcntl64 __attribute__((alias("__wrap_fcntl")));
 

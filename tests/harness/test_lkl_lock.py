@@ -76,6 +76,7 @@ def test_lkl_lock_fields():
         "pump_h": "pump.h",
         "wifi_c": "wifi.c",
         "wifi_h": "wifi.h",
+        "wifi_hooks_h": "wifi-hooks.h",
         "wifi_wpa_c": "wifi-wpa.c",
         "wifi_shim_c": "wifi-shim.c",
         "wifi_ap_c": "wifi-ap.c",
@@ -535,8 +536,11 @@ def test_lkl_wifi_config(tmp_path):
 @pytest.mark.parametrize(("flag", "value"), REQUIRED_RELEASE_FLAGS)
 def test_lkl_wifi_config_requires_release(network_build_dir, tmp_path, monkeypatch, flag, value):
     monkeypatch.setenv(flag, value)
-    with pytest.raises(FileNotFoundError, match=r"lkl\.tar\.gz"):
-        check_wifi_release(network_build_dir, tmp_path)
+    try:
+        with pytest.raises(FileNotFoundError, match=r"lkl\.tar\.gz"):
+            check_wifi_release(network_build_dir, tmp_path)
+    except pytest.skip.Exception:
+        pytest.fail(f"skipped although {flag}={value} requires the release")
 
 
 def test_lkl_wifi_config_skips_missing_optional_release(network_build_dir, tmp_path):
@@ -587,11 +591,14 @@ def test_lkl_wifi_config_checks_symbols(network_build_dir, tmp_path, monkeypatch
         put(archive, "source/kernel.config", (TOOLS / "lkl/config.fragment").read_bytes())
     expected = digest(path.read_bytes())
     monkeypatch.setattr(lock, "load", lambda: (inputs, expected))
-    if defect is None:
-        check_wifi_release(network_build_dir, tmp_path)
-    else:
-        with pytest.raises(AssertionError, match=reason):
+    try:
+        if defect is None:
             check_wifi_release(network_build_dir, tmp_path)
+        else:
+            with pytest.raises(AssertionError, match=reason):
+                check_wifi_release(network_build_dir, tmp_path)
+    except pytest.skip.Exception:
+        pytest.fail("skipped a staged Wi-Fi symbol fixture")
 
 
 WIFI_KIT = (
@@ -762,6 +769,13 @@ def test_corresponding_source_and_relink_bundle(tools, release, tmp_path):
         assert os.access(dest / name, os.X_OK) and (dest / name).read_text() == name
 
 
+@pytest.mark.parametrize("name", ["bin/lkl-wifi", "relink/wifi-in.o"])
+def test_wifi_bundle_rejects_empty_binary(tools, release, tmp_path, name):
+    (release / name).write_bytes(b"")
+    result = bundle(tools, release, tmp_path / "bad.tar.gz", check=False)
+    assert result.returncode and f"empty {name}" in result.stderr
+
+
 @pytest.mark.parametrize("name", WIFI_KIT)
 def test_wifi_bundle_requires_object(tools, release, tmp_path, name):
     (release / "relink" / name).unlink()
@@ -870,6 +884,34 @@ def workflow_script(step):
     return textwrap.dedent(step.split("run: |\n", 1)[1])
 
 
+def check_required_report(tmp_path, script, filename, required):
+    assert f"--junitxml=build/{filename}" in script
+    check = script.split("python - <<'PY'\n")[1].split("\nPY")[0]
+    report = tmp_path / "build" / filename
+    report.parent.mkdir()
+    for skipped in [None, *required]:
+        cases = "".join(
+            f'<testcase name="{name}">{"<skipped/>" if name == skipped else ""}</testcase>'
+            for name in required
+        )
+        report.write_text(f"<testsuite>{cases}</testsuite>")
+        result = subprocess.run(
+            [sys.executable, "-c", check], cwd=tmp_path, capture_output=True, check=False
+        )
+        assert (result.returncode == 0) == (skipped is None), (skipped, result.stderr)
+
+
+def test_lkl_required_harness(tmp_path):
+    script = workflow_script(ci_step("tests/harness/test_lkl_lock.py", "scenarios", "lkl.yml"))
+    required = [
+        "test_lkl_network_config",
+        "test_lkl_wifi_config",
+        "test_lkl_wifi_config_requires_release[GITHUB_WORKFLOW-LKL]",
+        "test_lkl_wifi_config_checks_symbols[None]",
+    ]
+    check_required_report(tmp_path, script, "lkl-harness.xml", required)
+
+
 def test_lkl_required_guests(tmp_path):
     script = workflow_script(ci_step("LUMEN_LKL_REQUIRED=1", "scenarios", "lkl.yml"))
     required = {
@@ -881,23 +923,12 @@ def test_lkl_required_guests(tmp_path):
         "test_wifi_shim",
         "test_wifi_assoc",
         "test_wifi_dhcp",
+        "test_wifi_interrupt",
         "test_wifi_reconnect",
         "test_wifi_kill_and_reuse",
     }
     assert set(re.findall(r"tests/scenarios/test_lkl.py::(\w+)", script)) == required
-    check = script.split("python - <<'PY'\n")[1].split("\nPY")[0]
-    report = tmp_path / "build/lkl-guests.xml"
-    report.parent.mkdir()
-    for skipped in [None, *sorted(required)]:
-        cases = "".join(
-            f'<testcase name="{name}">{"<skipped/>" if name == skipped else ""}</testcase>'
-            for name in required
-        )
-        report.write_text(f"<testsuite>{cases}</testsuite>")
-        result = subprocess.run(
-            [sys.executable, "-c", check], cwd=tmp_path, capture_output=True, check=False
-        )
-        assert (result.returncode == 0) == (skipped is None), (skipped, result.stderr)
+    check_required_report(tmp_path, script, "lkl-guests.xml", required)
 
 
 @pytest.mark.parametrize("exists", [True, False])
@@ -1028,7 +1059,7 @@ def test_wifi_waits_fail_fast(scenario, tmp_path):
         return result.stdout.splitlines()[-1]
 
     old = "lkl-wifi: up generation=3\nlkl-wifi: down\n"
-    for reason in ("failed", "auth failed", "device-error", "FAIL x (-5)", "interrupted"):
+    for reason in ("auth failed", "FAIL x (-5)", "interrupted"):
         log = old + f"lkl-wifi: {reason}\n"
         assert run_wait(log, "lease") == f"WF0-failed lkl-wifi: {reason}"
     assert run_wait(old, "lease", pages=0) == "WF0-failed lkl-wifi exited"
@@ -1077,6 +1108,9 @@ def test_wifi_reconnect_evidence(scenario):
         "FAIL x (EIO)",
         "interrupted",
         "peer=AA:11:22:33:44:55",
+        "peer=AA-11-22-33-44-55",
+        "peer=AA1122334455",
+        "dump=AA 11 22  33 44 55 66",
     ):
         with pytest.raises(AssertionError):
             scenario._wifi_log(held + f"lkl-wifi: {extra}\n", "kill")
@@ -1095,7 +1129,19 @@ def test_wifi_reconnect_evidence(scenario):
         + "lkl-wifi: map=empty halted=1\n"
     )
     scenario._wifi_log(log, "reconnect")
-    scenario._wifi_log(log.split("lkl-wifi: down\n")[1], "dhcp")
+    dhcp = log.split("lkl-wifi: down\n")[1]
+    scenario._wifi_log(dhcp, "dhcp")
+    interrupted = "lkl-wifi: interrupted\n"
+    clean = "lkl-wifi: map=empty halted=1\n"
+    for ending in (
+        "",
+        interrupted * 2,
+        interrupted + clean,
+        interrupted + "lkl-wifi: FAIL stop (EIO)",
+    ):
+        with pytest.raises(AssertionError):
+            scenario._wifi_log(dhcp.replace(clean, ending), "interrupt")
+    scenario._wifi_log(dhcp.replace(clean, interrupted), "interrupt")
     with pytest.raises(AssertionError):
         scenario._wifi_log(log, "dhcp")
     for bad in (

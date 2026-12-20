@@ -64,7 +64,8 @@ static struct wpa_supplicant *sta, *ap;
 static struct radios *radio;
 static struct wpa_global *global;
 static struct wpa_ssid *profile;
-static int ready, forcing, stopped, evidence, invalid;
+static int ready, forcing, evidence, invalid;
+static enum { RUNNING, STOPPED, ABORTED } loop_state;
 static unsigned tx, rx, ap_tx, ap_rx;
 int wifi_transition;
 
@@ -100,6 +101,7 @@ void wifi_control(int index, int sending)
 
 static void abort_loop(const char *reason)
 {
+	loop_state = ABORTED;
 	wifi_fail("supplicant", reason);
 	eloop_terminate();
 }
@@ -239,7 +241,7 @@ static void observe(void *ctx, void *unused)
 {
 	/* Also terminate if writing the command eventfd failed. */
 	if (wifi_shutdown()) {
-		stopped = 1;
+		loop_state = STOPPED;
 		eloop_terminate();
 		return;
 	}
@@ -270,7 +272,7 @@ static void observe(void *ctx, void *unused)
 static const char *dispatch(enum command op)
 {
 	if (op == STOP) {
-		stopped = 1;
+		loop_state = STOPPED;
 		eloop_terminate();
 		return NULL;
 	}
@@ -301,23 +303,29 @@ static const char *dispatch(enum command op)
 	return NULL;
 }
 
+static enum command decode_command(uint64_t bits)
+{
+	if (bits & ~(uint64_t)(GTK | PTK | LOSS | RESUME | STOP))
+		return NO_COMMAND;
+	uint64_t request = bits & ~(uint64_t)STOP;
+	if (request & (request - 1))
+		return NO_COMMAND;
+	return bits & STOP ? STOP : (enum command)request;
+}
+
 static void command(int fd, void *ctx, void *unused)
 {
 	uint64_t bits;
 	if (read(fd, &bits, sizeof(bits)) != sizeof(bits))
 		return abort_loop("command read");
-	if (!bits || (bits & ~(uint64_t)(GTK | PTK | LOSS | RESUME | STOP)))
+	enum command op = decode_command(bits);
+	if (op == NO_COMMAND)
 		return abort_loop("invalid command bits");
-	if (bits & ~((uint64_t)STOP))
+	if (op != STOP)
 		wifi_event((struct event){ .kind = COMMAND_READ });
-	const enum command order[] = { GTK, PTK, LOSS, RESUME, STOP };
-	for (size_t i = 0; i < ARRAY_SIZE(order); i++) {
-		if (!(bits & order[i]))
-			continue;
-		const char *reason = dispatch(order[i]);
-		if (reason)
-			return abort_loop(reason);
-	}
+	const char *reason = dispatch(op);
+	if (reason)
+		abort_loop(reason);
 }
 
 void *wifi_supplicant(void *arg)
@@ -348,16 +356,19 @@ void *wifi_supplicant(void *arg)
 	if (!ap || !control_port(ap) || if_nametoindex(iface.ifname) != radio->ap_index ||
 	    os_memcmp(ap->own_addr, radio->bssid, ETH_ALEN))
 		wifi_fail("supplicant", "AP interface");
-	else if (wifi_random(psk, sizeof(psk)) || !add_network(ap, 1, psk))
+	else if (wifi_random(psk, sizeof(psk)))
+		goto wipe;
+	else if (!add_network(ap, 1, psk))
 		wifi_fail("supplicant", "AP network");
 	else if (eloop_register_timeout(0, 0, observe, NULL, NULL))
 		wifi_fail("supplicant", "register observer");
 	else {
 		explicit_bzero(psk, sizeof(psk));
 		eloop_run();
-		if (!stopped)
+		if (loop_state == RUNNING)
 			wifi_fail("supplicant", "unexpected loop exit");
 	}
+wipe:
 	explicit_bzero(psk, sizeof(psk));
 	eloop_unregister_read_sock(fd);
 	eloop_cancel_timeout(observe, NULL, NULL);
@@ -371,13 +382,13 @@ done:
 	wifi_event((struct event){ .kind = LOOP_EXIT });
 	if (fd >= 0 && close(fd)) {
 		wifi_fail("supplicant", "close command");
-		stopped = 0;
+		loop_state = ABORTED;
 	}
 	if (!wifi_map_empty()) {
 		wifi_fail("supplicant", "leaked descriptors");
-		stopped = 0;
+		loop_state = ABORTED;
 	}
-	return stopped ? NULL : arg;
+	return loop_state == STOPPED ? NULL : arg;
 }
 
 static int seen(struct nl_msg *msg, void *arg)
@@ -410,6 +421,10 @@ out:
 
 int wifi_wpa_test(void)
 {
+	if (decode_command(GTK | PTK) != NO_COMMAND || decode_command(0) != NO_COMMAND ||
+	    decode_command(1ULL << 40) != NO_COMMAND || decode_command(LOSS | STOP) != STOP ||
+	    decode_command(RESUME) != RESUME)
+		return wifi_fail("selftest", "command bits");
 	u8 ie[] = {48, 18, 1,0, 0,15,172,4, 1,0, 0,15,172,4, 1,0, 0,15,172,2};
 	u8 sae[sizeof(ie)];
 	os_memcpy(sae, ie, sizeof(ie));

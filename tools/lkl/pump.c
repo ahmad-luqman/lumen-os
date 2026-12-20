@@ -29,13 +29,17 @@ int wait_signals(const sigset_t *set)
 	return err;
 }
 
+const char *errno_name(int err)
+{
+	const char *name = strerrorname_np(err < 0 ? -err : err);
+	return name ? name : "unknown errno";
+}
+
 int failure(struct pump *p, const char *op, int err)
 {
 	p->failed = true;
-	if (p->fatal) {
-		const char *reason = strerrorname_np(err < 0 ? -err : err);
-		return p->fatal(p->name, op, reason ? reason : "I/O error");
-	}
+	if (p->fatal)
+		return p->fatal(p->name, op, errno_name(err));
 	FILE *out = p->test ? p->test->errors : stderr;
 	if (out)
 		fprintf(out, "%s: FAIL %s (%d)\n", p->name, op, err);
@@ -120,7 +124,9 @@ int signal_eventfd(int fd, uint64_t value, bool host_fd)
 		n = host_fd ? host(write(fd, &value, sizeof(value))) :
 			      lkl_sys_write(fd, (char *)&value, sizeof(value));
 	} while (n == -EINTR);
-	return n == sizeof(value) ? 0 : (n < 0 ? n : -EIO);
+	if (n == sizeof(value))
+		return 0;
+	return n < 0 ? n : -EIO;
 }
 
 void stop_workers(struct pump *p)
@@ -139,8 +145,8 @@ void stop_workers(struct pump *p)
 
 void request_stop(struct pump *p, int sig)
 {
-	if (p->fatal)
-		return; /* failure already woke the owner. */
+	if (p->owner_wakes_on_failure)
+		return;
 	if (!p->stop) {
 		int err = pthread_kill(p->coordinator, sig);
 		if (err && !p->stop) {
@@ -639,7 +645,7 @@ void *join_thread(struct pump *p, pthread_t thread)
 int start_workers(struct pump *p)
 {
 	int started = 0;
-	for (int end = TAP; end <= PACKET; end++) {
+	for (int end = TAP; end < END_COUNT; end++) {
 		struct worker *w = &p->workers[end];
 		w->pump = p;
 		w->input = end;
@@ -666,7 +672,7 @@ int join_workers(struct pump *p, int started)
 
 void cleanup_fds(struct pump *p)
 {
-	for (int end = TAP; end <= PACKET; end++) {
+	for (int end = TAP; end < END_COUNT; end++) {
 		if (p->fd[end] >= 0) {
 			int err = host_side(p, end) ? host(close(p->fd[end])) :
 				  lkl_sys_close(p->fd[end]);

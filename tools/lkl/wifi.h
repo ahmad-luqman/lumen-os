@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #ifndef LUMEN_WIFI_H
 #define LUMEN_WIFI_H
-#include <stddef.h>
-#include <stdint.h>
-
-/* Hooks shared with the patched supplicant. Buffers are borrowed for the
- * call only. Randomness must fill the entire buffer or return -1. */
-int wifi_random(void *buf, size_t len);
-extern int wifi_transition;
-void wifi_rsn(int source, const uint8_t *ie, size_t len);
-void wifi_control(int index, int sending);
+#include "wifi-hooks.h"
 
 /* The loop publishes values only. No WPA pointer outlives a callback. */
 enum event_kind {
@@ -17,9 +9,9 @@ enum event_kind {
 	DISABLED, COMMAND_READ, LOOP_EXIT
 };
 /* The owner allows one outstanding request until the matching rekey,
- * down or up. The loop processes bits in GTK, PTK, LOSS, RESUME, STOP
- * order. Only STOP may share an eventfd read with another request. */
-enum command { GTK = 1, PTK = 2, LOSS = 4, RESUME = 8, STOP = 16 };
+ * down or up. STOP supersedes a queued request. Any other combination
+ * of requests in one eventfd read is invalid. */
+enum command { NO_COMMAND = 0, GTK = 1, PTK = 2, LOSS = 4, RESUME = 8, STOP = 16 };
 struct event {
 	enum event_kind kind;
 	int station, state, old, completed, below, four_way, group;

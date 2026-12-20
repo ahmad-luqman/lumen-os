@@ -28,7 +28,7 @@ diff --git a/src/utils/os_unix.c b/src/utils/os_unix.c
 +++ b/src/utils/os_unix.c
 @@ -9,3 +9,4 @@
  #include "includes.h"
-+#include "../../wpa_supplicant/wifi.h"
++#include "../../wpa_supplicant/wifi-hooks.h"
 
  #include <time.h>
 @@ -257,28 +258,5 @@
@@ -134,7 +134,7 @@ diff --git a/src/ap/wpa_auth_ie.c b/src/ap/wpa_auth_ie.c
 +++ b/src/ap/wpa_auth_ie.c
 @@ -9,3 +9,4 @@
  #include "utils/includes.h"
-+#include "../../wpa_supplicant/wifi.h"
++#include "../../wpa_supplicant/wifi-hooks.h"
 
  #include "utils/common.h"
 @@ -191,7 +192,17 @@
@@ -160,7 +160,7 @@ diff --git a/src/ap/beacon.c b/src/ap/beacon.c
 +++ b/src/ap/beacon.c
 @@ -11,3 +11,4 @@
  #include "utils/includes.h"
-+#include "../../wpa_supplicant/wifi.h"
++#include "../../wpa_supplicant/wifi-hooks.h"
 
  #ifndef CONFIG_NATIVE_WINDOWS
 @@ -739,5 +740,9 @@
@@ -190,7 +190,7 @@ diff --git a/src/rsn_supp/wpa.c b/src/rsn_supp/wpa.c
 +++ b/src/rsn_supp/wpa.c
 @@ -10,3 +10,4 @@
  #include "includes.h"
-+#include "../../wpa_supplicant/wifi.h"
++#include "../../wpa_supplicant/wifi-hooks.h"
 
  #include "common.h"
 @@ -2142,4 +2143,8 @@
@@ -207,7 +207,7 @@ diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
 +++ b/src/drivers/driver_nl80211.c
 @@ -13,3 +13,4 @@
  #include "includes.h"
-+#include "../../wpa_supplicant/wifi.h"
++#include "../../wpa_supplicant/wifi-hooks.h"
  #include <sys/types.h>
  #include <sys/utsname.h>
 @@ -6231,4 +6232,6 @@
@@ -331,16 +331,15 @@ diff --git a/src/drivers/driver_nl80211_event.c b/src/drivers/driver_nl80211_eve
 +++ b/src/drivers/driver_nl80211_event.c
 @@ -11,3 +11,4 @@
  #include "includes.h"
-+#include "../../wpa_supplicant/wifi.h"
++#include "../../wpa_supplicant/wifi-hooks.h"
  #include <netlink/genl/genl.h>
 
-@@ -3695,5 +3696,7 @@
+@@ -3695,5 +3696,6 @@
  			   MAC2STR(src_addr));
  		break;
 -	case ETH_P_PAE:
-+	case ETH_P_PAE: {
++	case ETH_P_PAE: /* Count control-port RX before delivery. */
 +		wifi_control(bss->ifindex, 0);
-+	}
  		drv_event_eapol_rx2(bss->ctx, src_addr,
  				    nla_data(tb[NL80211_ATTR_FRAME]),
 diff --git a/wpa_supplicant/wpas_glue.c b/wpa_supplicant/wpas_glue.c

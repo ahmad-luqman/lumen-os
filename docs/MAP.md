@@ -3329,7 +3329,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   controls check the error latch. `kernel/src/vfs/vfio.rs` counts successful
   BAR mappings since group open in `kernel/src/pci/passthrough.rs` (`user_maps`).
 - The sixth program, `lkl-wifi`, uses `tools/lkl/wifi.c` for hwsim, the event
-  queue, command acknowledgments, first failure and TAP lifetime.
+  queue, command acknowledgments, first failure, warning redaction and TAP lifetime.
+  `wifi-hooks.h` declares the four hooks used by the patched upstream sources.
   `wifi.h` defines the interface with `wifi-wpa.c`
   (AP, station and one supplicant loop), `wifi-shim.c` (socket map and poll)
   and `wifi-ap.c` (DHCP, HTTP and packet captures). `kernel/src/net/stack/tap.rs`
@@ -3343,7 +3344,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   offline. The Wi-Fi scenarios in `tests/scenarios/test_lkl.py` check
   association, leases, rekey and reuse. They require a stable link through
   transfers and both rekeys, then a fresh TAP generation after deliberate
-  loss or SIGKILL. `test_igb_positional_io` repeats the igb transfer with
+  loss or SIGKILL. `test_wifi_interrupt` checks SIGTERM reporting and TAP
+  release after a live transfer. `test_igb_positional_io` repeats the igb transfer with
   unmapped BARs.
 
 ### Mixed MSI-X pages (#755, WF1)

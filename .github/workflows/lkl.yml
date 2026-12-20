@@ -65,7 +65,19 @@ jobs:
           make deps deps-zig build iso rootfs-lkl
           test -s build/alpine-lkl.ext4
           test -s "build/lkl/$(uv run --frozen python tools/lkl/lock.py tag)/lkl.tar.gz"
-          uv run --frozen pytest tests/harness/test_lkl_lock.py -x
+      - run: |
+          uv run --frozen pytest tests/harness/test_lkl_lock.py -x --junitxml=build/lkl-harness.xml
+          uv run --frozen python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("build/lkl-harness.xml").findall(".//testcase")
+          required = ("test_lkl_network_config", "test_lkl_wifi_config")
+          skipped = [c.get("name") for c in cases
+                     if c.get("name").startswith(required) and c.find("skipped") is not None]
+          missing = set(required) - {c.get("name") for c in cases}
+          if skipped or missing:
+              raise SystemExit(f"LKL release checks skipped={skipped} missing={sorted(missing)}")
+          PY
+      - run: |
           LUMEN_LKL_REQUIRED=1 uv run --frozen pytest -x --junitxml=build/lkl-guests.xml \
             tests/scenarios/test_lkl.py::test_lkl_boot_and_disk \
             tests/scenarios/test_lkl.py::test_lkl_pci_kunit \
@@ -75,6 +87,7 @@ jobs:
             tests/scenarios/test_lkl.py::test_wifi_shim \
             tests/scenarios/test_lkl.py::test_wifi_assoc \
             tests/scenarios/test_lkl.py::test_wifi_dhcp \
+            tests/scenarios/test_lkl.py::test_wifi_interrupt \
             tests/scenarios/test_lkl.py::test_wifi_reconnect \
             tests/scenarios/test_lkl.py::test_wifi_kill_and_reuse
           uv run --frozen python - <<'PY'
@@ -86,7 +99,7 @@ jobs:
               "test_lkl_boot_and_disk", "test_lkl_pci_kunit",
               "test_igb_passthrough_network", "test_igb_passthrough_network_kill_and_reuse",
               "test_igb_positional_io", "test_wifi_shim", "test_wifi_assoc",
-              "test_wifi_dhcp", "test_wifi_reconnect", "test_wifi_kill_and_reuse",
+              "test_wifi_dhcp", "test_wifi_interrupt", "test_wifi_reconnect", "test_wifi_kill_and_reuse",
           }:
               raise SystemExit(f"All required LKL guest scenarios must pass, got {sorted(passed)}")
           PY

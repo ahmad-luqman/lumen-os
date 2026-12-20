@@ -29,10 +29,15 @@ int wifi_ap_init(const struct radios *r, uint32_t input, int kill_mode)
 	devices = r;
 	seed = input;
 	hold = kill_mode;
-	return lkl_mount_fs("proc") < 0 ||
-	       write_value("/proc/sys/net/ipv4/ip_forward", "0") ||
-	       write_value("/proc/sys/net/ipv4/conf/all/arp_ignore", "1") ||
-	       lkl_if_set_ipv4(r->ap_index, htonl(AP_ADDR), 24);
+	int err = lkl_mount_fs("proc");
+	if (err < 0)
+		return err;
+	err = write_value("/proc/sys/net/ipv4/ip_forward", "0");
+	if (!err)
+		err = write_value("/proc/sys/net/ipv4/conf/all/arp_ignore", "1");
+	if (!err)
+		err = lkl_if_set_ipv4(r->ap_index, htonl(AP_ADDR), 24);
+	return err;
 }
 
 static int bind_service(int type, int port)
@@ -42,14 +47,18 @@ static int bind_service(int type, int port)
 	int one = 1;
 	if (fd < 0)
 		return fd;
-	if (lkl_sys_setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, (char *)devices->ap,
-			       strlen(devices->ap)+1) ||
-	    lkl_sys_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)&one, sizeof(one)) ||
-	    lkl_sys_bind(fd, (struct lkl_sockaddr *)&addr, sizeof(addr)) ||
-	    (type == SOCK_STREAM ? lkl_sys_listen(fd, 4) :
-	     lkl_sys_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (char *)&one, sizeof(one)))) {
+	int err = lkl_sys_setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, (char *)devices->ap,
+				     strlen(devices->ap)+1);
+	if (!err)
+		err = lkl_sys_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)&one, sizeof(one));
+	if (!err)
+		err = lkl_sys_bind(fd, (struct lkl_sockaddr *)&addr, sizeof(addr));
+	if (!err)
+		err = type == SOCK_STREAM ? lkl_sys_listen(fd, 4) :
+		      lkl_sys_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (char *)&one, sizeof(one));
+	if (err) {
 		(void)lkl_sys_close(fd); /* Preserve the bind failure. */
-		return wifi_fail("AP", type == SOCK_STREAM ? "HTTP bind" : "DHCP bind");
+		return err;
 	}
 	return fd;
 }
@@ -86,10 +95,10 @@ static int dhcp(void)
 	 * acquire another lease. In particular rekey must preserve it.
 	 */
 	if (server.tcp)
-		return wifi_fail("DHCP", "request after HTTP");
+		return -EPROTO;
 	int type = dhcp_type(in, n);
 	if ((type != 1 && type != 3) || in[0] != 1)
-		return wifi_fail("DHCP", "unexpected message");
+		return -EPROTO;
 	memcpy(out+4, in+4, 4);
 	memcpy(out+10, in+10, 2);
 	memcpy(out+28, devices->mac, ETH_ALEN);
@@ -103,7 +112,9 @@ static int dhcp(void)
 	struct sockaddr_in dest = { .sin_family = AF_INET, .sin_port = htons(68),
 				    .sin_addr.s_addr = INADDR_BROADCAST };
 	n = lkl_sys_sendto(fd, out, sizeof(out), 0, (struct lkl_sockaddr *)&dest, sizeof(dest));
-	return n == sizeof(out) ? 0 : wifi_fail("DHCP", "send reply");
+	if (n == sizeof(out))
+		return 0;
+	return n < 0 ? n : -EIO;
 }
 
 static int capture(int which)
@@ -148,17 +159,19 @@ static int read_request(void)
 	struct server *s = &server;
 	int n = lkl_sys_recv(s->fd[CLIENT], s->request_line+s->used,
 			     sizeof(s->request_line)-s->used-1, 0);
-	if (n <= 0)
-		return n == -EAGAIN || n == -EINTR ? 0 : -1;
+	if (n < 0)
+		return n == -EAGAIN || n == -EINTR ? 0 : n;
+	if (!n)
+		return -EPIPE;
 	s->used += n;
 	s->request_line[s->used] = 0;
 	if (!strstr(s->request_line, "\r\n\r\n"))
-		return s->used == sizeof(s->request_line)-1 ? -1 : 0;
+		return s->used == sizeof(s->request_line)-1 ? -EMSGSIZE : 0;
 	unsigned pass;
 	char version;
 	if (sscanf(s->request_line, "GET /payload?pass=%9u HTTP/1.%c", &pass, &version) != 2 ||
 	    (version != '0' && version != '1'))
-		return wifi_fail("HTTP", "bad request");
+		return -EPROTO;
 	static const char header[] = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
 	memcpy(s->response, header, sizeof(header)-1);
 	s->length = sizeof(header)-1;
@@ -179,8 +192,10 @@ static int send_response(void)
 {
 	struct server *s = &server;
 	int n = lkl_sys_send(s->fd[CLIENT], s->response+s->sent, s->length-s->sent, MSG_NOSIGNAL);
-	if (n <= 0)
-		return n == -EAGAIN || n == -EINTR ? 0 : -1;
+	if (n < 0)
+		return n == -EAGAIN || n == -EINTR ? 0 : n;
+	if (!n)
+		return -EPIPE;
 	s->sent += n;
 	if (s->sent < s->length)
 		return 0;
@@ -207,7 +222,8 @@ int wifi_ap_start(struct pump *p)
 		default: fd = packet_socket(devices->sta_index, false); break;
 		}
 		if (fd < 0) {
-			failure(p, "AP socket", fd);
+			static const char *const steps[] = { "DHCP bind", "HTTP bind", "AP capture", "station capture" };
+			failure(p, steps[i], fd);
 			(void)wifi_ap_close(); /* Preserve the setup error. */
 			return fd;
 		}
@@ -240,6 +256,7 @@ static int serve(void)
 				continue;
 			if (!(fds[i].revents & fds[i].events))
 				return wifi_fail("AP", "unexpected poll events");
+			int err;
 			switch (i) {
 			case HTTP: {
 				int fd = lkl_sys_accept4(s->fd[i], NULL, NULL, SOCK_NONBLOCK);
@@ -249,17 +266,22 @@ static int serve(void)
 					return failure(pump, "HTTP accept", fd);
 				break;
 			}
-			case CLIENT:
-				if (s->length ? send_response() : read_request())
-					return wifi_fail("HTTP", s->length ? "response" : "request");
+			case CLIENT: {
+				bool sending = s->length != 0;
+				err = sending ? send_response() : read_request();
+				if (err)
+					return failure(pump, sending ? "HTTP response" : "HTTP request", err);
 				break;
+			}
 			case DHCP:
-				if (dhcp())
-					return wifi_fail("DHCP", "receive");
+				err = dhcp();
+				if (err)
+					return failure(pump, s->tcp ? "DHCP after HTTP" : "DHCP", err);
 				break;
 			default:
-				if (capture(i))
-					return wifi_fail("capture", "receive");
+				err = capture(i);
+				if (err)
+					return failure(pump, "capture receive", err);
 			}
 		}
 	}
@@ -272,16 +294,21 @@ int wifi_ap_close(void)
 	for (int i = 0; i < SOCKETS; i++) {
 		int fd = server.fd[i];
 		server.fd[i] = -1;
-		if (fd >= 0 && lkl_sys_close(fd))
-			err = wifi_fail("AP", "close socket");
+		if (fd >= 0) {
+			int closed = lkl_sys_close(fd);
+			if (!err)
+				err = closed;
+		}
 	}
 	return err;
 }
 
 void *wifi_serve(void *unused)
 {
-	serve();
-	wifi_ap_close();
+	int err = serve();
+	int closed = wifi_ap_close();
+	if (!err && closed)
+		failure(pump, "AP close", closed);
 	printf("lkl-wifi: capture discover=%u offer=%u request=%u ack=%u tcp=%u reply=%u\n",
 	       server.discover, server.offer, server.request, server.ack, server.tcp, server.reply);
 	return NULL;

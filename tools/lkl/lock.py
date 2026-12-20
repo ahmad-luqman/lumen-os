@@ -27,6 +27,7 @@ FILES = {
     "pump_h": "pump.h",
     "wifi_c": "wifi.c",
     "wifi_h": "wifi.h",
+    "wifi_hooks_h": "wifi-hooks.h",
     "wifi_wpa_c": "wifi-wpa.c",
     "wifi_shim_c": "wifi-shim.c",
     "wifi_ap_c": "wifi-ap.c",

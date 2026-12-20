@@ -437,6 +437,7 @@ case "$mode" in
     kill)
         "$@" -l /tmp/io-started &
         pid=$!
+        # Poll briefly to catch the hashed read while I/O is still in flight.
         while ! test -f /tmp/io-started; do kill -0 "$pid" || exit 2; sleep 0.01; done
         kill -9 "$pid"
         status=0
@@ -571,9 +572,9 @@ def _wifi_guest(boot, disk):
 
 
 def _wifi_privacy(output):
-    assert not re.search(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", output, re.IGNORECASE), (
-        "full Wi-Fi MAC in output"
-    )
+    # Bare addresses must be separate from the longer SHA-256 payload digests.
+    mac = r"\b(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:. -]+){5}[0-9a-f]{2})\b"
+    assert not re.search(mac, output, re.IGNORECASE), "full Wi-Fi MAC in output"
 
 
 def _association(output, transition=False):
@@ -639,6 +640,8 @@ def test_wifi_assoc(boot, lkl_disk):
 
 # A foreground script on VT2 holds the FIFO writer. Only the serial harness
 # acknowledges a phase, after inspecting both live views and the kernel log.
+# Host tests source the helpers with WF0_HELPERS_ONLY=1 and point LOG, NET
+# and STATM_DIR at fixtures. The guest sets none of these variables.
 _WIFI_SCRIPT = """set -eu
 exec 4>&1
 if test -z "${WF0_HELPERS_ONLY:-}"; then exec >/tmp/result 2>&1; fi
@@ -681,7 +684,9 @@ scan() {
     holding=
     while IFS= read -r line; do
         case "$line" in
-            "lkl-wifi: FAIL"*|"lkl-wifi: interrupted"*|"lkl-wifi: failed"*|"lkl-wifi: auth failed"*|"lkl-wifi: device-error"*)
+            "lkl-wifi: interrupted")
+                test "${1:-}" = interrupted || fail "$line" ;;
+            "lkl-wifi: FAIL"*|"lkl-wifi: auth failed"*)
                 fail "$line" ;;
             "lkl-wifi: up generation="*) events=$events/up; up=${line##*=} ;;
             "lkl-wifi: joined="*) events=$events/joined; up=; holding= ;;
@@ -760,7 +765,7 @@ rekey_to() {
     done
 }
 if test -n "${WF0_HELPERS_ONLY:-}"; then return 0; fi
-launch "$mode"
+if test "$mode" = interrupt; then launch dhcp; else launch "$mode"; fi
 fetch 1
 phase live
 if test "$mode" = kill; then
@@ -803,11 +808,22 @@ elif test "$mode" = reconnect; then
     phase fresh
 fi
 expected=$expected/joined
-echo q >&3
-while alive "$pid"; do scan; pause; done
-wait "$pid" || fail "lkl-wifi exit $?"
-pid=
-scan
+if test "$mode" = interrupt; then
+    # Keep the FIFO open through wait so EOF cannot race SIGTERM.
+    kill -TERM "$pid"
+    status=0
+    wait "$pid" || status=$?
+    pid=
+    echo wifi_exit=$status
+    test "$status" = 1 || fail "lkl-wifi exit $status after TERM"
+    scan interrupted
+else
+    echo q >&3
+    while alive "$pid"; do scan; pause; done
+    wait "$pid" || fail "lkl-wifi exit $?"
+    pid=
+    scan
+fi
 test "$events" = "$expected" || fail "missing pump shutdown"
 exec 3>&-
 trap - EXIT
@@ -851,7 +867,12 @@ def _wifi_records(phase, records):
 
 def _wifi_log(log, mode):
     _wifi_privacy(log)
-    assert "lkl-wifi: FAIL" not in log and "lkl-wifi: interrupted" not in log, log
+    assert "lkl-wifi: FAIL" not in log, log
+    if mode == "interrupt":
+        assert log.splitlines().count("lkl-wifi: interrupted") == 1, log
+        assert "map=empty" not in log, log
+    else:
+        assert "lkl-wifi: interrupted" not in log, log
     generations = [
         int(n) for n in re.findall(r"^lkl-wifi: up generation=(\d+)$", log, re.MULTILINE)
     ]
@@ -888,7 +909,8 @@ def _wifi_log(log, mode):
             r"tcp=[1-9]\d* reply=[1-9]\d*",
             session,
         ), session
-    assert "lkl-wifi: map=empty halted=1" in log, log
+    if mode != "interrupt":
+        assert "lkl-wifi: map=empty halted=1" in log, log
 
 
 def _wifi_traffic(boot, tmp_path, disk, mode):
@@ -910,7 +932,7 @@ def _wifi_traffic(boot, tmp_path, disk, mode):
     phases = ["live"]
     if mode == "reconnect":
         phases.extend(["gtk", "ptk"])
-    if mode != "dhcp":
+    if mode in ("kill", "reconnect"):
         phases.extend(["down", "fresh"])
     generation = (0, 0)
     for phase in [*phases, "finished"]:
@@ -929,12 +951,14 @@ def _wifi_traffic(boot, tmp_path, disk, mode):
             type_confirmed(m, "go\n")
     expect_screen(m, r"linux: /bin/sh exit=0 ", 60)
     result = run(m, "linux /bin/cat /tmp/result")
-    for number in {"dhcp": [1], "kill": [2], "reconnect": [1, 2, 3]}[mode]:
+    for number in {"dhcp": [1], "interrupt": [1], "kill": [2], "reconnect": [1, 2, 3]}[mode]:
         digest = hashlib.sha256()
         for index in range(2048):
             digest.update(hashlib.sha256(struct.pack(">III", seed, number, index)).digest())
         assert f"{digest.hexdigest()}  /tmp/body{number}" in result.splitlines(), result
     _wifi_log(run(m, "linux /bin/cat /tmp/first.log"), mode)
+    if mode == "interrupt":
+        assert "wifi_exit=1" in result.splitlines(), result
     if mode == "kill":
         assert "wifi_exit=137" in result.splitlines(), result
         _wifi_log(run(m, "linux /bin/cat /tmp/second.log"), "dhcp")
@@ -944,6 +968,11 @@ def _wifi_traffic(boot, tmp_path, disk, mode):
 def test_wifi_dhcp(boot, tmp_path, lkl_disk):
     """Prove that a Lumen wget, DHCP and both packet captures cross the masked TAP."""
     _wifi_traffic(boot, tmp_path, lkl_disk, "dhcp")
+
+
+def test_wifi_interrupt(boot, tmp_path, lkl_disk):
+    """SIGTERM after a live transfer interrupts once, exits 1 and releases TAP."""
+    _wifi_traffic(boot, tmp_path, lkl_disk, "interrupt")
 
 
 def test_wifi_reconnect(boot, tmp_path, lkl_disk):

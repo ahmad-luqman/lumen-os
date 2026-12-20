@@ -930,9 +930,16 @@ to start the shared TAP pump with payload seed 42. On serial, check
 192.0.2.2/24 lease. Fetch a payload with
 `linux /bin/busybox wget -O /tmp/body http://192.0.2.1:8080/payload?pass=1`.
 Type `q` and Enter on the VT running `lkl-wifi` to detach. Any other
-line in DHCP mode ends the run with an error. Run
+line in DHCP mode ends the run with an error. The first failure prints
+`lkl-wifi: FAIL <step> (<reason>)`. Ctrl-C or SIGTERM during a run prints
+`lkl-wifi: interrupted` and exits 1. Simulated kernel warnings start with
+`lkl-wifi: kernel`. Sensitive, oversized or incomplete warnings show
+`<N> withheld` in place of the message, where N is the priority if known.
+In reconnect mode, `lkl-wifi: busy` means the prior request is still pending.
+
+Run
 `uv run --frozen pytest tests/scenarios/test_lkl.py -k 'wifi or positional'`
-for digest, rekey, link loss, SIGKILL and BAR fallback checks. Repeated
+for digest, rekey, link loss, SIGTERM, SIGKILL and BAR fallback checks. Repeated
 host stalls can exhaust the fixture's 32 EAPOL attempts.
 
 ### Rebuilding LKL

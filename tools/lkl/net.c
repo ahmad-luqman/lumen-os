@@ -383,7 +383,7 @@ static void report(struct pump *p)
 		failure(p, "drop report", -errno);
 		return;
 	}
-	for (int i = TAP; i <= PACKET; i++) {
+	for (int i = TAP; i < END_COUNT; i++) {
 		fprintf(out, "lkl-net: drops from=%s", i == TAP ? "tap" : "igb");
 		for (int j = 0; j < REASONS; j++)
 			fprintf(out, " %s=%llu", reasons[j], (unsigned long long)p->workers[i].drops[j]);
@@ -843,7 +843,7 @@ static int check_run(enum scenario scenario, int inject)
 			"truncated=0 control=0 missing_aux=0 bad_aux=0\n"
 			"lkl-net: drops from=igb short=1 oversize=1 vlan=5 eapol=1 outgoing=1 "
 			"truncated=1 control=1 missing_aux=1 bad_aux=6\n"));
-	for (int i = TAP; i <= PACKET; i++) {
+	for (int i = TAP; i < END_COUNT; i++) {
 		struct stream *s = &t.stream[i];
 		uint64_t *drops = p.workers[i].drops;
 		if (scenario == FRAMES) {
@@ -1087,6 +1087,6 @@ int main(int argc, char **argv)
 		if (valid_bdf(bdf))
 			return run_pump(&pump, bdf, noiommu) != 0;
 	}
-	fprintf(stderr, "usage: lkl-net [--positional] -n [noiommu0@]BDF | --selftest\n");
+	fprintf(stderr, "usage: lkl-net [--positional] -n [noiommu0@]BDF | --selftest | --fail-pread | --fail-pwrite\n");
 	return 1;
 }
