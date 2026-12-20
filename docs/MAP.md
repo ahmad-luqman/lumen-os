@@ -3340,7 +3340,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   Only the hwsim boot in `wifi.c` changes mac80211's beacon and probe settings.
   The release bundles pinned supplicant and libnl sources, separate archives
   and a wrapped partial link. `test_lkl_wifi_config` checks the staged kernel
-  config and symbols. Host fixtures check the fragment and symbol rules
+  config and symbols in the LKL workflow, where the release is staged (the
+  PR feature gate counts only the release-independent tests). Host fixtures check the fragment and symbol rules
   offline. The Wi-Fi scenarios in `tests/scenarios/test_lkl.py` check
   association, leases, rekey and reuse. They require a stable link through
   transfers and both rekeys, then a fresh TAP generation after deliberate

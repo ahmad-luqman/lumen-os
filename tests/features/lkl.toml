@@ -65,7 +65,6 @@ milestone = "M12"
 tests = [
     "harness:test_lkl_lock::test_lkl_lock_fields",
     "harness:test_lkl_lock::test_lkl_wifi_fragment",
-    "harness:test_lkl_lock::test_lkl_wifi_config",
     "harness:test_lkl_lock::test_lkl_required_harness",
     "harness:test_lkl_lock::test_wifi_bundle_rejects_empty_binary[*]",
     "harness:test_lkl_lock::test_lkl_wifi_config_checks_symbols[*]",
