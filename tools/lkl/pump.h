@@ -29,7 +29,7 @@
 #include <lkl_host.h>
 
 enum { RAM_MIB = 128, QUEUES = 3, FEATURE_WORDS = 2 };
-enum end { TAP, PACKET };
+enum end { TAP, PACKET, END_COUNT };
 enum reason { SHORT, OVERSIZE, VLAN, EAPOL, OUTGOING, TRUNCATED, CONTROL,
 	      NO_AUX, BAD_AUX, REASONS };
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -60,14 +60,16 @@ struct worker {
 };
 
 struct pump {
+	const char *name;
 	struct nic nic;
 	struct ifreq tap;
-	int fd[2], stop_fd[2];
+	/* Host for TAP and scripted fds, LKL for PACKET. -1 means absent. */
+	int fd[END_COUNT], stop_fd[END_COUNT];
 	atomic_bool stop, failed;
 	pthread_t coordinator;
-	struct worker workers[2];
+	struct worker workers[END_COUNT];
 	struct script *test;
-	void (*fatal)(void);
+	int (*fatal)(const char *name, const char *step, const char *reason);
 	bool (*cancel)(void);
 };
 
@@ -84,6 +86,7 @@ struct stream {
 };
 
 struct script {
+	lkl_long_t (*lkl_poll)(struct lkl_pollfd *, int, int);
 	int (*io)(struct worker *, enum end, bool, struct frame *, int, int);
 	void (*poll)(struct worker *, enum end, int, short, int, short);
 	int (*ethtool)(struct script *, void *);
@@ -100,7 +103,6 @@ struct script {
 	atomic_bool mismatch;
 };
 
-enum { TEST_NETLINK_FD = -2 };
 struct feature_count {
 	uint32_t cmd, reserved;
 	uint64_t mask;
@@ -121,6 +123,13 @@ struct set_features {
 
 
 extern const char *const aggregation[5];
+void pump_init(struct pump *, const char *name);
+int wait_signals(const sigset_t *);
+int signal_eventfd(int fd, uint64_t value, bool host_fd);
+int write_value(const char *path, const char *value);
+int nic_identity(int fd, const char *name, int *index, uint8_t *mac);
+/* Caller owns the returned LKL fd. Failure returns negative errno. */
+int packet_socket(int index, bool auxdata);
 int failure(struct pump *, const char *, int);
 int host(int);
 int wait_fd(struct pump *, enum end, int, short, int, struct worker *);
@@ -134,7 +143,7 @@ int configure(struct pump *, int);
 int bind_packet(struct pump *);
 int open_tap(struct pump *);
 int wait_tap(struct pump *);
-void join_thread(pthread_t);
+void *join_thread(struct pump *, pthread_t);
 int start_workers(struct pump *);
 int join_workers(struct pump *, int);
 void cleanup_fds(struct pump *);

@@ -1,19 +1,44 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Lumen owns Ethernet and IP. LKL owns the PCI driver and one packet socket.
+/* Lumen owns Ethernet and IP. LKL owns the igb or hwsim NIC and a packet socket.
  * The two fd spaces are independent, even when the numbers happen to match.
  */
 #define _GNU_SOURCE
 #include "pump.h"
-extern void lkl_vfio_test_fail_poll(void);
 const char *const aggregation[5] = {
 	"rx-gro", "rx-gro-hw", "rx-lro", "rx-gro-list", "rx-udp-gro-forwarding"
 };
+
+void pump_init(struct pump *p, const char *name)
+{
+	*p = (struct pump){ .name = name };
+	for (int i = 0; i < END_COUNT; i++)
+		p->fd[i] = p->stop_fd[i] = -1;
+}
+
+static bool host_side(const struct pump *p, enum end end)
+{
+	return end == TAP || p->test;
+}
+
+int wait_signals(const sigset_t *set)
+{
+	int sig, err;
+	do {
+		err = sigwait(set, &sig);
+	} while (err == EINTR);
+	return err;
+}
+
 int failure(struct pump *p, const char *op, int err)
 {
+	p->failed = true;
+	if (p->fatal) {
+		const char *reason = strerrorname_np(err < 0 ? -err : err);
+		return p->fatal(p->name, op, reason ? reason : "I/O error");
+	}
 	FILE *out = p->test ? p->test->errors : stderr;
 	if (out)
-		fprintf(out, "%s: FAIL %s (%d)\n", p->fatal ? "lkl-wifi" : "lkl-net", op, err);
-	p->failed = true;
+		fprintf(out, "%s: FAIL %s (%d)\n", p->name, op, err);
 	return -1;
 }
 
@@ -21,31 +46,6 @@ int failure(struct pump *p, const char *op, int err)
 int host(int result)
 {
 	return result < 0 ? -errno : result;
-}
-
-
-/* The carrier wait has no data fd. Release the MSI thread while the
- * link is still down, before the watchdog can report it up.
- */
-static lkl_long_t scripted_lkl_poll(struct lkl_pollfd *fds, int count, int timeout)
-{
-	if (count != 2 || timeout <= 0)
-		return -EINVAL;
-	if (fds[0].fd == -1) {
-		lkl_vfio_test_fail_poll();
-		return 0;
-	}
-	if (fds[0].fd == TEST_NETLINK_FD) {
-		fds[0].revents = POLLERR;
-		return 1;
-	}
-	struct pollfd host_fds[] = {
-		{fds[0].fd, fds[0].events, 0}, {fds[1].fd, fds[1].events, 0}
-	};
-	int n = host(poll(host_fds, count, timeout));
-	fds[0].revents = host_fds[0].revents;
-	fds[1].revents = host_fds[1].revents;
-	return n;
 }
 
 int wait_fd(struct pump *p, enum end end, int fd, short events, int timeout,
@@ -73,7 +73,7 @@ int wait_fd(struct pump *p, enum end end, int fd, short events, int timeout,
 		} else {
 			struct lkl_pollfd fds[] = { {fd, events, 0}, {stop, LKL_POLLIN, 0} };
 			lkl_long_t (*poll_fn)(struct lkl_pollfd *, int, int) =
-				p->test ? scripted_lkl_poll : lkl_sys_poll;
+				p->test ? p->test->lkl_poll : lkl_sys_poll;
 			if (p->test && worker) {
 				p->test->stream[worker->input].lkl_polls++;
 				p->test->poll(worker, end, fds[0].fd, fds[0].events,
@@ -113,31 +113,34 @@ int wait_fd(struct pump *p, enum end end, int fd, short events, int timeout,
 	}
 }
 
+int signal_eventfd(int fd, uint64_t value, bool host_fd)
+{
+	int n;
+	do {
+		n = host_fd ? host(write(fd, &value, sizeof(value))) :
+			      lkl_sys_write(fd, (char *)&value, sizeof(value));
+	} while (n == -EINTR);
+	return n == sizeof(value) ? 0 : (n < 0 ? n : -EIO);
+}
+
 void stop_workers(struct pump *p)
 {
-	uint64_t one = 1;
 	p->stop = true;
-	for (int end = TAP; end <= PACKET; end++) {
-		int fd = p->stop_fd[end], n;
-		do {
-			if (p->test && p->test->scenario == STOP_FAIL)
-				n = p->test->inject ? -EAGAIN : -ENOMEM;
-			else if (end == TAP || p->test)
-				n = host(write(fd, &one, sizeof(one)));
-			else
-				n = lkl_sys_write(fd, (char *)&one, sizeof(one));
-		} while (n == -EINTR);
-		if (n != sizeof(one))
-			failure(p, "stop eventfd", n);
+	for (int end = TAP; end < END_COUNT; end++) {
+		int err;
+		if (p->test && p->test->scenario == STOP_FAIL)
+			err = p->test->inject ? -EAGAIN : -ENOMEM;
+		else
+			err = signal_eventfd(p->stop_fd[end], 1, host_side(p, end));
+		if (err)
+			failure(p, "stop eventfd", err);
 	}
 }
 
 void request_stop(struct pump *p, int sig)
 {
-	if (p->fatal) {
-		p->fatal();
-		return;
-	}
+	if (p->fatal)
+		return; /* failure already woke the owner. */
 	if (!p->stop) {
 		int err = pthread_kill(p->coordinator, sig);
 		if (err && !p->stop) {
@@ -166,42 +169,46 @@ int read_value(const char *path, char *buf, size_t size)
 	return err;
 }
 
+static int verify_value(const char *expected, const char *actual)
+{
+	return strcmp(expected, actual) ? -EIO : 0;
+}
+
+int write_value(const char *path, const char *value)
+{
+	char buf[32];
+	int fd = lkl_sys_open(path, LKL_O_WRONLY, 0);
+	if (fd < 0)
+		return fd;
+	int len = strlen(value);
+	int n = lkl_sys_write(fd, value, len);
+	int err = lkl_sys_close(fd);
+	if (n != len)
+		return n < 0 ? n : -EIO;
+	if (!err)
+		err = read_value(path, buf, sizeof(buf));
+	return err ? err : verify_value(value, buf);
+}
+
 static int disable_ipv6(struct pump *p)
 {
-	char path[96], value[8];
-	int fd, n, err;
-
-	if (p->test) {
-		strcpy(value, p->test->scenario == IPV6_FAIL ? "0" : "1");
-	} else {
-		/* Only a missing protocol family excuses a missing sysctl. */
-		fd = lkl_sys_socket(LKL_AF_INET6, LKL_SOCK_DGRAM, 0);
-		if (fd == -EAFNOSUPPORT)
-			return 0;
-		if (fd < 0)
-			return fd;
-		err = lkl_sys_close(fd);
-		if (err)
-			return err;
-		err = lkl_mount_fs("proc");
-		if (err < 0)
-			return err;
-		snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s/disable_ipv6",
-			 p->nic.name);
-		fd = lkl_sys_open(path, LKL_O_WRONLY, 0);
-		if (fd < 0)
-			return fd;
-		n = lkl_sys_write(fd, "1\n", 2);
-		err = lkl_sys_close(fd);
-		if (n != 2)
-			return n < 0 ? n : -EIO;
-		if (err)
-			return err;
-		err = read_value(path, value, sizeof(value));
-		if (err)
-			return err;
-	}
-	return strcmp(value, "1") ? -EIO : 0;
+	if (p->test)
+		return verify_value("1", p->test->scenario == IPV6_FAIL ? "0" : "1");
+	/* Only a missing protocol family excuses a missing sysctl. */
+	int fd = lkl_sys_socket(LKL_AF_INET6, LKL_SOCK_DGRAM, 0);
+	if (fd == -EAFNOSUPPORT)
+		return 0;
+	if (fd < 0)
+		return fd;
+	int err = lkl_sys_close(fd);
+	if (err)
+		return err;
+	err = lkl_mount_fs("proc");
+	if (err < 0)
+		return err;
+	char path[96];
+	snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s/disable_ipv6", p->nic.name);
+	return write_value(path, "1");
 }
 
 /* One datagram. Return 1 for more, zero for a complete dump or -errno. */
@@ -384,6 +391,20 @@ int features(struct pump *p, int fd, bool verify)
 	return ethtool(p, fd, &set);
 }
 
+int nic_identity(int fd, const char *name, int *index, uint8_t *mac)
+{
+	struct lkl_ifreq ifr = {0};
+	strcpy(ifr.lkl_ifr_name, name);
+	int err = lkl_sys_ioctl(fd, LKL_SIOCGIFINDEX, (lkl_ulong_t)&ifr);
+	if (err)
+		return err;
+	*index = ifr.lkl_ifr_ifindex;
+	err = lkl_sys_ioctl(fd, LKL_SIOCGIFHWADDR, (lkl_ulong_t)&ifr);
+	if (!err)
+		memcpy(mac, ifr.lkl_ifr_hwaddr.sa_data, ETH_ALEN);
+	return err;
+}
+
 int configure(struct pump *p, int fd)
 {
 	struct nic *nic = &p->nic;
@@ -391,17 +412,10 @@ int configure(struct pump *p, int fd)
 	int err;
 
 	if (!p->test) {
+		err = nic_identity(fd, nic->name, &nic->index, nic->mac);
+		if (err)
+			return err;
 		strcpy(ifr.lkl_ifr_name, nic->name);
-		err = lkl_sys_ioctl(fd, LKL_SIOCGIFINDEX, (lkl_ulong_t)&ifr);
-		if (err)
-			return err;
-		if (nic->index && nic->index != ifr.lkl_ifr_ifindex)
-			return -ENODEV;
-		nic->index = ifr.lkl_ifr_ifindex;
-		err = lkl_sys_ioctl(fd, LKL_SIOCGIFHWADDR, (lkl_ulong_t)&ifr);
-		if (err)
-			return err;
-		memcpy(nic->mac, ifr.lkl_ifr_hwaddr.sa_data, ETH_ALEN);
 	}
 	err = features(p, fd, false);
 	if (!err)
@@ -415,22 +429,35 @@ int configure(struct pump *p, int fd)
 	return lkl_sys_ioctl(fd, LKL_SIOCSIFFLAGS, (lkl_ulong_t)&ifr);
 }
 
-int bind_packet(struct pump *p)
+int packet_socket(int index, bool auxdata)
 {
 	struct sockaddr_ll addr = {
 		.sll_family = LKL_AF_PACKET,
 		.sll_protocol = htons(ETH_P_ALL),
-		.sll_ifindex = p->nic.index,
+		.sll_ifindex = index,
 	};
-	int one = 1, err;
+	int one = 1, err = 0;
 	int fd = lkl_sys_socket(LKL_AF_PACKET, LKL_SOCK_RAW | LKL_O_NONBLOCK, 0);
 	if (fd < 0)
 		return fd;
-	p->fd[PACKET] = fd;
-	err = lkl_sys_setsockopt(fd, SOL_PACKET, PACKET_AUXDATA, (char *)&one, sizeof(one));
-	if (err)
+	if (auxdata)
+		err = lkl_sys_setsockopt(fd, SOL_PACKET, PACKET_AUXDATA, (char *)&one, sizeof(one));
+	if (!err)
+		err = lkl_sys_bind(fd, (struct lkl_sockaddr *)&addr, sizeof(addr));
+	if (err) {
+		(void)lkl_sys_close(fd); /* Preserve the setup error. */
 		return err;
-	return lkl_sys_bind(fd, (struct lkl_sockaddr *)&addr, sizeof(addr));
+	}
+	return fd;
+}
+
+int bind_packet(struct pump *p)
+{
+	int fd = packet_socket(p->nic.index, true);
+	if (fd < 0)
+		return fd;
+	p->fd[PACKET] = fd;
+	return 0;
 }
 
 int open_tap(struct pump *p)
@@ -471,6 +498,8 @@ int wait_tap(struct pump *p)
 			err = host(ioctl(fd, SIOCGIFFLAGS, &req));
 			if (err)
 				break;
+			if (!(req.ifr_flags & IFF_UP))
+				poll(NULL, 0, 1); /* POLLOUT can race administrative down. */
 		}
 	} while (!(req.ifr_flags & IFF_UP));
 	if (p->test)
@@ -595,14 +624,16 @@ static void *forward(void *arg)
 	return NULL;
 }
 
-void join_thread(pthread_t thread)
+void *join_thread(struct pump *p, pthread_t thread)
 {
-	int err = pthread_join(thread, NULL);
+	void *result;
+	int err = pthread_join(thread, &result);
 	if (err) {
 		/* A worker could still be inside LKL or referencing the stack. */
-		fprintf(stderr, "lkl-net: FAIL pthread_join (%d)\n", err);
+		failure(p, "pthread_join", err);
 		_Exit(1);
 	}
+	return result;
 }
 
 int start_workers(struct pump *p)
@@ -626,7 +657,7 @@ int start_workers(struct pump *p)
 int join_workers(struct pump *p, int started)
 {
 	for (int i = 0; i < started; i++) {
-		join_thread(p->workers[i].thread);
+		join_thread(p, p->workers[i].thread);
 		if (p->test)
 			p->test->joined++;
 	}
@@ -637,7 +668,7 @@ void cleanup_fds(struct pump *p)
 {
 	for (int end = TAP; end <= PACKET; end++) {
 		if (p->fd[end] >= 0) {
-			int err = end == TAP || p->test ? host(close(p->fd[end])) :
+			int err = host_side(p, end) ? host(close(p->fd[end])) :
 				  lkl_sys_close(p->fd[end]);
 			if (err)
 				failure(p, "close data fd", err);
@@ -653,7 +684,7 @@ void cleanup_fds(struct pump *p)
 			    n != sizeof(value) || value != 1)
 				p->test->mismatch = true;
 		}
-		int err = end == TAP || p->test ? host(close(fd)) : lkl_sys_close(fd);
+		int err = host_side(p, end) ? host(close(fd)) : lkl_sys_close(fd);
 		if (err)
 			failure(p, "close stop fd", err);
 		p->stop_fd[end] = -1;

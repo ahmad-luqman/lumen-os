@@ -21,6 +21,23 @@ pub(crate) struct TapDevice {
     mask_mac: bool,
     pub head: KernelPollHead,
 }
+
+fn masks_mac(exe: Option<&[u8]>) -> bool {
+    exe.is_some_and(|path| path.rsplit(|&b| b == b'/').next() == Some(b"lkl-wifi"))
+}
+
+impl TapDevice {
+    fn reuse(&mut self, mac: Mac, mask_mac: bool, head: KernelPollHead) {
+        self.queues.link(Some(mac));
+        self.mask_mac = mask_mac;
+        self.head = head;
+    }
+
+    fn reported_mac(&self) -> ReportedMac {
+        ReportedMac { bytes: self.queues.info().mac, masked: self.mask_mac }
+    }
+}
+
 impl EthDevice {
     pub(crate) fn virtio(&mut self) -> Option<&mut VirtioNet> {
         if let Self::Virtio(dev) = self { Some(dev) } else { None }
@@ -144,9 +161,7 @@ pub(crate) fn cancel(file: &File) {
 pub(crate) fn commit(file: &File, new: Option<Tap>, mac: Mac, seed: u64) -> Result<(), u32> {
     // Snapshot the attaching executable before taking the stack lock.
     // The MAC survives last close, so its display policy lives on the device.
-    let mask_mac = crate::linux::process::current_process()
-        .exe_path()
-        .is_some_and(|path| path.rsplit(|&b| b == b'/').next() == Some(b"lkl-wifi"));
+    let mask_mac = masks_mac(crate::linux::process::current_process().exe_path().as_deref());
     let net = boot()?;
     let state = {
         let mut inner = net.lock();
@@ -160,9 +175,7 @@ pub(crate) fn commit(file: &File, new: Option<Tap>, mac: Mac, seed: u64) -> Resu
             inner.eth = attach_eth_config(&mut inner.stack, device, config, now(), seed).map_err(|_| errno::ENOBUFS)?;
         } else {
             let Some(EthDevice::Tap(d)) = inner.stack.device_mut() else { return Err(errno::EBUSY) };
-            d.queues.link(Some(mac));
-            d.mask_mac = mask_mac;
-            d.head = file.head.clone();
+            d.reuse(mac, mask_mac, file.head.clone());
             inner.restart(seed);
         }
         inner.generation += 1;
@@ -240,10 +253,26 @@ pub(crate) fn link(file: &File, mac: Option<Mac>) -> Result<(), u32> {
     Ok(())
 }
 
+struct ReportedMac {
+    bytes: [u8; 6],
+    masked: bool,
+}
+
+impl fmt::Display for ReportedMac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.bytes;
+        if self.masked {
+            write!(f, "{a:02x}:{b:02x}:{c:02x}:**:**:{g:02x}")
+        } else {
+            write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+        }
+    }
+}
+
 pub(super) struct Snapshot {
     generation: u64,
     address_generation: u64,
-    mac: Option<([u8; 6], bool)>,
+    mac: Option<ReportedMac>,
     counts: Counters,
     depths: (usize, usize),
     pub(super) bad: u64,
@@ -255,7 +284,7 @@ impl Snapshot {
     pub(super) fn get(inner: &NetInner) -> Self {
         let stack = &inner.stack;
         let (mac, counts, depths) = match stack.device() {
-            Some(EthDevice::Tap(d)) => (Some((d.queues.info().mac, d.mask_mac)), d.queues.counters, d.queues.depths()),
+            Some(EthDevice::Tap(d)) => (Some(d.reported_mac()), d.queues.counters, d.queues.depths()),
             _ => (None, Counters::default(), (0, 0)),
         };
         Self {
@@ -287,12 +316,8 @@ impl fmt::Display for Snapshot {
             self.address_generation,
             if up { "up" } else { "down" }
         )?;
-        if let Some(([a, b, c, d, e, g], masked)) = self.mac {
-            if masked {
-                write!(f, "{a:02x}:{b:02x}:{c:02x}:**:**:{g:02x}")?;
-            } else {
-                write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")?;
-            }
+        if let Some(mac) = &self.mac {
+            write!(f, "{mac}")?;
         } else {
             write!(f, "none")?;
         }
@@ -335,3 +360,25 @@ pub(crate) fn report(out: &mut impl fmt::Write) -> fmt::Result {
     }
     Ok(())
 }
+
+crate::ktest!(
+    fn tap_mask_follows_reattach() {
+        use crate::{kassert, kassert_eq};
+        kassert!(masks_mac(Some(b"lkl-wifi")));
+        kassert!(!masks_mac(Some(b"xlkl-wifi")));
+        kassert!(!masks_mac(None));
+        let mac = Mac::new([2, 10, 11, 12, 13, 14]).map_err(|_| "mac")?;
+        let queues = Tap::new(mac).map_err(|_| "queues")?;
+        let mut device = TapDevice { queues, mask_mac: false, head: KernelPollHead::new() };
+        for (exe, expected) in
+            [(b"/opt/lkl/lkl-wifi".as_slice(), "02:0a:0b:**:**:0e"), (b"lkl-net".as_slice(), "02:0a:0b:0c:0d:0e")]
+        {
+            device.queues.link(None);
+            device.reuse(mac, masks_mac(Some(exe)), KernelPollHead::new());
+            kassert_eq!(alloc::format!("{}", device.reported_mac()), expected);
+            device.queues.link(None);
+            kassert_eq!(alloc::format!("{}", device.reported_mac()), expected);
+        }
+        Ok(())
+    }
+);

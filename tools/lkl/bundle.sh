@@ -5,27 +5,31 @@ tools=$(cd "$(dirname "$0")" && pwd)
 out=$2
 root=$1
 mkdir -p "$root/source/tools/lkl"
-cp "$tools"/{build.sh,bundle.sh,relink.sh,config.fragment,lock.py,kunit.c,net.c,pump.c,pump.h} \
-   "$tools"/{wifi.c,wifi.h,wifi-ap.c,wifi-shim.c,wifi-wpa.c,wpa.config,wpa.patch,0001-*.patch,GPL-2.0} \
-   "$root/source/tools/lkl/"
 cp "$tools/relink.sh" "$root/relink/"
 cp "$tools/GPL-2.0" "$root/"
 # Keep the asset digest out of its own archive.
 python3 "$tools/lock.py" inputs > "$root/source/tools/lkl.lock"
-python3 - "$root" "$out" <<'PY'
+python3 -B - "$root" "$out" "$tools" <<'PY'
 import gzip
 import hashlib
 import re
+import shutil
 import sys
 import tarfile
 import tomllib
 from pathlib import Path
 
-root, out = map(Path, sys.argv[1:])
+root, out, tools = map(Path, sys.argv[1:])
+sys.path.insert(0, str(tools))
+from lock import BINS, FILES
+
 src = root / "source"
+for name in (*FILES.values(), "GPL-2.0"):
+    shutil.copyfile(tools / name, src / "tools/lkl" / name)
 inputs = tomllib.loads((src / "tools/lkl.lock").read_text())["inputs"]
-for test in ("boot", "disk", "disk-vfio-pci", "kunit", "net", "wifi"):
-    for name in (f"bin/lkl-{test}", f"relink/{test}-in.o"):
+for binary in BINS:
+    test = binary.removeprefix("lkl-")
+    for name in (f"bin/{binary}", f"relink/{test}-in.o"):
         if not (root / name).stat().st_size:
             sys.exit(f"empty {name}")
 for name in ("relink/liblkl.a", "relink/tests-common-in.o", "source/kernel.config",

@@ -27,11 +27,7 @@ static int scripted_ethtool(struct script *, void *);
 static void *coordinate(void *arg)
 {
 	struct pump *p = arg;
-	int sig, err;
-
-	do {
-		err = sigwait(&signals, &sig);
-	} while (err == EINTR);
+	int err = wait_signals(&signals);
 	if (err)
 		failure(p, "sigwait", err);
 	stop_workers(p);
@@ -437,7 +433,6 @@ static int run_pump(struct pump *p, const char *bdf, bool noiommu)
 	const char *operation;
 	int joined = 0, err;
 
-	p->fd[TAP] = p->fd[PACKET] = p->stop_fd[TAP] = p->stop_fd[PACKET] = -1;
 	err = t ? record(t, 'I', INIT_FAIL) : lkl_init(&lkl_host_ops);
 	if (err)
 		return failure(p, "init", err);
@@ -482,7 +477,7 @@ static int run_pump(struct pump *p, const char *bdf, bool noiommu)
 		request_stop(p, SIGTERM);
 	else
 		joined = join_workers(p, start_workers(p));
-	join_thread(p->coordinator);
+	join_thread(p, p->coordinator);
 	/* /proc/lumen/passthrough shows vectors and bound, but no per-entry
 	 * index-to-IRQ bindings. Check all three before closing either endpoint.
 	 */
@@ -544,6 +539,32 @@ cleanup:
 	if (joined == 2 && !p->failed)
 		report(p);
 	return p->failed || joined != 2;
+}
+
+enum { TEST_NETLINK_FD = -2 };
+
+/* The carrier wait has no data fd. Release the MSI thread while the
+ * link is still down, before the watchdog can report it up.
+ */
+static lkl_long_t scripted_lkl_poll(struct lkl_pollfd *fds, int count, int timeout)
+{
+	if (count != 2 || timeout <= 0)
+		return -EINVAL;
+	if (fds[0].fd == -1) {
+		lkl_vfio_test_fail_poll();
+		return 0;
+	}
+	if (fds[0].fd == TEST_NETLINK_FD) {
+		fds[0].revents = POLLERR;
+		return 1;
+	}
+	struct pollfd host_fds[] = {
+		{fds[0].fd, fds[0].events, 0}, {fds[1].fd, fds[1].events, 0}
+	};
+	int n = host(poll(host_fds, count, timeout));
+	fds[0].revents = host_fds[0].revents;
+	fds[1].revents = host_fds[1].revents;
+	return n;
 }
 
 /* --selftest. Spread the five aggregation bits across both words. */
@@ -660,6 +681,8 @@ static void boundary(struct worker *w)
 	struct stream *s = w->pump->test->stream;
 	if (!atomic_exchange(&s[w->input].ready, true) && s[1 - w->input].ready)
 		request_stop(w->pump, SIGINT);
+	else if (!w->pump->stop)
+		poll(NULL, 0, 1);
 }
 
 static void scripted_poll(struct worker *w, enum end end, int fd, short events,
@@ -729,7 +752,7 @@ static int scripted_io(struct worker *w, enum end end, bool sending,
 		if (!sending && t->scenario != READ_FAIL)
 			return sample_frame(f, input, MINIMUM);
 		while (!t->stream[1 - input].ready && !w->pump->stop)
-			sched_yield();
+			poll(NULL, 0, 1);
 		return t->scenario == SHORT_WRITE ? length - 1 : -EIO;
 	}
 	if (t->scenario == INTERRUPTED) {
@@ -761,8 +784,11 @@ static int scripted_io(struct worker *w, enum end end, bool sending,
 static int check_run(enum scenario scenario, int inject)
 {
 	struct script t = { .io = scripted_io, .poll = scripted_poll, .ethtool = scripted_ethtool,
-			    .scenario = scenario, .inject = inject };
-	struct pump p = { .test = &t, .nic.index = 2 };
+			    .lkl_poll = scripted_lkl_poll, .scenario = scenario, .inject = inject };
+	struct pump p;
+	pump_init(&p, "lkl-net");
+	p.test = &t;
+	p.nic.index = 2;
 	if (scenario == MSIX_ALLOC_FAIL || scenario == SAMPLE_FAIL) {
 		t.errors = fmemopen(t.report, sizeof(t.report), "w");
 		CHECK(t.errors);
@@ -971,8 +997,10 @@ static int check_dump_errors(void)
 			error, truncated, done, interrupted);
 		return 1;
 	}
-	struct script t = { .socket_error = ENOBUFS };
-	struct pump p = { .test = &t };
+	struct script t = { .socket_error = ENOBUFS, .lkl_poll = scripted_lkl_poll };
+	struct pump p;
+	pump_init(&p, "lkl-net");
+	p.test = &t;
 	int pending = wait_fd(&p, PACKET, TEST_NETLINK_FD, POLLIN, -1, NULL);
 	if (pending != -ENOBUFS || t.mismatch) {
 		fprintf(stderr, "lkl-net: pending netlink error=%d\n", pending);
@@ -1027,7 +1055,8 @@ static int valid_bdf(const char *bdf)
 
 int main(int argc, char **argv)
 {
-	struct pump pump = {0};
+	struct pump pump;
+	pump_init(&pump, "lkl-net");
 	const char *prefix = "noiommu0@";
 	setbuf(stdout, NULL);
 	sigemptyset(&signals);
@@ -1042,7 +1071,9 @@ int main(int argc, char **argv)
 		const char *op;
 		if (!lkl_vfio_test_bar(!strcmp(argv[1], "--fail-pwrite")) &&
 		    lkl_vfio_stop_error(&op) == EBADF)
-			printf("lkl-net: %s errno=%d ones=1 attempts=1 suppressed=4\n", op, EBADF);
+			printf("lkl-net: %s errno=%d ones=1 attempts=1 suppressed=4 latched=1\n", op, EBADF);
+		else
+			return failure(&pump, "BAR latch selftest", EIO);
 		return 1;
 	}
 	if (argc == 4 && !strcmp(argv[1], "--positional")) {

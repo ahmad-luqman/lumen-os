@@ -43,6 +43,7 @@ struct Claim {
     open: bool,
     releasing: bool,
     bound: usize,
+    /// Successful VFIO BAR mmaps since Group::open, including mappings later unmapped.
     user_maps: u64,
     shadow: Option<PhysFrame>,
 }
@@ -1414,6 +1415,27 @@ impl Group {
     }
 }
 
+crate::ktest!(
+    fn bar_maps_reset_on_reopen() {
+        use crate::kassert_eq;
+        let prior = CLAIMS.lock()[3].replace(report_claim(Release::Free));
+        let result = (|| {
+            let first = Group::open(3).map_err(|_| "open")?;
+            CLAIMS.lock()[3].as_mut().ok_or("claim")?.user_maps = 2;
+            kassert_eq!(Group::open(3).err(), Some(lumen_vfs::VfsError::Busy));
+            let maps = CLAIMS.lock()[3].ok_or("claim")?.user_maps;
+            kassert_eq!(maps, 2);
+            drop(first);
+            let _second = Group::open(3).map_err(|_| "reopen")?;
+            let maps = CLAIMS.lock()[3].ok_or("claim")?.user_maps;
+            kassert_eq!(maps, 0);
+            Ok(())
+        })();
+        CLAIMS.lock()[3] = prior;
+        result
+    }
+);
+
 impl Drop for Group {
     fn drop(&mut self) {
         CLAIMS.lock()[self.0].as_mut().unwrap().open = false;
@@ -1729,7 +1751,7 @@ impl Function for Reset<'_> {
 
 impl Device {
     pub(crate) fn record_bar_map(&self) {
-        CLAIMS.lock()[self.0.group].as_mut().unwrap().user_maps += 1;
+        CLAIMS.lock()[self.0.group].as_mut().expect("open device keeps its claim").user_maps += 1;
     }
 
     pub fn bars(&self) -> &[Option<Bar>; 6] {

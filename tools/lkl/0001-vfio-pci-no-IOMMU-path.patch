@@ -791,7 +791,7 @@ index 49deabd40..7558c5063 100644
 +	if (lkl_host_ops.thread_join(dev->int_thread)) {
 +		save_error("INTx thread join", errno);
 +		while (!dev->intx_done)
-+			sched_yield();
++			poll(NULL, 0, 1);
 +		return -1;
 +	}
 +	dev->int_thread = 0;
@@ -965,7 +965,7 @@ index 49deabd40..7558c5063 100644
 +			 * Keep the thread handle, vectors and device for retry.
 +			 */
 +			while (!dev->msi_done)
-+				sched_yield();
++				poll(NULL, 0, 1);
 +		} else {
 +			dev->msi_thread = 0;
 +			dev->msi_thread_running = 0;
@@ -1044,7 +1044,7 @@ index 49deabd40..7558c5063 100644
 +static int test_poll(struct pollfd *fds, nfds_t n, int timeout)
 +{
 +	while (!fail_poll)
-+		sched_yield();
++		poll(NULL, 0, 1);
 +	errno = EINVAL;
 +	return -1;
 +}
@@ -1126,7 +1126,7 @@ index 49deabd40..7558c5063 100644
 +{
 +	fail_poll = 1;
 +	while (!test_dev.msi_done)
-+		sched_yield();
++		poll(NULL, 0, 1);
 +}
 +
 +int lkl_vfio_test_stop(void)
@@ -1650,9 +1650,11 @@ index bf5b9b7a3..8e701e2d3 100644
 diff --git a/arch/lkl/include/asm/io.h b/arch/lkl/include/asm/io.h
 --- a/arch/lkl/include/asm/io.h
 +++ b/arch/lkl/include/asm/io.h
-@@ -1 +1,4 @@
-+/* Modified for Lumen, 2026-12-20: VFIO latches positional failures and
-+ * returns success with all-ones reads. Keep generic iomem warnings here.
+@@ -1 +1,6 @@
++/* Modified for Lumen, 2026-12-20. tools/lkl/lib/vfio_pci.c latches the
++ * first BAR pread or pwrite failure for the host. From that point reads
++ * return all ones and writes are dropped. Both report success, so the
++ * generic iomem warnings here never see these failures.
 + */
  #ifndef _ASM_LKL_IO_H
 diff --git a/drivers/net/wireless/virtual/mac80211_hwsim.c b/drivers/net/wireless/virtual/mac80211_hwsim.c

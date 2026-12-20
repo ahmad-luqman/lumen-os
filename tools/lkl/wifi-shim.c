@@ -66,7 +66,7 @@ static int reserve(int sock, int limit)
 		int err = fd < 0 ? errno : EMFILE;
 		if (fd >= 0)
 			close(fd);
-		lkl_sys_close(sock);
+		(void)lkl_sys_close(sock); /* Preserve the reservation error. */
 		return result(-err);
 	}
 	sockets[fd] = sock + 1;
@@ -132,21 +132,42 @@ int __wrap_ioctl(int fd, unsigned long op, ...)
 	return s < 0 ? ioctl(fd, op, arg) : result(lkl_sys_ioctl(s, op, (lkl_ulong_t)arg));
 }
 
+int __wrap_fdatasync(int fd)
+{
+	/* os_fdatasync uses a real host stream. Never sync a placeholder. */
+	return guest(fd) < 0 ? fdatasync(fd) : result(-EOPNOTSUPP);
+}
+
 int __wrap_fcntl(int fd, int op, ...)
 {
-	int arg = 0;
-	if (op == F_SETFL || op == F_SETFD || op == F_DUPFD || op == F_DUPFD_CLOEXEC) {
-		if ((op == F_DUPFD || op == F_DUPFD_CLOEXEC) && guest(fd) >= 0)
-			return result(-EOPNOTSUPP);
-		va_list ap;
-		va_start(ap, op);
-		arg = va_arg(ap, int);
-		va_end(ap);
-	} else if (op != F_GETFL && op != F_GETFD) {
-		return result(-EINVAL);
-	}
 	int s = guest(fd);
-	return s < 0 ? fcntl(fd, op, arg) : result(lkl_sys_fcntl(s, op, arg));
+	if (op == F_GETFL || op == F_GETFD)
+		return s < 0 ? fcntl(fd, op) : result(lkl_sys_fcntl(s, op, 0));
+	if (s >= 0) {
+		if (op == F_DUPFD || op == F_DUPFD_CLOEXEC)
+			return result(-EOPNOTSUPP);
+		if (op != F_SETFL && op != F_SETFD)
+			return result(-EINVAL);
+	}
+	if (op == F_GETOWN || op == F_GETSIG || op == F_GETLEASE ||
+	    op == F_GETPIPE_SZ || op == F_GET_SEALS)
+		return fcntl(fd, op);
+	va_list ap;
+	va_start(ap, op);
+	int ret;
+	switch (op) {
+	case F_SETFL: case F_SETFD: case F_DUPFD: case F_DUPFD_CLOEXEC:
+	case F_SETOWN: case F_SETSIG: case F_SETLEASE: case F_SETPIPE_SZ: case F_ADD_SEALS: {
+		int arg = va_arg(ap, int);
+		ret = s < 0 ? fcntl(fd, op, arg) : result(lkl_sys_fcntl(s, op, arg));
+		break;
+	}
+	default:
+		/* Remaining Linux commands pass a pointer or word on x86-64. */
+		ret = fcntl(fd, op, va_arg(ap, unsigned long));
+	}
+	va_end(ap);
+	return ret;
 }
 extern __typeof(__wrap_fcntl) __wrap_fcntl64 __attribute__((alias("__wrap_fcntl")));
 
@@ -270,8 +291,8 @@ static int lookup(struct ifreq *ifr, unsigned long op)
 	if (s < 0)
 		return result(s);
 	int ret = lkl_sys_ioctl(s, op, (lkl_ulong_t)ifr);
-	lkl_sys_close(s);
-	return result(ret);
+	int closed = lkl_sys_close(s);
+	return result(ret ? ret : closed);
 }
 
 unsigned int __wrap_if_nametoindex(const char *name)
@@ -304,7 +325,7 @@ int wifi_map_empty(void)
 }
 
 /* Before the supplicant starts, deliberately collide the two zero slots.
- * Exhaustion uses the same admission path with the first free slot excluded.
+ * A zero admission limit excludes even fd 0 and forces exhaustion.
  */
 int wifi_shim_test(void)
 {
@@ -324,7 +345,9 @@ int wifi_shim_test(void)
 		goto restore;
 	uint64_t n = 1;
 	struct pollfd set[] = { { -7, POLLIN, -1 }, { fd, POLLIN, -1 }, { saved, POLLIN, 0 } };
-	if (__wrap_read(fd, &n, 8) != -1 || errno != EAGAIN ||
+	if (__wrap_fcntl(-1, F_GETPIPE_SZ) != -1 || errno != EBADF ||
+	    __wrap_fdatasync(fd) != -1 || errno != EOPNOTSUPP ||
+	    __wrap_read(fd, &n, 8) != -1 || errno != EAGAIN ||
 	    __wrap_dup(fd) != -1 || errno != EOPNOTSUPP ||
 	    __wrap_fcntl64(fd, F_DUPFD_CLOEXEC, 0) != -1 || errno != EOPNOTSUPP ||
 	    __wrap_poll(set, 3, 0) != -1 || errno != EOPNOTSUPP ||

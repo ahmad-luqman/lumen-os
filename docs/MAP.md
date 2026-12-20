@@ -3325,10 +3325,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - For WF0 (#754), `tools/lkl/pump.c` and `pump.h` share packet setup, TAP
   readiness, frame checks, workers and teardown. `net.c` keeps igb discovery,
   MSI-X and post-close checks. Its `--positional` control exercises the VFIO
-  patch's BAR fallback and error latch. `kernel/src/vfs/vfio.rs` counts device
-  mappings for `user_maps` in `kernel/src/pci/passthrough.rs`.
+  patch's BAR fallback. The separate `--fail-pread` and `--fail-pwrite`
+  controls check the error latch. `kernel/src/vfs/vfio.rs` counts successful
+  BAR mappings since group open in `kernel/src/pci/passthrough.rs` (`user_maps`).
 - The sixth program, `lkl-wifi`, uses `tools/lkl/wifi.c` for hwsim, the event
-  queue and TAP lifetime. `wifi.h` defines the interface with `wifi-wpa.c`
+  queue, command acknowledgments, first failure and TAP lifetime.
+  `wifi.h` defines the interface with `wifi-wpa.c`
   (AP, station and one supplicant loop), `wifi-shim.c` (socket map and poll)
   and `wifi-ap.c` (DHCP, HTTP and packet captures). `kernel/src/net/stack/tap.rs`
   masks its MAC in both reports, including after detach.
@@ -3336,8 +3338,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   The patch disarms AP inactivity timers at station creation and association.
   Only the hwsim boot in `wifi.c` changes mac80211's beacon and probe settings.
   The release bundles pinned supplicant and libnl sources, separate archives
-  and a wrapped partial link. `test_lkl_wifi_config` checks the kernel config
-  and symbols. The Wi-Fi scenarios in `tests/scenarios/test_lkl.py` check
+  and a wrapped partial link. `test_lkl_wifi_config` checks the staged kernel
+  config and symbols. Host fixtures check the fragment and symbol rules
+  offline. The Wi-Fi scenarios in `tests/scenarios/test_lkl.py` check
   association, leases, rekey and reuse. They require a stable link through
   transfers and both rekeys, then a fresh TAP generation after deliberate
   loss or SIGKILL. `test_igb_positional_io` repeats the igb transfer with

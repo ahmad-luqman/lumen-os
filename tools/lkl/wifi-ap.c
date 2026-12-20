@@ -18,21 +18,11 @@ struct server {
 	uint8_t response[65536 + 128];
 };
 
-static struct server server;
+static struct server server = { .fd = { [0 ... SOCKETS-1] = -1 } };
 static struct pump *pump;
 static const struct radios *devices;
 static uint32_t seed;
 static int hold;
-
-static int sysctl(const char *name, const char *value)
-{
-	char buf[32];
-	int fd = lkl_sys_open(name, LKL_O_WRONLY, 0);
-	if (fd < 0)
-		return -1;
-	int n = lkl_sys_write(fd, value, 1);
-	return lkl_sys_close(fd) || n != 1 || read_value(name, buf, sizeof(buf)) || strcmp(value, buf);
-}
 
 int wifi_ap_init(const struct radios *r, uint32_t input, int kill_mode)
 {
@@ -40,8 +30,8 @@ int wifi_ap_init(const struct radios *r, uint32_t input, int kill_mode)
 	seed = input;
 	hold = kill_mode;
 	return lkl_mount_fs("proc") < 0 ||
-	       sysctl("/proc/sys/net/ipv4/ip_forward", "0") ||
-	       sysctl("/proc/sys/net/ipv4/conf/all/arp_ignore", "1") ||
+	       write_value("/proc/sys/net/ipv4/ip_forward", "0") ||
+	       write_value("/proc/sys/net/ipv4/conf/all/arp_ignore", "1") ||
 	       lkl_if_set_ipv4(r->ap_index, htonl(AP_ADDR), 24);
 }
 
@@ -58,8 +48,8 @@ static int bind_service(int type, int port)
 	    lkl_sys_bind(fd, (struct lkl_sockaddr *)&addr, sizeof(addr)) ||
 	    (type == SOCK_STREAM ? lkl_sys_listen(fd, 4) :
 	     lkl_sys_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, (char *)&one, sizeof(one)))) {
-		lkl_sys_close(fd);
-		return -1;
+		(void)lkl_sys_close(fd); /* Preserve the bind failure. */
+		return wifi_fail("AP", type == SOCK_STREAM ? "HTTP bind" : "DHCP bind");
 	}
 	return fd;
 }
@@ -96,10 +86,10 @@ static int dhcp(void)
 	 * acquire another lease. In particular rekey must preserve it.
 	 */
 	if (server.tcp)
-		return -1;
+		return wifi_fail("DHCP", "request after HTTP");
 	int type = dhcp_type(in, n);
 	if ((type != 1 && type != 3) || in[0] != 1)
-		return -1;
+		return wifi_fail("DHCP", "unexpected message");
 	memcpy(out+4, in+4, 4);
 	memcpy(out+10, in+10, 2);
 	memcpy(out+28, devices->mac, ETH_ALEN);
@@ -113,7 +103,7 @@ static int dhcp(void)
 	struct sockaddr_in dest = { .sin_family = AF_INET, .sin_port = htons(68),
 				    .sin_addr.s_addr = INADDR_BROADCAST };
 	n = lkl_sys_sendto(fd, out, sizeof(out), 0, (struct lkl_sockaddr *)&dest, sizeof(dest));
-	return n == sizeof(out) ? 0 : -1;
+	return n == sizeof(out) ? 0 : wifi_fail("DHCP", "send reply");
 }
 
 static int capture(int which)
@@ -168,7 +158,7 @@ static int read_request(void)
 	char version;
 	if (sscanf(s->request_line, "GET /payload?pass=%9u HTTP/1.%c", &pass, &version) != 2 ||
 	    (version != '0' && version != '1'))
-		return -1;
+		return wifi_fail("HTTP", "bad request");
 	static const char header[] = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
 	memcpy(s->response, header, sizeof(header)-1);
 	s->length = sizeof(header)-1;
@@ -207,17 +197,22 @@ static int send_response(void)
 int wifi_ap_start(struct pump *p)
 {
 	pump = p;
-	server = (struct server){ .fd = { -1,-1,-1,-1,-1 } };
-	struct server *s = &server;
-	s->fd[AP_CAPTURE] = wifi_packet(devices->ap_index);
-	s->fd[STA_CAPTURE] = wifi_packet(devices->sta_index);
-	s->fd[DHCP] = bind_service(SOCK_DGRAM, 67);
-	s->fd[HTTP] = bind_service(SOCK_STREAM, 8080);
-	for (int i = 0; i < CLIENT; i++)
-		if (s->fd[i] < 0) {
-			wifi_ap_close();
-			return -1;
+	server = (struct server){ .fd = { [0 ... SOCKETS-1] = -1 } };
+	for (int i = 0; i < CLIENT; i++) {
+		int fd;
+		switch (i) {
+		case DHCP: fd = bind_service(SOCK_DGRAM, 67); break;
+		case HTTP: fd = bind_service(SOCK_STREAM, 8080); break;
+		case AP_CAPTURE: fd = packet_socket(devices->ap_index, false); break;
+		default: fd = packet_socket(devices->sta_index, false); break;
 		}
+		if (fd < 0) {
+			failure(p, "AP socket", fd);
+			(void)wifi_ap_close(); /* Preserve the setup error. */
+			return fd;
+		}
+		server.fd[i] = fd;
+	}
 	return 0;
 }
 
@@ -239,20 +234,33 @@ static int serve(void)
 		if (n == -EINTR)
 			continue;
 		if (n < 0)
-			return n;
+			return failure(pump, "AP poll", n);
 		for (int i = 0; i < SOCKETS && !pump->stop; i++) {
 			if (!fds[i].revents)
 				continue;
 			if (!(fds[i].revents & fds[i].events))
-				return -1;
-			if (i == HTTP) {
+				return wifi_fail("AP", "unexpected poll events");
+			switch (i) {
+			case HTTP: {
 				int fd = lkl_sys_accept4(s->fd[i], NULL, NULL, SOCK_NONBLOCK);
-				if (fd < 0 && fd != -EAGAIN && fd != -EINTR)
-					return fd;
-				s->fd[CLIENT] = fd;
-			} else if (i == CLIENT ? (s->length ? send_response() : read_request()) :
-				   i == DHCP ? dhcp() : capture(i))
-				return -1;
+				if (fd >= 0)
+					s->fd[CLIENT] = fd;
+				else if (fd != -EAGAIN && fd != -EINTR)
+					return failure(pump, "HTTP accept", fd);
+				break;
+			}
+			case CLIENT:
+				if (s->length ? send_response() : read_request())
+					return wifi_fail("HTTP", s->length ? "response" : "request");
+				break;
+			case DHCP:
+				if (dhcp())
+					return wifi_fail("DHCP", "receive");
+				break;
+			default:
+				if (capture(i))
+					return wifi_fail("capture", "receive");
+			}
 		}
 	}
 	return 0;
@@ -261,17 +269,19 @@ static int serve(void)
 int wifi_ap_close(void)
 {
 	int err = 0;
-	for (int i = 0; i < SOCKETS; i++)
-		if (server.fd[i] >= 0 && lkl_sys_close(server.fd[i]))
-			err = -1;
+	for (int i = 0; i < SOCKETS; i++) {
+		int fd = server.fd[i];
+		server.fd[i] = -1;
+		if (fd >= 0 && lkl_sys_close(fd))
+			err = wifi_fail("AP", "close socket");
+	}
 	return err;
 }
 
 void *wifi_serve(void *unused)
 {
-	int err = serve();
-	if (wifi_ap_close() || err)
-		pump->fatal();
+	serve();
+	wifi_ap_close();
 	printf("lkl-wifi: capture discover=%u offer=%u request=%u ack=%u tcp=%u reply=%u\n",
 	       server.discover, server.offer, server.request, server.ack, server.tcp, server.reply);
 	return NULL;

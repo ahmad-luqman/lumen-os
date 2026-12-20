@@ -26,7 +26,12 @@ diff --git a/wpa_supplicant/Makefile b/wpa_supplicant/Makefile
 diff --git a/src/utils/os_unix.c b/src/utils/os_unix.c
 --- a/src/utils/os_unix.c
 +++ b/src/utils/os_unix.c
-@@ -257,28 +257,6 @@
+@@ -9,3 +9,4 @@
+ #include "includes.h"
++#include "../../wpa_supplicant/wifi.h"
+
+ #include <time.h>
+@@ -257,28 +258,5 @@
  int os_get_random(unsigned char *buf, size_t len)
  {
 -#ifdef TEST_FUZZ
@@ -53,7 +58,6 @@ diff --git a/src/utils/os_unix.c b/src/utils/os_unix.c
 -
 -	return rc != len ? -1 : 0;
 -#endif /* TEST_FUZZ */
-+	extern int wifi_random(void *, size_t);
 +	return wifi_random(buf, len);
  }
 
@@ -128,10 +132,14 @@ diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
 diff --git a/src/ap/wpa_auth_ie.c b/src/ap/wpa_auth_ie.c
 --- a/src/ap/wpa_auth_ie.c
 +++ b/src/ap/wpa_auth_ie.c
-@@ -191,7 +191,18 @@
+@@ -9,3 +9,4 @@
+ #include "utils/includes.h"
++#include "../../wpa_supplicant/wifi.h"
+
+ #include "utils/common.h"
+@@ -191,7 +192,17 @@
  	}
  	if (conf->wpa_key_mgmt & WPA_KEY_MGMT_PSK) {
-+		extern int wifi_transition;
 +		if ((size_t) (pos - buf) + RSN_SELECTOR_LEN + 2 > len)
 +			return -1;
  		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X);
@@ -150,24 +158,27 @@ diff --git a/src/ap/wpa_auth_ie.c b/src/ap/wpa_auth_ie.c
 diff --git a/src/ap/beacon.c b/src/ap/beacon.c
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
-@@ -739,5 +739,10 @@
+@@ -11,3 +11,4 @@
+ #include "utils/includes.h"
++#include "../../wpa_supplicant/wifi.h"
+
+ #ifndef CONFIG_NATIVE_WINDOWS
+@@ -739,5 +740,9 @@
  	pos = hostapd_eid_ext_supp_rates(hapd, pos);
 
 -	pos = hostapd_get_rsne(hapd, pos, epos - pos);
 +	{
-+		extern void wifi_rsn(int, const u8 *, size_t);
 +		u8 *start = pos;
 +		pos = hostapd_get_rsne(hapd, pos, epos - pos);
 +		wifi_rsn(1, start, pos - start);
 +	}
  	pos = hostapd_eid_bss_load(hapd, pos, epos - pos);
  	pos = hostapd_eid_mbssid(hapd, pos, epos, WLAN_FC_STYPE_PROBE_RESP, 0,
-@@ -2224,5 +2229,10 @@
+@@ -2224,5 +2229,9 @@
  	tailpos = hostapd_eid_ext_supp_rates(hapd, tailpos);
 
 -	tailpos = hostapd_get_rsne(hapd, tailpos, tailend - tailpos);
 +	{
-+		extern void wifi_rsn(int, const u8 *, size_t);
 +		u8 *start = tailpos;
 +		tailpos = hostapd_get_rsne(hapd, tailpos, tailend - tailpos);
 +		wifi_rsn(0, start, tailpos - start);
@@ -177,23 +188,31 @@ diff --git a/src/ap/beacon.c b/src/ap/beacon.c
 diff --git a/src/rsn_supp/wpa.c b/src/rsn_supp/wpa.c
 --- a/src/rsn_supp/wpa.c
 +++ b/src/rsn_supp/wpa.c
-@@ -2142,4 +2142,9 @@
+@@ -10,3 +10,4 @@
+ #include "includes.h"
++#include "../../wpa_supplicant/wifi.h"
+
+ #include "common.h"
+@@ -2142,4 +2143,8 @@
  		wpa_msg(sm->ctx->msg_ctx, MSG_DEBUG,
  			"WPA: Found the current AP from updated scan results");
 +	}
 +
 +	if (ie->rsn_ie) {
-+		extern void wifi_rsn(int, const u8 *, size_t);
 +		wifi_rsn(2, ie->rsn_ie, ie->rsn_ie_len);
  	}
 
 diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
 --- a/src/drivers/driver_nl80211.c
 +++ b/src/drivers/driver_nl80211.c
-@@ -6231,4 +6231,7 @@
+@@ -13,3 +13,4 @@
+ #include "includes.h"
++#include "../../wpa_supplicant/wifi.h"
+ #include <sys/types.h>
+ #include <sys/utsname.h>
+@@ -6231,4 +6232,6 @@
  			   "nl80211: tx_control_port cookie=0x%llx",
  			   (long long unsigned int) cookie);
-+		extern void wifi_control(int, int);
 +		if (proto == ETH_P_PAE)
 +			wifi_control(bss->ifindex, 1);
  		drv->eapol_tx_cookie = cookie;
@@ -310,12 +329,16 @@ diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
 diff --git a/src/drivers/driver_nl80211_event.c b/src/drivers/driver_nl80211_event.c
 --- a/src/drivers/driver_nl80211_event.c
 +++ b/src/drivers/driver_nl80211_event.c
-@@ -3695,5 +3695,8 @@
+@@ -11,3 +11,4 @@
+ #include "includes.h"
++#include "../../wpa_supplicant/wifi.h"
+ #include <netlink/genl/genl.h>
+
+@@ -3695,5 +3696,7 @@
  			   MAC2STR(src_addr));
  		break;
 -	case ETH_P_PAE:
 +	case ETH_P_PAE: {
-+		extern void wifi_control(int, int);
 +		wifi_control(bss->ifindex, 0);
 +	}
  		drv_event_eapol_rx2(bss->ctx, src_addr,

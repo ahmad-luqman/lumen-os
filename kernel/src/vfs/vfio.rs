@@ -314,7 +314,7 @@ impl File {
         if mode != AccessMode::ReadWrite {
             return Err(errno::EACCES);
         }
-        let (object, lock): (Arc<dyn DeviceObject>, MapLock) = match &self.0 {
+        let (object, lock, device): (Arc<dyn DeviceObject>, MapLock, Option<&Device>) = match &self.0 {
             Object::Container(c) => {
                 let lease = c.block()?;
                 if off != 0
@@ -324,12 +324,12 @@ impl File {
                 {
                     return Err(errno::EINVAL);
                 }
-                (lease, MapLock::UNLIMITED)
+                (lease, MapLock::UNLIMITED, None)
             }
             Object::Device(d) => {
                 let lock = crate::linux::syscall::bar_map_lock(flags)?;
                 admit_bar_map(d.bars(), d.layout(), off, len, flags)?;
-                (d.clone(), lock)
+                (d.clone(), lock, Some(d))
             }
             _ => return Err(errno::EINVAL),
         };
@@ -345,7 +345,7 @@ impl File {
                 lock,
             )
             .map_err(|e| e.to_errno())?;
-        if let Object::Device(device) = &self.0 {
+        if let Some(device) = device {
             device.record_bar_map();
         }
         Ok(mapped)

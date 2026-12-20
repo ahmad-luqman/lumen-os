@@ -8222,8 +8222,9 @@ multi-frame binary payload under `net.web` and compute its sha256 on
 the host. Use a distinct file and digest per pass. TCP `guestfwd`
 reaches the fixture's Unix socket at `10.0.2.100:80` with
 `restrict=on,ipv6=off`. No DNS or external route is needed. Confirm
-effects in order. Only the harness watchdog bounds a hang. No sleeps,
-timing ceilings or throughput checks.
+effects in order. Only the harness watchdog bounds a hang. No timing
+ceilings or throughput checks; guest wait loops pause between polls (see the phase-5
+"Automated exits on QEMU"), never instead of a confirmed effect.
 
 Before **each** launch sample the free function's `delivered` counters
 and TAP RX and TX totals. Require the unattached zero snapshot at
@@ -9005,8 +9006,12 @@ and `q`. Wait for flushed markers in the log. For VT tests keep the
 program in the foreground and run probes on serial.
 Synchronize on observed state changes, new output and completed I/O.
 Match kernel records after the serial timestamp.
-Avoid sleeps, elapsed-time assertions, quiet windows and throughput gates.
-Only the harness watchdog bounds a stuck run.
+Avoid elapsed-time assertions, quiet windows and throughput gates, and
+never use a sleep in place of a confirmed state change. Every guest wait
+loop still pauses briefly between polls: under TCG a busy-spinning shell
+loop starves LKL of guest CPU, stalls its timers and drops the hwsim link
+(measured in #759: 341 s and reconnects with spins, 31 s with a 0.2 s
+pause). Only the harness watchdog bounds a stuck run.
 
 Raise the fixture AP's `wpa_pairwise_update_count` and
 `wpa_group_update_count` from 4 to 32 before authenticator setup.

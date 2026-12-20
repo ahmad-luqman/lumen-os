@@ -901,13 +901,18 @@ on both queues and fetch a different file with its own SHA-256.
 
 For WF0 (#754), run `/opt/lkl/lkl-net --positional -n noiommu0@0000:00:03.0`
 in the same igb guest to exercise BAR reads and writes through file offsets.
-DMA stays enabled. Expect positive read and write counts, `maps=0` and
-`user_maps=0` in the live passthrough record. Ordinary igb runs map BARs.
+DMA stays enabled. Expect `user_maps=0` in the live passthrough record.
+After halt, look for positive read and write counts and `maps=0` on the
+`lkl-net: positional` line. Ordinary igb runs map BARs. The separate
+`--fail-pread` and `--fail-pwrite` checks report `latched=1` and exit 1.
 
 ### Wi-Fi on simulated radios (#754)
 
-Use a private LKL image, 1 GiB RAM, virtio-rng, `lumen.net=dhcp` and
-`net_model="none"`. Leave passthrough and host network services off.
+Boot a private `lkl_disk` image as `_wifi_guest` in
+`tests/scenarios/test_lkl.py` does. It calls `boot_with_virtio_rng` with
+1 GiB RAM, `cmdline="lumen.net=dhcp"` and
+`Devices(net_model="none", rng=True, blk_image=disk)`.
+Leave passthrough and host network services off.
 The sixth program creates a disposable key in memory. Its selftest
 expects no radios. The next two commands create an hwsim AP and station
 and exchange frames without opening TAP.
@@ -924,7 +929,8 @@ to start the shared TAP pump with payload seed 42. On serial, check
 `net` and `linux /bin/cat /proc/lumen/net` for a masked MAC and a
 192.0.2.2/24 lease. Fetch a payload with
 `linux /bin/busybox wget -O /tmp/body http://192.0.2.1:8080/payload?pass=1`.
-Type `q` and Enter on the first VT to detach. Run
+Type `q` and Enter on the VT running `lkl-wifi` to detach. Any other
+line in DHCP mode ends the run with an error. Run
 `uv run --frozen pytest tests/scenarios/test_lkl.py -k 'wifi or positional'`
 for digest, rekey, link loss, SIGKILL and BAR fallback checks. Repeated
 host stalls can exhaust the fixture's 32 EAPOL attempts.

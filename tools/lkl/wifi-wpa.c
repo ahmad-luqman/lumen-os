@@ -20,11 +20,6 @@
 #include "bss.h"
 #include "wifi.h"
 
-struct candidate {
-	const u8 *name, *rsn;
-	size_t name_len, len;
-};
-
 /* Inspect the raw AKM selectors even when SAE support is compiled out. */
 static int suites(const u8 *ie, size_t n, int *caps)
 {
@@ -45,8 +40,12 @@ static int suites(const u8 *ie, size_t n, int *caps)
 	int mask = 0;
 	for (size_t i = 0; i < count; i++, at += 4) {
 		u32 suite = WPA_GET_BE32(ie + at);
-		mask |= suite == RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X ? 1 :
-			suite == RSN_AUTH_KEY_MGMT_SAE ? 2 : 4;
+		if (suite == RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X)
+			mask |= 1;
+		else if (suite == RSN_AUTH_KEY_MGMT_SAE)
+			mask |= 2;
+		else
+			mask |= 4;
 	}
 	if (n - at == 1)
 		return 0;
@@ -54,15 +53,10 @@ static int suites(const u8 *ie, size_t n, int *caps)
 	return mask;
 }
 
-static const struct candidate *select_psk(const struct candidate *list, size_t n,
-					  const u8 *name, size_t len)
+static int psk_capable(const u8 *ie, size_t len)
 {
 	int caps;
-	for (size_t i = 0; i < n; i++)
-		if (list[i].name_len == len && !os_memcmp(list[i].name, name, len) &&
-		    (suites(list[i].rsn, list[i].len, &caps) & 1))
-			return list + i;
-	return NULL;
+	return suites(ie, len, &caps) & 1;
 }
 
 static const u8 network[] = "lumen-hwsim";
@@ -104,9 +98,9 @@ void wifi_control(int index, int sending)
 	}
 }
 
-static void abort_loop(void)
+static void abort_loop(const char *reason)
 {
-	wifi_event((struct event){ .kind = ERROR_EVENT });
+	wifi_fail("supplicant", reason);
 	eloop_terminate();
 }
 
@@ -128,7 +122,7 @@ static void disable(void *ctx, void *unused)
 {
 	wpa_supplicant_disable_network(sta, profile);
 	if (!profile->disabled)
-		abort_loop();
+		abort_loop("disable network");
 	else
 		wifi_event((struct event){ .kind = DISABLED });
 }
@@ -147,7 +141,7 @@ static void message(void *ctx, int level, enum wpa_msg_type type, const char *te
 		if (forcing) {
 			forcing = 0;
 			if (eloop_register_timeout(0, 0, disable, NULL, NULL))
-				abort_loop();
+				abort_loop("schedule disable");
 		}
 	} else if (PREFIX(WPA_EVENT_TEMP_DISABLED))
 		kind = TEMP_DISABLED;
@@ -203,31 +197,39 @@ static int control_port(struct wpa_supplicant *s)
 		(s->drv_flags2 & WPA_DRIVER_FLAGS2_CONTROL_PORT_RX);
 }
 
-static int authorize(struct hostapd_data *hapd, struct sta_info *peer)
+static const char *authorize(struct hostapd_data *hapd, struct sta_info *peer)
 {
 	struct wpa_bss *bss = wpa_bss_get(sta, radio->bssid, network, sizeof(network)-1);
 	if (!bss || bss->freq != 2412 || os_memcmp(sta->bssid, radio->bssid, ETH_ALEN) ||
-	    os_memcmp(sta->own_addr, radio->mac, ETH_ALEN) || !control_port(sta) ||
-	    !sta->l2 || !tx || !rx || !ap_tx || !ap_rx || !wpa_sm_has_ptk_installed(sta->wpa) ||
-	    sta->key_mgmt != WPA_KEY_MGMT_PSK || sta->wpa_proto != WPA_PROTO_RSN ||
-	    sta->pairwise_cipher != WPA_CIPHER_CCMP || sta->group_cipher != WPA_CIPHER_CCMP)
-		return -1;
+	    os_memcmp(sta->own_addr, radio->mac, ETH_ALEN) ||
+	    bss->ssid_len != sizeof(network)-1 || os_memcmp(bss->ssid, network, sizeof(network)-1))
+		return "association identity";
+	if (!control_port(sta) || !sta->l2 || !tx || !rx || !ap_tx || !ap_rx)
+		return "control port evidence";
+	if (!wpa_sm_has_ptk_installed(sta->wpa) || sta->key_mgmt != WPA_KEY_MGMT_PSK ||
+	    sta->wpa_proto != WPA_PROTO_RSN || sta->pairwise_cipher != WPA_CIPHER_CCMP ||
+	    sta->group_cipher != WPA_CIPHER_CCMP)
+		return "negotiated keys";
 	const u8 *ie = wpa_bss_get_ie(bss, WLAN_EID_RSN);
-	struct candidate one = { bss->ssid, ie, bss->ssid_len, ie ? ie[1]+2u : 0 };
-	if (!select_psk(&one, 1, network, sizeof(network)-1))
-		return -1;
-	wifi_rsn(3, ie, one.len);
+	size_t len = ie ? ie[1]+2u : 0;
+	if (!psk_capable(ie, len))
+		return "missing PSK suite";
+	wifi_rsn(3, ie, len);
 	int pmf = wpa_sm_pmf_enabled(sta->wpa), peer_pmf = !!(peer->flags & WLAN_STA_MFP);
-	if (invalid || evidence != 15 || (wifi_transition && (!pmf || !peer_pmf)) ||
-	    hapd->conf->ap_max_inactivity || hapd->conf->bss_max_idle ||
-	    hapd->conf->disassoc_low_ack || eloop_is_timeout_registered(ap_handle_timer, hapd, peer) ||
-	    hapd->conf->wpa_pairwise_update_count != 32 || hapd->conf->wpa_group_update_count != 32)
-		return -1;
+	if (invalid || evidence != 15)
+		return "RSN evidence";
+	if (wifi_transition && (!pmf || !peer_pmf))
+		return "management protection";
+	if (hapd->conf->ap_max_inactivity || hapd->conf->bss_max_idle ||
+	    hapd->conf->disassoc_low_ack || eloop_is_timeout_registered(ap_handle_timer, hapd, peer))
+		return "AP inactivity timer";
+	if (hapd->conf->wpa_pairwise_update_count != 32 || hapd->conf->wpa_group_update_count != 32)
+		return "EAPOL retry limit";
 	printf("lkl-wifi: scan akm=%s mfpc=1 mfpr=0 beacon=probe=m3 retries=32,32\n",
 	       wifi_transition ? "PSK,SAE" : "PSK");
 	printf("lkl-wifi: COMPLETED WPA2-PSK CCMP pmf=%d peer_pmf=%d authorized=1 nl80211 tx=%u rx=%u ap_tx=%u ap_rx=%u\n",
 	       pmf, peer_pmf, tx, rx, ap_tx, ap_rx);
-	return 0;
+	return NULL;
 }
 
 /* AP activation and station authorization are asynchronous and can be
@@ -244,52 +246,78 @@ static void observe(void *ctx, void *unused)
 	if (ap->ap_iface && ap->ap_iface->state == HAPD_IFACE_ENABLED && !sta) {
 		struct wpa_interface iface = { .ifname = radio->sta, .driver = "nl80211" };
 		sta = wpa_supplicant_add_iface(global, &iface, NULL);
-		if (!sta || !control_port(sta) || if_nametoindex(iface.ifname) != radio->sta_index ||
+		if (!sta || !ap->current_ssid || !control_port(sta) || if_nametoindex(iface.ifname) != radio->sta_index ||
 		    !(profile = add_network(sta, 0, ap->current_ssid->psk)))
-			return abort_loop();
+			return abort_loop("add station");
 	}
+	if (sta && !ap->ap_iface)
+		return abort_loop("AP interface lost");
 	if (sta && !ready && sta->wpa_state == WPA_COMPLETED) {
 		struct hostapd_data *hapd = ap->ap_iface->bss[0];
 		struct sta_info *peer = ap_get_sta(hapd, sta->own_addr);
 		if (peer && (peer->flags & WLAN_STA_AUTHORIZED)) {
-			if (authorize(hapd, peer))
-				return abort_loop();
+			const char *reason = authorize(hapd, peer);
+			if (reason)
+				return abort_loop(reason);
 			ready = 1;
 			wifi_event((struct event){ .kind = AUTHORIZED });
 		}
 	}
 	if (eloop_register_timeout(0, 100000, observe, NULL, NULL))
-		abort_loop();
+		abort_loop("schedule observer");
+}
+
+static const char *dispatch(enum command op)
+{
+	if (op == STOP) {
+		stopped = 1;
+		eloop_terminate();
+		return NULL;
+	}
+	if (op == RESUME) {
+		if (!profile || !profile->disabled)
+			return "resume while enabled";
+		tx = rx = ap_tx = ap_rx = 0;
+		evidence &= 3;
+		wpa_supplicant_enable_network(sta, profile);
+		return NULL;
+	}
+	if (!ready || !ap->ap_iface)
+		return "command before authorization";
+	struct hostapd_data *hapd = ap->ap_iface->bss[0];
+	struct sta_info *peer = ap_get_sta(hapd, sta->own_addr);
+	if (!peer || !(peer->flags & WLAN_STA_AUTHORIZED))
+		return "unauthorized peer";
+	if (op == LOSS) {
+		forcing = 1;
+		ap_sta_disconnect(hapd, peer, peer->addr, WLAN_REASON_DEAUTH_LEAVING);
+	} else if (op == GTK) {
+		if (wpa_auth_rekey_gtk(hapd->wpa_auth))
+			return "GTK request";
+	} else if (op == PTK) {
+		if (wpa_auth_rekey_ptk(hapd->wpa_auth, peer->wpa_sm))
+			return "PTK request";
+	}
+	return NULL;
 }
 
 static void command(int fd, void *ctx, void *unused)
 {
-	uint64_t op;
-	if (read(fd, &op, sizeof(op)) != sizeof(op))
-		return abort_loop();
-	if ((op & STOP) || wifi_shutdown()) {
-		stopped = 1;
-		eloop_terminate();
-		return;
+	uint64_t bits;
+	if (read(fd, &bits, sizeof(bits)) != sizeof(bits))
+		return abort_loop("command read");
+	if (!bits || (bits & ~(uint64_t)(GTK | PTK | LOSS | RESUME | STOP)))
+		return abort_loop("invalid command bits");
+	if (bits & ~((uint64_t)STOP))
+		wifi_event((struct event){ .kind = COMMAND_READ });
+	const enum command order[] = { GTK, PTK, LOSS, RESUME, STOP };
+	for (size_t i = 0; i < ARRAY_SIZE(order); i++) {
+		if (!(bits & order[i]))
+			continue;
+		const char *reason = dispatch(order[i]);
+		if (reason)
+			return abort_loop(reason);
 	}
-	if (op == RESUME && profile && profile->disabled) {
-		tx = rx = ap_tx = ap_rx = 0;
-		evidence &= 3;
-		wpa_supplicant_enable_network(sta, profile);
-		return;
-	}
-	if (!ready || !ap->ap_iface)
-		return abort_loop();
-	struct hostapd_data *hapd = ap->ap_iface->bss[0];
-	struct sta_info *peer = ap_get_sta(hapd, sta->own_addr);
-	if (!peer || !(peer->flags & WLAN_STA_AUTHORIZED))
-		return abort_loop();
-	if (op == LOSS) {
-		forcing = 1;
-		ap_sta_disconnect(hapd, peer, peer->addr, WLAN_REASON_DEAUTH_LEAVING);
-	} else if (op == GTK ? wpa_auth_rekey_gtk(hapd->wpa_auth) :
-		   op == PTK ? wpa_auth_rekey_ptk(hapd->wpa_auth, peer->wpa_sm) : -1)
-		abort_loop();
 }
 
 void *wifi_supplicant(void *arg)
@@ -300,23 +328,35 @@ void *wifi_supplicant(void *arg)
 	struct wpa_interface iface = {
 		.ifname = radio->ap, .driver = "nl80211", .driver_param = "control_port_ap=1",
 	};
-	int fd = wifi_command_fd(radio->command);
+	int fd = wifi_command_fd(radio->command_fd);
 	u8 psk[PMK_LEN];
-	if (fd < 0 || os_program_init())
+	if (fd < 0 || os_program_init()) {
+		wifi_fail("supplicant", fd < 0 ? "command placeholder" : "program init");
 		goto done;
+	}
 	global = wpa_supplicant_init(&params);
-	if (!global)
+	if (!global) {
+		wifi_fail("supplicant", "init");
 		goto finish;
+	}
 	wpa_msg_register_cb(message);
-	if (eloop_register_read_sock(fd, command, NULL, NULL))
+	if (eloop_register_read_sock(fd, command, NULL, NULL)) {
+		wifi_fail("supplicant", "register command");
 		goto cleanup;
+	}
 	ap = wpa_supplicant_add_iface(global, &iface, NULL);
-	if (ap && control_port(ap) && if_nametoindex(iface.ifname) == radio->ap_index &&
-	    !os_memcmp(ap->own_addr, radio->bssid, ETH_ALEN) &&
-	    !wifi_random(psk, sizeof(psk)) && add_network(ap, 1, psk) &&
-	    !eloop_register_timeout(0, 0, observe, NULL, NULL)) {
+	if (!ap || !control_port(ap) || if_nametoindex(iface.ifname) != radio->ap_index ||
+	    os_memcmp(ap->own_addr, radio->bssid, ETH_ALEN))
+		wifi_fail("supplicant", "AP interface");
+	else if (wifi_random(psk, sizeof(psk)) || !add_network(ap, 1, psk))
+		wifi_fail("supplicant", "AP network");
+	else if (eloop_register_timeout(0, 0, observe, NULL, NULL))
+		wifi_fail("supplicant", "register observer");
+	else {
 		explicit_bzero(psk, sizeof(psk));
 		eloop_run();
+		if (!stopped)
+			wifi_fail("supplicant", "unexpected loop exit");
 	}
 	explicit_bzero(psk, sizeof(psk));
 	eloop_unregister_read_sock(fd);
@@ -328,11 +368,15 @@ cleanup:
 finish:
 	os_program_deinit();
 done:
-	if (fd >= 0 && close(fd))
-		stopped = 0;
-	if (!wifi_map_empty())
-		stopped = 0;
 	wifi_event((struct event){ .kind = LOOP_EXIT });
+	if (fd >= 0 && close(fd)) {
+		wifi_fail("supplicant", "close command");
+		stopped = 0;
+	}
+	if (!wifi_map_empty()) {
+		wifi_fail("supplicant", "leaked descriptors");
+		stopped = 0;
+	}
 	return stopped ? NULL : arg;
 }
 
@@ -370,16 +414,10 @@ int wifi_wpa_test(void)
 	u8 sae[sizeof(ie)];
 	os_memcpy(sae, ie, sizeof(ie));
 	sae[19] = 8;
-	for (int i = 0; i < 4; i++) {
-		struct candidate pair[2];
-		pair[i&1] = (struct candidate){ network, ie, sizeof(network)-1, sizeof(ie) };
-		pair[1-(i&1)] = (struct candidate){ network, i<2 ? NULL : sae, sizeof(network)-1,
-						  i<2 ? 0 : sizeof(sae) };
-		if (select_psk(pair, 2, network, sizeof(network)-1) != &pair[i&1])
-			return -1;
-	}
+	if (!psk_capable(ie, sizeof(ie)) || psk_capable(sae, sizeof(sae)) || psk_capable(NULL, 0))
+		return wifi_fail("selftest", "PSK capability");
 	if (no_radios() || eloop_init())
-		return -1;
+		return wifi_fail("selftest", "wiphy dump or loop init");
 	static const struct wpa_driver_ops driver;
 	struct wpa_supplicant fake = { .driver = &driver, .wpa_state = WPA_ASSOCIATED };
 	sta = &fake;
@@ -394,5 +432,5 @@ int wifi_wpa_test(void)
 	wpa_msg_register_cb(NULL);
 	sta = NULL;
 	eloop_destroy();
-	return wifi_map_empty() ? 0 : -1;
+	return wifi_map_empty() ? 0 : wifi_fail("selftest", "WPA descriptors");
 }

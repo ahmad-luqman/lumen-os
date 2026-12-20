@@ -45,11 +45,9 @@ if grep -E '^CONFIG_(MMU|ACPI|EFI|FW_LOADER_USER_HELPER)=' ../../.config; then
     exit 1
 fi
 cp ../../.config /src/release/source/kernel.config
-cp liblkl.a tests/{boot,disk,disk-vfio-pci,tests-common}-in.o /src/release/relink/
-x86_64-linux-gnu-gcc -Iinclude -O2 -c "$tools/kunit.c" -o /src/release/relink/kunit-in.o
-x86_64-linux-gnu-gcc -Iinclude -O2 -c "$tools/net.c" -o /src/release/relink/net-in.o
 kit=/src/release/relink
-for unit in pump wifi wifi-ap wifi-shim; do
+cp liblkl.a tests/{boot,disk,disk-vfio-pci,tests-common}-in.o "$kit/"
+for unit in kunit net pump wifi wifi-ap wifi-shim; do
     x86_64-linux-gnu-gcc -Iinclude -O2 -Wall -c "$tools/$unit.c" -o "$kit/$unit-in.o"
 done
 
@@ -77,7 +75,7 @@ flags=(LIBNL_INC="/src/libnl-$libnl_version/include" CC=x86_64-linux-gnu-gcc AR=
 make -j"$(nproc)" "${flags[@]}" wifi-objects
 make "${flags[@]}" CONFIG_BACKEND=file file-control
 cp wpa-in.a file-control.o "$kit/"
-cd /src/release/relink
+cd "$kit"
 bash "$tools/relink.sh"
 
 # Resolve the source version of the actual static libraries, including any

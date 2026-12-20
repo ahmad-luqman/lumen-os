@@ -69,14 +69,17 @@ def load(*, require_asset: bool = True) -> tuple[dict[str, str], str]:
     inputs = lock["inputs"]
     if not isinstance(inputs, dict):
         raise TypeError(f"expected [inputs] in {LOCK}")
+    versions = {"wpa_version": r"[0-9]+\.[0-9]+", "libnl_version": r"[0-9]+\.[0-9]+\.[0-9]+"}
+    for key, pattern in versions.items():
+        value = inputs.get(key)
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise ValueError(f"invalid {key} in {LOCK}")
     patterns = {
         "commit": "[a-f0-9]{40}",
         "source_sha256": "[a-f0-9]{64}",
         "builder": r"debian:trixie@sha256:[a-f0-9]{64}",
         "snapshot": "[0-9]{8}T[0-9]{6}Z",
         "config": "defconfig",
-        "wpa_version": r"[0-9]+\.[0-9]+",
-        "libnl_version": r"[0-9]+\.[0-9]+\.[0-9]+",
         "wpa_sha256": "[a-f0-9]{64}",
         "libnl_sha256": "[a-f0-9]{64}",
         "wpa_archive": re.escape(f"wpa_supplicant-{inputs['wpa_version']}.tar.gz"),
@@ -87,17 +90,17 @@ def load(*, require_asset: bool = True) -> tuple[dict[str, str], str]:
         "KBUILD_BUILD_USER": ".+",
         "KBUILD_BUILD_HOST": ".+",
     }
-    unknown = inputs.keys() - patterns.keys() - {f"{key}_sha256" for key in FILES}
+    unknown = inputs.keys() - versions.keys() - patterns.keys() - {f"{key}_sha256" for key in FILES}
     if unknown:
         raise ValueError(f"unknown input {min(unknown)} in {LOCK}")
     for key, value in inputs.items():
         if not isinstance(value, str):
             raise TypeError(f"input {key} must be a string in {LOCK}")
     for key, name in FILES.items():
-        if inputs[key + "_sha256"] != sha256(HERE / name):
+        if inputs.get(key + "_sha256") != sha256(HERE / name):
             raise ValueError(f"stale {key}_sha256 for {name} in {LOCK}")
     for key, pattern in patterns.items():
-        if not re.fullmatch(pattern, inputs[key]):
+        if not re.fullmatch(pattern, inputs.get(key, "")):
             raise ValueError(f"invalid {key} in {LOCK}")
     # The corresponding-source bundle can rebuild itself with [inputs] alone.
     section = lock.get("asset", {})

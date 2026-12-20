@@ -146,7 +146,9 @@ pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || :; cat "$log"' EXIT
 poll_igb() {{
     kill -0 "$pid"
-    if test "$mode" = positional; then sleep 0.2; fi
+    # Yield guest CPU to the IRQ and driver threads, especially during
+    # positional BAR I/O. Only the observed log and lease advance the test.
+    sleep 0.2
 }}
 while ! grep -q '^lkl-net: tap=' "$log"; do poll_igb; done
 while ! grep -q 'link=up .*mode=dhcp .*lease=active' /proc/lumen/net; do poll_igb; done
@@ -177,7 +179,7 @@ if test "$mode" = kill; then
         wait_traffic
         exit "$status"
     }}
-    while ! test -s /tmp/traffic.bin; do require_traffic; kill -0 "$pid"; done
+    while ! test -s /tmp/traffic.bin; do require_traffic; poll_igb; done
     require_traffic
     kill -9 "$pid"
     kill -9 "$traffic" 2>/dev/null || :
@@ -402,7 +404,7 @@ def _sample(output: str, bdf: str = PASSTHROUGH_BDF) -> dict[str, str]:
 def _idle(m: Machine, before: dict[str, str], bdf: str = PASSTHROUGH_BDF) -> dict[str, str]:
     # The shell can return before the worker finishes FLR. Wait for the
     # observable transition, with the harness watchdog guarding a hung guest.
-    wait = 'while ! grep -q "state=free .*block=free" /proc/lumen/passthrough; do :; done'
+    wait = 'while ! grep -q "state=free .*block=free" /proc/lumen/passthrough; do sleep 0.2; done'
     output = run(m, f"linux /bin/sh -c '{wait}'", timeout=120)
     assert "linux: /bin/sh exit=0 " in output, output
     after = _sample(run(m, "passthrough"), bdf)
@@ -435,7 +437,7 @@ case "$mode" in
     kill)
         "$@" -l /tmp/io-started &
         pid=$!
-        while ! test -f /tmp/io-started; do kill -0 "$pid" || exit 2; done
+        while ! test -f /tmp/io-started; do kill -0 "$pid" || exit 2; sleep 0.01; done
         kill -9 "$pid"
         status=0
         wait "$pid" || status=$?
@@ -545,9 +547,9 @@ def test_igb_positional_io(boot, tmp_path, artifacts, lkl_disk):
         m = _igb_guest(boot, tmp_path, lkl_disk, net)
         for op in ("pread", "pwrite"):
             out = run(m, f"linux /opt/lkl/lkl-net --fail-{op}")
-            assert (
-                f"lkl-net: BAR {op} errno=9 ones=1 attempts=1 suppressed=4" in out.splitlines()
-            ), out
+            # Only a verified first-error latch and suppressed subsequent I/O emit this line.
+            latch = f"lkl-net: BAR {op} errno=9 ones=1 attempts=1 suppressed=4 latched=1"
+            assert out.splitlines().count(latch) == 1 and "lkl-net: FAIL" not in out, out
             assert "linux: /opt/lkl/lkl-net exit=1 leaked_frames=" in out, out
         _igb_pass(m, net, "positional.bin", *_igb_start_state(m), positional=True)
 
@@ -568,7 +570,14 @@ def _wifi_guest(boot, disk):
     return m
 
 
+def _wifi_privacy(output):
+    assert not re.search(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", output, re.IGNORECASE), (
+        "full Wi-Fi MAC in output"
+    )
+
+
 def _association(output, transition=False):
+    _wifi_privacy(output)
     suites = "PSK,SAE" if transition else "PSK"
     assert (
         f"lkl-wifi: scan akm={suites} mfpc=1 mfpr=0 beacon=probe=m3 retries=32,32"
@@ -586,8 +595,9 @@ def _association(output, transition=False):
 
 
 def test_wifi_shim(boot, lkl_disk, artifacts):
-    """Exercise both fd tables, the real state wrapper, PSK selection and teardown in one boot."""
+    """Exercise both fd tables, the state wrapper, PSK capability and teardown in one boot."""
     m = _wifi_guest(boot, lkl_disk)
+    start = len(m.output)
     for setting in ("NLCB=debug", "NLDBG=1"):
         out = run(m, f"linux /bin/busybox env {setting} /opt/lkl/lkl-wifi --selftest")
         refusal, status = out.splitlines()
@@ -597,9 +607,11 @@ def test_wifi_shim(boot, lkl_disk, artifacts):
         deltas = []
         for _ in range(3):
             out = _run(m, "wifi", " " + arg)
+            assert "lkl-wifi: FAIL" not in out and "lkl-wifi: interrupted" not in out, out
             assert "lkl-wifi: map=empty halted=1" in out and "lkl-wifi: tap=" not in out, out
             if arg == "--selftest":
-                assert "shim ok radios=0 selector=4 ordered=7 attaches=2 stale=0" in out, out
+                assert out.splitlines().count("lkl-wifi: busy") == 1, out
+                assert "shim ok radios=0 psk=3 busy=1 ordered=7 attaches=2 stale=0" in out, out
             else:
                 _association(out)
                 assert "frames sta-ap=1 ap-sta=1 broadcast=1" in out, out
@@ -609,27 +621,32 @@ def test_wifi_shim(boot, lkl_disk, artifacts):
         )
         assert deltas[-1] == 0, (arg, deltas)
         assert "tap attached=0 generation=0 " in run(m, "net")
+    _wifi_privacy(m.output[start:])
 
 
 def test_wifi_assoc(boot, lkl_disk):
     """Check the negotiated suite and both directions on each hwsim advertisement."""
     m = _wifi_guest(boot, lkl_disk)
+    start = len(m.output)
     for transition in (False, True):
         out = _run(m, "wifi", " hwsim transition" if transition else " hwsim")
         _association(out, transition)
         assert "frames sta-ap=1 ap-sta=1 broadcast=1" in out, out
         assert "lkl-wifi: map=empty halted=1" in out, out
         assert "tap attached=0 generation=0 " in run(m, "net")
+    _wifi_privacy(m.output[start:])
 
 
 # A foreground script on VT2 holds the FIFO writer. Only the serial harness
 # acknowledges a phase, after inspecting both live views and the kernel log.
 _WIFI_SCRIPT = """set -eu
 exec 4>&1
-exec >/tmp/result 2>&1
+if test -z "${WF0_HELPERS_ONLY:-}"; then exec >/tmp/result 2>&1; fi
 mode=$1
 seed=$2
-log=/tmp/first.log
+log=${LOG:-/tmp/first.log}
+proc=${STATM_DIR:-/proc}
+net=${NET:-/proc/lumen/net}
 pid=
 client=
 fixed=
@@ -652,7 +669,7 @@ trap 'fail "lkl-wifi command pipe closed"' PIPE
 pause() { sleep 0.2; }
 alive() {
     # kill -0 alone also succeeds for an unreaped zombie.
-    read -r pages rest 2>/dev/null <"/proc/$1/statm" &&
+    read -r pages rest 2>/dev/null <"$proc/$1/statm" &&
         test "$pages" -gt 0 && kill -0 "$1" 2>/dev/null
 }
 scan() {
@@ -664,7 +681,7 @@ scan() {
     holding=
     while IFS= read -r line; do
         case "$line" in
-            "lkl-wifi: failed"*|"lkl-wifi: auth failed"*|"lkl-wifi: device-error"*)
+            "lkl-wifi: FAIL"*|"lkl-wifi: interrupted"*|"lkl-wifi: failed"*|"lkl-wifi: auth failed"*|"lkl-wifi: device-error"*)
                 fail "$line" ;;
             "lkl-wifi: up generation="*) events=$events/up; up=${line##*=} ;;
             "lkl-wifi: joined="*) events=$events/joined; up=; holding= ;;
@@ -695,7 +712,7 @@ phase() {
 lease() {
     while :; do
         check
-        if test -n "$up" && grep -q 'link=up .*lease=active' /proc/lumen/net; then
+        if test -n "$up" && grep -q 'link=up .*lease=active' "$net"; then
             return
         fi
         pause
@@ -742,6 +759,7 @@ rekey_to() {
         pause
     done
 }
+if test -n "${WF0_HELPERS_ONLY:-}"; then return 0; fi
 launch "$mode"
 fetch 1
 phase live
@@ -801,7 +819,7 @@ def _wifi_snapshot(m, up):
     reports = (run(m, "net"), run(m, "linux /bin/cat /proc/lumen/net"))
     generations = []
     for report in reports:
-        assert not re.search(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", report, re.IGNORECASE), report
+        _wifi_privacy(report)
         [sample] = re.findall(r"^(?:net: )?(tap attached=.*)$", report, re.MULTILINE)
         assert f"tap attached={int(up)} " in sample, sample
         link = "up" if up else "down"
@@ -826,15 +844,14 @@ def _wifi_records(phase, records):
     if phase in ("gtk", "ptk"):
         assert not records, records
         return
-    # Each extra lease must have been withdrawn before the next one.
     lease = "192.0.2.2/24 router none dns none"
-    pair = [lease, "deconfigured"]
-    if phase in ("down", "finished"):
-        pair.reverse()
-    assert records == pair * (len(records) // 2) + pair[:1], records
+    expected = "deconfigured" if phase in ("down", "finished") else lease
+    assert records == [expected], records
 
 
 def _wifi_log(log, mode):
+    _wifi_privacy(log)
+    assert "lkl-wifi: FAIL" not in log and "lkl-wifi: interrupted" not in log, log
     generations = [
         int(n) for n in re.findall(r"^lkl-wifi: up generation=(\d+)$", log, re.MULTILINE)
     ]
@@ -887,7 +904,7 @@ def _wifi_traffic(boot, tmp_path, disk, mode):
     confirmed_keys(m, ["alt", "f2"])
     type_confirmed(m, "clear\n")
     expect_screen(m, r"\Alumen>\s*\Z")
-    start = len(m.output)
+    serial_start = start = len(m.output)
     type_confirmed(m, f"linux /bin/sh /opt/lkl/wifi.sh {mode} {seed}\n")
 
     phases = ["live"]
@@ -906,7 +923,6 @@ def _wifi_traffic(boot, tmp_path, disk, mode):
             assert current[0] > generation[0]
         generation = current
         records = re.findall(rf"{STAMP} INFO  net: eth0 dhcp ([^\n]+)\n", m.output[start:])
-        assert len(records) <= 1, ("unexpected link change", records)
         _wifi_records(phase, records)
         start = len(m.output)
         if phase != "finished":
@@ -922,6 +938,7 @@ def _wifi_traffic(boot, tmp_path, disk, mode):
     if mode == "kill":
         assert "wifi_exit=137" in result.splitlines(), result
         _wifi_log(run(m, "linux /bin/cat /tmp/second.log"), "dhcp")
+    _wifi_privacy(m.output[serial_start:])
 
 
 def test_wifi_dhcp(boot, tmp_path, lkl_disk):
