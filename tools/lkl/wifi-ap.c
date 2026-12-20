@@ -7,7 +7,6 @@
 #include "wifi.h"
 #include <sha2.h>
 
-#define AP_ADDR 0xc0000201
 #define CLIENT_ADDR 0xc0000202
 enum { DHCP, HTTP, AP_CAPTURE, STA_CAPTURE, CLIENT, SOCKETS };
 struct server {
@@ -174,24 +173,29 @@ static int read_request(void)
 	if (!strstr(s->request_line, "\r\n\r\n"))
 		return s->used == sizeof(s->request_line)-1 ? -EMSGSIZE : 0;
 	unsigned pass;
+	uint32_t words[3];
+	size_t first = 0;
 	char version;
 	if (devices->console) {
 		if (strncmp(s->request_line, "GET /payload HTTP/1.0\r\n", 23))
 			return -EPROTO;
-		pass = 0;
+		first = 2;
 		hold = response == HOLD;
 	} else if (sscanf(s->request_line, "GET /payload?pass=%9u HTTP/1.%c", &pass, &version) != 2 ||
-	    (version != '0' && version != '1'))
+	    (version != '0' && version != '1')) {
 		return -EPROTO;
+	} else {
+		words[0] = htonl(seed);
+		words[1] = htonl(pass);
+	}
 	static const char header[] = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
 	memcpy(s->response, header, sizeof(header)-1);
 	s->length = sizeof(header)-1;
 	for (unsigned i = 0; i < 2048; i++) {
-		uint32_t words[] = { htonl(seed), htonl(pass), htonl(i) };
+		words[2] = htonl(i);
 		SHA2_CTX ctx;
 		SHA256Init(&ctx);
-		SHA256Update(&ctx, (const uint8_t *)(devices->console ? &words[2] : words),
-			     devices->console ? sizeof(words[2]) : sizeof(words));
+		SHA256Update(&ctx, (const uint8_t *)&words[first], sizeof(words) - first * sizeof(*words));
 		SHA256Final(s->response+s->length, &ctx);
 		s->length += 32;
 	}

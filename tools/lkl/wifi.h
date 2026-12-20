@@ -2,11 +2,14 @@
 #ifndef LUMEN_WIFI_H
 #define LUMEN_WIFI_H
 #include "wifi-hooks.h"
+#include <stdio.h>
+
+#define AP_ADDR 0xc0000201
 
 /* The loop publishes values only. No WPA pointer outlives a callback. */
 enum event_kind {
 	STATE, DISCONNECT, TEMP_DISABLED, PAIR_KEYS, GROUP_KEYS, AUTHORIZED,
-	DISABLED, COMMAND_READ, SCANNED, LOOP_EXIT
+	DISABLED, COMMAND_READ, PROMPT_DONE, SCANNED, LOOP_EXIT
 };
 /* The owner allows one outstanding request until the matching rekey,
  * down or up. STOP supersedes a queued request. Any other combination
@@ -17,7 +20,15 @@ struct event {
 	int station, state, old, completed, below, four_way, group;
 };
 enum fixture { PSK, TWIN, OPEN_AP, SAE_ONLY, ENTERPRISE, TKIP_ONLY };
+struct wifi_target {
+	const char *bdf, *driver;
+	unsigned id;
+};
 struct radios {
+	enum { NORMAL, SELFTEST, FRAMES_ONLY, RECONNECT, KILL, AUDIT } mode;
+	const struct wifi_target *target;
+	uint32_t seed;
+	int fail_scan;
 	int simulated, scan, verbose, prompt, console, order, third, rng_ready;
 	enum fixture fixture;
 	uint32_t id, server;
@@ -31,10 +42,13 @@ struct radios {
 	int ap_index, sta_index, command_fd, transition;
 	uint8_t bssid[6], mac[6];
 };
-/* Host-only operations. The supplicant calls these outside the wrapped link. */
+/* Host operations outside the wrapped link. The owner runs PCI setup, stop
+ * and the client. The supplicant loop borrows stdin through PROMPT_DONE.
+ * wifi_print is the LKL printk callback. */
 int wifi_cancel(void);
 void wifi_device_error(const char *reason);
-void wifi_output(const struct radios *r);
+int wifi_stopping(void);
+void wifi_init_output(const struct radios *r);
 void wifi_print(const char *data, int len);
 int wifi_setup(struct radios *r);
 int wifi_probe(struct radios *r);
@@ -42,20 +56,21 @@ int wifi_check_radio(void);
 int wifi_unbind(void);
 void wifi_release(void);
 int wifi_probe_test(void);
-void wifi_radio_summary(void);
+void wifi_radio_summary(FILE *out);
 int wifi_vt(void);
 int wifi_name(char name[33], const struct radios *r);
 int wifi_key(char key[64]);
+int wifi_restore(void);
 void wifi_mask(char out[33], const uint8_t *name, size_t len);
-int wifi_page(void);
-void wifi_diagnostics(void);
+int wifi_page(int diagnostic);
+int wifi_diagnostics(void);
 void wifi_fixture(uint32_t id, char name[33], char key[64], char decoy[33]);
 int wifi_scan_secret(uint32_t id);
 void wifi_summary(const struct radios *r, const char *failure);
 void wifi_scan_line(int rank, const char *line);
 void wifi_authorized(int index);
 void wifi_connected(int pmf);
-int wifi_client(struct radios *r, int wake);
+int wifi_client(struct radios *r, int wake, int active);
 void wifi_client_close(void);
 int wifi_console_test(void);
 extern int wifi_stop_fd;

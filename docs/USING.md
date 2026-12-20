@@ -953,7 +953,9 @@ linux /opt/lkl/lkl-wifi hwsim join 192.0.2.1
 Press Enter at each verbose page. The simulated join supplies disposable
 credentials. At `wifi> ` use `traffic` to start repeated transfers or
 `a3` for the single-VT kill test below. The fixture holds a transfer
-halfway through. Use `q` to stop. On a fresh simulated join, `corrupt`
+halfway through. Use `q` to stop even before association or at
+`a3> `. Empty commands do nothing. An unknown command
+prints `invalid command` and the join continues. On a fresh join, `corrupt`
 checks rejection of a bad digest. The automated tests also use
 `hwsim prompt <mode>` (psk, twin, open, sae-only, 8021x-only or tkip-only),
 `--scan-secret <id>` for the disk check and `igb-order <manifest-name>`
@@ -1007,11 +1009,12 @@ read-only, with mode 0500 for `lkl-wifi` and 0400 for the data files.
 Use absolute paths. The `linux` list and bare-name lookup still show
 only the normal modules.
 
-Enter credentials on a virtual terminal (VT) console. While the displayed
-VT's tty has echo off, the desktop key history records neither text nor
-physical key codes. `kbd events` shows `redacted` in the code column and
-retains modifiers and the press or release action. The VT returns to its
-default terminal settings, including echo, when the Linux session ends.
+Enter credentials on a virtual terminal (VT) console. While a Linux
+console session owns the displayed VT, key history records neither text
+nor physical key codes, even when echo is on. `kbd events` shows
+`redacted` in the code column and retains modifiers and the press or
+release action. When the session ends, the VT returns to its defaults,
+including echo. The kernel shell records full key events again.
 The desktop and its terminal windows are unredacted, even at a password
 prompt. The VT input queues retain the real keys for delivery. The tty
 clears discarded input slots and released DMA blocks are wiped. Copies
@@ -1021,8 +1024,10 @@ can remain in device queues or freed memory.
 
 Use `linux /dev/boot/lkl-wifi scan` or `scan --verbose` to check the
 radio. Only verbose scans show selected driver messages. Press Enter
-between pages. Use `join <ipv4>` on a foreground VT. Type credentials
-only at the two prompts. Key history is redacted during both prompts.
+at every page, including after a failure. A dropped-line count means
+the driver produced more than 32 matching lines. Use `join <ipv4>` on
+a foreground VT. Type credentials only at the two prompts. Key history
+is redacted during both prompts.
 
 Use A's PS/2 keyboard and 1920×1080 screen. Keep the charger connected
 and the session short.
@@ -1046,13 +1051,25 @@ On unresolved failure stop and send cropped evidence to the lead. Follow
    ```
    mkdir -p ~/lumen-payload && cd ~/lumen-payload
    ipconfig getifaddr en0
-   python3 -c "import hashlib;open('payload','wb').write(b''.join(hashlib.sha256(i.to_bytes(4,'big')).digest() for i in range(2048)))"
+   python3 - <<'PYTHON'
+   import hashlib
+   with open("payload", "wb") as f:
+       for i in range(2048):
+           f.write(hashlib.sha256(i.to_bytes(4, "big")).digest())
+   PYTHON
    shasum -a 256 payload
    ```
 
-   Require `b9309a4e3616e7589d3df18ee90be35d470309aadb0e396adadf6515e9772ca2`. Substitute the Mac's IPv4 address for `192.168.1.2`
-   throughout. Start `python3 -m http.server 8080 --bind 192.168.1.2`
-   here. Allow incoming Python connections. In Windows open `http://192.168.1.2:8080/payload`.
+   Require this SHA-256.
+
+   ```
+   b9309a4e3616e7589d3df18ee90be35d470309aadb0e396adadf6515e9772ca2
+   ```
+
+   Substitute the Mac's IPv4 address for `192.168.1.2` throughout.
+   Start `python3 -m http.server 8080 --bind 192.168.1.2` here. Allow
+   incoming Python connections. In Windows open
+   `http://192.168.1.2:8080/payload`.
    Require a 65,536-byte download. If it fails, turn off hotspot client
    isolation or temporarily disable the Mac firewall on your own network.
    Resolve this before booting. Leave the Mac joined and the server running.
@@ -1076,7 +1093,9 @@ On unresolved failure stop and send cropped evidence to the lead. Follow
    diskutil unmountDisk /dev/diskN
    sudo dd if=build/lumen-wifi.iso of=/dev/rdiskN bs=4m status=progress
    sync
-   sudo cmp -n "$(stat -f %z build/lumen-wifi.iso)" build/lumen-wifi.iso /dev/rdiskN && echo STICK-OK
+   iso=build/lumen-wifi.iso
+   bytes=$(stat -f %z "$iso")
+   sudo cmp -n "$bytes" "$iso" /dev/rdiskN && echo STICK-OK
    ```
 
    For `Resource busy` unmount again. For `Permission denied` check
@@ -1111,7 +1130,8 @@ layout 0000:00:14.3 8086:7a70 class=0280:00 rev=11 sub=8086:0094 bar0=0x4000 64 
 ```
 
 Expect `noiommu-0 0000:00:14.3 state=free` and the fields
-`claims=1 releases=0 flrs=1 mapped=1 restored=1 bus_master=0 block=free`. Never force a match.
+`claims=1 releases=0 flrs=1 mapped=1 restored=1 bus_master=0 block=free`.
+Never force a match.
 **Before every rerun** wait for `state=free` and `block=free`.
 Each completed release, including a retry, adds one to `releases`
 and one to `flrs`. Require `flrs = releases + 1`.
@@ -1131,25 +1151,30 @@ Try Alt+F2 then Alt+F1. Try adding Fn.
 If switching fails, use the one-VT steps.
 
 **A1. Radio.** Run `linux /dev/boot/lkl-wifi scan`. Require `rng ready`,
-`firmware api=89 version=<version> alive=1`, SKU words, `source=file`,
-`pnvm=loaded` and completion. Record the version. Note a difference
-from Fedora's `89.d2579d43.0` and continue. Expect STEP unavailable
+`firmware api=89 version=89.d2579d43.0 alive=1`, SKU words, `source=file`,
+`pnvm=loaded` and `complete=1`. Record the version. Expect STEP unavailable
 (no platform equalizer settings) and `defaults` for reduced power,
 SAR, PPAG and SGOM (firmware defaults without OEM tables).
 Check `irq=msix`, bound count and delivery, masked MAC,
-`rfkill hard=0 soft=0` and positive `scan count=N`. Require unbind,
-`bound=0` and `linux: /dev/boot/lkl-wifi exit=0 leaked_frames=<n>`. Check `passthrough` for `releases=1 flrs=2`
-after the first run.
+`rfkill hard=0 soft=0` and positive `scan count=N`. Require
+`unbind=ok state=open bound=0` and
+`linux: /dev/boot/lkl-wifi exit=0 leaked_frames=<n>`. Check
+`passthrough` for `releases=1 flrs=2` after the first run.
 
-For a radio block check BIOS and airplane mode. For no results try
-channel 1, 6 or 11. After clean release retry with `scan --verbose`.
-An unset LAR domain can block scans.
+For a radio block check BIOS and airplane mode. For `scan count=0`
+or `scan (no results)`, set the AP to channel 1, 6 or 11. An unset
+LAR domain can block scans. After clean release retry with
+`scan --verbose` and record `alpha2` and the enabled channels.
 `Master Disable Timed Out` means the driver timed out waiting for
-bus master disable. Fedora logged it
-too. Note it and continue if it stands alone. At any step
-on `device-error`, an assert or a reset timeout, photograph the last
-lines, power off fully and stop. Send the lead the verbose pages and
-`passthrough` output if available.
+bus master disable. Fedora logged it too. Note it and continue if
+it stands alone.
+
+At any step record `FAIL` or `first failure` and its reason. On
+`device-error` (including `firmware-restart` or `device-reset`),
+`unbind=failed`, `Timeout waiting for PNVM load!` or
+`Loaded ucode is not valid!`, photograph each page, power off fully
+and stop. Send the lead the verbose pages and `passthrough` output
+if available.
 
 **A2. Join and fetch.** Recheck `ipconfig getifaddr en0` on the Mac.
 If the address changed, restart the server and use the new IP. On A type
@@ -1157,7 +1182,9 @@ If the address changed, restart the server and use the new IP. On A type
 Its echo becomes masked. Nothing appears while typing the passphrase.
 Press Enter. Expect `COMPLETED WPA2-PSK CCMP pmf=1` on transition
 (PMF can be zero on plain WPA2), `tap eth0 up`, `dhcp` with Lumen's
-lease and `fetch 65536 sha256 ok`. Stay at `wifi> `.
+lease and `fetch 65536 sha256 ok`. Stay at `wifi> `. To cancel after
+entering the passphrase, type `q` and Enter, even during association.
+Ctrl+C, Ctrl+backslash and Ctrl+Z interrupt the run and exit 1.
 
 For unsupported security change hotspot mode. On auth failure retry
 once after clean release. For a stalled fetch check `net` on VT2
@@ -1171,8 +1198,9 @@ On VT1 type `traffic`. During fetches type the printed kill command
 on VT2 **(skip with one VT)**, for example `linux busybox kill -9 42`
 with the actual PID. With one VT use `a3` instead of `traffic` and
 type that line at `a3> `. Expect on VT1
-`linux: /dev/boot/lkl-wifi exit=137 signal=9 leaked_frames=<n>`. After exit run `net` on VT1 for link down
-and no lease. Run `passthrough` there until idle as in A0. Expect
+`linux: /dev/boot/lkl-wifi exit=137 signal=9 leaked_frames=<n>`.
+After exit run `net` on VT1 for link down and no lease. Run
+`passthrough` there until idle as in A0. Expect
 `releases=2 flrs=3` without retries. Repeat A2. Require a fresh lease
 and the same checked hash. Type `q` unless continuing.
 
@@ -1183,9 +1211,10 @@ pump and IRQ counts. There is no rate target.
 **Leave.** Stop the Mac server with Ctrl+C and restore any firewall or
 isolation settings you changed. In Lumen use `q` if joined, then
 `shutdown`. If hung or if `shutdown: can't power off` appears,
-hold power until off. Remove the stick and re-enable Secure Boot in F10 before starting Windows. Only then,
-if BitLocker requests recovery, enter the key matching the displayed
-ID. If Windows lacks Wi-Fi, shut down fully and start again.
+hold power until off. Remove the stick and re-enable Secure Boot in
+F10 before starting Windows. Only then, if BitLocker requests recovery,
+enter the key matching the displayed ID. If Windows lacks Wi-Fi, shut
+down fully and start again.
 
 ### Rebuilding LKL
 

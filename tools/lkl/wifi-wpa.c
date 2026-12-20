@@ -173,6 +173,8 @@ static void tune_fixture(struct wpa_config *config, int is_ap)
 
 static struct wpa_ssid *add_network(struct wpa_supplicant *s, int is_ap, const char *name, int freq, const u8 *psk)
 {
+	if (is_ap && !wifi_hwsim)
+		return NULL;
 	s->conf->mac_addr = s->conf->preassoc_mac_addr = WPAS_MAC_ADDR_STYLE_PERMANENT;
 	struct wpa_ssid *ssid = wpa_config_add_network(s->conf);
 	if (!ssid)
@@ -187,8 +189,6 @@ static struct wpa_ssid *add_network(struct wpa_supplicant *s, int is_ap, const c
 	ssid->key_mgmt = WPA_KEY_MGMT_PSK;
 	ssid->pairwise_cipher = ssid->group_cipher = WPA_CIPHER_CCMP;
 	ssid->ieee80211w = MGMT_FRAME_PROTECTION_OPTIONAL;
-	if (is_ap && !wifi_hwsim)
-		return NULL;
 	tune_fixture(s->conf, is_ap);
 	if (is_ap) {
 		ssid->mode = WPAS_MODE_AP;
@@ -212,24 +212,31 @@ static struct wpa_ssid *add_network(struct wpa_supplicant *s, int is_ap, const c
 	} else if (psk) {
 		os_memcpy(ssid->psk, psk, PMK_LEN);
 		ssid->psk_set = 1;
-	} else {
-		char key[64] = {0};
-		int err = wifi_key(key) || pbkdf2_sha1(key, ssid->ssid, ssid->ssid_len,
-						       4096, ssid->psk, PMK_LEN);
-		explicit_bzero(key, sizeof(key));
-		if (err || ssid->passphrase || wifi_cancel()) {
-			explicit_bzero(ssid->psk, PMK_LEN);
-			return NULL;
-		}
-		ssid->psk_set = 1;
-		if (wifi_hwsim) {
-			puts("lkl-wifi: passphrase=unset");
-			if (wifi_page())
-				return NULL;
-		}
 	}
-	wpa_supplicant_select_network(s, ssid);
+	if (is_ap)
+		wpa_supplicant_select_network(s, ssid);
 	return ssid;
+}
+
+/* Write directly into the network's PMK. No second copy or stored passphrase. */
+static int prompt_psk(struct wpa_ssid *ssid)
+{
+	char key[64] = {0};
+	int err = wifi_key(key) || pbkdf2_sha1(key, ssid->ssid, ssid->ssid_len,
+					       4096, ssid->psk, PMK_LEN);
+	explicit_bzero(key, sizeof(key));
+	if (err || ssid->passphrase || wifi_cancel()) {
+		explicit_bzero(ssid->psk, PMK_LEN);
+		return wifi_fail("station", "key derivation");
+	}
+	ssid->psk_set = 1;
+	if (wifi_hwsim) {
+		puts("lkl-wifi: passphrase=unset");
+		if (wifi_page(0))
+			return -1;
+	}
+	wifi_event((struct event){ .kind = PROMPT_DONE });
+	return 0;
 }
 
 static void rank_bss(const struct wpa_scan_res *best[3], const struct wpa_scan_res *candidate)
@@ -256,7 +263,7 @@ static const struct wpa_scan_res *choose(struct wpa_scan_results *results,
 		const u8 *ie = wpa_scan_get_ie(res, WLAN_EID_RSN);
 		int caps, mask = suites(ie, ie ? ie[1]+2u : 0, &caps);
 		if (!ie)
-			*reason = "open";
+			*reason = wpa_scan_get_vendor_ie(res, WPA_IE_VENDOR_TYPE) ? "WPA1" : "open";
 		else if (!mask)
 			*reason = "cipher";
 		else if (!(mask & 1))
@@ -275,13 +282,18 @@ static void scanned(struct wpa_supplicant *s, struct wpa_scan_results *results)
 		rank_bss(top, results->res[i]);
 	snprintf(line, sizeof(line), "lkl-wifi: scan count=%zu", results->num);
 	wifi_scan_line(0, line);
+	if (!radio->simulated && !results->num) {
+		wifi_fail("scan", "no results");
+		return;
+	}
 	for (int i = 0; i < 3 && top[i]; i++) {
 		const u8 *id = wpa_scan_get_ie(top[i], WLAN_EID_SSID);
 		char mask[33];
 		wifi_mask(mask, id ? id+2 : NULL, id ? id[1] : 0);
-		snprintf(line, sizeof(line), "%s GHz signal=%d dBm SSID=%s",
-			 top[i]->freq < 3000 ? "2.4" : top[i]->freq < 5925 ? "5" : "6",
-			 top[i]->level, mask);
+		const char *band = "2.4";
+		if (top[i]->freq >= 3000)
+			band = top[i]->freq < 5925 ? "5" : "6";
+		snprintf(line, sizeof(line), "%s GHz signal=%d dBm SSID=%s", band, top[i]->level, mask);
 		wifi_scan_line(i+1, line);
 	}
 	if (radio->scan) {
@@ -312,11 +324,19 @@ static void scanned(struct wpa_supplicant *s, struct wpa_scan_results *results)
 		goto done;
 	}
 	os_memcpy(radio->bssid, selected->bssid, ETH_ALEN);
+	if (!radio->prompt && (!ap || !ap->current_ssid)) {
+		abort_loop("missing fixture profile");
+		goto done;
+	}
 	profile = add_network(s, 0, name, selected->freq,
 			      radio->prompt ? NULL : ap->current_ssid->psk);
 	if (!profile)
 		abort_loop("station network");
+	else if (!radio->prompt || !prompt_psk(profile))
+		wpa_supplicant_select_network(s, profile);
 done:
+	/* Includes selection refusals and allocation failures before wifi_key. */
+	wifi_restore();
 	explicit_bzero(name, sizeof(name));
 }
 
@@ -324,12 +344,11 @@ static int scan_station(void)
 {
 	int *freqs = os_calloc(12, sizeof(int));
 	if (!freqs)
-		return -1;
+		return wifi_fail("scan", "memory");
 	sta->manual_scan_freqs = freqs;
 	char country[3] = {0};
 	if (radio->verbose) {
-		wifi_diagnostics();
-		if (wifi_page())
+		if (wifi_diagnostics())
 			return -1;
 		if (!sta->driver->get_country || sta->driver->get_country(sta->drv_priv, country) ||
 		    strspn(country, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 2)
@@ -357,7 +376,9 @@ static int scan_station(void)
 			break;
 		}
 	}
-	if (!count || (radio->verbose && wifi_page()) || wifi_cancel())
+	if (!count)
+		return wifi_fail("scan", "no enabled 2.4 GHz channels");
+	if ((radio->verbose && wifi_page(1)) || wifi_cancel())
 		return -1;
 	sta->scan_req = MANUAL_SCAN_REQ;
 	sta->scan_res_handler = scanned;
@@ -388,11 +409,12 @@ static const char *authorize(struct hostapd_data *hapd, struct sta_info *peer)
 	size_t len = ie ? ie[1]+2u : 0;
 	if (!psk_capable(ie, len))
 		return "missing PSK suite";
-	wifi_connected(wpa_sm_pmf_enabled(sta->wpa));
+	int pmf = wpa_sm_pmf_enabled(sta->wpa);
+	wifi_connected(pmf);
 	if (!ap)
 		return NULL;
 	wifi_rsn(3, ie, len);
-	int pmf = wpa_sm_pmf_enabled(sta->wpa), peer_pmf = !!(peer->flags & WLAN_STA_MFP);
+	int peer_pmf = !!(peer->flags & WLAN_STA_MFP);
 	if (invalid || evidence != 15)
 		return "RSN evidence";
 	if (wifi_transition && (!pmf || !peer_pmf))
@@ -424,9 +446,16 @@ static void observe(void *ctx, void *unused)
 	    (!decoy || (decoy->ap_iface && decoy->ap_iface->state == HAPD_IFACE_ENABLED))) {
 		struct wpa_interface iface = { .ifname = radio->sta, .driver = "nl80211" };
 		sta = wpa_supplicant_add_iface(global, &iface, NULL);
-		if (!sta || (ap && !ap->current_ssid) || !control_port(sta) || if_nametoindex(iface.ifname) != radio->sta_index ||
-		    scan_station())
-			return abort_loop("add station");
+		if (!sta)
+			return abort_loop("station interface");
+		if (ap && !ap->current_ssid)
+			return abort_loop("missing fixture profile");
+		if (!control_port(sta))
+			return abort_loop("station control port");
+		if (if_nametoindex(iface.ifname) != radio->sta_index)
+			return abort_loop("station ifindex");
+		if (scan_station())
+			return abort_loop("station scan");
 	}
 	if (sta && ap && !ap->ap_iface)
 		return abort_loop("AP interface lost");
@@ -508,10 +537,6 @@ void *wifi_supplicant(void *arg)
 {
 	radio = arg;
 	wifi_hwsim = radio->simulated;
-	wifi_transition = radio->transition;
-	wifi_akm = radio->fixture == SAE_ONLY ? RSN_AUTH_KEY_MGMT_SAE :
-		   radio->fixture == ENTERPRISE ? RSN_AUTH_KEY_MGMT_UNSPEC_802_1X : 0;
-	wifi_tkip = radio->fixture == TKIP_ONLY;
 	struct wpa_params params = {0};
 	struct wpa_interface iface = {
 		.ifname = radio->ap, .driver = "nl80211", .driver_param = "control_port_ap=1",
@@ -533,6 +558,12 @@ void *wifi_supplicant(void *arg)
 		goto cleanup;
 	}
 	if (wifi_hwsim) {
+		wifi_transition = radio->transition;
+		if (radio->fixture == SAE_ONLY)
+			wifi_akm = RSN_AUTH_KEY_MGMT_SAE;
+		else if (radio->fixture == ENTERPRISE)
+			wifi_akm = RSN_AUTH_KEY_MGMT_UNSPEC_802_1X;
+		wifi_tkip = radio->fixture == TKIP_ONLY;
 		char key[64], other[33];
 		wifi_fixture(radio->id, network, key, other);
 		int err = radio->prompt ? pbkdf2_sha1(key, (u8 *)network, strlen(network),
@@ -650,6 +681,14 @@ static int selector_test(const u8 *psk, const u8 *sae, size_t size)
 		if (choose(&results, (char *)&salt, 1, &why) != &strong.r)
 			return -1;
 	}
+	/* Vendor-only WPA is protected but never eligible for RSN selection. */
+	const u8 wpa[] = { WLAN_EID_VENDOR_SPECIFIC, 4, 0, 0x50, 0xf2, 1 };
+	os_memcpy(weak.ies+3, wpa, sizeof(wpa));
+	weak.r.ie_len = 3 + sizeof(wpa);
+	pair[0] = &weak.r;
+	results.num = 1;
+	if (choose(&results, (char *)&salt, 1, &why) || !why || strcmp(why, "WPA1"))
+		return -1;
 	struct wpa_scan_res records[5] = {
 		{.level=-66}, {.level=-71}, {.level=-33}, {.level=-55}, {.level=-39}
 	};

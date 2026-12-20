@@ -58,3 +58,8 @@ tests = [
 name = "WF3 physical console device numbers through tty aliases (#757)"
 milestone = "M12"
 tests = ["ktest:lumen_kernel::tty::console_device_number"]
+
+[[feature]]
+name = "WF3 VT console sessions redact even echoed keys until the shell resumes (#757)"
+milestone = "M12"
+tests = ["ktest:lumen_kernel::tty::vt_session_redacts_echoed_keys"]

@@ -3384,12 +3384,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   a mountpoint in `devfs.rs` and a mount in `vfs/mod.rs`.
   The ktest check in `page_cache.rs` rejects reserved frames.
 - `crates/lumen-tty/src/input.rs` scrubs queued input before removal.
-  In `kernel/src/`, `tty.rs` clears staged keys and publishes per-VT echo
-  changes through `vt.rs` across the input flush. `ConsoleSession` restores
-  VT defaults on drop. `keyboard.rs` uses `input::RecordedKey` to redact
-  the history copy in `input::KEYS` only while the shown VT has echo off.
-  `shell/sysinfo.rs` labels those events in `kbd events`. VT queues keep
-  real keys. The desktop and its terminal windows are unredacted.
+  In `kernel/src/`, `tty.rs` clears staged keys. `ConsoleSession` marks
+  its VT private via `vt::set_private` until teardown restores defaults.
+  `keyboard.rs` redacts the `input::KEYS` history copy on the shown VT
+  for the whole session, including echoed input. `shell/sysinfo.rs` labels
+  these events in `kbd events`. VT queues keep real keys. Kernel shells,
+  the desktop and its terminal windows retain full history.
 - `kernel/src/vfs/vfio.rs` drops the retired container after unlocking the
   group. `kernel/src/pci/passthrough.rs` wipes held DMA memory before
   returning it to the pool and retains quarantined runs.
@@ -3408,18 +3408,21 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `wifi-probe.c` discovers the held device, checks the manifest and both
   firmware files, stages and reads them back, binds and checks MVM, ALIVE,
   PNVM, rfkill and IRQs. It filters complete printk lines for verbose
-  scans and checks unbind before halt. `test_wifi_firmware_order` uses
-  igb and the Linux test firmware loader with dummy boot modules.
+  scans, pages even after failure and checks unbind before halt.
+  `test_wifi_probe_pins` checks the loader against the ISO inputs.
+  `test_wifi_firmware_order` uses igb and the Linux test firmware loader
+  with dummy boot modules and injects a reset after bind.
 - `kernel/src/tty.rs` handles console `TIOCGDEV` including `/dev/tty`
-  (`console_device_number`). An echoed canonical name also uses private
-  key history while `lkl-wifi` sets ECHONL. Passphrases use echo-off.
+  (`console_device_number`). `keyboard.rs` encodes Ctrl+backslash for
+  VQUIT. The echoed name and echo-off passphrase share session privacy.
   `tools/lkl/wifi-console.c` checks the foreground VT, restores termios,
   audits disposable fixture credentials and polls the HTTP socket with
   owner notifications and commands. `wifi-wpa.c` ranks raw scan results,
   pins the PSK BSS, derives the key and observes authorization and failure.
-- `test_wifi_prompt` checks scan output, selection, prompt, cancellation
-  and privacy. `test_wifi_dhcp` checks digest rejection and
-  `test_wifi_kill_and_reuse` exercises both kill paths and a clean stop.
+- `test_wifi_prompt` checks scan pages, selection, live echo restoration,
+  cancellation and privacy, including a positive disk audit control.
+  `test_wifi_dhcp` checks digest rejection and `test_wifi_kill_and_reuse`
+  exercises both kill paths and clean quits at both prompts.
   These scenarios use the pinned LKL release. AX211 runs follow A0–A4
   in `docs/USING.md` outside CI.
 

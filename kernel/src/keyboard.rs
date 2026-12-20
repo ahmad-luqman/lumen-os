@@ -725,6 +725,11 @@ fn decode(
                 return Some(match physical {
                     Some(KeyCode::Return | KeyCode::NumpadEnter) => Key::Enter,
                     Some(KeyCode::Backspace) => Key::Backspace,
+                    // pc-keyboard folds Ctrl+letters, but leaves Ctrl+backslash
+                    // literal. Encode VQUIT before Key::Char loses modifiers.
+                    _ if c == '\\' && decoder.modifiers().is_ctrl() && !decoder.modifiers().is_altgr() => {
+                        Key::Char('\x1c')
+                    }
                     _ => Key::Char(c),
                 });
             }

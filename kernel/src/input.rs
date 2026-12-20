@@ -104,7 +104,7 @@ impl RecordedKey {
     }
 }
 
-/// Keyboard history, redacted while the shown VT has echo off (WF2).
+/// Keyboard history, redacted while the shown VT has a console session.
 pub static KEYS: LockedRing<RecordedKey, KEY_EVENTS> = LockedRing::new();
 
 crate::ktest!(

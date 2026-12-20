@@ -32,6 +32,26 @@ DATA = {
 }
 
 
+def test_wifi_probe_pins():
+    """The real-card loader must accept exactly the firmware shipped on the ISO."""
+    pin = tomllib.loads(fw.LOCK.read_text())
+    probe = (TOOLS / "lkl/wifi-probe.c").read_text()
+    owner = (TOOLS / "lkl/wifi.c").read_text()
+    defines = dict(re.findall(r'^#define (VERSION|UCODE|PNVM) "([^"]+)"$', probe, re.MULTILINE))
+    assert defines == {
+        "VERSION": pin["version"],
+        "UCODE": Path(pin["ucode"]["path"]).name,
+        "PNVM": Path(pin["pnvm"]["path"]).name,
+    }
+    major, build, minor = pin["version"].split(".")
+    fields = re.search(r"tuple\[\]\s*=\s*\{([^}]+)\}", probe)[1].split(",")
+    assert [int(field, 0) for field in fields] == [int(major), int(build, 16), int(minor)]
+    assert re.search(r"files\[\]\s*=\s*\{\s*UCODE,\s*PNVM\s*\}", probe)
+    hashes = re.search(r"hash\[\]\s*=\s*\{([^}]+)\}", probe)[1]
+    assert re.findall(r'"([^"]+)"', hashes) == [pin[k]["sha256"] for k in ("ucode", "pnvm")]
+    assert re.findall(r'r->manifest = "([^"]+)";', owner) == [fw.MANIFEST]
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 

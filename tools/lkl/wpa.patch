@@ -379,6 +379,18 @@ diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
 +			return -1;
  		wpa_s->l2 = l2_packet_init(wpa_s->ifname,
  					   wpa_drv_get_mac_addr(wpa_s),
+diff --git a/src/crypto/sha1-internal.c b/src/crypto/sha1-internal.c
+--- a/src/crypto/sha1-internal.c
++++ b/src/crypto/sha1-internal.c
+@@ -299,6 +299,3 @@ void SHA1Final(unsigned char digest[20], SHA1_CTX* context)
+-	/* Wipe variables */
+-	os_memset(context->buffer, 0, 64);
+-	os_memset(context->state, 0, 20);
+-	os_memset(context->count, 0, 8);
+-	forced_memzero(finalcount, sizeof(finalcount));
++	forced_memzero(context, sizeof(*context));
++	forced_memzero(finalcount, sizeof(finalcount));
+ }
 diff --git a/src/crypto/sha1.c b/src/crypto/sha1.c
 index 76d7a68..c97f53d 100644
 --- a/src/crypto/sha1.c

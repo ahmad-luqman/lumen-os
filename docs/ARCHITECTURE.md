@@ -4201,8 +4201,10 @@ pub enum InputEvent { Key(KeyEvent), Pointer(PointerEvent) }
   for every key event `pc-keyboard` decodes, presses and releases, bare
   modifiers included, then routes presses as `crate::keyboard::Key` to the
   terminals as today (while the desktop isn't shown: section 11, "Input on
-  the desktop"). WF2 redacts the ring copy on an echo-off VT
-  (`vt::keys_ring_redacts_echo_off`, §7). `mods` is the state after the
+  the desktop"). The ring copy is redacted while a Linux program owns the
+  shown VT through a console session, whatever its termios (WF2 and WF3,
+  §7, `vt::keys_ring_redacts_echo_off`, `tty::vt_session_redacts_echoed_keys`); keys typed at the kernel shell
+  are recorded in full. `mods` is the state after the
   event. Shift+a is press `LShift` (shifted), press `A` (shifted, text
   `A`), release `A`, release
   `LShift` (not shifted). AltGr only changes the characters a layout
@@ -8774,9 +8776,14 @@ replacement and consumption
 Check each path, short reads and cancellation in `tty::input_slots_cleared`.
 Probe bytes just before removal in `cargo:lumen-tty` (`input_slots_cleared`).
 
-While the displayed VT's tty has `ECHO` off, store neither text nor
-physical key code in `input::KEYS`, on press or release. Publish the
-echo flag per VT. Sample it at decode for the shown VT, whoever reads.
+While a Linux program owns the displayed VT through a console session,
+store neither text nor physical key code in `input::KEYS`, on press or
+release, whatever its termios: an echoed SSID is as private as an
+echo-off passphrase, and no rule may depend on a program's name or a
+termios convention (WF3 replaced such a rule after review of #761).
+The rule ends with the session, so a killed program cannot leave it on,
+and keys typed at the kernel shell are recorded in full. Publish the
+flag per VT. Sample it at decode for the shown VT, whoever reads.
 Keep redaction through the restore flush, which also decodes queued keys
 (`tty.rs:188–195,756–763`, `vt.rs:327,387–401,429–449,521–529`).
 Redact only the ring copy (`keyboard.rs:615–624,690–699`). Preserve routing,
@@ -8950,7 +8957,8 @@ Require the same VT on stdin and stdout by `TIOCGDEV` (§10,
 `TIOCGPGRP` (`tty.rs:852–862`). Refuse serial, PTYs, pipes, background
 groups, unknown devices and errors before prompting.
 
-1. Ask `lkl-wifi: SSID?` with canonical echo. On input clear the
+1. Ask `lkl-wifi: SSID?` with canonical echo; the console session
+   keeps it out of key history (WF2's rule). On input clear the
    echoed line and redraw it masked before reporting errors or asking
    for the key. Match 1–32 printable ASCII bytes exactly. Use WF0's
    pure BSS selector on raw RSN suites. Choose a usable PSK BSS or

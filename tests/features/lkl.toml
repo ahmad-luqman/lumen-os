@@ -118,4 +118,5 @@ tests = [
     "scenario:test_lkl::test_wifi_dhcp",
     "scenario:test_lkl::test_wifi_kill_and_reuse",
     "scenario:test_lkl::test_wifi_boot_modules",
+    "harness:test_wifi_image::test_wifi_probe_pins",
 ]

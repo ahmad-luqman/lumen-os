@@ -200,29 +200,11 @@ impl Tty {
         self.console.is_some()
     }
 
-    /// TCSETS*, ConsoleSession teardown and the test guard RestoreConsole
-    /// all change termios here. Publish echo-off before applying settings
-    /// and echo-on only after any Flush::Input driver flush, which can
-    /// decode queued scancodes.
+    /// Apply settings and any requested input flush under the tty lock.
     fn apply_termios(&self, state: &mut TtyInner, settings: Termios, flush: Flush) {
-        self.apply_with_history(state, settings, flush, true);
-    }
-
-    fn apply_with_history(&self, state: &mut TtyInner, settings: Termios, flush: Flush, history: bool) {
-        let echo = history && settings.c_lflag & general::ECHO != 0;
-        if let Some(PhysicalConsole::Vt(vt)) = self.console
-            && !echo
-        {
-            crate::vt::set_echo(vt, false);
-        }
         let _ = state.ld.set_termios(settings, flush);
         if flush == Flush::Input {
             self.flush_driver(state);
-        }
-        if let Some(PhysicalConsole::Vt(vt)) = self.console
-            && echo
-        {
-            crate::vt::set_echo(vt, true);
         }
     }
 
@@ -776,18 +758,6 @@ impl Tty {
         } else {
             None
         };
-        // The Wi-Fi name is deliberately visible while typed, but it must
-        // not be replayable through "kbd events". ECHONL is redundant
-        // under ECHO. lkl-wifi sets both just for this canonical read.
-        // Check the executable before taking Lock 9a.
-        let echoed_name = cmd == ioctl::TCSETSF
-            && termios.is_some_and(|t| {
-                let flags = general::ECHO | general::ECHONL | general::ICANON;
-                t.c_lflag & flags == flags
-            })
-            && process::current_process()
-                .exe_path()
-                .is_some_and(|path| path.rsplit(|&b| b == b'/').next() == Some(b"lkl-wifi"));
         let mut out = [0; 36];
         let mut length = 0;
         let mut state = self.lock.lock();
@@ -810,11 +780,7 @@ impl Tty {
             ioctl::TCSETS | ioctl::TCSETSW | ioctl::TCSETSF => {
                 self.job_control(&state, true, true)?;
                 let flush = if cmd == ioctl::TCSETSF { Flush::Input } else { Flush::Keep };
-                if echoed_name {
-                    self.apply_with_history(&mut state, termios.unwrap(), flush, false);
-                } else {
-                    self.apply_termios(&mut state, termios.unwrap(), flush);
-                }
+                self.apply_termios(&mut state, termios.unwrap(), flush);
                 self.changed();
             }
             ioctl::TCFLSH => {
@@ -905,6 +871,8 @@ impl Tty {
                 self.changed();
             }
             ioctl::TIOCGDEV => {
+                // wifi-console.c accepts exactly tty1 through tty4.
+                const _: () = assert!(crate::term::VTS == 4);
                 // All console minors fit the low eight bits of new_encode_dev.
                 let minor = match self.console.ok_or(errno::ENOTTY)? {
                     PhysicalConsole::Serial => 64,
@@ -1102,6 +1070,10 @@ impl ConsoleSession {
                 return Err("cannot start console input thread");
             }
         };
+        // The new reader is still behind its start gate.
+        if let PhysicalConsole::Vt(vt) = phys {
+            crate::vt::set_private(vt, true);
+        }
         Ok(Some(Self { owner, thread: Some(thread) }))
     }
 
@@ -1130,13 +1102,12 @@ impl Drop for ConsoleSession {
         let mut state = tty.lock.lock();
         let _ = state.ld.flush_input();
         state.clear_pending();
-        if let Some(PhysicalConsole::Vt(_)) = tty.console {
-            // Record any waiting keys under the old echo policy, but keep
-            // them routed for the shell. Flush::Input would discard them.
-            if state.ld.termios().c_lflag & general::ECHO == 0 {
-                crate::vt::decode_pending();
-            }
+        if let Some(PhysicalConsole::Vt(vt)) = tty.console {
+            // Decode under the session's privacy policy, preserving routed
+            // keys for the shell. Flush::Input would discard them.
+            crate::vt::decode_pending();
             tty.apply_termios(&mut state, Termios::console_default(), Flush::Keep);
+            crate::vt::set_private(vt, false);
         }
         tty.changed();
         tty.active.store(false, Ordering::Release);
@@ -1640,6 +1611,50 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn vt_session_redacts_echoed_keys() {
+        use crate::{input::KEYS, kassert, kassert_eq, keyboard, vt};
+        use lumen_input::{KeyAction, KeyCode};
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let _first = crate::term::ShowFirstAfter;
+            let _attached = vt::Attached::all();
+            let id = process::VtId::new(1).ok_or("VT id")?;
+            vt::show(id.index()).map_err(|_| "show VT")?;
+            let io = ConsoleIo::Vt(id);
+            let tty = console(&io).ok_or("VT tty")?;
+            let session = ConsoleSession::prepare(&io)?.ok_or("VT owner")?;
+            session.activate();
+            let base = process::KTEST_USER_VA;
+            kassert!(tty.lock.lock().ld.termios().c_lflag & general::ECHO != 0);
+            for reapply in [false, true] {
+                if reapply {
+                    kassert_eq!(tty.ioctl(false, ioctl::TCGETS, base, true), Ok(0));
+                    kassert_eq!(tty.ioctl(false, ioctl::TCSETSF, base, true), Ok(0));
+                }
+                let start = KEYS.newest();
+                kassert!(keyboard::queue_for_test(&[0x1e, 0x9e, 0x1c, 0x9c]));
+                keyboard::wake_readers();
+                kassert_eq!(tty.read(false, base, 2, false), Ok(2));
+                kassert_eq!(input::<2>(base), Ok(*b"a\n"));
+                kassert_eq!(KEYS.newest().get() - start.get(), 4);
+                for (_, entry) in KEYS.recent(4) {
+                    kassert!(entry.redacted);
+                    kassert_eq!(entry.event.code, KeyCode::Unknown);
+                    kassert!(matches!(entry.event.action, KeyAction::Press { text: None } | KeyAction::Release));
+                }
+            }
+            drop(session);
+            kassert!(keyboard::queue_for_test(&[0x30, 0xb0]));
+            kassert_eq!(vt::read_key(id.index()), Some(keyboard::Key::Char('b')));
+            let shell = KEYS.recent(2);
+            kassert!(shell.iter().all(|(_, e)| !e.redacted && e.event.code == KeyCode::B));
+            kassert_eq!(shell[0].1.event.action, KeyAction::Press { text: Some('b') });
+            kassert_eq!(shell[1].1.event.action, KeyAction::Release);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
     fn vt_session_restores_echo() {
         use crate::{input::KEYS, kassert, kassert_eq, keyboard, vt};
         use lumen_input::{KeyAction, KeyCode};
@@ -1723,6 +1738,8 @@ crate::ktest!(
                 tty.apply_termios(&mut state, raw, Flush::Input);
             }
             for (scancodes, expected) in [
+                (&[0x1d, 0x2b, 0xab, 0x9d][..], 0x1c),  // Ctrl+backslash (VQUIT)
+                (&[0x2b, 0xab][..], b'\\'),             // plain backslash
                 (&[0x1c, 0x9c][..], b'\r'),             // Enter
                 (&[0x1d, 0x24, 0xa4, 0x9d][..], b'\n'), // Ctrl-J
                 (&[0x0e, 0x8e][..], 0x7f),              // Backspace

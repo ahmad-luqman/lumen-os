@@ -18,15 +18,18 @@ extern int lkl_vfio_stop_error(const char **);
 #define VERSION "89.d2579d43.0"
 #define MAX_FILE (4u << 20)
 
-static const char *host_bdf, *driver;
+/* LKL's one PCI function is always devfn 0 on guest bus zero. */
+#define IWL_PREFIX "iwlwifi 0000:00:00.0: "
+
+static const struct wifi_target *target;
+static const char *unbind_result = "incomplete";
 static char guest[16], phy[32];
-static int bound, unbound, hard = -1, soft = -1, entries, irq_mode;
+static int bound, hard = -1, soft = -1, entries, irq_mode;
 static unsigned long long delivered;
 static atomic_uint sku[3], api;
 static atomic_int async_done, alive, file_source, loaded, complete;
-static _Atomic(const char *) fault;
 
-static void status(const char *event, unsigned a, unsigned b, unsigned c)
+static const char *observe_status(const char *event, unsigned a, unsigned b, unsigned c)
 {
 	const char *reason = NULL;
 	if (!strcmp(event, "ucode"))
@@ -47,9 +50,9 @@ static void status(const char *event, unsigned a, unsigned b, unsigned c)
 		complete = !a;
 		if (a)
 			reason = "PNVM-status";
-	} else if (!strcmp(event, "released")) {
+	} else if (!strcmp(event, "released"))
 		reason = "firmware-release";
-	} else if (!strcmp(event, "restart"))
+	else if (!strcmp(event, "restart"))
 		reason = "firmware-restart";
 	else if (!strcmp(event, "reset"))
 		reason = "device-reset";
@@ -59,28 +62,20 @@ static void status(const char *event, unsigned a, unsigned b, unsigned c)
 		reason = "incomplete-init";
 	else if (!strcmp(event, "empty-sku"))
 		reason = "empty-SKU";
-	else
+	else if (!strcmp(event, "pnvm-failed"))
 		reason = "PNVM";
-	if (reason) {
-		const char *empty = NULL;
-		if (atomic_compare_exchange_strong(&fault, &empty, reason))
-			wifi_device_error(reason);
-		if (!strcmp(event, "released"))
-			async_done = -1;
-	}
+	else
+		reason = "unknown-event";
+	return reason;
 }
 
-int wifi_setup(struct radios *r)
+static void status(const char *event, unsigned a, unsigned b, unsigned c)
 {
-	host_bdf = r->order ? "0000:00:03.0" : "0000:00:14.3";
-	driver = r->order ? "igb" : "iwlwifi";
-	if (!lkl_host_ops.pci_ops)
-		return wifi_fail("PCI", "no backend");
-	lkl_host_ops.pci_ops->hold_device = r->order ? 0x10c9 : 0x7a70;
-	lkl_host_ops.pci_ops->wifi_status = status;
-	if (lkl_vfio_noiommu_setup(0, host_bdf, RAM_MIB << 20))
-		return wifi_fail("VFIO", "group zero");
-	return 0;
+	const char *reason = observe_status(event, a, b, c);
+	if (reason)
+		wifi_device_error(reason);
+	if (!strcmp(event, "released"))
+		async_done = -1;
 }
 
 void wifi_release(void)
@@ -114,7 +109,9 @@ static int unique(const char *path, char *out, size_t size)
 	if (!err)
 		err = lkl_errdir(dir);
 	int closed = lkl_closedir(dir);
-	return err ? err : closed ? closed : *out ? 0 : -ENOENT;
+	if (err || closed)
+		return err ? err : closed;
+	return *out ? 0 : -ENOENT;
 }
 
 static int attribute(const char *leaf, const char *expected)
@@ -133,7 +130,7 @@ static int driver_link(void)
 		return n;
 	link[n] = 0;
 	char *base = strrchr(link, '/');
-	return base && !strcmp(base+1, driver) ? 0 : -EINVAL;
+	return base && !strcmp(base+1, target->driver) ? 0 : -EINVAL;
 }
 
 static int held(void)
@@ -183,9 +180,10 @@ static int version(const uint8_t *data, size_t n)
 {
 	if (n < 88 || memcmp(data, "\0\0\0\0IWL\n", 8))
 		return -1;
+	static const uint32_t tuple[] = {89, 0xd2579d43, 0};
 	unsigned found = 0;
 	for (size_t pos = 88; pos < n;) {
-		uint32_t hdr[2], tuple[] = {89, 0xd2579d43, 0};
+		uint32_t hdr[2];
 		if (n-pos < 8)
 			return -1;
 		memcpy(hdr, data+pos, 8);
@@ -286,8 +284,13 @@ static int stage(const struct radios *r)
 static int control(const char *operation)
 {
 	char path[128];
-	snprintf(path, sizeof(path), PCI "drivers/%s/%s", driver, operation);
+	snprintf(path, sizeof(path), PCI "drivers/%s/%s", target->driver, operation);
 	return write_file(path, guest, strlen(guest), false);
+}
+
+static int radio_blocked(void)
+{
+	return hard || soft;
 }
 
 static int rfkill(void)
@@ -306,21 +309,25 @@ static int rfkill(void)
 		*(i ? &soft : &hard) = value[0]-'0';
 	}
 	printf("lkl-wifi: rfkill hard=%d soft=%d\n", hard, soft);
-	return hard || soft ? wifi_fail("rfkill", "blocked") : 0;
+	return radio_blocked() ? wifi_fail("rfkill", "blocked") : 0;
 }
 
-static int sample(int expected)
+static int sample(bool open, int expected)
 {
 	FILE *in = fopen("/proc/lumen/passthrough", "r");
 	char line[1024], prefix[64], count[32];
-	snprintf(prefix, sizeof(prefix), "noiommu-0 %s state=open ", host_bdf);
+	snprintf(prefix, sizeof(prefix), "noiommu-0 %s state=%s ", target->bdf, open ? "open" : "free");
 	snprintf(count, sizeof(count), " bound=%d ", expected);
 	if (!in)
 		return -1;
 	int ok = 0;
 	while (fgets(line, sizeof(line), in)) {
-		if (strncmp(line, prefix, strlen(prefix)) || !strstr(line, count))
+		if (strncmp(line, prefix, strlen(prefix)) || (open && !strstr(line, count)))
 			continue;
+		if (!open) {
+			ok++;
+			continue;
+		}
 		char *p = strstr(line, " delivered=");
 		if (!p)
 			break;
@@ -341,12 +348,35 @@ out: ;
 	return fclose(in) || err || ok != 1 ? -1 : 0;
 }
 
+int wifi_setup(struct radios *r)
+{
+	target = r->target;
+	/* Opening the group reserves DMA before VFIO checks the device name. */
+	if (sample(false, 0))
+		return wifi_fail("VFIO", "group zero");
+	if (!lkl_host_ops.pci_ops)
+		return wifi_fail("PCI", "no backend");
+	lkl_host_ops.pci_ops->hold_device = target->id;
+	/* Exercise the resource walk's mismatch refusal before driver addition. */
+	if (r->order && !strcmp(r->manifest, "wrong-device"))
+		lkl_host_ops.pci_ops->hold_device = 0xffff;
+	lkl_host_ops.pci_ops->wifi_status = status;
+	if (lkl_vfio_noiommu_setup(0, target->bdf, RAM_MIB << 20))
+		return wifi_fail("VFIO", "group zero");
+	return 0;
+}
+
+static bool radio_ready(void)
+{
+	return api == 89 && alive && file_source && loaded && complete;
+}
+
 int wifi_check_radio(void)
 {
 	int irqs[8];
 	if (rfkill() || wifi_cancel())
 		return -1;
-	if (api != 89 || !alive || !file_source || !loaded || !complete) {
+	if (!radio_ready()) {
 		status("incomplete", 0, 0, 0);
 		return -1;
 	}
@@ -360,33 +390,43 @@ int wifi_check_radio(void)
 			if (irqs[i] == irqs[j])
 				return wifi_fail("IRQ", "duplicate");
 	}
-	if (sample(entries) || !delivered)
+	if (sample(true, entries) || !delivered)
 		return wifi_fail("IRQ", "readback");
 	return 0;
 }
 
-void wifi_radio_summary(void)
+void wifi_radio_summary(FILE *out)
 {
-	printf("firmware api=%u version=%s alive=%d\n", (unsigned)api, api ? VERSION : "-", (int)alive);
-	printf("SKU %08x %08x %08x intel=%d source=%s pnvm=%s complete=%d\n",
+	const char *irq = "-";
+	if (irq_mode == LKL_PCI_IRQ_MSIX)
+		irq = "msix";
+	else if (irq_mode == LKL_PCI_IRQ_MSI)
+		irq = "msi-fallback";
+	fprintf(out, "firmware api=%u version=%s alive=%d\n", (unsigned)api, api ? VERSION : "-", (int)alive);
+	fprintf(out, "SKU %08x %08x %08x intel=%d source=%s pnvm=%s complete=%d\n",
 	       (unsigned)sku[0], (unsigned)sku[1], (unsigned)sku[2], alive && !sku[2],
 	       file_source ? "file" : "-", loaded ? "loaded" : "skipped", (int)complete);
-	puts("UefiCnvCommonSTEP=unavailable");
-	puts("reduce_power=defaults SAR=defaults PPAG=defaults SGOM=defaults");
-	printf("irq=%s bound=%d delivered=%llu rfkill hard=%d soft=%d\n",
-	       irq_mode == LKL_PCI_IRQ_MSIX ? "msix" : irq_mode == LKL_PCI_IRQ_MSI ? "msi-fallback" : "-",
-	       entries, delivered, hard, soft);
-	printf("unbind=%s\n", unbound ? "ok state=open bound=0" : bound ? "pending" : "incomplete");
+	fprintf(out, "UefiCnvCommonSTEP=unavailable\n");
+	fprintf(out, "reduce_power=defaults SAR=defaults PPAG=defaults SGOM=defaults\n");
+	fprintf(out, "irq=%s bound=%d delivered=%llu rfkill hard=%d soft=%d\n",
+	       irq, entries, delivered, hard, soft);
+	fprintf(out, "unbind=%s\n", unbind_result);
 }
 
 int wifi_probe(struct radios *r)
 {
-	char path[128];
+	char path[128], device[16];
+	snprintf(device, sizeof(device), "0x%04x", target->id);
 	if (wifi_cancel() || unique(DEV, guest, sizeof(guest)) || attribute("vendor", "0x8086") ||
-	    attribute("device", r->order ? "0x10c9" : "0x7a70") || held())
+	    attribute("device", device) || held())
 		return wifi_fail("PCI", "identity or hold");
 	if (stage(r) || wifi_cancel()) {
-		held();
+		if (held()) {
+			unbind_result = "failed hold lost";
+			puts("lkl-wifi: hold lost");
+			if (sample(true, 0))
+				puts("lkl-wifi: passthrough unknown");
+		}
 		return -1;
 	}
 	snprintf(path, sizeof(path), DEV "%s/driver_override", guest);
@@ -394,12 +434,16 @@ int wifi_probe(struct radios *r)
 	    wifi_cancel() || control("bind"))
 		return wifi_fail("PCI", "bind");
 	bound = 1;
-	printf("lkl-wifi: bind %s\n", driver);
+	unbind_result = "pending";
+	printf("lkl-wifi: bind %s\n", target->driver);
+	if (r->order && !strcmp(r->manifest, "device-error"))
+		status("reset", 0, 0, 0);
 	/* Do not race device_release_driver, even on signal or reset. */
 	while (!r->order && !async_done)
 		poll(NULL, 0, 100);
 	if (async_done < 0) {
 		bound = 0;
+		unbind_result = "driver released";
 		return wifi_fail("firmware", "driver released");
 	}
 	if (wifi_cancel() || driver_link())
@@ -421,19 +465,36 @@ int wifi_unbind(void)
 		return 0;
 	int err = control("unbind");
 	int gone = driver_link() == -ENOENT;
-	int clear = !sample(0);
-	printf("lkl-wifi: unbind %s driver=%s state=open bound=%s\n",
-	       driver, gone ? "none" : "present", clear ? "0" : "unknown");
-	unbound = !err && gone && clear;
-	return unbound ? 0 : wifi_fail("PCI", "unbind");
+	int clear = !sample(true, 0);
+	printf("lkl-wifi: unbind %s driver=%s %s\n", target->driver, gone ? "none" : "present",
+	       clear ? "state=open bound=0" : "passthrough=unknown");
+	if (err)
+		unbind_result = "failed unbind write";
+	else if (!gone)
+		unbind_result = "failed driver link";
+	else if (!clear)
+		unbind_result = "failed passthrough readback";
+	else {
+		unbind_result = "ok state=open bound=0";
+		return 0;
+	}
+	return wifi_fail("PCI", "unbind");
 }
 
 /* Only materialize recognized fields. Keep all host I/O out of printk,
  * including paging, which must run on a caller that may block. */
 static pthread_mutex_t diagnostics = PTHREAD_MUTEX_INITIALIZER;
 static char partial[512], messages[32][78];
-static size_t used, recorded, shown;
+static size_t used, recorded, shown, dropped;
 static bool discard, verbose;
+
+static void record(const char *line)
+{
+	if (recorded == COUNT(messages))
+		dropped++;
+	else
+		snprintf(messages[recorded++], sizeof(messages[0]), "%s", line);
+}
 
 static void accept_line(const char *line)
 {
@@ -445,8 +506,6 @@ static void accept_line(const char *line)
 		"Direct firmware load for " UCODE " failed with error -2",
 		"Direct firmware load for " PNVM " failed with error -2",
 	};
-	if (recorded == COUNT(messages))
-		return;
 	if (line[0] == '<' && line[1] >= '0' && line[1] <= '7' && line[2] == '>')
 		line += 3;
 	if (*line == '[') {
@@ -455,13 +514,13 @@ static void accept_line(const char *line)
 			return;
 		line += n+2;
 	}
-	const char *prefix = "iwlwifi 0000:00:00.0: ";
+	const char *prefix = IWL_PREFIX;
 	if (strncmp(line, prefix, strlen(prefix)))
 		return;
 	line += strlen(prefix);
 	for (size_t i = 0; i < COUNT(known); i++) {
 		if (!strcmp(line, known[i])) {
-			snprintf(messages[recorded++], sizeof(messages[0]), "%s", known[i]);
+			record(known[i]);
 			return;
 		}
 	}
@@ -475,12 +534,18 @@ static void accept_line(const char *line)
 	}
 	const char *tail = line+17;
 	const char *otp = ", OTP minor version: 0x";
-	if (*tail && (strncmp(tail, otp, strlen(otp)) ||
-	    !tail[strlen(otp)] || strlen(tail+strlen(otp)) > 8 ||
-	    strspn(tail+strlen(otp), "0123456789abcdefABCDEF") != strlen(tail+strlen(otp))))
-		return;
-	snprintf(messages[recorded++], sizeof(messages[0]),
-		 "base HW address: %.8s:**:**:%.2s%s", line, line+15, tail);
+	if (*tail) {
+		size_t prefix_len = strlen(otp);
+		if (strncmp(tail, otp, prefix_len))
+			return;
+		const char *hex = tail + prefix_len;
+		size_t n = strlen(hex);
+		if (!n || n > 8 || strspn(hex, "0123456789abcdefABCDEF") != n)
+			return;
+	}
+	char masked[sizeof(messages[0])];
+	snprintf(masked, sizeof(masked), "base HW address: %.8s:**:**:%.2s%s", line, line+15, tail);
+	record(masked);
 }
 
 void wifi_print(const char *data, int len)
@@ -503,42 +568,109 @@ void wifi_print(const char *data, int len)
 	pthread_mutex_unlock(&diagnostics);
 }
 
-void wifi_diagnostics(void)
+int wifi_diagnostics(void)
 {
-	for (int n = 0;; n++) {
+	size_t lines = 0;
+	for (;;) {
 		pthread_mutex_lock(&diagnostics);
-		const char *line = shown < recorded ? messages[shown++] : NULL;
+		const char *line = shown < recorded ? messages[shown] : NULL;
+		size_t lost = dropped;
 		pthread_mutex_unlock(&diagnostics);
-		if (!line)
+		if (!line && !lost)
 			break;
+		if (lines && lines % 10 == 0 && wifi_page(1))
+			return -1;
+		if (!line) {
+			printf("lkl-wifi: %zu more lines dropped\n", lost);
+			pthread_mutex_lock(&diagnostics);
+			dropped -= lost;
+			pthread_mutex_unlock(&diagnostics);
+			break;
+		}
 		puts(line);
-		if (n % 10 == 9 && wifi_page())
-			return;
+		shown++;
+		lines++;
+	}
+	return wifi_page(1);
+}
+
+static void inject_printk_fixture(int failure)
+{
+	static const char example[] =
+		"<6>[    1.000001] " IWL_PREFIX "base HW address: aa:bb:cc:dd:ee:ff\n"
+		IWL_PREFIX "base HW address: aa:bb:cc:dd:ee:ff, OTP minor version: 0x42\n"
+		IWL_PREFIX "Direct firmware load for " UCODE " failed with error -2\n"
+		"cfg80211: rejected-record\n<3>mac80211: rejected-record\n"
+		"wlan0: associated with aa:bb:cc:dd:ee:ff\n"
+		IWL_PREFIX "base HW address: aa:bb:cc:dd:ee:ff rejected-record\n"
+		IWL_PREFIX "rejected-record\n";
+	/* Force a split inside the first address. */
+	size_t split = strstr(example, "cc:dd") - example;
+	lkl_host_ops.print(example, split);
+	lkl_host_ops.print(example+split, sizeof(example)-1-split);
+	if (failure) {
+		/* Three initial records plus 32 distinct ones exercise every page and the cap. */
+		for (int i = 0; i < 32; i++) {
+			char line[96];
+			int len = snprintf(line, sizeof(line), IWL_PREFIX "base HW address: aa:bb:cc:dd:ee:%02x\n", i);
+			lkl_host_ops.print(line, len);
+		}
+		status("reset", 0, 0, 0);
 	}
 }
 
-void wifi_output(const struct radios *r)
+void wifi_init_output(const struct radios *r)
 {
 	verbose = r->scan && r->verbose;
-	if (!r->scan || !r->simulated)
-		return;
-#define TEST_PREFIX "iwlwifi 0000:00:00.0: "
-	static const char example[] =
-		"<6>[    1.000001] " TEST_PREFIX "base HW address: aa:bb:cc:dd:ee:ff\n"
-		TEST_PREFIX "base HW address: aa:bb:cc:dd:ee:ff, OTP minor version: 0x42\n"
-		TEST_PREFIX "Direct firmware load for " UCODE " failed with error -2\n"
-		"cfg80211: rejected-record\n<3>mac80211: rejected-record\n"
-		"wlan0: associated with aa:bb:cc:dd:ee:ff\n"
-		TEST_PREFIX "base HW address: aa:bb:cc:dd:ee:ff rejected-record\n"
-		TEST_PREFIX "rejected-record\n";
-	lkl_host_ops.print(example, 44);
-	lkl_host_ops.print(example+44, sizeof(example)-45);
+	if (r->scan && r->simulated)
+		inject_printk_fixture(r->fail_scan);
 }
 
 int wifi_probe_test(void)
 {
-	/* The callback and the first-error slot are the production ones. */
+	static const struct { const char *event, *reason; } errors[] = {
+		{"complete", "PNVM-status"}, {"released", "firmware-release"},
+		{"restart", "firmware-restart"}, {"reset", "device-reset"}, {"vfio", "VFIO"},
+		{"incomplete", "incomplete-init"}, {"empty-sku", "empty-SKU"},
+		{"pnvm-failed", "PNVM"}, {"unknown", "unknown-event"},
+	};
+	for (size_t i = 0; i < COUNT(errors); i++) {
+		const char *why = observe_status(errors[i].event, 1, 0, 0);
+		if (!why || strcmp(why, errors[i].reason))
+			return -1;
+	}
+	for (int i = 0; i < 4; i++) {
+		hard = i & 1;
+		soft = i >> 1;
+		if (!!radio_blocked() != !!i)
+			return -1;
+	}
+	status("ucode", 89, 0, 0);
+	status("alive", 1, 2, 3);
+	status("file", 0, 0, 0);
+	status("loaded", 0, 0, 0);
+	status("complete", 0, 0, 0);
+	if (!radio_ready() || sku[0] != 1 || sku[1] != 2 || sku[2] != 3)
+		return -1;
+	atomic_int *gates[] = { &alive, &file_source, &loaded, &complete };
+	for (size_t i = 0; i < COUNT(gates); i++) {
+		*gates[i] = 0;
+		if (radio_ready())
+			return -1;
+		*gates[i] = 1;
+	}
+	status("ucode", 88, 0, 0);
+	if (radio_ready())
+		return -1;
+	irq_mode = LKL_PCI_IRQ_MSI;
+	entries = 8;
+	delivered = UINT64_MAX;
+	hard = soft = -1;
+	loaded = 0;
+	unbind_result = "failed passthrough readback";
+	if (wifi_console_test())
+		return -1;
 	status("reset", 0, 0, 0);
 	status("vfio", 0, 0, 0);
-	return !fault || strcmp(fault, "device-reset");
+	return !wifi_cancel();
 }
