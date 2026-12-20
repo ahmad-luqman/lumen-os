@@ -1,4 +1,4 @@
-Modified for Lumen, 2026-12-20. In-memory PSK fixture, control port evidence and host RNG.
+Modified for Lumen, 2026-12-20. In-memory PSK, hwsim controls, control port, RNG and wipes.
 
 diff --git a/wpa_supplicant/Makefile b/wpa_supplicant/Makefile
 --- a/wpa_supplicant/Makefile
@@ -62,57 +62,69 @@ diff --git a/src/utils/os_unix.c b/src/utils/os_unix.c
  }
 
 diff --git a/src/ap/ap_config.c b/src/ap/ap_config.c
+index 565b587..14365b2 100644
 --- a/src/ap/ap_config.c
 +++ b/src/ap/ap_config.c
-@@ -70,6 +70,6 @@
- 	bss->wpa_gmk_rekey = 86400;
+@@ -8,2 +8,3 @@
+
++#include "../../wpa_supplicant/wifi-hooks.h"
+ #include "utils/includes.h"
+@@ -71,4 +72,4 @@ void hostapd_config_defaults_bss(struct hostapd_bss_config *bss)
  	bss->wpa_deny_ptk0_rekey = PTK0_REKEY_ALLOW_ALWAYS;
 -	bss->wpa_group_update_count = 4;
 -	bss->wpa_pairwise_update_count = 4;
-+	bss->wpa_group_update_count = 32;
-+	bss->wpa_pairwise_update_count = 32;
++	bss->wpa_group_update_count = wifi_hwsim ? 32 : 4;
++	bss->wpa_pairwise_update_count = wifi_hwsim ? 32 : 4;
  	bss->wpa_disable_eapol_key_retries =
- 		DEFAULT_WPA_DISABLE_EAPOL_KEY_RETRIES;
-@@ -93,5 +93,5 @@
- 	bss->eap_sim_aka_fast_reauth_limit = 1000;
+@@ -94,3 +95,3 @@ void hostapd_config_defaults_bss(struct hostapd_bss_config *bss)
  	bss->ap_max_inactivity = AP_MAX_INACTIVITY;
 -	bss->bss_max_idle = 1;
-+	bss->bss_max_idle = 0;
++	bss->bss_max_idle = !wifi_hwsim;
  	bss->eapol_version = EAPOL_VERSION;
-
 diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
+index 13613db..5024843 100644
 --- a/src/ap/sta_info.c
 +++ b/src/ap/sta_info.c
-@@ -833,5 +833,5 @@
- 		max_inactivity = (sta->max_idle_period * 1024 + 999) / 1000;
+@@ -8,2 +8,3 @@
+
++#include "../../wpa_supplicant/wifi-hooks.h"
+ #include "utils/includes.h"
+@@ -834,3 +835,3 @@ struct sta_info * ap_sta_add(struct hostapd_data *hapd, const u8 *addr)
 
 -	if (!(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_INACTIVITY_TIMER)) {
-+	if (max_inactivity && !(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_INACTIVITY_TIMER)) {
++	if ((!wifi_hwsim || max_inactivity) && !(hapd->iface->drv_flags & WPA_DRIVER_FLAGS_INACTIVITY_TIMER)) {
  		wpa_printf(MSG_DEBUG, "%s: register ap_handle_timer timeout "
- 			   "for " MACSTR " (%d seconds - ap_max_inactivity)",
 diff --git a/src/ap/hostapd.c b/src/ap/hostapd.c
+index a05de03..52064fc 100644
 --- a/src/ap/hostapd.c
 +++ b/src/ap/hostapd.c
-@@ -4061,5 +4061,8 @@
- 			   hapd->conf->ap_max_inactivity);
+@@ -8,2 +8,3 @@
+
++#include "../../wpa_supplicant/wifi-hooks.h"
+ #include "utils/includes.h"
+@@ -4062,4 +4063,7 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
  		eloop_cancel_timeout(ap_handle_timer, hapd, sta);
 -		eloop_register_timeout(hapd->conf->ap_max_inactivity, 0,
 -				       ap_handle_timer, hapd, sta);
 +		/* Like ap_sta_add(), leave the fixture timer disarmed.
 +		 * Registering zero here polls immediately on every association. */
-+		if (hapd->conf->ap_max_inactivity)
++		if (!wifi_hwsim || hapd->conf->ap_max_inactivity)
 +			eloop_register_timeout(hapd->conf->ap_max_inactivity, 0,
 +					       ap_handle_timer, hapd, sta);
  	}
 diff --git a/wpa_supplicant/ap.c b/wpa_supplicant/ap.c
+index 69a0e5e..db50843 100644
 --- a/wpa_supplicant/ap.c
 +++ b/wpa_supplicant/ap.c
-@@ -570,4 +570,5 @@
- 	bss->ssid.ssid_len = ssid->ssid_len;
- 	bss->ssid.ssid_set = 1;
-+	bss->ap_max_inactivity = 0;
+@@ -9,2 +9,3 @@
 
- 	bss->ignore_broadcast_ssid = ssid->ignore_broadcast_ssid;
++#include "wifi-hooks.h"
+ #include "utils/includes.h"
+@@ -571,2 +572,4 @@ static int wpa_supplicant_conf_ap(struct wpa_supplicant *wpa_s,
+ 	bss->ssid.ssid_set = 1;
++	if (wifi_hwsim)
++		bss->ap_max_inactivity = 0;
+
 diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
 --- a/src/ap/wpa_auth.c
 +++ b/src/ap/wpa_auth.c
@@ -130,19 +142,30 @@ diff --git a/src/ap/wpa_auth.c b/src/ap/wpa_auth.c
  void wpa_auth_set_ft_rsnxe_used(struct wpa_authenticator *wpa_auth, int val)
  {
 diff --git a/src/ap/wpa_auth_ie.c b/src/ap/wpa_auth_ie.c
+index 2efadf8..ad04ffc 100644
 --- a/src/ap/wpa_auth_ie.c
 +++ b/src/ap/wpa_auth_ie.c
-@@ -9,3 +9,4 @@
+@@ -9,2 +9,3 @@
  #include "utils/includes.h"
 +#include "../../wpa_supplicant/wifi-hooks.h"
 
- #include "utils/common.h"
-@@ -191,7 +192,17 @@
- 	}
+@@ -134,3 +135,3 @@ int wpa_write_rsn_ie(struct wpa_auth_config *conf, u8 *buf, size_t len,
+
+-	suite = wpa_cipher_to_suite(WPA_PROTO_RSN, conf->wpa_group);
++	suite = wpa_cipher_to_suite(WPA_PROTO_RSN, wifi_tkip ? WPA_CIPHER_TKIP : conf->wpa_group);
+ 	if (suite == 0) {
+@@ -155,3 +156,3 @@ int wpa_write_rsn_ie(struct wpa_auth_config *conf, u8 *buf, size_t len,
+
+-	res = rsn_cipher_put_suites(pos, conf->rsn_pairwise);
++	res = rsn_cipher_put_suites(pos, wifi_tkip ? WPA_CIPHER_TKIP : conf->rsn_pairwise);
+ 	num_suites += res;
+@@ -192,5 +193,16 @@ int wpa_write_rsn_ie(struct wpa_auth_config *conf, u8 *buf, size_t len,
  	if (conf->wpa_key_mgmt & WPA_KEY_MGMT_PSK) {
+-		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X);
 +		if ((size_t) (pos - buf) + RSN_SELECTOR_LEN + 2 > len)
 +			return -1;
- 		RSN_SELECTOR_PUT(pos, RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X);
++		suite = wifi_akm ? wifi_akm : RSN_AUTH_KEY_MGMT_PSK_OVER_802_1X;
++		RSN_SELECTOR_PUT(pos, suite);
  		pos += RSN_SELECTOR_LEN;
  		num_suites++;
 +		/* Test AP advertisement only. The authenticator stays PSK. */
@@ -154,7 +177,6 @@ diff --git a/src/ap/wpa_auth_ie.c b/src/ap/wpa_auth_ie.c
 +			num_suites++;
 +		}
  	}
- #ifdef CONFIG_IEEE80211R_AP
 diff --git a/src/ap/beacon.c b/src/ap/beacon.c
 --- a/src/ap/beacon.c
 +++ b/src/ap/beacon.c
@@ -186,41 +208,35 @@ diff --git a/src/ap/beacon.c b/src/ap/beacon.c
  	tailpos = hostapd_eid_bss_load(hapd, tailpos, tailend - tailpos);
  	tailpos = hostapd_eid_rm_enabled_capab(hapd, tailpos,
 diff --git a/src/rsn_supp/wpa.c b/src/rsn_supp/wpa.c
+index f23979c..56f1aad 100644
 --- a/src/rsn_supp/wpa.c
 +++ b/src/rsn_supp/wpa.c
-@@ -10,3 +10,4 @@
+@@ -10,2 +10,3 @@
  #include "includes.h"
 +#include "../../wpa_supplicant/wifi-hooks.h"
 
- #include "common.h"
-@@ -2142,4 +2143,8 @@
- 		wpa_msg(sm->ctx->msg_ctx, MSG_DEBUG,
- 			"WPA: Found the current AP from updated scan results");
-+	}
-+
+@@ -2145,2 +2146,6 @@ static int wpa_supplicant_validate_ie(struct wpa_sm *sm,
+
 +	if (ie->rsn_ie) {
 +		wifi_rsn(2, ie->rsn_ie, ie->rsn_ie_len);
- 	}
-
++	}
++
+ 	if (ie->wpa_ie == NULL && ie->rsn_ie == NULL &&
 diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
+index e6fbad9..6acd091 100644
 --- a/src/drivers/driver_nl80211.c
 +++ b/src/drivers/driver_nl80211.c
-@@ -13,3 +13,4 @@
+@@ -13,2 +13,3 @@
  #include "includes.h"
 +#include "../../wpa_supplicant/wifi-hooks.h"
  #include <sys/types.h>
- #include <sys/utsname.h>
-@@ -6231,4 +6232,6 @@
- 			   "nl80211: tx_control_port cookie=0x%llx",
+@@ -6232,2 +6233,4 @@ static int nl80211_tx_control_port(void *priv, const u8 *dest,
  			   (long long unsigned int) cookie);
 +		if (proto == ETH_P_PAE)
 +			wifi_control(bss->ifindex, 1);
  		drv->eapol_tx_cookie = cookie;
- 		drv->eapol_tx_link_id = link_id;
-@@ -6238,34 +6241,4 @@
- }
+@@ -6240,32 +6243,2 @@ static int nl80211_tx_control_port(void *priv, const u8 *dest,
 
--
 -static int nl80211_send_eapol_data(struct i802_bss *bss,
 -				   const u8 *addr, const u8 *data,
 -				   size_t data_len)
@@ -250,10 +266,9 @@ diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
 -
 -
 -static const u8 rfc1042_header[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
-
+-
  static int wpa_driver_nl80211_hapd_send_eapol(
-@@ -6276,67 +6249,11 @@
- 	struct i802_bss *bss = priv;
+@@ -6277,65 +6250,9 @@ static int wpa_driver_nl80211_hapd_send_eapol(
  	struct wpa_driver_nl80211_data *drv = bss->drv;
 -	struct ieee80211_hdr *hdr;
 -	size_t len;
@@ -268,7 +283,7 @@ diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
 -		return nl80211_tx_control_port(bss, addr, ETH_P_EAPOL,
 -					       data, data_len, !encrypt,
 -					       link_id);
--
+
 -	if (drv->device_ap_sme || !drv->use_monitor)
 -		return nl80211_send_eapol_data(bss, addr, data, data_len);
 -
@@ -278,7 +293,6 @@ diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
 -	if (hdr == NULL) {
 -		wpa_printf(MSG_INFO, "nl80211: Failed to allocate EAPOL buffer(len=%lu)",
 -			   (unsigned long) len);
-+
 +	/* The fixture AP has no packet-socket fallback. */
 +	if (!drv->control_port_ap ||
 +	    !(drv->capa.flags & WPA_DRIVER_FLAGS_CONTROL_PORT))
@@ -325,7 +339,6 @@ diff --git a/src/drivers/driver_nl80211.c b/src/drivers/driver_nl80211.c
 +	return nl80211_tx_control_port(bss, addr, ETH_P_EAPOL, data,
 +					data_len, !encrypt, link_id);
  }
-
 diff --git a/src/drivers/driver_nl80211_event.c b/src/drivers/driver_nl80211_event.c
 --- a/src/drivers/driver_nl80211_event.c
 +++ b/src/drivers/driver_nl80211_event.c
@@ -366,3 +379,88 @@ diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
 +			return -1;
  		wpa_s->l2 = l2_packet_init(wpa_s->ifname,
  					   wpa_drv_get_mac_addr(wpa_s),
+diff --git a/src/crypto/sha1-internal.c b/src/crypto/sha1-internal.c
+--- a/src/crypto/sha1-internal.c
++++ b/src/crypto/sha1-internal.c
+@@ -299,6 +299,3 @@ void SHA1Final(unsigned char digest[20], SHA1_CTX* context)
+-	/* Wipe variables */
+-	os_memset(context->buffer, 0, 64);
+-	os_memset(context->state, 0, 20);
+-	os_memset(context->count, 0, 8);
+-	forced_memzero(finalcount, sizeof(finalcount));
++	forced_memzero(context, sizeof(*context));
++	forced_memzero(finalcount, sizeof(finalcount));
+ }
+diff --git a/src/crypto/sha1.c b/src/crypto/sha1.c
+index 76d7a68..c97f53d 100644
+--- a/src/crypto/sha1.c
++++ b/src/crypto/sha1.c
+@@ -73,4 +73,5 @@ int hmac_sha1_vector(const u8 *key, size_t key_len, size_t num_elem,
+ 	}
+-	if (sha1_vector(1 + num_elem, _addr, _len, mac))
+-		return -1;
++	ret = sha1_vector(1 + num_elem, _addr, _len, mac);
++	if (ret)
++		goto wipe;
+
+@@ -88,4 +89,5 @@ int hmac_sha1_vector(const u8 *key, size_t key_len, size_t num_elem,
+ 	ret = sha1_vector(2, _addr, _len, mac);
+-	forced_memzero(k_pad, sizeof(k_pad));
+-	forced_memzero(tk, sizeof(tk));
++wipe:
++	explicit_bzero(k_pad, sizeof(k_pad));
++	explicit_bzero(tk, sizeof(tk));
+ 	return ret;
+diff --git a/src/crypto/sha1-pbkdf2.c b/src/crypto/sha1-pbkdf2.c
+index d2bdc95..f8c3963 100644
+--- a/src/crypto/sha1-pbkdf2.c
++++ b/src/crypto/sha1-pbkdf2.c
+@@ -22,2 +22,3 @@ static int pbkdf2_sha1_f(const char *passphrase, const u8 *ssid,
+ 	size_t len[2];
++	int ret = -1;
+ 	size_t passphrase_len = os_strlen(passphrase);
+@@ -41,3 +42,3 @@ static int pbkdf2_sha1_f(const char *passphrase, const u8 *ssid,
+ 			     tmp))
+-		return -1;
++		goto wipe;
+ 	os_memcpy(digest, tmp, SHA1_MAC_LEN);
+@@ -47,3 +48,3 @@ static int pbkdf2_sha1_f(const char *passphrase, const u8 *ssid,
+ 			      SHA1_MAC_LEN, tmp2))
+-			return -1;
++			goto wipe;
+ 		os_memcpy(tmp, tmp2, SHA1_MAC_LEN);
+@@ -52,6 +53,7 @@ static int pbkdf2_sha1_f(const char *passphrase, const u8 *ssid,
+ 	}
+-	forced_memzero(tmp, SHA1_MAC_LEN);
+-	forced_memzero(tmp2, SHA1_MAC_LEN);
+-
+-	return 0;
++	ret = 0;
++wipe:
++	explicit_bzero(tmp, sizeof(tmp));
++	explicit_bzero(tmp2, sizeof(tmp2));
++	return ret;
+ }
+@@ -84,4 +86,7 @@ int pbkdf2_sha1(const char *passphrase, const u8 *ssid, size_t ssid_len,
+ 		if (pbkdf2_sha1_f(passphrase, ssid, ssid_len, iterations,
+-				  count, digest))
++				  count, digest)) {
++			explicit_bzero(digest, sizeof(digest));
++			explicit_bzero(buf, buflen);
+ 			return -1;
++		}
+ 		plen = left > SHA1_MAC_LEN ? SHA1_MAC_LEN : left;
+@@ -91,3 +96,3 @@ int pbkdf2_sha1(const char *passphrase, const u8 *ssid, size_t ssid_len,
+ 	}
+-	forced_memzero(digest, SHA1_MAC_LEN);
++	explicit_bzero(digest, sizeof(digest));
+
+diff --git a/wpa_supplicant/config.c b/wpa_supplicant/config.c
+index 24861c6..2190518 100644
+--- a/wpa_supplicant/config.c
++++ b/wpa_supplicant/config.c
+@@ -2925,3 +2925,3 @@ void wpa_config_free_ssid(struct wpa_ssid *ssid)
+
+-	os_free(ssid->ssid);
++	bin_clear_free(ssid->ssid, ssid->ssid_len);
+ 	str_clear_free(ssid->passphrase);

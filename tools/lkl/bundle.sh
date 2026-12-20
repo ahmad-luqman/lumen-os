@@ -33,6 +33,7 @@ for binary in BINS:
         if not (root / name).stat().st_size:
             sys.exit(f"empty {name}")
 for name in ("relink/liblkl.a", "relink/tests-common-in.o", "source/kernel.config",
+             "relink/wifi-probe-in.o", "relink/wifi-console-in.o",
              "relink/pump-in.o", "relink/wifi-ap-in.o", "relink/wifi-shim-in.o",
              "relink/wpa-in.a", "relink/libnl-3.a", "relink/libnl-genl-3.a",
              "relink/wifi-stack.o", "relink/file-control.o"):
@@ -92,11 +93,12 @@ wpa = re.findall(r"^\+\+\+ b/(.+)$", (src / "tools/lkl/wpa.patch").read_text(), 
     "Modified for Lumen, 2026-12-15, for no-IOMMU VFIO, DMA checks and tests\n"
     "Modified for Lumen, 2026-12-16, for VFIO teardown and igb MSI-X reporting.\n"
     "Modified for Lumen, 2026-12-20, for positional VFIO BAR I/O and zero default radios.\n"
+    "Modified for Lumen, 2026-12-20, for held PCI binding and iwlwifi status and reset control.\n"
     "lkl-net is distributed under GPL-2.0-only. See source/tools/lkl/net.c.\n"
     + "\n".join(changed) + "\n"
     "lkl-wifi and the shared pump are GPL-2.0-only. See source/tools/lkl/.\n"
     "wpa_supplicant and hostapd are BSD-3-Clause. See wpa-LICENSE.\n"
-    "Modified for Lumen, 2026-12-20, for host randomness, station events and the hwsim AP.\n"
+    "Modified for Lumen, 2026-12-20, for host randomness, station events, hwsim fixtures and derivation wipes.\n"
     + "\n".join(wpa) + "\n"
     "libnl is LGPL-2.1. See libnl-LICENSE. The original archives are in source/.\n"
     "The programs statically link glibc under LGPL-2.1. See LGPL-2.1 and source/glibc.\n"

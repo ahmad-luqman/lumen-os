@@ -44,7 +44,7 @@ milestone = "M8"
 tests = ["scenario:test_linux_io::test_ptyrun_console_relay"]
 
 [[feature]]
-name = "WF2 tty input slot wipes and echo-off VT key history redaction (#756)"
+name = "WF2 tty input slot wipes and VT console-session key history redaction (#756, #757)"
 milestone = "M12"
 tests = [
     "cargo:lumen-tty",
@@ -53,3 +53,13 @@ tests = [
     "ktest:lumen_kernel::tty::vt_session_restores_echo",
     "ktest:lumen_kernel::shell::sysinfo::kbd_events_marks_redacted_keys",
 ]
+
+[[feature]]
+name = "WF3 physical console device numbers through tty aliases (#757)"
+milestone = "M12"
+tests = ["ktest:lumen_kernel::tty::console_device_number"]
+
+[[feature]]
+name = "WF3 VT console sessions redact even echoed keys until the shell resumes (#757)"
+milestone = "M12"
+tests = ["ktest:lumen_kernel::tty::vt_session_redacts_echoed_keys"]

@@ -35,5 +35,5 @@ for symbol in "${wrap[@]}" socketpair sendmmsg recvmmsg accept accept4 listen sh
     fi
 done
 x86_64-linux-gnu-gcc -static -s -o ../bin/lkl-wifi wifi-in.o wifi-stack.o \
-    wifi-shim-in.o wifi-ap-in.o pump-in.o liblkl.a -lmd -lm -lrt -lpthread
+    wifi-shim-in.o wifi-ap-in.o wifi-probe-in.o wifi-console-in.o pump-in.o liblkl.a -lmd -lm -lrt -lpthread
 ../bin/lkl-wifi --selftest

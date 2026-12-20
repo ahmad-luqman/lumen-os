@@ -53,21 +53,20 @@ const RING: usize = 128;
 type Rings = Router<Key, VTS, RING>;
 
 static ROUTER: SpinLock<Rings> = SpinLock::new(Router::new());
-// Start at Termios::console_default(). Every console termios change goes
-// through tty::Tty::apply_termios, which updates this mirror via set_echo
-// so the decoder never takes a sleeping tty lock.
-static ECHO: [AtomicBool; VTS] = [const { AtomicBool::new(true) }; VTS];
+// While a ConsoleSession owns a VT, its key history is private.
+// The decoder cannot take the sleeping tty lock.
+static PRIVATE: [AtomicBool; VTS] = [const { AtomicBool::new(false) }; VTS];
 
-/// Serialize echo changes with ROUTER so the flag cannot change mid-decode.
-pub(crate) fn set_echo(vt: crate::linux::process::VtId, enabled: bool) {
+/// Serialize history policy changes with each complete decoding pass.
+pub(crate) fn set_private(vt: crate::linux::process::VtId, private: bool) {
     let _router = ROUTER.lock();
-    ECHO[vt.index()].store(enabled, Ordering::Release);
+    PRIVATE[vt.index()].store(private, Ordering::Release);
 }
 
 /// Sample the shown VT once per read_key, whoever is reading. The desktop
 /// and its terminal windows always keep complete events.
 fn redact_keys() -> bool {
-    !desktop_shown() && !ECHO[term::shown()].load(Ordering::Acquire)
+    !desktop_shown() && PRIVATE[term::shown()].load(Ordering::Acquire)
 }
 /// Bit `vt` set while terminal `vt`'s ring holds keys: [`publish`]ed under
 /// [`ROUTER`]'s lock after every change.
@@ -831,6 +830,9 @@ crate::ktest!(
             kassert!(keyboard::queue_for_test(&euro));
             kassert_eq!(read_key(0), Some(Key::Char('€')));
             kassert!(crate::input::KEYS.recent(4)[1].1.event.altgr_composed);
+            // Keep the session's input thread gated so this test can route
+            // keys itself, including the restore flush and the VT switch.
+            let session = crate::tty::ConsoleSession::prepare(&io)?.ok_or("VT owner")?;
             kassert_eq!(tty.ioctl(false, ioctl::TCSETS, base + 64, true), Ok(0));
             kassert!(keyboard::queue_for_test(&euro));
             let composed = read_key(0);
@@ -843,6 +845,7 @@ crate::ktest!(
             show(0).map_err(|_| "switch back")?;
             kassert!(keyboard::queue_for_test(&[0x2e, 0xae]));
             kassert_eq!(tty.ioctl(false, ioctl::TCSETSF, base, true), Ok(0));
+            drop(session);
             kassert_eq!(composed, Some(Key::Char('€')));
             kassert_eq!(redacted.len(), 4);
             for (_, entry) in redacted {

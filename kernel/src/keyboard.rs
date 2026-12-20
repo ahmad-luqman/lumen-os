@@ -725,6 +725,11 @@ fn decode(
                 return Some(match physical {
                     Some(KeyCode::Return | KeyCode::NumpadEnter) => Key::Enter,
                     Some(KeyCode::Backspace) => Key::Backspace,
+                    // pc-keyboard folds only Ctrl+letters. Encode Ctrl+backslash as FS
+                    // for tty VQUIT before Key::Char loses modifiers. The kernel shell ignores it.
+                    _ if c == '\\' && decoder.modifiers().is_ctrl() && !decoder.modifiers().is_altgr() => {
+                        Key::Char('\x1c')
+                    }
                     _ => Key::Char(c),
                 });
             }

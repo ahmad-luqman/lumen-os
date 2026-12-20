@@ -7,7 +7,6 @@
 #include "wifi.h"
 #include <sha2.h>
 
-#define AP_ADDR 0xc0000201
 #define CLIENT_ADDR 0xc0000202
 enum { DHCP, HTTP, AP_CAPTURE, STA_CAPTURE, CLIENT, SOCKETS };
 struct server {
@@ -21,14 +20,18 @@ struct server {
 static struct server server = { .fd = { [0 ... SOCKETS-1] = -1 } };
 static struct pump *pump;
 static const struct radios *devices;
-static uint32_t seed;
 static int hold;
+static atomic_int response;
+void wifi_response(enum response mode)
+{
+	if (response != CORRUPT)
+		response = mode;
+}
 
-int wifi_ap_init(const struct radios *r, uint32_t input, int kill_mode)
+int wifi_ap_init(const struct radios *r)
 {
 	devices = r;
-	seed = input;
-	hold = kill_mode;
+	hold = r->mode == KILL;
 	int err = lkl_mount_fs("proc");
 	if (err < 0)
 		return err;
@@ -167,22 +170,32 @@ static int read_request(void)
 	s->request_line[s->used] = 0;
 	if (!strstr(s->request_line, "\r\n\r\n"))
 		return s->used == sizeof(s->request_line)-1 ? -EMSGSIZE : 0;
-	unsigned pass;
+	unsigned pass = 0;
+	size_t first = 0;
 	char version;
-	if (sscanf(s->request_line, "GET /payload?pass=%9u HTTP/1.%c", &pass, &version) != 2 ||
-	    (version != '0' && version != '1'))
+	if (devices->console) {
+		if (strncmp(s->request_line, "GET /payload HTTP/1.0\r\n", 23))
+			return -EPROTO;
+		first = 2;
+		hold = response == HOLD;
+	} else if (sscanf(s->request_line, "GET /payload?pass=%9u HTTP/1.%c", &pass, &version) != 2 ||
+	    (version != '0' && version != '1')) {
 		return -EPROTO;
+	}
+	uint32_t words[3] = { htonl(devices->seed), htonl(pass), 0 };
 	static const char header[] = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n";
 	memcpy(s->response, header, sizeof(header)-1);
 	s->length = sizeof(header)-1;
 	for (unsigned i = 0; i < 2048; i++) {
-		uint32_t words[] = { htonl(seed), htonl(pass), htonl(i) };
+		words[2] = htonl(i);
 		SHA2_CTX ctx;
 		SHA256Init(&ctx);
-		SHA256Update(&ctx, (const uint8_t *)words, sizeof(words));
+		SHA256Update(&ctx, (const uint8_t *)&words[first], sizeof(words) - first * sizeof(*words));
 		SHA256Final(s->response+s->length, &ctx);
 		s->length += 32;
 	}
+	if (response == CORRUPT)
+		s->response[s->length-1] ^= 1;
 	if (hold)
 		s->length -= 32768;
 	return 0;

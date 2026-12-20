@@ -4201,8 +4201,11 @@ pub enum InputEvent { Key(KeyEvent), Pointer(PointerEvent) }
   for every key event `pc-keyboard` decodes, presses and releases, bare
   modifiers included, then routes presses as `crate::keyboard::Key` to the
   terminals as today (while the desktop isn't shown: section 11, "Input on
-  the desktop"). WF2 redacts the ring copy on an echo-off VT
-  (`vt::keys_ring_redacts_echo_off`, §7). `mods` is the state after the
+  the desktop"). The ring copy is redacted while a Linux program owns the
+  shown VT through a console session, whatever its termios (§7,
+  `vt::keys_ring_redacts_echo_off`,
+  `tty::vt_session_redacts_echoed_keys`); keys typed at the kernel shell
+  are recorded in full. `mods` is the state after the
   event. Shift+a is press `LShift` (shifted), press `A` (shifted, text
   `A`), release `A`, release
   `LShift` (not shifted). AltGr only changes the characters a layout
@@ -8774,15 +8777,25 @@ replacement and consumption
 Check each path, short reads and cancellation in `tty::input_slots_cleared`.
 Probe bytes just before removal in `cargo:lumen-tty` (`input_slots_cleared`).
 
-While the displayed VT's tty has `ECHO` off, store neither text nor
-physical key code in `input::KEYS`, on press or release. Publish the
-echo flag per VT. Sample it at decode for the shown VT, whoever reads.
+While a Linux program owns the displayed VT through a console session,
+store neither text nor physical key code in `input::KEYS`, on press or
+release, whatever its termios: an echoed SSID is as private as an
+echo-off passphrase, and no rule may depend on a program's name or a
+termios convention.
+The rule ends with the session, so a killed program cannot leave it on,
+and keys typed at the kernel shell are recorded in full. Publish the
+flag per VT. Sample it at decode for the shown VT, whoever reads.
 Keep redaction through the restore flush, which also decodes queued keys
-(`tty.rs:188–195,756–763`, `vt.rs:327,387–401,429–449,521–529`).
+(`ConsoleSession::prepare` and its drop set and clear the flag through
+`vt::set_private`; the decoder samples it).
 Redact only the ring copy (`keyboard.rs:615–624,690–699`). Preserve routing,
 modifiers, `after_drop` and counts (`gui.py:596–607`).
-`vt::keys_ring_redacts_echo_off` checks both echo states, flush and
-a VT switch. Dropping the flag must fail it and `test_wifi_prompt`.
+`vt::keys_ring_redacts_echo_off` (named for WF2's first rule) checks
+redaction with and without a session, through the flush and a VT switch.
+`tty::vt_session_redacts_echoed_keys` checks echoed input in a session
+and full history at the shell after teardown. Echo does not drive
+redaction: never setting, never clearing or never sampling the session
+flag fails both ktests.
 
 In `Lease::drop` wipe the DMA block after successful release before
 making it free. Keep it held while zeroing outside the lock. Keep the
@@ -8950,7 +8963,8 @@ Require the same VT on stdin and stdout by `TIOCGDEV` (§10,
 `TIOCGPGRP` (`tty.rs:852–862`). Refuse serial, PTYs, pipes, background
 groups, unknown devices and errors before prompting.
 
-1. Ask `lkl-wifi: SSID?` with canonical echo. On input clear the
+1. Ask `lkl-wifi: SSID?` with canonical echo; the console session
+   keeps it out of key history (the console-session rule). On input clear the
    echoed line and redraw it masked before reporting errors or asking
    for the key. Match 1–32 printable ASCII bytes exactly. Use WF0's
    pure BSS selector on raw RSN suites. Choose a usable PSK BSS or
@@ -23541,11 +23555,30 @@ finds no `/dev/boot`. `tests/harness/test_wifi_image.py` checks the
 (`test_wifi_firmware_cache_recovery`) and the `make iso-wifi` entries
 (`test_wifi_iso_entries`). Ktests cover the privacy wipes
 (`tty::input_slots_cleared`, `vt::keys_ring_redacts_echo_off`,
+`tty::vt_session_redacts_echoed_keys`,
 `pci::passthrough::dma_release_zeroes`,
 `pci::passthrough::unset_after_container_close_wipes_unlocked`) and module memory
 ownership (`linux::modules::boot_module_ranges`). Firmware is fetched and verified by
 `make deps-wifi-fw`. It is never committed, and never in the kernel ELF or
 the LKL asset. Only the `make iso-wifi` image carries it, as tagged modules.
+
+WF3 (#757) adds the real-card path and the console. Its scenarios run
+in the LKL workflow and main CI's scenario shards against the pinned
+release. `test_wifi_firmware_order` boots a held igb with dummy
+firmware modules and checks that no probe happens until both files pass
+staging and readback, for each bad case (missing file or entry, short,
+version, hash). `test_wifi_prompt` drives the console's refusals
+(non-VT, background group, mismatched VT through the selftest) and the
+SSID and passphrase prompts with per-run fixture secrets. It keeps the
+serial log and register trace off disk for that boot, and asserts that
+the secret, a decoy and the derived PMK are absent from the screen, key
+events and serial, and that `lkl-wifi --scan-secret` finds no copy in the
+guest's files.
+`test_wifi_kill_and_reuse` and `test_wifi_dhcp` cover `traffic`, `q`,
+`a3` and the console's digest check through `hwsim join`.
+`tty::console_device_number` checks `TIOCGDEV`. The AX211 itself, its
+firmware, IRQs and FLR are checked only by the machine-A checklist,
+whose report goes on #729 and is never called verified.
 
 | Layer | Tool | Where |
 |---|---|---|

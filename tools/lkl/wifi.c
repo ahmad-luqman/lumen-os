@@ -5,24 +5,41 @@
 #include "pump.h"
 #include "wifi.h"
 #include <sys/random.h>
-#include <ctype.h>
 
-enum mode { SELFTEST, FRAMES_ONLY, DHCP_ONLY, RECONNECT, KILL };
-/* Only this two-radio kernel can tolerate long gaps in simulated airtime.
+#define BOOT_LINE 128
+#define BASE_BOOT "mem=128M ip=off"
+/* Only the simulated radios can tolerate long gaps in simulated airtime.
  * 35000 * 100 TU fits usecs_to_jiffies(u32). The separate 30 s idle
  * monitor can still probe, so allow a delayed nullfunc TX status too.
  * Explicit deauthentication still takes effect immediately. */
 #define HWSIM_BEACONS "35000"
 #define HWSIM_PROBE_MS "3600000"
 static struct radios radios;
-static enum mode mode;
-static uint32_t seed;
 static sigset_t signals;
 static int wake = -1;
+int wifi_stop_fd = -1;
+static char first[64];
+static _Atomic(const char *) device_reason;
 static atomic_bool failed, stopping, loop_done, shutdown_requested, finishing;
 /* A signal and an error can race. Publish only the first terminal reason. */
 static atomic_flag reported = ATOMIC_FLAG_INIT;
 static const char program[] = "lkl-wifi";
+
+int wifi_cancel(void)
+{
+	return failed || stopping;
+}
+
+static void interrupt_input(void)
+{
+	if (wifi_stop_fd >= 0)
+		(void)signal_eventfd(wifi_stop_fd, 1, true);
+}
+
+int wifi_stopping(void)
+{
+	return stopping;
+}
 
 int wifi_shutdown(void)
 {
@@ -35,20 +52,43 @@ static unsigned head, count;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Only constant labels and errno names cross the diagnostic boundary. */
-static int report_failure(const char *name, const char *step, const char *reason)
+static int latch(const char *name, const char *step, const char *reason)
 {
+	bool already_reported = atomic_flag_test_and_set(&reported);
 	failed = true;
-	if (!atomic_flag_test_and_set(&reported)) {
-		printf("%s: FAIL %s (%s)\n", name, step, reason);
-		if (wake >= 0)
-			(void)signal_eventfd(wake, 1, true); /* Owner also checks failed on poll timeout. */
-	}
+	if (already_reported)
+		return -1;
+	if (step)
+		snprintf(first, sizeof(first), "%s (%s)", step, reason);
+	else
+		snprintf(first, sizeof(first), "device-error %s", reason);
+	interrupt_input();
+	if (step)
+		printf("%s: FAIL %s\n", name, first);
+	if (wake >= 0)
+		(void)signal_eventfd(wake, 1, true);
 	return -1;
+}
+
+void wifi_device_error(const char *reason)
+{
+	/* A reset during unwind still changes the owner's stop instructions. */
+	const char *expected = NULL;
+	if (!atomic_compare_exchange_strong(&device_reason, &expected, reason))
+		return;
+	latch(program, NULL, reason);
+	if (radios.mode != SELFTEST)
+		printf("%s%s: device-error %s\n", radios.console ? "\n" : "", program, reason);
+}
+
+const char *wifi_device_reason(void)
+{
+	return device_reason;
 }
 
 int wifi_fail(const char *step, const char *reason)
 {
-	return report_failure(program, step, reason);
+	return latch(program, step, reason);
 }
 
 static int wifi_errno(const char *step, int err)
@@ -108,9 +148,11 @@ static void *wait_signal(void *unused)
 	if (err)
 		wifi_errno("sigwait", err);
 	else if (!finishing) {
+		/* Claim the reason before waking a cancelled reader. */
+		atomic_flag_test_and_set(&reported);
 		stopping = true;
-		if (!atomic_flag_test_and_set(&reported))
-			puts("lkl-wifi: interrupted");
+		interrupt_input();
+		puts(radios.prompt ? "\nlkl-wifi: interrupted" : "lkl-wifi: interrupted");
 		notify();
 	}
 	return NULL;
@@ -221,6 +263,8 @@ static bool rekeying(const struct owner *o)
 static void detach(struct owner *o)
 {
 	struct pump *p = &o->p;
+	if (radios.console)
+		wifi_client_close();
 	o->keys = NO_KEYS;
 	o->pending = o->completed = o->four = o->group = 0;
 	if (o->active)
@@ -289,7 +333,7 @@ static void reset_pump(struct pump *p)
 	struct nic nic = p->nic;
 	pump_init(p, program);
 	p->nic = nic;
-	p->fatal = report_failure;
+	p->fatal = latch;
 	p->owner_wakes_on_failure = true;
 	p->cancel = cancelled;
 }
@@ -353,9 +397,9 @@ static int attach(struct owner *o)
 		int err = check_link(p);
 		if (err)
 			return err;
-		if (mode == FRAMES_ONLY)
+		if (radios.mode == FRAMES_ONLY)
 			return frames();
-		if (!o->initialized && (err = wifi_ap_init(&radios, seed, mode == KILL)))
+		if (radios.simulated && !o->initialized && (err = wifi_ap_init(&radios)))
 			return wifi_errno("AP network setup", err);
 		o->initialized = 1;
 		p->stop_fd[TAP] = eventfd(0, EFD_NONBLOCK);
@@ -366,15 +410,17 @@ static int attach(struct owner *o)
 			return failure(p, "packet stop fd", p->stop_fd[PACKET]);
 		if ((err = bind_packet(p)))
 			return failure(p, "packet bind", err);
-		/* Install both capture sockets before TAP can emit its first Discover. */
-		if ((err = wifi_ap_start(p)))
-			return err;
-		err = pthread_create(&o->server, NULL, wifi_serve, NULL);
-		if (err) {
-			(void)wifi_ap_close(); /* Preserve the launch error. */
-			return wifi_errno("server thread", err);
+		if (radios.simulated) {
+			/* Install both capture sockets before TAP can emit its first Discover. */
+			if ((err = wifi_ap_start(p)))
+				return err;
+			err = pthread_create(&o->server, NULL, wifi_serve, NULL);
+			if (err) {
+				(void)wifi_ap_close(); /* Preserve the launch error. */
+				return wifi_errno("server thread", err);
+			}
+			o->serving = 1;
 		}
-		o->serving = 1;
 		if (cancelled())
 			return -ECANCELED;
 		if ((err = open_tap(p)))
@@ -423,7 +469,7 @@ static int event(struct owner *o, struct event e)
 		if (o->fake)
 			return -EACCES;
 		puts("lkl-wifi: auth failed");
-		return wifi_fail("authentication", "temporarily disabled");
+		return wifi_fail("authentication", "auth failed");
 	} else if (e.kind == LOOP_EXIT) {
 		return wifi_fail("supplicant", "early exit");
 	} else if (e.kind == AUTHORIZED) {
@@ -464,108 +510,6 @@ static int event(struct owner *o, struct event e)
 		o->group = o->four = 0;
 	}
 	return 0;
-}
-
-static bool fault_marker(const char *line, const char *marker)
-{
-	const char *p = strstr(line, marker);
-	return p && (p == line || !isalnum((unsigned char)p[-1]));
-}
-
-static bool sensitive(const char *line)
-{
-	if (strcasestr(line, "ssid") || strcasestr(line, "psk") || strcasestr(line, "lumen-hwsim"))
-		return true;
-	int hex = 0;
-	for (const char *p = line; *p; p++) {
-		if (isxdigit((unsigned char)*p)) {
-			if (++hex >= 12)
-				return true;
-		} else if (!strchr(":-. ", *p)) {
-			hex = 0;
-		}
-	}
-	return false;
-}
-
-/* LKL writes whole printk records. This WARN/BUG passthrough is hwsim-only.
- * WF3 must replace it with the §7 allowlist before using real radios. */
-static void kernel_lines(const char *s, size_t len, void (*emit)(const char *, void *), void *ctx)
-{
-	while (len) {
-		const char *end = memchr(s, '\n', len);
-		size_t n = end ? (size_t)(end - s) : len;
-		bool priority = n >= 3 && s[0] == '<' && s[1] >= '0' && s[1] <= '7' && s[2] == '>';
-		char line[1024];
-		bool withhold = !end || n >= sizeof(line) || memchr(s, 0, n);
-		if (!withhold) {
-			memcpy(line, s, n);
-			line[n] = 0;
-			bool warning = (priority && s[1] <= '4') ||
-				       fault_marker(line, "BUG:") || fault_marker(line, "Oops");
-			withhold = warning && sensitive(line);
-			if (warning && !withhold)
-				emit(line, ctx);
-		}
-		if (withhold) {
-			char marker[] = "<?> withheld";
-			if (priority)
-				marker[1] = s[1];
-			emit(marker, ctx);
-		}
-		if (!end)
-			break;
-		s = end + 1;
-		len -= n + 1;
-	}
-}
-
-static void print_line(const char *line, void *unused)
-{
-	printf("lkl-wifi: kernel %s\n", line);
-}
-
-static void kernel_print(const char *s, int len)
-{
-	if (mode != SELFTEST && len > 0)
-		kernel_lines(s, len, print_line, NULL);
-}
-
-struct diagnostic_test {
-	const char **next;
-	bool mismatch;
-};
-
-static void expect_line(const char *line, void *ctx)
-{
-	struct diagnostic_test *test = ctx;
-	if (!*test->next || strcmp(*test->next, line))
-		test->mismatch = true;
-	else
-		test->next++;
-}
-
-static int test_diagnostics(void)
-{
-	static const char records[] =
-		"<4>warning\n<0>fault\n<5>notice\n<7>DEBUG: trace\nBUG: fault\nOops\n"
-		"<4>02:00:00:AA:bb:00\n<3>02-00-00-aa-bb-00\n<2>020000AAbb00\n"
-		"<1>02 00 00  aa bb 00 ff\n<0>0200.00aa.bb00\n"
-		"<1>SSID\n<2>PsK\n<3>Lumen-Hwsim\n<4>tail";
-	const char *expected[] = {
-		"<4>warning", "<0>fault", "BUG: fault", "Oops",
-		"<4> withheld", "<3> withheld", "<2> withheld", "<1> withheld", "<0> withheld",
-		"<1> withheld", "<2> withheld", "<3> withheld", "<4> withheld",
-		"<2> withheld", "<3>after", NULL
-	};
-	struct diagnostic_test test = { .next = expected };
-	kernel_lines(records, sizeof(records)-1, expect_line, &test);
-	char large[1024 + sizeof("\n<3>after\n")];
-	memset(large, 'x', 1024);
-	memcpy(large, "<2>", 3);
-	strcpy(large + 1024, "\n<3>after\n");
-	kernel_lines(large, sizeof(large)-1, expect_line, &test);
-	return test.mismatch || *test.next;
 }
 
 static int test_commands(void)
@@ -630,6 +574,174 @@ static int test_pending_rekeys(void)
 	return 0;
 }
 
+static int parse_mode(struct radios *r, int argc, char **argv)
+{
+	static const struct wifi_target card = { "0000:00:14.3", "iwlwifi", 0x7a70, false };
+	static const struct wifi_target order = { "0000:00:03.0", "igb", 0x10c9, true };
+	*r = (struct radios){ .fixture = PSK };
+	if (argc == 2 && !strcmp(argv[1], "--selftest")) {
+		r->mode = SELFTEST;
+		return 0;
+	}
+	if (argc == 3 && !strcmp(argv[1], "--scan-secret")) {
+		if (strlen(argv[2]) != 8 || strspn(argv[2], "0123456789abcdef") != 8)
+			return -1;
+		r->id = strtoul(argv[2], NULL, 16);
+		r->mode = AUDIT;
+		return 0;
+	}
+	if (argc == 3 && !strcmp(argv[1], "igb-order")) {
+		size_t n = strlen(argv[2]);
+		if (!n || n > 48 || strspn(argv[2], "abcdefghijklmnopqrstuvwxyz-") != n)
+			return -1;
+		r->manifest = argv[2];
+		r->target = &order;
+		if (!strcmp(argv[2], "wrong-device"))
+			r->inject = INJECT_WRONG_DEVICE;
+		else if (!strcmp(argv[2], "device-error"))
+			r->inject = INJECT_RESET;
+		else if (!strcmp(argv[2], "late-device-error"))
+			r->inject = INJECT_LATE_RESET;
+		return 0;
+	}
+	if (argc >= 2 && !strcmp(argv[1], "hwsim")) {
+		r->simulated = 1;
+		argc--;
+		argv++;
+		if (argc == 1 || (argc == 2 && !strcmp(argv[1], "transition"))) {
+			r->mode = FRAMES_ONLY;
+			r->transition = argc == 2;
+			return 0;
+		}
+		if (argc == 3 && !strcmp(argv[1], "prompt")) {
+			static const char *const cases[] = {
+				"psk", "twin", "open", "sae-only", "8021x-only", "tkip-only"
+			};
+			for (int i = 0; i < COUNT(cases); i++) {
+				if (strcmp(argv[2], cases[i]))
+					continue;
+				r->fixture = i;
+				r->prompt = r->console = 1;
+				r->third = i == PSK || i == TWIN;
+				r->server = htonl(AP_ADDR);
+				return 0;
+			}
+			return -1;
+		}
+		if (argc == 3 && (!strcmp(argv[1], "dhcp") || !strcmp(argv[1], "kill") ||
+				  !strcmp(argv[1], "reconnect"))) {
+			char *end;
+			unsigned long n = strtoul(argv[2], &end, 10);
+			if (!*argv[2] || *end || n > UINT32_MAX)
+				return -1;
+			r->seed = n;
+			if (!strcmp(argv[1], "kill"))
+				r->mode = KILL;
+			else if (!strcmp(argv[1], "reconnect"))
+				r->mode = RECONNECT;
+			return 0;
+		}
+		if (argc == 4 && !strcmp(argv[1], "scan") && !strcmp(argv[2], "--verbose")) {
+			if (!strcmp(argv[3], "failure"))
+				r->inject = INJECT_SCAN_FAILURE;
+			else if (!strcmp(argv[3], "late-failure"))
+				r->inject = INJECT_SCAN_RESET;
+			else
+				return -1;
+			argc--;
+		} else if (argc == 4 && !strcmp(argv[1], "join") && !strcmp(argv[3], "early-q")) {
+			r->inject = INJECT_HOLD_JOIN;
+			argc--;
+		}
+	} else {
+		r->target = &card;
+		r->manifest = "wifi-fw.manifest";
+	}
+	if ((argc == 2 || (argc == 3 && !strcmp(argv[2], "--verbose"))) && !strcmp(argv[1], "scan")) {
+		r->scan = 1;
+		r->third = r->simulated;
+		r->verbose = argc == 3;
+		return 0;
+	}
+	if (argc == 3 && !strcmp(argv[1], "join") &&
+	    inet_pton(AF_INET, argv[2], &r->server) == 1 &&
+	    (!r->simulated || r->server == htonl(AP_ADDR))) {
+		r->console = 1;
+		r->prompt = !r->simulated;
+		return 0;
+	}
+	return -1;
+}
+
+static const char *boot_line(const struct radios *r, char line[BOOT_LINE])
+{
+	if (r->target) {
+		snprintf(line, BOOT_LINE, BASE_BOOT "%s lkl_pci=vfio-noiommu0@%s",
+			 real_card(r) ? " iwlwifi.fw_restart=0" : "", r->target->bdf);
+	} else if (r->simulated) {
+		snprintf(line, BOOT_LINE, BASE_BOOT " mac80211.beacon_loss_count=" HWSIM_BEACONS
+			 " mac80211.probe_wait_ms=" HWSIM_PROBE_MS " mac80211_hwsim.radios=%d",
+			 r->third ? 3 : 2);
+	} else {
+		return BASE_BOOT;
+	}
+	return line;
+}
+
+static int count_args(char **argv)
+{
+	int argc = 0;
+	while (argv[argc])
+		argc++;
+	return argc;
+}
+
+static int test_modes(void)
+{
+	struct {
+		char *argv[5];
+		int scan, verbose, prompt;
+	} real[] = {
+		{{"wifi", "scan"}, 1, 0, 0},
+		{{"wifi", "scan", "--verbose"}, 1, 1, 0},
+		{{"wifi", "join", "192.0.2.1"}, 0, 0, 1},
+	};
+	char *mixed[][6] = {
+		{"wifi", "hwsim", "igb-order", "ok"}, {"wifi", "scan", "hwsim"},
+		{"wifi", "join", "192.0.2.1", "--verbose"}, {"wifi", "hwsim", "join", "10.0.0.1"},
+		{"wifi", "scan", "--verbose", "failure"}, {"wifi", "prompt", "psk"},
+		{"wifi", "scan", "--verbose", "late-failure"}, {"wifi", "join", "192.0.2.1", "early-q"},
+		{"wifi", "--scan-secret", "c0ffee4"}, {"wifi", "--scan-secret", "C0FFEE42"},
+	};
+	struct radios r;
+	char line[BOOT_LINE];
+	for (size_t i = 0; i < COUNT(real); i++) {
+		if (parse_mode(&r, count_args(real[i].argv), real[i].argv) ||
+		    r.mode != NORMAL || r.simulated || !real_card(&r) || r.third || r.transition ||
+		    r.inject != INJECT_NONE || r.fixture != PSK || r.scan != real[i].scan ||
+		    r.verbose != real[i].verbose || r.prompt != real[i].prompt || r.console != r.prompt ||
+		    r.target->id != 0x7a70 || strcmp(r.target->driver, "iwlwifi") ||
+		    strcmp(boot_line(&r, line),
+			   BASE_BOOT " iwlwifi.fw_restart=0 lkl_pci=vfio-noiommu0@0000:00:14.3"))
+			return -1;
+	}
+	char *order[] = {"wifi", "igb-order", "ok", NULL};
+	if (parse_mode(&r, count_args(order), order) || !r.target || real_card(&r) ||
+	    r.simulated || r.inject != INJECT_NONE || r.target->id != 0x10c9 ||
+	    strcmp(r.target->driver, "igb") || !r.manifest || strcmp(r.manifest, "ok") ||
+	    strcmp(boot_line(&r, line), BASE_BOOT " lkl_pci=vfio-noiommu0@0000:00:03.0"))
+		return -1;
+	char *audit[] = {"wifi", "--scan-secret", "c0ffee42", NULL};
+	if (parse_mode(&r, count_args(audit), audit) || r.mode != AUDIT || r.id != 0xc0ffee42 ||
+	    r.target || strcmp(boot_line(&r, line), BASE_BOOT))
+		return -1;
+	for (size_t i = 0; i < COUNT(mixed); i++) {
+		if (!parse_mode(&r, count_args(mixed[i]), mixed[i]))
+			return -1;
+	}
+	return 0;
+}
+
 static int selftest(void)
 {
 	if (!frames_lost(-ECANCELED, false, false) || frames_lost(-ECANCELED, true, false) ||
@@ -637,8 +749,27 @@ static int selftest(void)
 		return wifi_fail("selftest", "frame cancellation");
 	if (strcmp(errno_name(-EIO), "EIO") || strcmp(errno_name(100000), "unknown errno"))
 		return wifi_fail("selftest", "errno names");
-	if (test_diagnostics())
-		return wifi_fail("selftest", "kernel diagnostics");
+	if (test_modes())
+		return wifi_fail("selftest", "real configuration");
+	eventfd_t notices;
+	int probe_error = wifi_probe_test();
+	int console_error = wifi_console_test();
+	int bad = !failed || !wifi_cancel() || strcmp(first, "device-error firmware-release") ||
+		  !device_reason || strcmp(device_reason, "firmware-release") ||
+		  eventfd_read(wake, &notices) || notices != 1 ||
+		  eventfd_read(wifi_stop_fd, &notices) || notices != 1;
+	/* The selftest has no driver or pump threads. Never reset a real fault. */
+	failed = false;
+	*first = 0;
+	device_reason = NULL;
+	atomic_flag_clear(&reported);
+	if (probe_error)
+		return wifi_fail("selftest", "probe");
+	if (console_error)
+		return wifi_fail("selftest", "console summary or VT");
+	if (bad)
+		return wifi_fail("selftest", "device latch or wake");
+	puts("lkl-wifi: real defaults=1 latch=first vt-checks=ok");
 	if (wifi_shim_test())
 		return wifi_fail("selftest", "descriptor shim");
 	if (wifi_wpa_test())
@@ -689,6 +820,8 @@ static int selftest(void)
 
 static int run_owner(struct owner *o)
 {
+	/* Do not race the supplicant for either credential or its fixture page. */
+	bool commands_ready = !radios.prompt;
 	char line[32];
 	size_t len = 0;
 	static const struct { const char *text; enum command op; } commands[] = {
@@ -696,16 +829,21 @@ static int run_owner(struct owner *o)
 	};
 	while (!failed && !stopping) {
 		struct event e;
-		while (pop(&e))
+		while (pop(&e)) {
+			if (e.kind == PROMPT_DONE)
+				commands_ready = true;
+			if (e.kind == SCANNED && radios.scan)
+				return 0;
 			if (event(o, e))
 				return -EIO;
+		}
 		if (o->pending && !cancelled()) {
 			int up = carrier();
 			if (up < 0)
 				return wifi_errno("carrier", up);
 			if (up) {
 				int err = attach(o);
-				if (mode == FRAMES_ONLY && err != ATTACH_DEFERRED) {
+				if (radios.mode == FRAMES_ONLY && err != ATTACH_DEFERRED) {
 					if (frames_lost(err, failed, stopping))
 						return wifi_fail("frames", "link lost before proof");
 					return err;
@@ -719,7 +857,14 @@ static int run_owner(struct owner *o)
 				}
 			}
 		}
-		struct pollfd fds[] = { { wake, POLLIN, 0 }, { mode == FRAMES_ONLY ? -1 : 0, POLLIN, 0 } };
+		if (radios.console && commands_ready) {
+			int rc = wifi_client(&radios, wake, o->active);
+			if (rc)
+				return rc > 0 ? 0 : -1;
+			continue;
+		}
+		struct pollfd fds[] = { { wake, POLLIN, 0 },
+			{ radios.mode == FRAMES_ONLY || radios.scan || radios.console ? -1 : 0, POLLIN, 0 } };
 		int n = poll(fds, 2, 100);
 		if (n < 0 && errno == EINTR)
 			continue;
@@ -752,7 +897,7 @@ static int run_owner(struct owner *o)
 		len = 0;
 		if (!strcmp(line, "q"))
 			return 0;
-		if (mode != RECONNECT)
+		if (radios.mode != RECONNECT)
 			return wifi_fail("command", "expected quit");
 		size_t i = 0;
 		while (i < COUNT(commands) && strcmp(line, commands[i].text))
@@ -770,37 +915,69 @@ static int wireless(void)
 	struct owner o = {0};
 	char value[16];
 	reset_pump(&o.p);
-	strcpy(radios.ap, "wlan0");
-	strcpy(radios.sta, "wlan1");
 	if (lkl_mount_fs("sysfs") < 0)
 		return wifi_fail("radio", "mount sysfs");
-	if (read_value("/sysfs/module/mac80211/parameters/beacon_loss_count", value, sizeof(value)) ||
-	    strcmp(value, HWSIM_BEACONS) ||
-	    read_value("/sysfs/module/mac80211/parameters/probe_wait_ms", value, sizeof(value)) ||
-	    strcmp(value, HWSIM_PROBE_MS))
-		return wifi_fail("radio", "hwsim parameters");
-	if (check_phy(radios.ap, 0) || check_phy(radios.sta, 1))
-		return -ENODEV;
+	if (!radios.simulated) {
+		if (wifi_probe(&radios))
+			return -1;
+	} else {
+		strcpy(radios.ap, "wlan0");
+		strcpy(radios.sta, "wlan1");
+		strcpy(radios.decoy, "wlan2");
+		if (wifi_random(&radios.id, sizeof(radios.id)))
+			return -1;
+		if (radios.third && check_phy(radios.decoy, 2))
+			return -1;
+		if (read_value("/sysfs/module/mac80211/parameters/beacon_loss_count", value, sizeof(value)) ||
+		    strcmp(value, HWSIM_BEACONS) ||
+		    read_value("/sysfs/module/mac80211/parameters/probe_wait_ms", value, sizeof(value)) ||
+		    strcmp(value, HWSIM_PROBE_MS))
+			return wifi_fail("radio", "hwsim parameters");
+		if (check_phy(radios.ap, 0) || check_phy(radios.sta, 1))
+			return -ENODEV;
+	}
 	strcpy(o.p.nic.name, radios.sta);
 	int fd = lkl_sys_socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0)
 		return wifi_errno("radio socket", fd);
-	int err = nic_identity(fd, radios.ap, &radios.ap_index, radios.bssid);
+	int err = radios.simulated ? nic_identity(fd, radios.ap, &radios.ap_index, radios.bssid) : 0;
+	if (!err && radios.third) {
+		uint8_t mac[6];
+		err = nic_identity(fd, radios.decoy, &radios.decoy_index, mac);
+	}
 	if (!err)
 		err = configure(&o.p, fd);
 	if (!err)
 		err = features(&o.p, fd, true);
 	int closed = lkl_sys_close(fd);
 	if (err || closed)
-		return failure(&o.p, "configure radios", err ? err : closed);
+		failure(&o.p, "configure radios", err ? err : closed);
+	/* Re-read rfkill even on a failed raise, after recording its errno. */
+	if (real_card(&radios) && wifi_check_radio())
+		return -1;
+	if (err || closed)
+		return -1;
 	err = no_addresses(&o.p);
 	if (err == -ECANCELED && (failed || stopping))
 		return err;
 	if (err)
 		return failure(&o.p, "addresses after up", err);
+	if (radios.target && radios.target->order_fixture) {
+		while (!wifi_cancel()) {
+			int up = carrier();
+			if (up < 0)
+				return wifi_errno("igb carrier", up);
+			if (up) {
+				puts("lkl-wifi: igb up carrier=1");
+				return 0;
+			}
+			poll(NULL, 0, 100);
+		}
+		return -1;
+	}
 	radios.sta_index = o.p.nic.index;
 	memcpy(radios.mac, o.p.nic.mac, ETH_ALEN);
-	if (radios.ap_index == radios.sta_index || !memcmp(radios.mac, radios.bssid, ETH_ALEN))
+	if (radios.simulated && (radios.ap_index == radios.sta_index || !memcmp(radios.mac, radios.bssid, ETH_ALEN)))
 		return wifi_fail("radio", "duplicate identity");
 	radios.command_fd = lkl_sys_eventfd2(0, LKL_O_NONBLOCK);
 	if (radios.command_fd < 0)
@@ -827,35 +1004,6 @@ static int wireless(void)
 	return err;
 }
 
-static int parse_mode(int argc, char **argv)
-{
-	if (argc == 2 && !strcmp(argv[1], "--selftest"))
-		mode = SELFTEST;
-	else if (argc >= 2 && !strcmp(argv[1], "hwsim")) {
-		if (argc == 2 || (argc == 3 && !strcmp(argv[2], "transition"))) {
-			mode = FRAMES_ONLY;
-			radios.transition = argc == 3;
-		} else if (argc == 4) {
-			char *end;
-			unsigned long n = strtoul(argv[3], &end, 10);
-			if (!*argv[3] || *end || n > UINT32_MAX)
-				return wifi_fail("arguments", "invalid seed");
-			seed = n;
-			if (!strcmp(argv[2], "dhcp"))
-				mode = DHCP_ONLY;
-			else if (!strcmp(argv[2], "reconnect"))
-				mode = RECONNECT;
-			else if (!strcmp(argv[2], "kill"))
-				mode = KILL;
-			else
-				return wifi_fail("arguments", "unknown mode");
-		} else
-			return wifi_fail("arguments", "invalid hwsim options");
-	} else
-		return wifi_fail("arguments", "expected selftest or hwsim");
-	return 0;
-}
-
 int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
@@ -863,10 +1011,20 @@ int main(int argc, char **argv)
 		puts("lkl-wifi: unsafe libnl environment");
 		return 1;
 	}
-	if (parse_mode(argc, argv))
+	if (parse_mode(&radios, argc, argv)) {
+		puts("lkl-wifi: invalid arguments");
+		return 1;
+	}
+	if (radios.mode == AUDIT)
+		return wifi_scan_secret(radios.id);
+	if ((radios.console || radios.verbose) && wifi_vt())
 		return 1;
 	sigemptyset(&signals);
 	sigaddset(&signals, SIGINT);
+	sigaddset(&signals, SIGQUIT);
+	sigaddset(&signals, SIGTSTP);
+	sigaddset(&signals, SIGTTIN);
+	sigaddset(&signals, SIGTTOU);
 	sigaddset(&signals, SIGTERM);
 	sigaddset(&signals, SIGHUP);
 	int status = pthread_sigmask(SIG_BLOCK, &signals, NULL);
@@ -875,7 +1033,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-	if (wake < 0) {
+	wifi_stop_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (wake < 0 || wifi_stop_fd < 0) {
 		wifi_errno("owner eventfd", errno);
 		return 1;
 	}
@@ -886,26 +1045,39 @@ int main(int argc, char **argv)
 		wifi_errno("signal thread", status);
 		goto out;
 	}
-	lkl_host_ops.print = kernel_print;
+	lkl_host_ops.print = wifi_print;
+	wifi_init_output(&radios);
+	if (wifi_cancel())
+		goto done;
 	uint8_t random;
 	if (wifi_random(&random, 1))
 		goto done;
+	radios.rng_ready = 1;
 	if (lkl_init(&lkl_host_ops)) {
 		wifi_fail("LKL", "init");
 		goto done;
 	}
-	if (!lkl_start_kernel(mode == SELFTEST ? "mem=128M ip=off" :
-			      "mem=128M ip=off console_msg_format=syslog mac80211_hwsim.radios=2 "
-			      "mac80211.beacon_loss_count=" HWSIM_BEACONS
-			      " mac80211.probe_wait_ms=" HWSIM_PROBE_MS)) {
-		err = mode == SELFTEST ? selftest() : wireless();
+	bool pci = radios.target != NULL;
+	char line[BOOT_LINE];
+	if (pci && wifi_setup(&radios))
+		goto cleanup;
+	if (!lkl_start_kernel("%s", boot_line(&radios, line))) {
+		puts("lkl-wifi: rng ready");
+		err = radios.mode == SELFTEST ? selftest() : wireless();
+		if (pci && wifi_unbind())
+			err = 1;
 		if (lkl_sys_halt())
 			wifi_fail("LKL", "halt");
 	} else {
 		wifi_fail("LKL", "start");
 	}
+cleanup:
+	if (pci)
+		wifi_release();
 	lkl_cleanup();
 done:
+	if (radios.verbose && wifi_diagnostics(&radios, true))
+		err = 1;
 	/* Distinguish the private wakeup from interruption before q or proof. */
 	finishing = true;
 	if (!stopping && (status = pthread_kill(waiter, SIGTERM)))
@@ -916,10 +1088,18 @@ done:
 		_Exit(1);
 	}
 out:
+	if (close(wifi_stop_fd))
+		wifi_fail("owner", "close stop fd");
+	wifi_stop_fd = -1;
 	if (close(wake)) {
 		wake = -1;
 		wifi_fail("owner", "close wake fd");
 	}
+	/* Keep refusal and restore evidence visible in negative prompt fixtures. */
+	bool refused = radios.prompt && radios.simulated && (failed || stopping || err);
+	const char *reason = stopping ? "interrupted" : NULL;
+	if ((radios.scan || radios.console) && !refused)
+		wifi_summary(&radios, *first ? first : reason);
 	if (failed || stopping || err)
 		return 1;
 	puts("lkl-wifi: map=empty halted=1");

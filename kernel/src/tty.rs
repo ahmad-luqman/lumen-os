@@ -200,25 +200,11 @@ impl Tty {
         self.console.is_some()
     }
 
-    /// TCSETS*, ConsoleSession teardown and the test guard RestoreConsole
-    /// all change termios here. Publish echo-off before applying settings
-    /// and echo-on only after any Flush::Input driver flush, which can
-    /// decode queued scancodes.
+    /// Apply settings and any requested input flush under the tty lock.
     fn apply_termios(&self, state: &mut TtyInner, settings: Termios, flush: Flush) {
-        let echo = settings.c_lflag & general::ECHO != 0;
-        if let Some(PhysicalConsole::Vt(vt)) = self.console
-            && !echo
-        {
-            crate::vt::set_echo(vt, false);
-        }
         let _ = state.ld.set_termios(settings, flush);
         if flush == Flush::Input {
             self.flush_driver(state);
-        }
-        if let Some(PhysicalConsole::Vt(vt)) = self.console
-            && echo
-        {
-            crate::vt::set_echo(vt, true);
         }
     }
 
@@ -884,6 +870,17 @@ impl Tty {
                 }
                 self.changed();
             }
+            ioctl::TIOCGDEV => {
+                // wifi-console.c accepts exactly tty1 through tty4.
+                const _: () = assert!(crate::term::VTS == 4);
+                // All console minors fit the low eight bits of new_encode_dev.
+                let minor = match self.console.ok_or(errno::ENOTTY)? {
+                    PhysicalConsole::Serial => 64,
+                    PhysicalConsole::Vt(vt) => vt.index() as u32 + 1,
+                };
+                out[..4].copy_from_slice(&((4 << 8) | minor).to_ne_bytes());
+                length = 4;
+            }
             ioctl::TIOCGPGRP | ioctl::TIOCGSID => {
                 if !master && !self.controls(&process::current_process()) {
                     return Err(errno::ENOTTY);
@@ -1073,6 +1070,10 @@ impl ConsoleSession {
                 return Err("cannot start console input thread");
             }
         };
+        // The new reader is still behind its start gate.
+        if let PhysicalConsole::Vt(vt) = phys {
+            crate::vt::set_private(vt, true);
+        }
         Ok(Some(Self { owner, thread: Some(thread) }))
     }
 
@@ -1101,13 +1102,12 @@ impl Drop for ConsoleSession {
         let mut state = tty.lock.lock();
         let _ = state.ld.flush_input();
         state.clear_pending();
-        if let Some(PhysicalConsole::Vt(_)) = tty.console {
-            // Record any waiting keys under the old echo policy, but keep
-            // them routed for the shell. Flush::Input would discard them.
-            if state.ld.termios().c_lflag & general::ECHO == 0 {
-                crate::vt::decode_pending();
-            }
+        if let Some(PhysicalConsole::Vt(vt)) = tty.console {
+            // Decode under the session's privacy policy, preserving routed
+            // keys for the shell. Flush::Input would discard them.
+            crate::vt::decode_pending();
             tty.apply_termios(&mut state, Termios::console_default(), Flush::Keep);
+            crate::vt::set_private(vt, false);
         }
         tty.changed();
         tty.active.store(false, Ordering::Release);
@@ -1611,6 +1611,50 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn vt_session_redacts_echoed_keys() {
+        use crate::{input::KEYS, kassert, kassert_eq, keyboard, vt};
+        use lumen_input::{KeyAction, KeyCode};
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let _first = crate::term::ShowFirstAfter;
+            let _attached = vt::Attached::all();
+            let id = process::VtId::new(1).ok_or("VT id")?;
+            vt::show(id.index()).map_err(|_| "show VT")?;
+            let io = ConsoleIo::Vt(id);
+            let tty = console(&io).ok_or("VT tty")?;
+            let session = ConsoleSession::prepare(&io)?.ok_or("VT owner")?;
+            session.activate();
+            let base = process::KTEST_USER_VA;
+            kassert!(tty.lock.lock().ld.termios().c_lflag & general::ECHO != 0);
+            for reapply in [false, true] {
+                if reapply {
+                    kassert_eq!(tty.ioctl(false, ioctl::TCGETS, base, true), Ok(0));
+                    kassert_eq!(tty.ioctl(false, ioctl::TCSETSF, base, true), Ok(0));
+                }
+                let start = KEYS.newest();
+                kassert!(keyboard::queue_for_test(&[0x1e, 0x9e, 0x1c, 0x9c]));
+                keyboard::wake_readers();
+                kassert_eq!(tty.read(false, base, 2, false), Ok(2));
+                kassert_eq!(input::<2>(base), Ok(*b"a\n"));
+                kassert_eq!(KEYS.newest().get() - start.get(), 4);
+                for (_, entry) in KEYS.recent(4) {
+                    kassert!(entry.redacted);
+                    kassert_eq!(entry.event.code, KeyCode::Unknown);
+                    kassert!(matches!(entry.event.action, KeyAction::Press { text: None } | KeyAction::Release));
+                }
+            }
+            drop(session);
+            kassert!(keyboard::queue_for_test(&[0x30, 0xb0]));
+            kassert_eq!(vt::read_key(id.index()), Some(keyboard::Key::Char('b')));
+            let shell = KEYS.recent(2);
+            kassert!(shell.iter().all(|(_, e)| !e.redacted && e.event.code == KeyCode::B));
+            kassert_eq!(shell[0].1.event.action, KeyAction::Press { text: Some('b') });
+            kassert_eq!(shell[1].1.event.action, KeyAction::Release);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
     fn vt_session_restores_echo() {
         use crate::{input::KEYS, kassert, kassert_eq, keyboard, vt};
         use lumen_input::{KeyAction, KeyCode};
@@ -1694,6 +1738,8 @@ crate::ktest!(
                 tty.apply_termios(&mut state, raw, Flush::Input);
             }
             for (scancodes, expected) in [
+                (&[0x1d, 0x2b, 0xab, 0x9d][..], 0x1c),  // Ctrl+backslash (VQUIT)
+                (&[0x2b, 0xab][..], b'\\'),             // plain backslash
                 (&[0x1c, 0x9c][..], b'\r'),             // Enter
                 (&[0x1d, 0x24, 0xa4, 0x9d][..], b'\n'), // Ctrl-J
                 (&[0x0e, 0x8e][..], 0x7f),              // Backspace
@@ -2123,6 +2169,47 @@ crate::ktest!(
             send(b"last")?;
             tty.close(true);
             kassert_eq!(cleared(), 21 + BUFFER);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn console_device_number() {
+        use crate::kassert_eq;
+        use lumen_vfs::OpenFlags;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let request = 0x8004_5432;
+            for minor in [64u32, 1, 2, 3, 4] {
+                let io = if minor == 64 {
+                    ConsoleIo::Serial
+                } else {
+                    ConsoleIo::Vt(process::VtId::new(minor as usize - 1).ok_or("VT")?)
+                };
+                let tty = console(&io).ok_or("console")?;
+                tty.acquire_leader().map_err(|_| "acquire console")?;
+                let flags = OpenFlags::from_bits(general::O_RDWR);
+                let file = process::open_kernel_file(b"/dev/tty", flags.bits(), 0).map_err(|_| "alias inode")?;
+                let alias = crate::vfs::devpts::open(file, flags).map_err(|_| "alias open")?;
+                for endpoint in [&tty, &alias.tty().ok_or("alias")?.tty] {
+                    copy_to_user(base, &[0xff; 8]).map_err(|_| "fill")?;
+                    kassert_eq!(endpoint.ioctl(false, request, base, true), Ok(0));
+                    kassert_eq!(input::<4>(base), Ok((0x400 | minor).to_ne_bytes()));
+                    kassert_eq!(input::<4>(base + 4), Ok([0xff; 4]));
+                    kassert_eq!(endpoint.ioctl(false, request, 0, true), Err(errno::EFAULT));
+                }
+                tty.disassociate(&mut tty.lock.lock());
+            }
+            let pty = Tty::new(255).map_err(|_| "pty")?;
+            pty.unlock_slave();
+            pty.open_slave(false).map_err(|_| "slave")?;
+            for master in [true, false] {
+                kassert_eq!(pty.ioctl(master, request, base, true), Err(errno::ENOTTY));
+            }
+            pty.close(true);
+            kassert_eq!(pty.ioctl(false, request, 0, true), Err(errno::EIO));
+            pty.close(false);
             Ok(())
         })?
     }
