@@ -36,46 +36,48 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def archive_fixture(root, *, data=DATA, omit=None, missing_clause=None, symlink=False):
+def archive_fixture(
+    root, *, data=DATA, omit=None, missing_clause=None, shift_file=False, symlink=False
+):
     # Derive WHENCE from the pinned member, including a directory that
     # differs from the real release to catch hard-coded Intel paths.
     text = fw.LOCK.read_text().replace(
         REAL.ucode.path, f"linux-firmware-{REAL.release}/fixture/{UCODE}"
     )
-    pin = tomllib.loads(text)
-    lines = [""] * max(pin[key]["whence_line"] for key in fw.FIRMWARE)
+    pin = fw.load(text)
+    lines = [""] * max(part.whence_line for part in pin.parts if part.whence_line is not None)
     members = {}
-    for key in fw.PARTS:
-        entry = pin[key]
-        name = Path(entry["path"]).name
-        content = data[name]
-        if name != omit:
-            members[entry["path"]] = content
-        text = text.replace(entry["sha256"], digest(content)).replace(
-            f"size = {entry['size']}", f"size = {len(content)}"
+    for part in pin.parts:
+        content = data[part.name]
+        if part.name != omit:
+            members[part.path] = content
+        text = text.replace(part.sha256, digest(content)).replace(
+            f"size = {part.size}", f"size = {len(content)}"
         )
-        if key in fw.FIRMWARE:
-            path = entry["path"].split("/", 1)[1]
-            lines[entry["whence_line"] - 1] = f"File: {path}"
-            lines.append(f"Link: {name} -> {path}")
+        if part.whence_line is not None:
+            path = part.path.split("/", 1)[1]
+            lines[part.whence_line - 1] = f"File: {path}"
+            lines.append(f"Link: {part.name} -> {path}")
     lines.append(f"Licence: Redistributable. See {LICENCE} for details")
+    if shift_file:
+        lines.insert(pin.ucode.whence_line - 1, "")
     if missing_clause:
         index = next(i for i, line in enumerate(lines) if line.startswith(missing_clause))
         lines[index] = ""
-    members[f"linux-firmware-{pin['release']}/WHENCE"] = "\n".join(lines).encode()
+    members[f"linux-firmware-{pin.release}/WHENCE"] = "\n".join(lines).encode()
     archive = root / "tiny.tar.xz"
     with tarfile.open(archive, "w:xz") as tar:
         for name, content in members.items():
             info = tarfile.TarInfo(name)
-            if symlink and name == pin["ucode"]["path"]:
+            if symlink and name == pin.ucode.path:
                 info.type = tarfile.SYMTYPE
-                info.linkname = pin["pnvm"]["path"]
+                info.linkname = pin.pnvm.path
                 tar.addfile(info)
                 continue
             info.size = len(content)
             tar.addfile(info, io.BytesIO(content))
-    text = text.replace(pin["sha256"], digest(archive.read_bytes())).replace(
-        f"size = {pin['size']}", f"size = {archive.stat().st_size}"
+    text = text.replace(pin.sha256, digest(archive.read_bytes())).replace(
+        f"size = {pin.size}", f"size = {archive.stat().st_size}"
     )
     (root / "tools/wifi-fw.lock").write_text(text)
     return fw.load(text), archive
@@ -100,11 +102,13 @@ def image(tmp_path, monkeypatch):
     curl.write_text(
         "#!/bin/sh\nset -eu\n"
         'test "$4" = -o && test "$6" = "$EXPECTED_URL" || exit 1\n'
-        'cp "$WIFI_FW_ARCHIVE" "$5"\n'
+        'test -f "$FIXTURE_ARCHIVE" || exit 6\n'
+        'cp "$FIXTURE_ARCHIVE" "$5"\n'
     )
     curl.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     monkeypatch.setenv("EXPECTED_URL", pin.url)
+    monkeypatch.setenv("FIXTURE_ARCHIVE", str(archive))
     subprocess.run([tools / "fetch-wifi-fw.sh"], check=True)
     return tmp_path, pin, archive
 
@@ -176,20 +180,28 @@ def test_wifi_firmware_pins(image):
             fw.version(bad)
     before = stage.resolve()
     archive.write_bytes(bytes(archive.stat().st_size))
-    with pytest.raises(ValueError, match="archive size or sha256"):
+    with pytest.raises(ValueError, match="archive size or sha256") as error:
         fw.fetch(pin, deps, archive)
+    assert str(archive) in str(error.value)
+    with pytest.raises(ValueError, match="archive size or sha256") as error:
+        fw.fetch(pin, root / "download", None)
+    assert pin.url in str(error.value) and "WIFI_FW_ARCHIVE" in str(error.value)
+    assert "firmware.tar.xz" not in str(error.value)
     wrong = HEADER + struct.pack("<IIIII", 36, 12, 89, 0xB20DCD1F, 0)
     for options, reason in (
         ({"data": {**DATA, UCODE: wrong}}, "wrong firmware version"),
         ({"omit": PNVM}, "missing archive files"),
         ({"symlink": True}, "not a regular file"),
         ({"missing_clause": "File:"}, "WHENCE mismatch"),
+        ({"shift_file": True}, "WHENCE mismatch"),
         ({"missing_clause": "Link:"}, "WHENCE mismatch"),
         ({"missing_clause": "Licence:"}, "WHENCE mismatch"),
     ):
         other, archive = archive_fixture(root, **options)
-        with pytest.raises(ValueError, match=reason):
+        with pytest.raises(ValueError, match=reason) as error:
             fw.fetch(other, deps, archive)
+        assert str(error.value).count("WIFI_FW_ARCHIVE") == 1
+        assert str(archive) in str(error.value) and str(deps) not in str(error.value)
         assert stage.resolve() == before
         fw.verify(pin, stage)
     (stage / UCODE).write_bytes(DATA[PNVM])
@@ -241,11 +253,16 @@ def test_wifi_firmware_cache_recovery(image, capsys):
     # temporarily absent while we check that path.
     saved = archive.rename(root / "saved")
     fw.fetch(pin, deps, None)
+    with pytest.raises(ValueError, match="curl exit 6") as error:
+        fw.fetch(pin, root / "uncached", None)
+    message = str(error.value)
+    assert pin.url in message and "WIFI_FW_ARCHIVE" in message and "\n" not in message
     saved.rename(archive)
     damaged = generation / PNVM
     damaged.write_bytes(bytes(len(DATA[PNVM])))
     fw.fetch(pin, deps, None)
-    assert str(damaged) in capsys.readouterr().err
+    message = capsys.readouterr().err
+    assert str(damaged) in message and "Rebuilding cache" in message and "Rerun" not in message
     assert damaged.read_bytes() == DATA[PNVM]
     fw.verify(pin, current)
     for name in (UCODE, MANIFEST):
@@ -265,6 +282,17 @@ def test_wifi_firmware_cache_recovery(image, capsys):
         fw.fetch(pin, deps, archive)
         assert current.resolve() == generation and not path.is_symlink()
         fw.verify(pin, current)
+
+    for dangling in (False, True):
+        saved = generation.rename(root / f"saved-generation-{dangling}")
+        generation.symlink_to(root / "absent" if dangling else saved)
+        fw.fetch(pin, deps, None)
+        message = capsys.readouterr().err
+        assert "unexpected symlink" in message and str(generation) in message
+        assert generation.is_dir() and not generation.is_symlink()
+        assert current.resolve() == generation
+        fw.verify(pin, current)
+        fw.verify(pin, saved)
 
 
 def test_wifi_iso_entries(image, monkeypatch):
@@ -297,6 +325,7 @@ def test_wifi_iso_entries(image, monkeypatch):
     def pack(*args, **env):
         return subprocess.run(
             [*command, *args],
+            cwd=root,
             check=False,
             env={**os.environ, **env},
             text=True,
@@ -339,8 +368,17 @@ def test_wifi_iso_entries(image, monkeypatch):
     assert not stale.exists()
 
     wifi = ["--wifi", build / "lkl-wifi"]
-    assert pack(*wifi).returncode
     budget = "4000000000"
+    for value in (None, "", "size", "a[$(touch x)]", "0", "01", "1e9", budget + " "):
+        iso.write_bytes(b"old")
+        result = pack(*wifi, **({} if value is None else {"STICK_BYTES": value}))
+        assert not (root / "x").exists()
+        assert result.returncode and "set STICK_BYTES" in result.stderr
+        assert not iso.exists()
+    result = pack(*wifi, "extra", STICK_BYTES=budget)
+    assert result.returncode and "extra" in result.stderr and "missing" not in result.stderr
+    assert not iso.exists()
+    assert pack(*wifi, STICK_BYTES=str(1 << 64)).returncode == 0
     keys = (REPO_ROOT / "crates/lumen-input/src/keys.rs").read_text()
     layouts = keys.split("pub const LAYOUTS:", 1)[1].split("];", 1)[0]
     keymaps = re.findall(r'LayoutInfo\s*\{\s*name:\s*"([^"]+)"', layouts)
@@ -362,6 +400,7 @@ def test_wifi_iso_entries(image, monkeypatch):
             "serial: yes",
         ]
         assert first.startswith("Lumen\n") and second.startswith("Lumen Wi-Fi\n")
+        assert re.findall(r"cmdline: (.*)", first) == [""]
         assert "resolution: 1920x1080" in second
         assert "lumen.passthrough" not in first and "lumen.keymap" not in first
         assert "lumen.writable" not in conf and "lumen.root" not in conf
@@ -411,7 +450,13 @@ def test_wifi_iso_entries(image, monkeypatch):
         iso.write_bytes(b"old")
         data = path.read_bytes()
         path.unlink()
-        assert pack(*wifi, STICK_BYTES=budget).returncode
+        result = pack(*wifi, STICK_BYTES=budget)
+        assert result.returncode
+        if path.name == LICENCE:
+            assert "missing module" in result.stderr and str(path) in result.stderr
+            assert "make deps-wifi-fw" in result.stderr and "duplicate" not in result.stderr
+        if path.name == "lkl-wifi":
+            assert f"missing lkl-wifi: {path}" in result.stderr
         assert not iso.exists()
         path.write_bytes(data)
     iso.write_bytes(b"old")
@@ -439,8 +484,11 @@ def test_wifi_iso_entries(image, monkeypatch):
         assert f"module_path: boot():/boot/files/{name}" in conf
         assert (dest / "boot/files" / name).read_bytes() == sources[source]
     for tag in ("0600:a", "0400:..", "0400:.", "0400:a:b"):
-        assert pack("--module", tag, a[2]).returncode
-    assert pack(*a, "--module", "0500:a", b[2]).returncode
+        result = pack("--module", tag, a[2])
+        assert result.returncode and "invalid module tag" in result.stderr
+    result = pack(*a, "--module", "0500:a", b[2])
+    assert result.returncode and "duplicate module name a" in result.stderr
+    assert str(b[2]) in result.stderr and "make deps-wifi-fw" in result.stderr
     for option in (a, wifi):
         result = pack("lumen.qemu_exit", *option)
         assert result.returncode and "precede" in result.stderr

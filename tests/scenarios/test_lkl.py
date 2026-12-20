@@ -609,6 +609,7 @@ def _association(output, transition=False):
 
 
 def test_wifi_boot_modules(boot, tmp_path):
+    """Boot lkl-wifi and two files without a disk, then verify an untagged boot lacks /dev/boot."""
     _release_identity()
     stage = tmp_path / "bin"
     subprocess.run([sys.executable, REPO_ROOT / "tools/lkl/lock.py", "stage", stage], check=True)

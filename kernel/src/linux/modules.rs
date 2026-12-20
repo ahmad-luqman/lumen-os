@@ -111,14 +111,21 @@ pub(crate) fn tagged_record(
     Ok(BootFile { mode, name, bytes: data? })
 }
 
-/// Scan once at boot. Diagnose all invalid legacy ranges even if bootfs
-/// stops consuming tagged records at the first malformed tag.
-pub(crate) fn tagged() -> impl Iterator<Item = Result<BootFile, &'static str>> {
-    for (name, data) in legacy() {
+/// Diagnose every skipped legacy module once at boot, independently of
+/// tag validation and subsequent legacy lookups.
+pub(crate) fn warn_unusable_legacy() {
+    warn_skipped(legacy());
+}
+
+fn warn_skipped(records: impl IntoIterator<Item = (&'static str, Result<&'static [u8], &'static str>)>) {
+    for (name, data) in records {
         if let Err(why) = data {
             log::warn!(target: "linux", "boot module {name}: {why}, ignored");
         }
     }
+}
+
+pub(crate) fn tagged() -> impl Iterator<Item = Result<BootFile, &'static str>> {
     files()
         .filter(|f| f.string().to_bytes().starts_with(PREFIX))
         .map(|f| tagged_record(f.string().to_bytes(), bytes(f)))
@@ -148,6 +155,22 @@ pub fn list() -> Vec<BootModule> {
 pub fn find(name: &str) -> Option<BootModule> {
     list().into_iter().find(|m| m.name == name)
 }
+
+crate::ktest!(
+    fn skipped_legacy_module_warns_once() {
+        use crate::{kassert_eq, klog};
+        let mut log = alloc::vec![0; klog::RING_BYTES];
+        let (_, mark) = klog::with_line_lock(|| klog::copy_recent(&mut []));
+        warn_skipped([("valid", Ok(&[][..])), ("broken", checked_len(0, 1).map(|_| &[][..]))]);
+        let (n, written) = klog::with_line_lock(|| klog::copy_recent(&mut log));
+        let start = n.checked_sub((written - mark) as usize).ok_or("lost log")?;
+        let text = core::str::from_utf8(&log[start..n]).map_err(|_| "encoding")?;
+        let mut warnings = text.lines().filter_map(|line| line.split_once("WARN  linux: boot module ").map(|p| p.1));
+        kassert_eq!(warnings.next(), Some("broken: invalid module range, ignored"));
+        kassert_eq!(warnings.next(), None);
+        Ok(())
+    }
+);
 
 crate::ktest!(
     fn boot_module_ranges() {

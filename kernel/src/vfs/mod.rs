@@ -659,6 +659,7 @@ pub fn init() {
     if let Err(e) = tmp_fs.root_inode().set_mode(0o1777) {
         warn!(target: "vfs", "can't make /tmp 1777: {e:?}");
     }
+    crate::linux::modules::warn_unusable_legacy();
     let boot_fs = bootfs::Bootfs::new(crate::linux::modules::tagged());
     let dev_fs = devfs::Devfs::for_boot(boot_fs.is_some());
     let proc_fs = procfs::Procfs::new(DevId::PROCFS);

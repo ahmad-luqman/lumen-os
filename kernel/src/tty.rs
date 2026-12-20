@@ -200,8 +200,10 @@ impl Tty {
         self.console.is_some()
     }
 
-    /// Publish echo-off before applying the settings. Keep it through
-    /// the restore flush, which can itself decode queued scancodes.
+    /// TCSETS*, ConsoleSession teardown and the test guard RestoreConsole
+    /// all change termios here. Publish echo-off before applying settings
+    /// and echo-on only after any Flush::Input driver flush, which can
+    /// decode queued scancodes.
     fn apply_termios(&self, state: &mut TtyInner, settings: Termios, flush: Flush) {
         let echo = settings.c_lflag & general::ECHO != 0;
         if let Some(PhysicalConsole::Vt(vt)) = self.console
@@ -1095,11 +1097,20 @@ impl Drop for ConsoleSession {
         }
         // Cooked input belongs to the departing run. Leave bytes still in
         // the hardware/router queue for the kernel shell taking ownership.
-        let mut state = self.owner.tty.lock.lock();
+        let tty = &self.owner.tty;
+        let mut state = tty.lock.lock();
         let _ = state.ld.flush_input();
         state.clear_pending();
-        self.owner.tty.changed();
-        self.owner.tty.active.store(false, Ordering::Release);
+        if let Some(PhysicalConsole::Vt(_)) = tty.console {
+            // Record any waiting keys under the old echo policy, but keep
+            // them routed for the shell. Flush::Input would discard them.
+            if state.ld.termios().c_lflag & general::ECHO == 0 {
+                crate::vt::decode_pending();
+            }
+            tty.apply_termios(&mut state, Termios::console_default(), Flush::Keep);
+        }
+        tty.changed();
+        tty.active.store(false, Ordering::Release);
     }
 }
 
@@ -1594,6 +1605,46 @@ crate::ktest!(
             // An idle input thread is also woken and joined before returning ownership.
             drop(session);
             kassert!(!tty.active.load(Ordering::Acquire));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn vt_session_restores_echo() {
+        use crate::{input::KEYS, kassert, kassert_eq, keyboard, vt};
+        use lumen_input::{KeyAction, KeyCode};
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let _first = crate::term::ShowFirstAfter;
+            let _attached = vt::Attached::all();
+            let id = process::VtId::new(1).ok_or("VT id")?;
+            vt::show(id.index()).map_err(|_| "show VT")?;
+            let io = ConsoleIo::Vt(id);
+            let tty = console(&io).ok_or("VT tty")?;
+            let session = ConsoleSession::prepare(&io)?.ok_or("VT owner")?;
+            session.activate();
+            let _restore = RestoreConsole::raw(&tty);
+            let start = KEYS.newest();
+            kassert!(keyboard::queue_for_test(&[0x1e, 0x9e]));
+            keyboard::wake_readers();
+            kassert_eq!(tty.read(false, process::KTEST_USER_VA, 1, false), Ok(1));
+            vt::decode_pending();
+            kassert_eq!(KEYS.newest().get() - start.get(), 2);
+            kassert!(KEYS.recent(2).iter().all(|(_, entry)| entry.redacted));
+            drop(session);
+            kassert_eq!(tty.lock.lock().ld.termios(), Termios::console_default());
+
+            kassert!(keyboard::queue_for_test(&[0x30, 0xb0]));
+            kassert_eq!(vt::read_key(id.index()), Some(keyboard::Key::Char('b')));
+            kassert_eq!(KEYS.newest().get() - start.get(), 4);
+            let events = KEYS.recent(2);
+            kassert_eq!(events.len(), 2);
+            for (_, entry) in &events {
+                kassert!(!entry.redacted);
+                kassert_eq!(entry.event.code, KeyCode::B);
+            }
+            kassert_eq!(events[0].1.event.action, KeyAction::Press { text: Some('b') });
+            kassert_eq!(events[1].1.event.action, KeyAction::Release);
             Ok(())
         })?
     }

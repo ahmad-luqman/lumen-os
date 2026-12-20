@@ -506,7 +506,7 @@ rootfs-lkl: $(BUILD)/lkl/vfio-probe ## Stage LKL and the VFIO probe in build/alp
 
 # WF2 (#756). External modules only, independent of the ext4 images.
 .PHONY: deps-wifi-fw iso-wifi clear-wifi-iso
-deps-wifi-fw: ## Verify and stage pinned Intel Wi-Fi firmware and licence
+deps-wifi-fw: ## Fetch pinned linux-firmware, verify and stage Intel Wi-Fi firmware and licence (WIFI_FW_ARCHIVE=path skips download)
 	tools/fetch-wifi-fw.sh
 
 # .NOTPARALLEL orders cleanup before even the first fallible prerequisite.

@@ -613,9 +613,10 @@ pub enum Key {
 /// (A byte the queue dropped can leave the decoder out of step, e.g. shift
 /// still held, until the key is pressed again; `kbd` counts drops.)
 ///
-/// The caller holds vt::ROUTER from sampling the shown VT through decode.
-/// With echo off there, only the history copy loses text, physical code and
-/// AltGr composition. Modifiers, after_drop and press/release survive.
+/// The caller samples `redact` with `vt::redact_keys()` under `vt::ROUTER`
+/// and holds that lock through decode. When true, only the history copy
+/// loses text, physical code and AltGr composition. Modifiers, after_drop
+/// and press/release survive.
 pub(crate) fn read_key(redact: bool) -> Option<Key> {
     let mut keyboard = KEYBOARD.lock();
     let Keyboard { decoder, drops, .. } = keyboard.as_mut()?;
@@ -623,30 +624,27 @@ pub(crate) fn read_key(redact: bool) -> Option<Key> {
         decoder,
         || QUEUE.pop(),
         drops,
-        |mut event| {
-            // decode() already saved the real physical key for the tty.
-            if redact {
-                event.code = KeyCode::Unknown;
-                event.altgr_composed = false;
-                if let lumen_input::KeyAction::Press { text } = &mut event.action {
-                    *text = None;
-                }
-            }
-            crate::input::KEYS.push(event);
+        |event| {
+            crate::input::KEYS.push(crate::input::RecordedKey::new(event, redact));
         },
     )
 }
 
 #[cfg(feature = "ktest")]
-pub(crate) fn uk_decoder_for_test() -> impl Drop {
-    struct Restore(Decoder);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            core::mem::swap(&mut KEYBOARD.lock().as_mut().unwrap().decoder, &mut self.0);
-        }
+#[must_use = "dropping restores the previous layout"]
+pub(crate) struct LayoutGuard(Decoder);
+
+#[cfg(feature = "ktest")]
+impl Drop for LayoutGuard {
+    fn drop(&mut self) {
+        core::mem::swap(&mut KEYBOARD.lock().as_mut().unwrap().decoder, &mut self.0);
     }
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn uk_decoder_for_test() -> LayoutGuard {
     let decoder = new_decoder(choose_layout(Some("uk")).1);
-    Restore(core::mem::replace(&mut KEYBOARD.lock().as_mut().unwrap().decoder, decoder))
+    LayoutGuard(core::mem::replace(&mut KEYBOARD.lock().as_mut().unwrap().decoder, decoder))
 }
 
 /// Queue `bytes` as if IRQ 1 had (for the tests: nothing else produces
@@ -843,19 +841,19 @@ crate::ktest!(
         // release) marked, and the C after it in the same call not. (The
         // queue's producer runs with interrupts off on the boot CPU, as
         // here; nothing else reads the queue in the test kernel.)
-        use crate::vt::unrouted_key_for_test as read_key;
+        use crate::vt::unrouted_key_for_test;
         use crate::{kassert, kassert_eq};
         use lumen_input::{KeyAction, KeyCode};
         struct Drained;
         impl Drop for Drained {
             fn drop(&mut self) {
-                while read_key().is_some() {}
+                while unrouted_key_for_test().is_some() {}
                 while QUEUE.pop().is_some() {}
             }
         }
         let _off = arch::irq::push_off();
         let _drained = Drained;
-        while read_key().is_some() {}
+        while unrouted_key_for_test().is_some() {}
         kassert!(QUEUE.is_empty());
         let start = crate::input::KEYS.newest();
         kassert!(queue_for_test(&[0x1e, 0x9e]));
@@ -863,12 +861,16 @@ crate::ktest!(
         while queue_for_test(&[0x30]) {}
         kassert_eq!(QUEUE.dropped(), dropped + 1);
         // Room for the bytes after the gap: two B presses read.
-        kassert_eq!(read_key(), Some(Key::Char('a')));
-        kassert_eq!(read_key(), Some(Key::Char('b')));
+        kassert_eq!(unrouted_key_for_test(), Some(Key::Char('a')));
+        kassert_eq!(unrouted_key_for_test(), Some(Key::Char('b')));
         kassert!(queue_for_test(&[0xb0, 0x2e, 0xae]));
-        while read_key().is_some() {}
-        let events: alloc::vec::Vec<_> =
-            crate::input::KEYS.recent(usize::MAX).into_iter().filter(|(seq, _)| *seq > start).map(|(_, e)| e).collect();
+        while unrouted_key_for_test().is_some() {}
+        let events: alloc::vec::Vec<_> = crate::input::KEYS
+            .recent(usize::MAX)
+            .into_iter()
+            .filter(|(seq, _)| *seq > start)
+            .map(|(_, e)| e.event)
+            .collect();
         let marked: alloc::vec::Vec<usize> = (0..events.len()).filter(|&i| events[i].after_drop).collect();
         kassert_eq!(marked.len(), 1);
         let first = marked[0];

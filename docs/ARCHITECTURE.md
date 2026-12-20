@@ -23526,16 +23526,24 @@ pump, per-pass payload digests, rekeys without link change and a fresh
 TAP generation after loss or SIGKILL. Guest wait loops pause between
 polls (§7, "Automated exits on QEMU"). `test_igb_positional_io` repeats
 the igb transfer with BAR mmap refused. The LKL workflow requires these
-scenarios and fails on a skipped release-required harness test; the PR
-feature gate lists only release-independent tests.
+scenarios and fails on a skipped release-required harness test. The PR
+feature gate lists the guest scenarios, whose release main CI's scenario
+shards stage, and only those harness tests that need no staged release;
+`test_lkl_wifi_config` runs in the LKL workflow.
 
 WF2 (#756) adds read-only Limine modules at `/dev/boot`.
 `test_wifi_boot_modules` boots with tagged modules and no virtio-blk,
 checks modes and digests under `/dev/boot`, refuses tagged names through
 `linux <name>`, runs `/dev/boot/lkl-wifi hwsim`, then boots untagged and
 finds no `/dev/boot`. `tests/harness/test_wifi_image.py` checks the
-`tools/wifi-fw.lock` pins (`test_wifi_firmware_pins`) and the
-`make iso-wifi` entries (`test_wifi_iso_entries`). Firmware is fetched and verified by
+`tools/wifi-fw.lock` pins and schema (`test_wifi_firmware_pins`,
+`test_wifi_firmware_schema`), cache repair
+(`test_wifi_firmware_cache_recovery`) and the `make iso-wifi` entries
+(`test_wifi_iso_entries`). Ktests cover the privacy wipes
+(`tty::input_slots_cleared`, `vt::keys_ring_redacts_echo_off`,
+`pci::passthrough::dma_release_zeroes`,
+`pci::passthrough::unset_after_container_close_wipes_unlocked`) and module memory
+ownership (`linux::modules::boot_module_ranges`). Firmware is fetched and verified by
 `make deps-wifi-fw`. It is never committed, and never in the kernel ELF or
 the LKL asset. Only the `make iso-wifi` image carries it, as tagged modules.
 

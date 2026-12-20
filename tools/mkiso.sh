@@ -30,8 +30,10 @@ cp "$LIMINE/BOOTX64.EFI" "$STAGE/EFI/BOOT/"
 wifi=false
 if [[ ${1:-} == --wifi ]]; then
     wifi=true
-    [[ $# == 2 && -f "$2" && -s "$2" ]] || fail "missing lkl-wifi"
-    [[ ${STICK_BYTES:-} =~ ^[1-9][0-9]{0,17}$ ]] || fail "set STICK_BYTES to the device size in bytes"
+    [[ $# -le 2 ]] || fail "unexpected argument after --wifi file: $3"
+    [[ $# == 2 ]] || fail "--wifi requires an lkl-wifi file"
+    [[ -f "$2" && -s "$2" ]] || fail "missing lkl-wifi: $2"
+    [[ ${STICK_BYTES:-} =~ ^[1-9][0-9]*$ ]] || fail "set STICK_BYTES to the device size in bytes (positive decimal)"
     case "${KEYMAP:-}" in
         ''|us|uk|de|fr|no|se|jp|dvorak|colemak) ;;
         *) fail "unknown KEYMAP" ;;
@@ -63,7 +65,8 @@ tagged_module() {
     local tag=$1 src=$2 name=${1#*:}
     [[ $tag =~ ^0[45]00:[a-zA-Z0-9._-]{1,255}$ && $name != . && $name != .. ]] || fail "invalid module tag"
     mkdir -p "$STAGE/boot/files"
-    [[ -f "$src" && ! -e "$STAGE/boot/files/$name" ]] || fail "missing or duplicate $name"
+    [[ -f "$src" ]] || fail "missing module $name: $src (for firmware, run make deps-wifi-fw)"
+    [[ ! -e "$STAGE/boot/files/$name" ]] || fail "duplicate module name $name: $src (for firmware, run make deps-wifi-fw)"
     cp "$src" "$STAGE/boot/files/$name"
     {
         echo "    module_path: boot():/boot/files/$name"
@@ -108,7 +111,10 @@ xorriso -as mkisofs -R -r -J \
     "$STAGE" -o "$WORK/image.iso" 2>"$WORK/xorriso.log" || { cat "$WORK/xorriso.log" >&2; exit 1; }
 if $wifi; then
     size=$(wc -c < "$WORK/image.iso" | tr -d ' ')
-    (( size <= STICK_BYTES )) || fail "image ($size bytes) exceeds STICK_BYTES=$STICK_BYTES"
+    # Compare decimal strings without overflowing shell arithmetic on large budgets.
+    if [[ ${#size} -gt ${#STICK_BYTES} || ( ${#size} -eq ${#STICK_BYTES} && $size > $STICK_BYTES ) ]]; then
+        fail "image ($size bytes) exceeds STICK_BYTES=$STICK_BYTES"
+    fi
     if command -v sha256sum >/dev/null; then
         digest=$(sha256sum "$WORK/image.iso")
     else

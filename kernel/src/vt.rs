@@ -53,7 +53,9 @@ const RING: usize = 128;
 type Rings = Router<Key, VTS, RING>;
 
 static ROUTER: SpinLock<Rings> = SpinLock::new(Router::new());
-// Match Termios::console_default(). Never take a sleeping tty lock in the decoder.
+// Start at Termios::console_default(). Every console termios change goes
+// through tty::Tty::apply_termios, which updates this mirror via set_echo
+// so the decoder never takes a sleeping tty lock.
 static ECHO: [AtomicBool; VTS] = [const { AtomicBool::new(true) }; VTS];
 
 /// Serialize echo changes with ROUTER so the flag cannot change mid-decode.
@@ -828,7 +830,7 @@ crate::ktest!(
             let euro = [0xe0, 0x38, 0x05, 0x85, 0xe0, 0xb8];
             kassert!(keyboard::queue_for_test(&euro));
             kassert_eq!(read_key(0), Some(Key::Char('€')));
-            kassert!(crate::input::KEYS.recent(4)[1].1.altgr_composed);
+            kassert!(crate::input::KEYS.recent(4)[1].1.event.altgr_composed);
             kassert_eq!(tty.ioctl(false, ioctl::TCSETS, base + 64, true), Ok(0));
             kassert!(keyboard::queue_for_test(&euro));
             let composed = read_key(0);
@@ -843,7 +845,9 @@ crate::ktest!(
             kassert_eq!(tty.ioctl(false, ioctl::TCSETSF, base, true), Ok(0));
             kassert_eq!(composed, Some(Key::Char('€')));
             kassert_eq!(redacted.len(), 4);
-            for (_, event) in redacted {
+            for (_, entry) in redacted {
+                kassert!(entry.redacted);
+                let event = entry.event;
                 kassert!(!event.altgr_composed);
                 kassert_eq!(event.code, KeyCode::Unknown);
                 kassert!(matches!(event.action, Press { text: None } | Release));
@@ -853,8 +857,12 @@ crate::ktest!(
             kassert_eq!(read_key(0), None);
             kassert!(keyboard::queue_for_test(&[0x20, 0xa0]));
             kassert_eq!(read_key(0), Some(Key::Char('d')));
-            let events: alloc::vec::Vec<_> =
-                crate::input::KEYS.recent(14).into_iter().filter(|(seq, _)| *seq > start).map(|(_, e)| e).collect();
+            let events: alloc::vec::Vec<_> = crate::input::KEYS
+                .recent(14)
+                .into_iter()
+                .filter(|(seq, _)| *seq > start)
+                .map(|(_, e)| e.event)
+                .collect();
             kassert_eq!(events.len(), 14);
             for i in [0, 1, 2, 3, 4, 5, 10, 11] {
                 kassert!(!events[i].altgr_composed);

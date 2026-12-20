@@ -968,8 +968,9 @@ make deps-wifi-fw
 make iso-wifi STICK_BYTES="$STICK_BYTES" KEYMAP=uk
 ```
 
-`make iso-wifi` also runs both dependency targets. To supply a local
-archive, set `WIFI_FW_ARCHIVE=/path/to/linux-firmware-20260916.tar.xz`.
+`make iso-wifi` runs `make deps-lkl` and `make deps-wifi-fw`. Each downloads
+its release if the cache is missing or invalid. To supply the firmware
+locally, set `WIFI_FW_ARCHIVE=/path/to/linux-firmware-20260916.tar.xz`.
 The fetcher checks the archive before extraction and stages the two
 Intel files, their licence and `wifi-fw.manifest` in `build/deps/wifi-fw/`.
 It rechecks file hashes and the API 89 build `89.d2579d43.0` on cache hits.
@@ -992,7 +993,9 @@ only the normal modules.
 
 Enter credentials on a virtual terminal (VT) console. While the displayed
 VT's tty has echo off, the desktop key history records neither text nor
-physical key codes. It retains modifiers and distinguishes presses from releases.
+physical key codes. `kbd events` shows `redacted` in the code column and
+retains modifiers and the press or release action. The VT returns to its
+default terminal settings, including echo, when the Linux session ends.
 The desktop and its terminal windows are unredacted, even at a password
 prompt. The VT input queues retain the real keys for delivery. The tty
 clears discarded input slots and released DMA blocks are wiped. Copies

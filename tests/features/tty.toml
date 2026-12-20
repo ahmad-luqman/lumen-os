@@ -50,4 +50,6 @@ tests = [
     "cargo:lumen-tty",
     "ktest:lumen_kernel::tty::input_slots_cleared",
     "ktest:lumen_kernel::vt::keys_ring_redacts_echo_off",
+    "ktest:lumen_kernel::tty::vt_session_restores_echo",
+    "ktest:lumen_kernel::shell::sysinfo::kbd_events_marks_redacted_keys",
 ]

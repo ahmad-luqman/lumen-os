@@ -84,8 +84,28 @@ pub const KEY_EVENTS: usize = 128;
 /// The tablet's frames.
 pub static POINTER: LockedRing<PointerEvent, POINTER_EVENTS> = LockedRing::new();
 
+/// A history entry distinguishes an omitted key from a decoded Unknown key.
+#[derive(Clone, Copy)]
+pub struct RecordedKey {
+    pub event: KeyEvent,
+    pub redacted: bool,
+}
+
+impl RecordedKey {
+    pub fn new(mut event: KeyEvent, redact: bool) -> Self {
+        if redact {
+            event.code = lumen_input::KeyCode::Unknown;
+            event.altgr_composed = false;
+            if let lumen_input::KeyAction::Press { text } = &mut event.action {
+                *text = None;
+            }
+        }
+        Self { event, redacted: redact }
+    }
+}
+
 /// Keyboard history, redacted while the shown VT has echo off (WF2).
-pub static KEYS: LockedRing<KeyEvent, KEY_EVENTS> = LockedRing::new();
+pub static KEYS: LockedRing<RecordedKey, KEY_EVENTS> = LockedRing::new();
 
 crate::ktest!(
     fn a_reader_reads_a_ring_in_order_and_counts_what_it_missed() {
@@ -121,7 +141,7 @@ crate::ktest!(
         // sizes as `POINTER` and `KEYS`, not the live ones.)
         use crate::kassert_eq;
         static PTR: LockedRing<PointerEvent, POINTER_EVENTS> = LockedRing::new();
-        static KEY: LockedRing<KeyEvent, KEY_EVENTS> = LockedRing::new();
+        static KEY: LockedRing<RecordedKey, KEY_EVENTS> = LockedRing::new();
         let pointer = PointerEvent { state: Default::default(), after_overrun: false };
         let key = KeyEvent {
             code: lumen_input::KeyCode::A,
@@ -134,7 +154,7 @@ crate::ktest!(
             PTR.push(pointer);
         }
         for _ in 0..=KEY_EVENTS {
-            KEY.push(key);
+            KEY.push(RecordedKey::new(key, false));
         }
         kassert_eq!((PTR.recent(usize::MAX).len(), PTR.newest().get()), (POINTER_EVENTS, POINTER_EVENTS as u64 + 1));
         kassert_eq!((KEY.recent(usize::MAX).len(), KEY.newest().get()), (KEY_EVENTS, KEY_EVENTS as u64 + 1));

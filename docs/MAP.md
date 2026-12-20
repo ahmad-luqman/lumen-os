@@ -3378,16 +3378,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 
 - `kernel/src/linux/modules.rs` keeps raw `bootfs:` tags out of legacy
   module lookup, parses tags into `BootFile` records and checks reserved
-  memory ranges. `kernel/src/vfs/bootfs.rs` checks the set for duplicates
+  memory ranges. VFS init calls `warn_unusable_legacy` once to report skipped
+  untagged modules. `kernel/src/vfs/bootfs.rs` checks the set for duplicates
   and reads immutable slices by offset. Only a valid, nonempty set gets
   a mountpoint in `devfs.rs` and a mount in `vfs/mod.rs`.
   The ktest check in `page_cache.rs` rejects reserved frames.
 - `crates/lumen-tty/src/input.rs` scrubs queued input before removal.
   In `kernel/src/`, `tty.rs` clears staged keys and publishes per-VT echo
-  changes through `vt.rs` across the input flush. `keyboard.rs` redacts
-  the copy in the desktop key history (`input::KEYS`) only while the shown
-  VT has echo off. VT queues keep real keys. The desktop and its terminal
-  windows are unredacted.
+  changes through `vt.rs` across the input flush. `ConsoleSession` restores
+  VT defaults on drop. `keyboard.rs` uses `input::RecordedKey` to redact
+  the history copy in `input::KEYS` only while the shown VT has echo off.
+  `shell/sysinfo.rs` labels those events in `kbd events`. VT queues keep
+  real keys. The desktop and its terminal windows are unredacted.
 - `kernel/src/vfs/vfio.rs` drops the retired container after unlocking the
   group. `kernel/src/pci/passthrough.rs` wipes held DMA memory before
   returning it to the pool and retains quarantined runs.

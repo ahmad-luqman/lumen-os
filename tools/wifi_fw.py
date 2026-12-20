@@ -129,7 +129,7 @@ def manifest(pin: Pin) -> bytes:
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
-def verify(pin: Pin, directory: Path) -> None:
+def check_files(pin: Pin, directory: Path, *, temporary: bool = False) -> None:
     path = directory.absolute()
     try:
         directory = path.resolve()
@@ -146,9 +146,14 @@ def verify(pin: Pin, directory: Path) -> None:
         if path.is_symlink() or not path.is_file() or path.read_bytes() != manifest(pin):
             raise ValueError("wrong firmware manifest")
     except (OSError, ValueError) as exc:
-        raise ValueError(
-            f"{path}: {exc}. Rerun make deps-wifi-fw with a verified WIFI_FW_ARCHIVE"
-        ) from exc
+        raise ValueError(f"{path.name if temporary else path}: {exc}") from exc
+
+
+def verify(pin: Pin, directory: Path) -> None:
+    try:
+        check_files(pin, directory)
+    except ValueError as exc:
+        raise ValueError(f"{exc}. Rerun make deps-wifi-fw with a verified WIFI_FW_ARCHIVE") from exc
 
 
 def check_whence(pin: Pin, text: str) -> None:
@@ -195,7 +200,7 @@ def extract(pin: Pin, archive: Path, dest: Path) -> None:
     if needed:
         raise ValueError(f"missing archive files: {sorted(needed)}")
     (dest / MANIFEST).write_bytes(manifest(pin))
-    verify(pin, dest)
+    check_files(pin, dest, temporary=True)
 
 
 def exchange(stage: Path, generation: Path) -> None:
@@ -221,11 +226,23 @@ def valid_generation(pin: Pin, generation: Path) -> bool:
     if not generation.exists():
         return False
     try:
-        verify(pin, generation)
+        check_files(pin, generation)
         return True
     except ValueError as exc:
         print(f"wifi-fw: {exc}. Rebuilding cache.", file=sys.stderr)
         return False
+
+
+def download(url: str, archive: Path) -> None:
+    try:
+        subprocess.run(["curl", "-fLs", "--retry", "3", "-o", archive, url], check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        reason = (
+            f"exit {exc.returncode}" if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        )
+        raise ValueError(
+            f"download of {url} failed (curl {reason}). Set WIFI_FW_ARCHIVE to a local copy"
+        ) from exc
 
 
 def fetch(pin: Pin, deps: Path, local: Path | None) -> None:
@@ -239,21 +256,22 @@ def fetch(pin: Pin, deps: Path, local: Path | None) -> None:
         return
     with tempfile.TemporaryDirectory(dir=deps) as tmp:
         if not cached:
-            supplied = local is not None
-            if local is None:
-                local = Path(tmp) / "firmware.tar.xz"
-                subprocess.run(["curl", "-fLsS", "--retry", "3", "-o", local, pin.url], check=True)
+            archive = local
+            if archive is None:
+                archive = Path(tmp) / "firmware.tar.xz"
+                download(pin.url, archive)
             stage = Path(tmp) / "files"
             stage.mkdir()
             try:
-                extract(pin, local, stage)
+                extract(pin, archive, stage)
             except (OSError, ValueError, tarfile.TarError) as exc:
+                source = pin.url if local is None else local.absolute()
                 raise ValueError(
-                    f"{local.absolute()}: {exc}. Supply the pinned release via WIFI_FW_ARCHIVE"
+                    f"{source}: {exc}. Supply the pinned release via WIFI_FW_ARCHIVE"
                 ) from exc
             if not generation.exists() and not generation.is_symlink():
                 stage.rename(generation)
-            elif not supplied or not valid_generation(pin, generation):
+            elif local is None or not valid_generation(pin, generation):
                 exchange(stage, generation)
         link = Path(tmp) / "current"
         link.symlink_to(generation.name)
@@ -281,5 +299,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, tarfile.TarError) as exc:
         raise SystemExit(f"wifi-fw: {exc}") from exc

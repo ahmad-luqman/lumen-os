@@ -1693,7 +1693,7 @@ fn paint_frame(target: &mut Surface, snap: &Snap, clip: Rect, theme: &Theme, tit
 // -- the compositor ------------------------------------------------------------
 
 type PointerRing = LockedRing<PointerEvent, POINTER_EVENTS>;
-type KeyRing = LockedRing<KeyEvent, KEY_EVENTS>;
+type KeyRing = LockedRing<crate::input::RecordedKey, KEY_EVENTS>;
 
 /// The compositor thread's own state: touched by it alone, so no lock.
 struct Compositor {
@@ -1805,8 +1805,8 @@ impl Compositor {
             self.pointer = Some(position(&r.event));
             self.pointer_queue.push_back(r);
         }
-        while let Some(r) = self.keys.read() {
-            self.key_queue.push_back(r);
+        while let Some(Read { seq, lost_before, event: entry }) = self.keys.read() {
+            self.key_queue.push_back(Read { seq, lost_before, event: entry.event });
         }
     }
 

@@ -355,7 +355,8 @@ impl LineDiscipline {
         Wake { readers: true, writers: true }
     }
 
-    /// Number of zeroed slots observed just before removal.
+    /// Total zeroed slots observed just before removal since this line
+    /// discipline was created (test builds only).
     #[cfg(any(test, feature = "test-util"))]
     pub fn cleared_slots(&self) -> usize {
         self.input.cleared
