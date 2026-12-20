@@ -34,10 +34,11 @@
 
 extern crate alloc;
 
-use alloc::collections::VecDeque;
 use core::num::NonZeroUsize;
+use input::InputQueue;
 use linux_raw_sys::general::*;
 
+mod input;
 mod output;
 mod readiness;
 mod termios;
@@ -177,7 +178,7 @@ enum Kind {
     Eof,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
     byte: u8,
     kind: Kind,
@@ -208,7 +209,7 @@ struct EchoOutput<'a> {
 /// its remainder.
 pub struct LineDiscipline {
     termios: Termios,
-    input: VecDeque<Entry>,
+    input: InputQueue,
     pending: usize,
     records: usize,
     literal: bool,
@@ -225,8 +226,7 @@ impl LineDiscipline {
     }
 
     fn with_capacity(termios: Termios, capacity: usize) -> Result<Self, NoMemory> {
-        let mut input = VecDeque::new();
-        input.try_reserve_exact(capacity).map_err(|_| NoMemory)?;
+        let input = InputQueue::new(capacity)?;
         Ok(Self {
             termios,
             input,
@@ -334,15 +334,11 @@ impl LineDiscipline {
         }
         self.termios = new;
         if was_canon != self.local(ICANON) {
-            for entry in &mut self.input {
-                entry.kind = Kind::Plain;
-            }
+            let canonical = self.local(ICANON);
+            self.input.reset_kinds(canonical);
             self.reset_line_state();
             self.literal = false;
-            if self.local(ICANON)
-                && let Some(last) = self.input.back_mut()
-            {
-                last.kind = Kind::LineEnd;
+            if canonical && self.input.len() != 0 {
                 self.records = 1;
             }
         }
@@ -354,9 +350,16 @@ impl LineDiscipline {
     /// discards not-yet-received bytes. Wake all writers and readers to recheck
     /// capacity and timer decisions; reader-owned timers are not modified here.
     pub fn flush_input(&mut self) -> Wake {
-        self.input.clear();
+        self.input.discard_from(0);
         self.reset_line_state();
         Wake { readers: true, writers: true }
+    }
+
+    /// Total zeroed slots observed just before removal since this line
+    /// discipline was created (test builds only).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn cleared_slots(&self) -> usize {
+        self.input.cleared
     }
 
     fn local(&self, flag: u32) -> bool {
@@ -550,7 +553,7 @@ impl LineDiscipline {
         }
         let replaced = self.input.len() == BUFFER_SIZE;
         if replaced {
-            self.input.pop_back();
+            self.input.discard_from(self.input.len() - 1);
             self.pending -= 1;
             self.overflow_bell(echo);
         }
@@ -600,10 +603,10 @@ impl LineDiscipline {
     }
     fn remove_character(&mut self, start: usize, visual: bool, echo: &mut EchoOutput<'_>) {
         let byte = self.input[start].byte;
-        let width: usize = self.input.range(start..).map(|entry| usize::from(entry.width)).sum();
+        let width: usize = self.input.iter().skip(start).map(|entry| usize::from(entry.width)).sum();
         let unit: &[u8] = if byte == b'\t' { &[BS] } else { &[BS, b' ', BS] };
         self.pending -= self.input.len() - start;
-        self.input.truncate(start);
+        self.input.discard_from(start);
         if self.local(ECHO) && visual {
             for _ in 0..width {
                 self.emit(unit, echo);
@@ -629,7 +632,7 @@ impl LineDiscipline {
                 }
             }
         }
-        self.input.truncate(self.input.len() - self.pending);
+        self.input.discard_from(self.input.len() - self.pending);
         self.pending = 0;
     }
     fn reprint(&mut self, byte: u8, echo: &mut EchoOutput<'_>) {
@@ -639,7 +642,7 @@ impl LineDiscipline {
             let byte = self.input[i].byte;
             let column = self.column;
             self.echo_char(byte, echo);
-            self.input[i].width = self.columns_since(column);
+            self.input.set_width(i, self.columns_since(column));
         }
     }
     fn echo_char(&mut self, byte: u8, echo: &mut EchoOutput<'_>) {

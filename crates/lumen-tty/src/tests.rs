@@ -1,5 +1,5 @@
 use super::*;
-use alloc::{vec, vec::Vec};
+use alloc::{collections::VecDeque, vec, vec::Vec};
 
 #[derive(Debug)]
 struct Sink {
@@ -619,7 +619,7 @@ fn canonical_overflow_keeps_latest_character_and_reserves_terminator() {
     assert_eq!(receive(&mut d, b'b').0.input, Input::Stored);
     assert_eq!(receive(&mut d, b'c').0.input, Input::Replaced);
     assert_eq!(d.input.len(), 4096);
-    assert_eq!(d.input.back().unwrap().byte, b'c');
+    assert_eq!(d.input.iter().next_back().unwrap().byte, b'c');
     assert_eq!(receive(&mut d, 127).1, b"\x08 \x08");
     assert_eq!(d.input.len(), 4095);
     assert!(d.input.iter().all(|e| e.byte == b'a'));
@@ -1373,8 +1373,10 @@ fn output_max_unit_and_refusal_preserve_prefix_and_column() {
 }
 
 fn snapshot(d: &LineDiscipline) -> LineDiscipline {
-    let mut input = d.input.clone();
-    input.try_reserve_exact(BUFFER_SIZE - input.len()).unwrap();
+    let mut input = InputQueue::new(BUFFER_SIZE).unwrap();
+    for &entry in d.input.iter() {
+        input.push_back(entry);
+    }
     LineDiscipline {
         termios: d.termios,
         input,
@@ -1416,7 +1418,7 @@ fn acceptance_oracle(d: &LineDiscipline) {
                     clone
                         .input
                         .iter()
-                        .zip(&d.input)
+                        .zip(d.input.iter())
                         .all(|(a, b)| a.byte == b.byte && a.kind == b.kind && a.width == b.width)
                 );
             }
@@ -1533,4 +1535,49 @@ fn seeded_probes_d_e_f_check_acceptance_wakes_and_full_buffers() {
         acceptance_oracle(&d);
     }
     assert!(hit4095 && hit4096 && replaced, "full-buffer phases must reach and replace overflow");
+}
+
+#[test]
+fn input_slots_cleared() {
+    for echo in [0, ECHO] {
+        let mut t = settings();
+        t.c_lflag = (t.c_lflag & !ECHO) | echo;
+        let mut d = tty(t);
+        feed(&mut d, b"ab cd\xc3\xa9");
+        let _ = receive(&mut d, ERASE);
+        assert_eq!(d.cleared_slots(), 2);
+        let _ = receive(&mut d, WERASE);
+        assert_eq!(d.cleared_slots(), 4);
+        let _ = receive(&mut d, KILL);
+        assert_eq!(d.cleared_slots(), 7);
+        feed(&mut d, b"foo\x03");
+        assert_eq!(d.cleared_slots(), 10);
+        feed(&mut d, b"bar\n");
+        let mut out = [0; 2];
+        assert_eq!(d.read(&mut out).read, got(2));
+        assert_eq!(out, *b"ba");
+        assert_eq!(d.cleared_slots(), 12);
+        assert_eq!(bytes(&mut d), b"r\n");
+        assert_eq!(d.cleared_slots(), 14);
+        fill(&mut d, b'x', BUFFER_SIZE);
+        assert_eq!(receive(&mut d, b'y').0.input, Input::Replaced);
+        assert_eq!(d.cleared_slots(), 15);
+        let _ = d.flush_input();
+        assert_eq!(d.cleared_slots(), 15 + BUFFER_SIZE);
+        let _ = receive(&mut d, EOF);
+        assert_eq!(d.read(&mut out).read, Read::Eof);
+        assert_eq!(d.cleared_slots(), 16 + BUFFER_SIZE);
+    }
+}
+
+#[test]
+fn drop_clears_unread_input() {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let mut d = line();
+    feed(&mut d, b"unread");
+    let count = Arc::new(AtomicUsize::new(0));
+    d.input.on_drop = Some(count.clone());
+    drop(d);
+    assert_eq!(count.load(Ordering::Relaxed), 6);
 }

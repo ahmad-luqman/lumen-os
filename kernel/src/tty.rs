@@ -107,6 +107,22 @@ struct TtyInner {
 }
 
 impl TtyInner {
+    fn clear_pending(&mut self) {
+        self.pending.fill(0);
+        core::hint::black_box(&self.pending);
+        self.pending_pos = 0;
+        self.pending_len = 0;
+    }
+
+    fn consume_pending(&mut self) -> Input {
+        let byte = self.pending[self.pending_pos];
+        self.pending_pos += 1;
+        if self.pending_pos == self.pending_len {
+            self.clear_pending();
+        }
+        self.ld.receive(byte, &mut self.to_master).input
+    }
+
     fn session(&self) -> Option<u32> {
         self.session.as_ref().map(PidRef::number)
     }
@@ -184,11 +200,32 @@ impl Tty {
         self.console.is_some()
     }
 
+    /// TCSETS*, ConsoleSession teardown and the test guard RestoreConsole
+    /// all change termios here. Publish echo-off before applying settings
+    /// and echo-on only after any Flush::Input driver flush, which can
+    /// decode queued scancodes.
+    fn apply_termios(&self, state: &mut TtyInner, settings: Termios, flush: Flush) {
+        let echo = settings.c_lflag & general::ECHO != 0;
+        if let Some(PhysicalConsole::Vt(vt)) = self.console
+            && !echo
+        {
+            crate::vt::set_echo(vt, false);
+        }
+        let _ = state.ld.set_termios(settings, flush);
+        if flush == Flush::Input {
+            self.flush_driver(state);
+        }
+        if let Some(PhysicalConsole::Vt(vt)) = self.console
+            && echo
+        {
+            crate::vt::set_echo(vt, true);
+        }
+    }
+
     // Lock 9a serializes the input thread's staging buffer with all flushes.
     fn flush_driver(&self, state: &mut TtyInner) {
         state.flush = state.flush.wrapping_add(1);
-        state.pending_len = 0;
-        state.pending_pos = 0;
+        state.clear_pending();
         match self.console {
             Some(PhysicalConsole::Serial) => crate::serial_in::discard_input(),
             Some(PhysicalConsole::Vt(vt)) => crate::vt::discard_input(vt.index()),
@@ -329,6 +366,7 @@ impl Tty {
         let mut state = self.lock.lock();
         if master {
             state.hung_up = true;
+            let _ = state.ld.flush_input();
             state.locked = true;
             let session = state.session.clone();
             let foreground = state.foreground.clone();
@@ -756,10 +794,7 @@ impl Tty {
             ioctl::TCSETS | ioctl::TCSETSW | ioctl::TCSETSF => {
                 self.job_control(&state, true, true)?;
                 let flush = if cmd == ioctl::TCSETSF { Flush::Input } else { Flush::Keep };
-                let _ = state.ld.set_termios(termios.unwrap(), flush);
-                if flush == Flush::Input {
-                    self.flush_driver(&mut state);
-                }
+                self.apply_termios(&mut state, termios.unwrap(), flush);
                 self.changed();
             }
             ioctl::TCFLSH => {
@@ -1062,12 +1097,20 @@ impl Drop for ConsoleSession {
         }
         // Cooked input belongs to the departing run. Leave bytes still in
         // the hardware/router queue for the kernel shell taking ownership.
-        let mut state = self.owner.tty.lock.lock();
+        let tty = &self.owner.tty;
+        let mut state = tty.lock.lock();
         let _ = state.ld.flush_input();
-        state.pending_len = 0;
-        state.pending_pos = 0;
-        self.owner.tty.changed();
-        self.owner.tty.active.store(false, Ordering::Release);
+        state.clear_pending();
+        if let Some(PhysicalConsole::Vt(_)) = tty.console {
+            // Record any waiting keys under the old echo policy, but keep
+            // them routed for the shell. Flush::Input would discard them.
+            if state.ld.termios().c_lflag & general::ECHO == 0 {
+                crate::vt::decode_pending();
+            }
+            tty.apply_termios(&mut state, Termios::console_default(), Flush::Keep);
+        }
+        tty.changed();
+        tty.active.store(false, Ordering::Release);
     }
 }
 
@@ -1084,8 +1127,7 @@ impl InputOwner {
             if self.stopped() {
                 break;
             }
-            if state.pending_pos == state.pending_len {
-                state.pending_pos = 0;
+            if state.pending_len == 0 {
                 state.pending_len = match io {
                     PhysicalConsole::Serial => match crate::serial_in::read_byte() {
                         Some(byte) => {
@@ -1119,10 +1161,7 @@ impl InputOwner {
                 self.tty.writers.wait_until(|| self.stopped() || self.tty.seq.load(Ordering::Acquire) != seen);
                 continue;
             }
-            state.pending_pos += 1;
-            let TtyInner { ld, to_master, .. } = &mut *state;
-            let effects = ld.receive(byte, to_master);
-            if let Input::Signal(signal) = effects.input {
+            if let Input::Signal(signal) = state.consume_pending() {
                 if let Some(group) = &state.foreground {
                     process::tty_signal(-(group.number() as i32), Signal::new(signal.number()).expect("job signal"));
                 }
@@ -1166,7 +1205,7 @@ crate::ktest!(
             {
                 let mut state = tty.lock.lock();
                 state.locked = false;
-                let _ = state.ld.set_termios(raw, Flush::Input);
+                tty.apply_termios(&mut state, raw, Flush::Input);
             }
             tty.open_slave(false).map_err(|_| "open slave")?;
             struct Spy(AtomicU64);
@@ -1408,7 +1447,7 @@ impl RestoreConsole {
         raw.c_iflag = 0;
         raw.c_cc[general::VMIN as usize] = 1;
         raw.c_cc[general::VTIME as usize] = 0;
-        let _ = state.ld.set_termios(raw, Flush::Input);
+        tty.apply_termios(&mut state, raw, Flush::Input);
         Self(tty.clone(), saved)
     }
 }
@@ -1417,8 +1456,7 @@ impl RestoreConsole {
 impl Drop for RestoreConsole {
     fn drop(&mut self) {
         let mut state = self.0.lock.lock();
-        let _ = state.ld.set_termios(self.1, Flush::Input);
-        self.0.flush_driver(&mut state);
+        self.0.apply_termios(&mut state, self.1, Flush::Input);
         self.0.changed();
     }
 }
@@ -1489,6 +1527,7 @@ crate::ktest!(
             kassert!(!tty.active.load(Ordering::Acquire));
             kassert_eq!(tty.lock.lock().ld.readable_bytes(), 0);
             kassert!(!staged());
+            kassert_eq!(tty.lock.lock().pending, [0; lumen_term::encode::MAX_KEY_BYTES]);
             // A cancelled start gate must be joinable as well.
             drop(ConsoleSession::prepare(&ConsoleIo::Serial)?);
             kassert!(!tty.active.load(Ordering::Acquire));
@@ -1572,6 +1611,46 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn vt_session_restores_echo() {
+        use crate::{input::KEYS, kassert, kassert_eq, keyboard, vt};
+        use lumen_input::{KeyAction, KeyCode};
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let _first = crate::term::ShowFirstAfter;
+            let _attached = vt::Attached::all();
+            let id = process::VtId::new(1).ok_or("VT id")?;
+            vt::show(id.index()).map_err(|_| "show VT")?;
+            let io = ConsoleIo::Vt(id);
+            let tty = console(&io).ok_or("VT tty")?;
+            let session = ConsoleSession::prepare(&io)?.ok_or("VT owner")?;
+            session.activate();
+            let _restore = RestoreConsole::raw(&tty);
+            let start = KEYS.newest();
+            kassert!(keyboard::queue_for_test(&[0x1e, 0x9e]));
+            keyboard::wake_readers();
+            kassert_eq!(tty.read(false, process::KTEST_USER_VA, 1, false), Ok(1));
+            vt::decode_pending();
+            kassert_eq!(KEYS.newest().get() - start.get(), 2);
+            kassert!(KEYS.recent(2).iter().all(|(_, entry)| entry.redacted));
+            drop(session);
+            kassert_eq!(tty.lock.lock().ld.termios(), Termios::console_default());
+
+            kassert!(keyboard::queue_for_test(&[0x30, 0xb0]));
+            kassert_eq!(vt::read_key(id.index()), Some(keyboard::Key::Char('b')));
+            kassert_eq!(KEYS.newest().get() - start.get(), 4);
+            let events = KEYS.recent(2);
+            kassert_eq!(events.len(), 2);
+            for (_, entry) in &events {
+                kassert!(!entry.redacted);
+                kassert_eq!(entry.event.code, KeyCode::B);
+            }
+            kassert_eq!(events[0].1.event.action, KeyAction::Press { text: Some('b') });
+            kassert_eq!(events[1].1.event.action, KeyAction::Release);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
     fn console_vt_key_encoding_and_processed_output() {
         use crate::{kassert, kassert_eq};
         process::in_test_process(|_| -> crate::ktest::TestResult {
@@ -1589,7 +1668,7 @@ crate::ktest!(
                 let mut state = tty.lock.lock();
                 let mut canonical = Termios::console_default();
                 canonical.c_lflag &= !(general::ECHO | general::ECHONL);
-                let _ = state.ld.set_termios(canonical, Flush::Input);
+                tty.apply_termios(&mut state, canonical, Flush::Input);
             }
             session.activate();
             let base = process::KTEST_USER_VA;
@@ -1612,7 +1691,7 @@ crate::ktest!(
                 raw.c_iflag = 0;
                 raw.c_lflag = 0;
                 raw.c_oflag = general::ONLCR; // OPOST is clear; LF must remain LF.
-                let _ = state.ld.set_termios(raw, Flush::Input);
+                tty.apply_termios(&mut state, raw, Flush::Input);
             }
             for (scancodes, expected) in [
                 (&[0x1c, 0x9c][..], b'\r'),             // Enter
@@ -1632,7 +1711,7 @@ crate::ktest!(
                 let mut raw = state.ld.termios();
                 raw.c_iflag = general::IGNCR;
                 raw.c_cc[general::VMIN as usize] = 2;
-                let _ = state.ld.set_termios(raw, Flush::Input);
+                tty.apply_termios(&mut state, raw, Flush::Input);
             }
             // IGNCR drops physical Enter, but Ctrl-J must survive before q.
             keys(&[0x1c, 0x9c, 0x1d, 0x24, 0xa4, 0x9d, 0x10, 0x90])?;
@@ -1686,7 +1765,7 @@ crate::ktest!(
                 let mut state = tty.lock.lock();
                 let mut termios = state.ld.termios();
                 termios.c_oflag = general::OPOST | general::ONLCR;
-                let _ = state.ld.set_termios(termios, Flush::Keep);
+                tty.apply_termios(&mut state, termios, Flush::Keep);
             }
             // CRLF expansion straddles a batch boundary: count processed bytes,
             // not source bytes, and preserve the parser's state across batches.
@@ -1717,7 +1796,7 @@ crate::ktest!(
                 let mut state = tty.lock.lock();
                 let mut termios = state.ld.termios();
                 termios.c_lflag = general::ISIG;
-                let _ = state.ld.set_termios(termios, Flush::Input);
+                tty.apply_termios(&mut state, termios, Flush::Input);
                 (tty.seq.load(Ordering::Acquire), state.flush)
             };
             // The start gate is closed: prefix, Ctrl-C and suffix are all queued
@@ -1984,6 +2063,66 @@ crate::ktest!(
                 Ok(())
             })?;
             tty.disassociate(&mut tty.lock.lock());
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn input_slots_cleared() {
+        use crate::kassert_eq;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let tty = Tty::new(255).map_err(|_| "tty")?;
+            let mut t = Termios::console_default();
+            t.c_lflag |= general::IEXTEN;
+            t.c_lflag &= !general::ECHO;
+            t.c_cc[general::VWERASE as usize] = 23;
+            tty.apply_termios(&mut tty.lock.lock(), t, Flush::Input);
+            {
+                let mut state = tty.lock.lock();
+                state.pending[..2].copy_from_slice("é".as_bytes());
+                state.pending_len = 2;
+                kassert_eq!(state.consume_pending(), Input::Stored);
+                kassert_eq!(state.pending[1], 0xa9);
+                kassert_eq!(state.consume_pending(), Input::Stored);
+                kassert_eq!(state.pending, [0; lumen_term::encode::MAX_KEY_BYTES]);
+                state.pending.fill(0x55);
+                state.pending_len = state.pending.len();
+            }
+            kassert_eq!(tty.ioctl(false, ioctl::TCFLSH, 0, true), Ok(0));
+            kassert_eq!(tty.lock.lock().pending, [0; lumen_term::encode::MAX_KEY_BYTES]);
+            let initial = tty.lock.lock().ld.cleared_slots();
+            kassert_eq!(initial, 2);
+            let cleared = || tty.lock.lock().ld.cleared_slots() - initial;
+            let send = |bytes: &[u8]| -> crate::ktest::TestResult {
+                kassert_eq!(tty.write_master_nonblock(bytes), Ok(bytes.len()));
+                Ok(())
+            };
+            send(b"ab cd!\x7f")?;
+            kassert_eq!(cleared(), 1);
+            send(b"\x17")?;
+            kassert_eq!(cleared(), 3);
+            send(b"\x15")?;
+            kassert_eq!(cleared(), 6);
+            send(b"cancel\x03")?;
+            kassert_eq!(cleared(), 12);
+            send(b"xyz\n")?;
+            let base = process::KTEST_USER_VA;
+            kassert_eq!(tty.read(false, base, 1, true), Ok(1));
+            kassert_eq!(cleared(), 13);
+            kassert_eq!(tty.read(false, base + 1, 8, true), Ok(3));
+            let mut read = [0; 4];
+            copy_from_user(&mut read, base).map_err(|_| "read back")?;
+            kassert_eq!(&read, b"xyz\n");
+            kassert_eq!(cleared(), 16);
+            send(&[b'x'; BUFFER])?;
+            send(b"y")?;
+            kassert_eq!(cleared(), 17);
+            kassert_eq!(tty.ioctl(false, ioctl::TCFLSH, 0, true), Ok(0));
+            kassert_eq!(cleared(), 17 + BUFFER);
+            send(b"last")?;
+            tty.close(true);
+            kassert_eq!(cleared(), 21 + BUFFER);
             Ok(())
         })?
     }

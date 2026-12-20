@@ -503,3 +503,17 @@ $(BUILD)/lkl/vfio-probe: tools/linux-ld/vfio-probe.c
 
 rootfs-lkl: $(BUILD)/lkl/vfio-probe ## Stage LKL and the VFIO probe in build/alpine-lkl.ext4
 	bash tools/rootfs-lkl.sh
+
+# WF2 (#756). External modules only, independent of the ext4 images.
+.PHONY: deps-wifi-fw iso-wifi clear-wifi-iso
+deps-wifi-fw: ## Fetch pinned linux-firmware, verify and stage Intel Wi-Fi firmware and licence (WIFI_FW_ARCHIVE=path skips download)
+	tools/fetch-wifi-fw.sh
+
+# .NOTPARALLEL orders cleanup before even the first fallible prerequisite.
+clear-wifi-iso:
+	@rm -f $(BUILD)/lumen-wifi.iso
+
+iso-wifi: clear-wifi-iso $(BUILD)/lumen-kernel $(ISO_DEPS) deps-lkl deps-wifi-fw ## Hybrid ISO for machine A (STICK_BYTES required, KEYMAP optional)
+	@set -eu; stage=$$(mktemp -d "$(BUILD)/wifi-lkl.XXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
+		$(LKL_LOCK) stage "$$stage"; \
+		tools/mkiso.sh $(BUILD)/lumen-kernel $(BUILD)/lumen-wifi.iso --wifi "$$stage/lkl-wifi"

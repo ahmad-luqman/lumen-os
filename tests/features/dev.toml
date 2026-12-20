@@ -188,3 +188,12 @@ tests = [
     "ktest:lumen_kernel::pci::passthrough::msix_shadow_read_waits_for_write",
     "scenario:test_lkl::test_vfio_probe",
 ]
+
+[[feature]]
+name = "WF2 DMA release wipe and failed reset quarantine (#756)"
+milestone = "M12"
+tests = [
+    "ktest:lumen_kernel::pci::passthrough::dma_release_zeroes",
+    "ktest:lumen_kernel::pci::passthrough::unset_after_container_close_wipes_unlocked",
+    "ktest:lumen_kernel::pci::passthrough::failed_flr_quarantines_and_keeps_frames",
+]

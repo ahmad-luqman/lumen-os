@@ -1,0 +1,25 @@
+# Machine A's Fedora build, API 89. WHENCE lists both top-level Link names
+# under Driver: iwlwifi - Intel Wireless Wifi.
+release = "20260916"
+version = "89.d2579d43.0"
+url = "https://cdn.kernel.org/pub/linux/kernel/firmware/linux-firmware-20260916.tar.xz"
+sha256 = "f80dcb757a623deda62200c08e0e1a88c76fb6b54964f31b35fa74da1c90ccc5"
+size = 662182768
+
+[ucode]
+path = "linux-firmware-20260916/intel/iwlwifi/iwlwifi-so-a0-gf-a0-89.ucode"
+sha256 = "698c913f938d9a8adce7ab9c049b1cd37daaa7473d8185f93e98f22733092f6b"
+size = 1737012
+whence_line = 1043
+
+[pnvm]
+path = "linux-firmware-20260916/intel/iwlwifi/iwlwifi-so-a0-gf-a0.pnvm"
+sha256 = "776606c7b5d0f582b5ec78a591fb1e5e621a6efa670e8261f29114bbf1b0f8d1"
+size = 55176
+whence_line = 737
+
+# Licence: Redistributable. See LICENCE.iwlwifi_firmware for details.
+[licence]
+path = "linux-firmware-20260916/LICENSES/LICENCE.iwlwifi_firmware"
+sha256 = "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5"
+size = 2046

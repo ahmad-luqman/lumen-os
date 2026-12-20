@@ -42,3 +42,14 @@ tests = ["ktest:lumen_kernel::tty::console_vt_output_batches_renders", "ktest:lu
 name = "ptyrun console relay mode: two-way backpressure, partial writes, stdout error and SIGPIPE cleanup, SIGWINCH resize forwarding, exit-status/EOF forwarding, and console tty restoration"
 milestone = "M8"
 tests = ["scenario:test_linux_io::test_ptyrun_console_relay"]
+
+[[feature]]
+name = "WF2 tty input slot wipes and echo-off VT key history redaction (#756)"
+milestone = "M12"
+tests = [
+    "cargo:lumen-tty",
+    "ktest:lumen_kernel::tty::input_slots_cleared",
+    "ktest:lumen_kernel::vt::keys_ring_redacts_echo_off",
+    "ktest:lumen_kernel::tty::vt_session_restores_echo",
+    "ktest:lumen_kernel::shell::sysinfo::kbd_events_marks_redacted_keys",
+]

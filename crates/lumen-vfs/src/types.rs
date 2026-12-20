@@ -33,6 +33,8 @@ impl DevId {
     pub const NSFS: Self = Self::makedev(0, 10);
     /// Internal `memfd_create` tmpfs (`0:11`, never mounted).
     pub const MEMFD: Self = Self::makedev(0, 11);
+    /// `/dev/boot` (`0:12`, bootfs, read-only Limine modules).
+    pub const BOOTFS: Self = Self::makedev(0, 12);
 
     /// Encode `(major, minor)` using Linux's canonical `gnu_dev_makedev` layout.
     pub const fn makedev(major: u32, minor: u32) -> Self {

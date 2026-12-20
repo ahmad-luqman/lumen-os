@@ -193,7 +193,8 @@ def boot(artifacts: Path, request: pytest.FixtureRequest) -> Iterator[Callable[.
     `extra` is appended to QEMU's command line, e.g. `extra=["-smp", "2"]`;
     `cmdline` to the kernel's, e.g. `cmdline="lumen.keymap=de"`, in an ISO
     built for this test in its artifacts directory (so parallel tests don't
-    share one; `qemutest` and `ktest` only). `serial=False` boots without a
+    share one; `qemutest` and `ktest` only). `modules` adds ("0400:name", path)
+    or ("0500:name", path) bootfs files to that entry. `serial=False` boots without a
     serial port (keyboard, screendumps and the exit code only). `reboot=True`
     lets a reset boot the machine again (no `-no-reboot`). `devices` attaches
     virtio devices (`Devices(rng=True)`, `Devices.every()`), `cpu` sets the
@@ -207,6 +208,7 @@ def boot(artifacts: Path, request: pytest.FixtureRequest) -> Iterator[Callable[.
         *,
         extra: Sequence[str] = (),
         cmdline: str | None = None,
+        modules: Sequence[tuple[str, Path]] = (),
         serial: bool = True,
         reboot: bool = False,
         devices: Devices = NO_DEVICES,
@@ -221,9 +223,10 @@ def boot(artifacts: Path, request: pytest.FixtureRequest) -> Iterator[Callable[.
         sub = artifacts if not machines else artifacts / f"run{len(machines)}"
         cmdline = devices.writable_cmdline(cmdline)
         cmdline = devices.passthrough_cmdline(cmdline)
-        if cmdline is not None:
+        if cmdline is not None or modules:
             iso = sub / "custom.iso"
-            words = [ISO_CMDLINE, *cmdline.split()]
+            files = [arg for tag, path in modules for arg in ("--module", tag, path)]
+            words = [*files, ISO_CMDLINE, *(cmdline or "").split()]
             subprocess.run(
                 [REPO_ROOT / "tools" / "mkiso.sh", KERNELS[variant], iso, *words], check=True
             )

@@ -87,7 +87,7 @@ pub struct Devfs {
 
 impl Devfs {
     pub fn new(dev: DevId) -> Arc<Self> {
-        Self::selected(dev, None)
+        Self::selected(dev, None, false)
     }
 
     /// A new device view exposing only the names explicitly listed in nodes=.
@@ -114,10 +114,14 @@ impl Devfs {
                 return Err(VfsError::Inval);
             }
         }
-        Ok(Self::selected(dev, Some(nodes)))
+        Ok(Self::selected(dev, Some(nodes), false))
     }
 
-    fn selected(dev: DevId, selected: Option<&[u8]>) -> Arc<Self> {
+    pub(super) fn for_boot(has_bootfs: bool) -> Arc<Self> {
+        Self::selected(DevId::DEVFS, None, has_bootfs)
+    }
+
+    fn selected(dev: DevId, selected: Option<&[u8]>, has_bootfs: bool) -> Arc<Self> {
         let now = time::realtime_timespec();
         let root = Arc::new_cyclic(|root_weak| {
             let make = |parent: &Weak<DevfsInode>, ino: u64, kind: DevKind| -> Arc<DevfsInode> {
@@ -150,6 +154,9 @@ impl Devfs {
             entries.retain(|(name, _)| {
                 selected.map_or(*name != "full", |list| list.split(|b| *b == b',').any(|n| n == name.as_bytes()))
             });
+            if has_bootfs {
+                entries.push(("boot", mk_dev(20, DevKind::MountDir)));
+            }
             let groups = crate::pci::passthrough::groups();
             if selected.is_none()
                 && groups.contains(&true)

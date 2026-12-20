@@ -15,6 +15,7 @@
 
 use super::{Ctx, write_in_chunks};
 use crate::arch::{self, MAX_CPUS, idt};
+use crate::input::RecordedKey;
 use crate::sched::{self, CpuTicks, ThreadInfo};
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -206,7 +207,7 @@ fn pointer_events_table(events: &[(lumen_input::Seq, lumen_input::PointerEvent)]
 /// event's number, key, press or release, the press's text (quoted,
 /// escaped; `-` for none), the modifiers after it and whether bytes were
 /// dropped before it.
-fn key_events_table(events: &[(lumen_input::Seq, lumen_input::KeyEvent)]) -> pipe::Table {
+fn key_events_table(events: &[(lumen_input::Seq, RecordedKey)]) -> pipe::Table {
     const COLUMNS: [Column; 6] = [
         Column::new("seq", Kind::Int, Align::Right, 3),
         Column::new("code", Kind::Text, Align::Left, 10),
@@ -216,7 +217,8 @@ fn key_events_table(events: &[(lumen_input::Seq, lumen_input::KeyEvent)]) -> pip
         Column::new("after_drop", Kind::Text, Align::Left, 0),
     ];
     let mut t = pipe::Table::new(&COLUMNS);
-    for (seq, e) in events {
+    for (seq, entry) in events {
+        let e = entry.event;
         let (action, typed) = match e.action {
             lumen_input::KeyAction::Press { text: Some(c) } => ("press", Value::Text(alloc::format!("{c:?}"))),
             lumen_input::KeyAction::Press { text: None } => ("press", DASH),
@@ -224,7 +226,7 @@ fn key_events_table(events: &[(lumen_input::Seq, lumen_input::KeyEvent)]) -> pip
         };
         t.push(vec![
             int(seq.get()),
-            Value::Text(alloc::format!("{:?}", e.code)),
+            if entry.redacted { text("redacted") } else { Value::Text(alloc::format!("{:?}", e.code)) },
             text(action),
             typed,
             mods_cell(e.mods),
@@ -1061,14 +1063,17 @@ crate::ktest!(
         let rows: Vec<_> = pointers.recent(2).collect();
         let table = pointer_events_table(&rows);
         kassert!(table.rows().len() == 1 && table.rows()[0][4] == text("yes"));
-        let mut keys = lumen_input::Ring::<lumen_input::KeyEvent, 2>::new();
-        keys.push(lumen_input::KeyEvent {
-            code: lumen_input::KeyCode::A,
-            action: lumen_input::KeyAction::Press { text: Some('\n') },
-            mods: lumen_input::Mods::NONE.with_shift(),
-            altgr_composed: false,
-            after_drop: true,
-        });
+        let mut keys = lumen_input::Ring::<RecordedKey, 2>::new();
+        keys.push(RecordedKey::new(
+            lumen_input::KeyEvent {
+                code: lumen_input::KeyCode::A,
+                action: lumen_input::KeyAction::Press { text: Some('\n') },
+                mods: lumen_input::Mods::NONE.with_shift(),
+                altgr_composed: false,
+                after_drop: true,
+            },
+            false,
+        ));
         let rows: Vec<_> = keys.recent(2).collect();
         let table = key_events_table(&rows);
         kassert!(table.rows().len() == 1);
@@ -1077,6 +1082,28 @@ crate::ktest!(
         kassert!(records("dmesg").is_none());
         let inputs = crate::interrupts::inputs();
         kassert!(input_table(&inputs).rows().len() == inputs.len());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn kbd_events_marks_redacted_keys() {
+        use crate::kassert;
+        use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods, Seq};
+        let key = KeyEvent {
+            code: KeyCode::A,
+            action: KeyAction::Press { text: Some('a') },
+            mods: Mods::NONE,
+            altgr_composed: false,
+            after_drop: false,
+        };
+        let unknown = KeyEvent { code: KeyCode::Unknown, action: KeyAction::Press { text: None }, ..key };
+        let table = key_events_table(&[
+            (Seq::ZERO, RecordedKey::new(key, true)),
+            (Seq::ZERO, RecordedKey::new(unknown, false)),
+        ]);
+        kassert!(table.rows()[0][1] == text("redacted") && table.rows()[0][3] == DASH);
+        kassert!(table.rows()[1][1] == text("Unknown"));
         Ok(())
     }
 );
